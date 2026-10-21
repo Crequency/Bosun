@@ -11,6 +11,13 @@ ApplicationWindow {
     visible: true
     title: "Bosun"
 
+    // 必须铺满整窗：header/footer 有内边距，最外几像素若没有绘制，Mica 会从缝里透出浅色带；
+    // 分层窗口按 alpha 命中，透明边缘还会让鼠标点穿（右边框拖不动）。
+    background: Rectangle {
+        anchors.fill: parent
+        color: micaEnabled ? "#CC1B1B1B" : "#1b1b1b"
+    }
+
     /// 默认自绘标题栏（frameless）：只有它会让 Qt 建分层窗口，Mica 才能透到客户区。
     /// --native-frame 保留原生标题栏作为对照与异常回退。
     // 注意：这里必须保留 Qt.Window——只写 FramelessWindowHint 会把窗口变成工具窗口，

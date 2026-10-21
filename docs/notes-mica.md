@@ -369,6 +369,27 @@ WindowChrome { id: titleChrome }
 // hover 态：titleChrome.hoveredCaptionButton !== "none" 时给对应按钮画高亮；
 //   按钮本身不要挂 MouseArea/onClicked——三键是原生 NC 命中区，点击由 window_chrome 处理
 ```
+### 11.9 交互 resize 的条纹与"白圈"
+
+**条纹（已修）**：拖动窗口边缘缩放时整片竖条纹盖住内容，只出现在 Mica/分层窗口路径
+（`--no-mica` 与 `--native-frame` 都正常）。根因是 `WM_NCCALCSIZE` 里用 `GetWindowRect()` 覆盖了
+系统提出的新矩形：交互 resize 时 `GetWindowRect()` 还是**旧**尺寸，客户区与实际窗口不一致，
+Qt 按旧尺寸渲染、DWM 按新尺寸合成，就成了条纹。修法：`rgrc[0]` 本来就是新窗口矩形，直接保留
+（最大化时仍收敛到工作区），不要再用 `GetWindowRect()` 覆盖。
+
+resize 期间的重绘策略也收敛了：
+- `WM_ENTERSIZEMOVE` 到 `WM_EXITSIZEMOVE` 之间不主动投递 update（Qt 自己的 resize 重绘足够）；
+- `WM_EXITSIZEMOVE` 之后补一次 `scheduleRepaint(true)`（FRAMECHANGED + 一帧 update）回收旧帧；
+- `updateFrameState()` 缓存上次的 (maximized, active)，只在状态变化时调 `DwmSetWindowAttribute`
+  （交互 resize 时 `WM_WINDOWPOSCHANGED` 每帧都来，逐帧下发会让 DWM 合成变慢）；
+- `scheduleRepaint()` 只投递一帧 update。
+
+**白圈（不是边框色，是 QML 没铺到边）**：边框本身实测是 2 px 强调色/深色
+（激活 `(0,120,212)`、失活 `(27,27,27)`）。白圈是窗口最外侧一条**未绘制条带**：顶部约 8 px、
+底部约 3 px 露出的是 Mica 的壁纸色调（本机该位置 `(211,211,217)`），把窗口移到屏幕下方后
+同一位置变成 `(32,32,32)`；`--no-mica` 下完全没有这条带子。结论：QML 根/header/footer 的
+背景没有覆盖窗口最外几像素，Mica 从缝里透出来。修法在 QML：给 `ApplicationWindow` 一个铺满的
+`background`（例如与面板同色 `#CC1B1B1B`），或把 header/footer 背景延伸到窗口边缘。
 ## 12. 已知限制
 
 - **caption 按钮完全自绘**：DWM 已停画（见 11.4），字形与高亮都在 QML；原生只负责命中

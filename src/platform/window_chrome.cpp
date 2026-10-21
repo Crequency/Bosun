@@ -6,7 +6,6 @@
 #include <QMetaObject>
 #include <QQuickWindow>
 #include <QThread>
-#include <QTimer>
 #include <QtGlobal>
 
 #ifdef Q_OS_WIN
@@ -76,6 +75,31 @@ WindowChrome *chromeForWindow(QWindow *window)
     return window != nullptr ? window->findChild<WindowChrome *>() : nullptr;
 }
 
+/// 上一次真正下发过的 DWM 边框状态。交互 resize 期间 WM_WINDOWPOSCHANGED 每帧都来，
+/// 每帧都调 DwmSetWindowAttribute 会拖慢 DWM 合成，在分层窗口上表现为撕裂/条纹，
+/// 所以只有状态真的变化时才下发。
+struct FrameState
+{
+    bool valid = false;
+    bool maximized = false;
+    bool active = false;
+};
+
+QHash<quintptr, FrameState> &frameStates()
+{
+    static QHash<quintptr, FrameState> states;
+    return states;
+}
+
+/// 正在被用户拖动缩放的窗口（WM_ENTERSIZEMOVE 到 WM_EXITSIZEMOVE 之间）。
+/// 期间不主动投递重绘：Qt 自己的 resize 重绘足够，额外的 update/FRAMECHANGED 会和
+/// DWM 的合成抢帧，出现条纹。
+QSet<quintptr> &interactiveResizes()
+{
+    static QSet<quintptr> handles;
+    return handles;
+}
+
 /// 最大化/还原与激活状态变化时刷新 DWM 边框属性。
 /// 最大化的窗口贴着屏幕边缘：必须去掉边框、切成直角，否则边缘会露出 1~2 px 亮线。
 /// active 用我们跟踪的原生状态，不用 QWindow::isActive()（子类化窗口上它会滞后）。
@@ -84,7 +108,16 @@ void updateFrameState(QWindow *window, bool active)
     if (window == nullptr) {
         return;
     }
+    const quintptr handle = reinterpret_cast<quintptr>(window->winId());
     const bool maximized = window->visibility() == QWindow::Maximized;
+    FrameState &state = frameStates()[handle];
+    if (state.valid && state.maximized == maximized && state.active == active) {
+        return;
+    }
+    state.valid = true;
+    state.maximized = maximized;
+    state.active = active;
+
     bosun::platform::setRoundedCorners(window, !maximized);
     if (maximized) {
         bosun::platform::setWindowBorder(window, bosun::platform::WindowBorder::None);
@@ -252,12 +285,13 @@ LRESULT CALLBACK chromeWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM
     case WM_NCCALCSIZE:
         if (wParam == TRUE) {
             auto *params = reinterpret_cast<NCCALCSIZE_PARAMS *>(lParam);
-            RECT windowRect{};
-            if (params == nullptr || !GetWindowRect(hwnd, &windowRect)) {
+            if (params == nullptr) {
                 break;
             }
-            // 客户区覆盖整窗：DWM 仍按"有边框窗口"画阴影/圆角/贴靠布局。
-            params->rgrc[0] = windowRect;
+            // 客户区 = 整窗：rgrc[0] 里已经是系统提出的**新**窗口矩形，直接保留即可
+            // （典型无边框窗口做法：不改它，相当于客户区覆盖整窗）。
+            // 这里**不要**用 GetWindowRect() 再覆盖：交互 resize 时它还是旧尺寸，
+            // 会让 Qt 按旧尺寸渲染、DWM 按新尺寸合成，出现整片竖条纹。
             if (IsZoomed(hwnd)) {
                 MONITORINFO monitor{};
                 monitor.cbSize = sizeof(monitor);
@@ -373,14 +407,34 @@ LRESULT CALLBACK chromeWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM
         }
         return result;
     }
+    case WM_ENTERSIZEMOVE: {
+        // 用户开始拖拽缩放：期间禁止我们自己投递重绘，否则会和 DWM 合成抢帧，
+        // 在分层窗口上表现为整片竖条纹。Qt 自己的 resize 重绘继续走。
+        interactiveResizes().insert(reinterpret_cast<quintptr>(hwnd));
+        break;
+    }
+    case WM_EXITSIZEMOVE: {
+        const LRESULT result = previous != nullptr
+                                   ? CallWindowProcW(previous, hwnd, message, wParam, lParam)
+                                   : DefWindowProcW(hwnd, message, wParam, lParam);
+        interactiveResizes().remove(reinterpret_cast<quintptr>(hwnd));
+        // 缩放结束后补一帧并强制 DWM 重取，回收 resize 期间可能残留的旧帧。
+        WindowChrome *chrome = chromeForWindow(window);
+        if (chrome != nullptr) {
+            chrome->scheduleRepaint(true);
+        }
+        return result;
+    }
     case WM_SIZE: {
         const LRESULT result = previous != nullptr
                                    ? CallWindowProcW(previous, hwnd, message, wParam, lParam)
                                    : DefWindowProcW(hwnd, message, wParam, lParam);
         // 尺寸变化（还原/最大化/拖拽）之后让 Qt 补一帧；只投递 update，不再触发 FRAMECHANGED。
-        WindowChrome *chrome = chromeForWindow(window);
-        if (chrome != nullptr) {
-            chrome->scheduleRepaint(false);
+        // 交互 resize 期间完全不投递（见 WM_ENTERSIZEMOVE）。
+        if (!interactiveResizes().contains(reinterpret_cast<quintptr>(hwnd))) {
+            if (WindowChrome *chrome = chromeForWindow(window)) {
+                chrome->scheduleRepaint(false);
+            }
         }
         return result;
     }
@@ -590,9 +644,8 @@ void WindowChrome::scheduleRepaint(bool forceFrame)
                              | SWP_FRAMECHANGED);
         }
     }
+    // 只投递一帧：额外排队 update 容易和 DWM 合成抢帧（resize 时出现条纹）。
     window->update();
-    QMetaObject::invokeMethod(window, "update", Qt::QueuedConnection);
-    QTimer::singleShot(0, window, [window]() { window->update(); });
 #else
     Q_UNUSED(forceFrame);
 #endif

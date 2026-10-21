@@ -51,6 +51,11 @@
   （exstyle 仍含 `WS_EX_LAYERED`、backdrop 仍读回 2）。
 - **子类化是必需的**：用 `QAbstractNativeEventFilter` 截 `WM_NCCALCSIZE` 会让 Qt 错过最大化时的
   尺寸变化（QWindow 停在旧尺寸、QML 不重排）；子类化窗口过程后几何跟随正常。
+- **`WM_NCCALCSIZE` 不能用 `GetWindowRect()` 覆盖 `rgrc[0]`**：交互 resize 时 `GetWindowRect()`
+  还是旧尺寸，客户区与窗口不一致会让 Qt 按旧尺寸渲染、DWM 按新尺寸合成，出现整片竖条纹；
+  `rgrc[0]` 本身就是系统提出的新窗口矩形，直接保留即可（最大化时收敛到工作区）。
+  resize 期间（`WM_ENTERSIZEMOVE`..`WM_EXITSIZEMOVE`）不主动投递重绘，结束后补一次
+  FRAMECHANGED；DWM 边框属性只在 (maximized, active) 变化时下发。
 - **最大化走系统 `ShowWindow(SW_MAXIMIZE/SW_RESTORE)`**：补过装饰后 `QWindow::showMaximized()`
   只改原生 HWND、不同步 QWindow 尺寸与状态；系统路径还能保留最大化/还原动画。
 - **强调色边框**：`DWMWA_BORDER_COLOR`，Active 取 `HKCU\...\DWM\AccentColor`（ABGR），
