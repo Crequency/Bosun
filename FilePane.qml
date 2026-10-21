@@ -18,6 +18,8 @@ Pane {
     readonly property string selectionPath: privateState.selectionPath
     readonly property var crumbs: tabbed.breadcrumbs
     readonly property int selectedCount: privateState.selectedCount
+    property string pendingReveal: ""
+    property int revealAttempts: 0
 
     signal activated()
     signal filesDropped(var paths)
@@ -87,6 +89,46 @@ Pane {
     function serializeTabs() { return tabbed.serialize() }
     function restoreTabs(state) { if (state && state.length > 0) { tabbed.restore(state) } }
     function initDefaultPath() { if (initialPath.length > 0) { tabbed.navigate(initialPath) } }
+
+    /// 跳到某个文件所在目录并选中它（搜索结果点击用）。目录枚举是异步的，所以轮询等模型就绪。
+    function revealPath(target) {
+        if (!target) {
+            return
+        }
+        const cut = Math.max(target.lastIndexOf("/"), target.lastIndexOf("\\"))
+        if (cut <= 0) {
+            return
+        }
+        pendingReveal = target
+        revealAttempts = 0
+        navigate(target.substring(0, cut))
+        revealPoll.restart()
+    }
+
+    Timer {
+        id: revealPoll
+        interval: 150
+        repeat: true
+        onTriggered: {
+            if (++pane.revealAttempts > 25) {
+                stop()
+                pane.pendingReveal = ""
+                return
+            }
+            if (!tabbed.current || pane.pendingReveal.length === 0) {
+                return
+            }
+            const index = tabbed.current.indexOfPath(pane.pendingReveal)
+            if (index >= 0) {
+                stop()
+                pane.setCurrentIndex(index)
+                pane.selectOnly(index)
+                const view = pane.viewMode === "icons" ? iconGrid : list
+                view.positionViewAtIndex(index, ListView.Contain)
+                pane.pendingReveal = ""
+            }
+        }
+    }
 
     function currentIndex() {
         return pane.viewMode === "icons" ? iconGrid.currentIndex : list.currentIndex
@@ -275,16 +317,18 @@ Pane {
     }
 
     function selectedName() {
-        const index = currentIndex()
-        if (!tabbed.current || index < 0) {
-            return ""
-        }
-        return tabbed.current.nameAt(index)
+        const index = tabbed.current ? tabbed.current.indexOfPath(selectedPath()) : -1
+        return index >= 0 ? tabbed.current.nameAt(index) : ""
     }
 
+    /// 只有"恰好选中一项且它是目录"才算目录选中：与 selectedPath() 同源，避免两者指向不同行。
     function selectedIsDir() {
-        const index = currentIndex()
-        return tabbed.current !== null && index >= 0 && tabbed.current.isDirAt(index)
+        const paths = selectedPaths()
+        if (!tabbed.current || paths.length !== 1) {
+            return false
+        }
+        const index = tabbed.current.indexOfPath(paths[0])
+        return index >= 0 && tabbed.current.isDirAt(index)
     }
 
     function openRow(row) {

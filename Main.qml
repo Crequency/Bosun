@@ -102,6 +102,12 @@ ApplicationWindow {
         activePane = p
     }
 
+    /// 文本输入框聚焦时，窗口级快捷键要让路，否则 Enter / Ctrl+A 会被抢走。
+    function textInputFocused() {
+        const item = root.activeFocusItem
+        return item !== null && item !== undefined && item.text !== undefined
+    }
+
     function toast(text, ok) {
         root.toastText = text
         root.toastOk = ok
@@ -198,9 +204,8 @@ ApplicationWindow {
         if (!path) {
             return
         }
-        const cut = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"))
-        if (cut > 0 && root.activePane) {
-            root.activePane.navigate(path.substring(0, cut))
+        if (root.activePane) {
+            root.activePane.revealPath(path)
         }
         searchPopup.close()
     }
@@ -262,10 +267,10 @@ ApplicationWindow {
     Shortcut { sequences: [StandardKey.Close]; onActivated: if (root.activePane) root.activePane.closeCurrentTab() }
     Shortcut { sequences: ["Ctrl+Shift+N"]; onActivated: root.beginNewFolder() }
     Shortcut { sequences: ["Backspace"]; onActivated: if (root.activePane) root.activePane.goUp() }
-    Shortcut { sequences: [StandardKey.SelectAll]; onActivated: if (root.activePane) root.activePane.selectAllRows() }
+    Shortcut { sequences: [StandardKey.SelectAll]; enabled: !root.textInputFocused(); onActivated: if (root.activePane) root.activePane.selectAllRows() }
     Shortcut { sequences: [StandardKey.Find]; onActivated: searchField.forceActiveFocus() }
     Shortcut { sequences: ["Escape"]; onActivated: if (root.activePane) root.activePane.clearSelection() }
-    Shortcut { sequences: ["Return"]; onActivated: {
+    Shortcut { sequences: ["Return"]; enabled: !root.textInputFocused(); onActivated: {
         if (root.activePane && root.activePane.selectedIsDir()) {
             root.activePane.navigate(root.activePane.selectedPath())
         }
@@ -339,7 +344,12 @@ ApplicationWindow {
                 placeholderText: qsTr("全盘搜索…  Ctrl+F")
                 font.pixelSize: 12
                 onTextChanged: root.runSearch()
-                onAccepted: if (root.searchResults.length > 0) root.revealSearchResult(root.searchResults[0].path)
+                onAccepted: {
+                    root.refreshSearchResults()
+                    if (root.searchResults.length > 0) {
+                        root.revealSearchResult(root.searchResults[0].path)
+                    }
+                }
                 Keys.onEscapePressed: {
                     searchPopup.close()
                     text = ""
