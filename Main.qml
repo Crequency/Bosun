@@ -21,11 +21,17 @@ ApplicationWindow {
         id: session
     }
 
+    SearchIndex {
+        id: fileIndex
+        onStateChanged: if (searchPopup.visible && state === SearchIndex.Ready) root.refreshSearchResults()
+    }
+
     Component.onCompleted: {
         // --path 用于自动化测试：固定到临时目录，且不读也不写用户会话。
         if (bootPath.length > 0) {
             leftPane.navigate(bootPath)
             rightPane.navigate(bootPath)
+            fileIndex.setRoots([bootPath])
             root.sessionReady = true
             return
         }
@@ -164,6 +170,54 @@ ApplicationWindow {
         renameField.selectAll()
     }
 
+    property var searchResults: []
+
+    function refreshSearchResults() {
+        const text = searchField.text.trim()
+        if (text.length === 0) {
+            root.searchResults = []
+            return
+        }
+        root.searchResults = fileIndex.query(text, 300)
+    }
+
+    function runSearch() {
+        const text = searchField.text.trim()
+        if (text.length === 0) {
+            searchPopup.close()
+            return
+        }
+        if (fileIndex.state === SearchIndex.Idle || fileIndex.state === SearchIndex.Failed) {
+            fileIndex.build()
+        }
+        searchPopup.open()
+        searchDebounce.restart()
+    }
+
+    function revealSearchResult(path) {
+        if (!path) {
+            return
+        }
+        const cut = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"))
+        if (cut > 0 && root.activePane) {
+            root.activePane.navigate(path.substring(0, cut))
+        }
+        searchPopup.close()
+    }
+
+    Timer {
+        id: searchDebounce
+        interval: 180
+        onTriggered: root.refreshSearchResults()
+    }
+
+    Timer {
+        interval: 700
+        running: searchPopup.visible && fileIndex.state === SearchIndex.Building
+        repeat: true
+        onTriggered: root.refreshSearchResults()
+    }
+
     function beginNewFolder() {
         if (!root.activePane) {
             return
@@ -209,6 +263,7 @@ ApplicationWindow {
     Shortcut { sequences: ["Ctrl+Shift+N"]; onActivated: root.beginNewFolder() }
     Shortcut { sequences: ["Backspace"]; onActivated: if (root.activePane) root.activePane.goUp() }
     Shortcut { sequences: [StandardKey.SelectAll]; onActivated: if (root.activePane) root.activePane.selectAllRows() }
+    Shortcut { sequences: [StandardKey.Find]; onActivated: searchField.forceActiveFocus() }
     Shortcut { sequences: ["Escape"]; onActivated: if (root.activePane) root.activePane.clearSelection() }
     Shortcut { sequences: ["Return"]; onActivated: {
         if (root.activePane && root.activePane.selectedIsDir()) {
@@ -277,6 +332,19 @@ ApplicationWindow {
                 onToggled: root.showHidden = checked
             }
             Item { Layout.fillWidth: true }
+
+            TextField {
+                id: searchField
+                Layout.preferredWidth: 230
+                placeholderText: qsTr("全盘搜索…  Ctrl+F")
+                font.pixelSize: 12
+                onTextChanged: root.runSearch()
+                onAccepted: if (root.searchResults.length > 0) root.revealSearchResult(root.searchResults[0].path)
+                Keys.onEscapePressed: {
+                    searchPopup.close()
+                    text = ""
+                }
+            }
         }
     }
 
@@ -367,6 +435,83 @@ ApplicationWindow {
         }
     }
 
+    Popup {
+        id: searchPopup
+        parent: searchField
+        x: -width + searchField.width
+        y: searchField.height + 4
+        width: 620
+        height: 400
+        padding: 0
+        modal: false
+        dim: false
+        focus: false
+        closePolicy: Popup.NoAutoClose
+
+        background: Rectangle {
+            color: "#1f1f1f"
+            border.color: "#3a3a3a"
+            radius: 6
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 0
+
+            Label {
+                Layout.fillWidth: true
+                Layout.margins: 8
+                font.pixelSize: 11
+                color: "#9aa0a6"
+                elide: Text.ElideRight
+                text: (fileIndex.statusText.length > 0 ? fileIndex.statusText : qsTr("索引未建立"))
+                      + (root.searchResults.length > 0 ? qsTr(" · %1 条结果").arg(root.searchResults.length) : "")
+            }
+
+            ListView {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                model: root.searchResults
+
+                delegate: Rectangle {
+                    required property var modelData
+                    width: ListView.view.width
+                    height: 40
+                    color: hitArea.containsMouse ? "#2a2a2a" : "transparent"
+
+                    Column {
+                        anchors.fill: parent
+                        anchors.leftMargin: 10
+                        anchors.rightMargin: 10
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 2
+
+                        Label {
+                            text: modelData.name
+                            font.pixelSize: 12
+                            color: "#e6e6e6"
+                            elide: Text.ElideRight
+                            width: parent.width
+                        }
+                        Label {
+                            text: modelData.path
+                            font.pixelSize: 10
+                            color: "#7f868c"
+                            elide: Text.ElideMiddle
+                            width: parent.width
+                        }
+                    }
+
+                    MouseArea {
+                        id: hitArea
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        onClicked: root.revealSearchResult(modelData.path)
+                    }
+                }
+            }
+        }
+    }
     Dialog {
         id: renameDialog
         title: qsTr("重命名")
