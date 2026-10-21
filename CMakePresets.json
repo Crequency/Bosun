@@ -52,6 +52,12 @@
       "inherits": "base",
       "displayName": "MinGW Debug（并行工作流：Iconfont）",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+    },
+    {
+      "name": "agent-tab",
+      "inherits": "base",
+      "displayName": "MinGW Debug（并行工作流：TabView）",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
     }
   ],
   "buildPresets": [
@@ -60,6 +66,7 @@
     { "name": "agent-search", "configurePreset": "agent-search" },
     { "name": "agent-preview", "configurePreset": "agent-preview" },
     { "name": "agent-mica", "configurePreset": "agent-mica" },
-    { "name": "agent-icon", "configurePreset": "agent-icon" }
+    { "name": "agent-icon", "configurePreset": "agent-icon" },
+    { "name": "agent-tab", "configurePreset": "agent-tab" }
   ]
 }

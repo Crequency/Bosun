@@ -429,37 +429,175 @@ Pane {
         readonly property color accent: "#4c9aff"
     }
 
+    /// 页签栏共用一份图标字体实例。FontLoader 按 source 全局去重，多一份实例只是
+    /// 多一个空 QObject；放在页签外面可以避免每个页签各建一份 Icons。
+    Icons {
+        id: tabIcons
+    }
+
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
 
-        TabBar {
-            id: tabBar
+        // 页签条：WinUI 3 TabView 的"选中页签从内容区长出来"。
+        //
+        // 为什么不用 TabButton 改样式：Fluent 风格的 TabButton 自带底色和整圈描边，
+        // 改不出"选中卡片只有上/左/右三条描边、底边与下方地址栏无缝"的效果，所以这里
+        // 用 Item 手绘。所有交互集中在一个 MouseArea 里判定坐标，不再往关闭按钮上叠
+        // 子 MouseArea——子 MouseArea 会抢走 hover，指针移到 × 上时页签的悬停态会闪断。
+        //
+        // 页签条比内容区深一档：选中卡片取内容区底色（panelColor），没有这层更深的
+        // 垫底就分不清卡片边界。卡片本身比页签条高 4px，多出来的部分连同下边框一起
+        // 被 clip 裁掉，于是卡片底边直接落进地址栏那一行，两者是同一种颜色、没有缝。
+        Rectangle {
+            id: tabStrip
             Layout.fillWidth: true
-            currentIndex: tabbed.currentIndex
-            onCurrentIndexChanged: {
-                if (tabbed.currentIndex !== currentIndex) {
-                    tabbed.currentIndex = currentIndex
+            Layout.preferredHeight: 32
+            color: micaEnabled ? "#CC121212" : "#151515"
+            clip: true
+
+            Row {
+                height: parent.height
+
+                Repeater {
+                    model: tabbed.count
+
+                    Item {
+                        id: tabItem
+                        readonly property int tabIndex: index
+                        readonly property bool selected: tabbed.currentIndex === tabIndex
+                        readonly property string tabTitle: tabbed.titles.length > tabIndex ? tabbed.titles[tabIndex]
+                                                                                         : qsTr("新标签")
+
+                        width: Math.max(96, Math.min(200, tabContent.implicitWidth + 16))
+                        height: tabStrip.height
+
+                        /// 关闭区域命中判定用页签自身坐标：MouseArea 与页签同尺寸，右上角
+                        /// 是 × 的 18×18 槽位，外扩 2px 让点击不必像素级瞄。
+                        function closeContains(px, py) {
+                            const origin = closeSlot.mapToItem(tabItem, 0, 0)
+                            return px >= origin.x - 2 && px <= origin.x + closeSlot.width + 2
+                                   && py >= origin.y - 2 && py <= origin.y + closeSlot.height + 2
+                        }
+
+                        // 未选中页签的悬停底：只铺一层 10% 白，不描边、不改底色。
+                        Rectangle {
+                            anchors.fill: parent
+                            visible: !tabItem.selected
+                            color: tabMouse.containsMouse ? "#1affffff" : "transparent"
+                            topLeftRadius: 8
+                            topRightRadius: 8
+                        }
+
+                        // 选中卡片：顶部圆角、底部平齐。多出的 4px 让 1px 下边框整个落到裁剪区
+                        // 之外，留出余量是因为贴着边界裁时抗锯齿仍会把边框颜色渗回最后一行——
+                        // 那样 Mica 下接缝会有一条比两侧都亮的浅线。
+                        Rectangle {
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            height: parent.height + 4
+                            visible: tabItem.selected
+                            color: pane.panelColor
+                            topLeftRadius: 8
+                            topRightRadius: 8
+                            border.width: 1
+                            border.color: "#1affffff"
+                        }
+
+                        RowLayout {
+                            id: tabContent
+                            anchors.fill: parent
+                            anchors.leftMargin: 10
+                            anchors.rightMargin: 6
+                            spacing: 6
+
+                            // 页签恒指向一个目录（TabbedDirectory 的 addTab/restore 只收目录
+                            // 路径），所以图标固定用 folder；document 留给将来的文件页签。
+                            Label {
+                                Layout.alignment: Qt.AlignVCenter
+                                text: tabIcons.glyph("folder")
+                                font.family: tabIcons.fontFamily
+                                font.pixelSize: 14
+                                color: tabItem.selected ? "#e6e6e6"
+                                                        : (tabMouse.containsMouse ? "#c8ccd0" : "#9aa0a6")
+                            }
+
+                            Label {
+                                Layout.fillWidth: true
+                                Layout.alignment: Qt.AlignVCenter
+                                text: tabItem.tabTitle
+                                elide: Text.ElideRight
+                                font.pixelSize: 12
+                                color: tabItem.selected ? "#e6e6e6"
+                                                        : (tabMouse.containsMouse ? "#c8ccd0" : "#9aa0a6")
+                            }
+
+                            // 关闭槽位恒占宽，只切换 × 的可见性：否则悬停时才出现的 × 会把
+                            // 标题挤短，指针一进一出标题就左右跳。
+                            Item {
+                                id: closeSlot
+                                readonly property bool hot: tabMouse.containsMouse
+                                                                 && tabItem.closeContains(tabMouse.mouseX, tabMouse.mouseY)
+                                Layout.preferredWidth: 18
+                                Layout.preferredHeight: 18
+                                Layout.alignment: Qt.AlignVCenter
+
+                                Rectangle {
+                                    anchors.fill: parent
+                                    radius: 4
+                                    color: closeSlot.hot ? "#2affffff" : "transparent"
+                                }
+                                Label {
+                                    anchors.centerIn: parent
+                                    visible: tabItem.selected || tabMouse.containsMouse
+                                    text: tabIcons.glyph("dismiss")
+                                    font.family: tabIcons.fontFamily
+                                    font.pixelSize: 10
+                                    color: tabItem.selected ? "#c8ccd0" : "#9aa0a6"
+                                }
+                            }
+                        }
+
+                        MouseArea {
+                            id: tabMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            acceptedButtons: Qt.LeftButton | Qt.MiddleButton
+                            cursorShape: Qt.PointingHandCursor
+
+                            onClicked: function (mouse) {
+                                if (tabItem.closeContains(mouse.x, mouse.y)) {
+                                    tabbed.closeTab(tabItem.tabIndex)
+                                } else {
+                                    tabbed.currentIndex = tabItem.tabIndex
+                                }
+                            }
+                            onDoubleClicked: tabbed.closeTab(tabItem.tabIndex)
+                            onPressed: function (mouse) {
+                                if (mouse.button === Qt.MiddleButton) {
+                                    tabbed.closeTab(tabItem.tabIndex)
+                                }
+                            }
+                        }
+                    }
                 }
-            }
 
-            Repeater {
-                model: tabbed.count
+                // 末尾的 + ：与页签同高的 32×32 命中区，水平紧贴最后一个页签。
+                Item {
+                    width: 40
+                    height: tabStrip.height
 
-                TabButton {
-                    text: tabbed.titles.length > index ? tabbed.titles[index] : qsTr("新标签")
-                    width: Math.max(96, Math.min(200, implicitWidth))
-                    font.pixelSize: 12
-                    onClicked: tabbed.currentIndex = index
-                    onDoubleClicked: tabbed.closeTab(index)
+                    IconButton {
+                        anchors.centerIn: parent
+                        iconName: "add"
+                        size: 32
+                        iconSize: 14
+                        toolTip: qsTr("新建标签")
+                        focusPolicy: Qt.NoFocus
+                        onClicked: pane.addTab(tabbed.currentPath)
+                    }
                 }
-            }
-
-            TabButton {
-                text: "+"
-                width: 34
-                font.pixelSize: 14
-                onClicked: pane.addTab(tabbed.currentPath)
             }
         }
 
