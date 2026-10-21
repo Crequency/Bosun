@@ -339,7 +339,7 @@ ApplicationWindow {
             RowLayout {
                 anchors.fill: parent
                 anchors.leftMargin: 12
-                anchors.rightMargin: 6
+                anchors.rightMargin: 150   // 3 x 46 的原生 caption 按钮 + 余量
                 spacing: 8
 
                 // Logo + 标题合成一个可点击的圆角区域，点击弹出关于面板。
@@ -403,19 +403,8 @@ ApplicationWindow {
                     }
                 }
 
-                CaptionButton {
-                    glyph: "\uE921"
-                    onClicked: titleChrome.minimize(root)
-                }
-                CaptionButton {
-                    glyph: root.visibility === Window.Maximized ? "\uE923" : "\uE922"
-                    onClicked: titleChrome.toggleMaximize(root)
-                }
-                CaptionButton {
-                    glyph: "\uE8BB"
-                    danger: true
-                    onClicked: titleChrome.close(root)
-                }
+                // 窗口按钮交给 DWM 原生绘制（WS_CAPTION 补回来后系统会自己画最小化/最大化/关闭），
+                // 这里只把右侧空间让出来，避免搜索框被原生按钮盖住。
             }
         }
     }
