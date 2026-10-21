@@ -93,6 +93,8 @@ cmake --build --preset debug
 - [x] 剪贴板：`CF_HDROP` + `Preferred DropEffect`
 - [x] OLE 拖放：拖入（`DropArea`）与拖出（`QDrag`）
 - [x] 预览面板：文本（含 dotfile）/ 图片 / 文件属性
+- [x] `IPreviewHandler` 原生预览宿主：PDF（Edge 处理器）/ DOCX（Office 预览器）在面板内真实渲染，
+      几何跟随窗口缩放；没有处理器的格式（如 mp4）或初始化失败时自动降级为面板自带预览，不留空子窗口
 - [x] 右键菜单：条目上弹 **Windows 原生 Shell 菜单**（`IContextMenu`，带出 7-Zip / Git 等扩展项），
       空白区域弹自绘菜单（打开 / 复制 / 剪切 / 粘贴 / 重命名 / 删除 / 新建 / 刷新 / 资源管理器定位）
 - [x] 多选：Ctrl 点击切换、Shift 点击范围、Ctrl+A 全选、Esc 取消、空白区域拖拽框选；
@@ -106,18 +108,21 @@ cmake --build --preset debug
 
 ### 待办
 
-- [ ] `IPreviewHandler` 预览宿主（PDF / Office / 视频）（进行中）
 - [ ] USN 路线在管理员环境复验（当前机器是普通令牌，只验证了「判定 → 回退」）
-- [ ] USN 增量重放（JournalID + NextUsn）与索引持久化（现在冷启动要重建全盘）
-
-- [ ] 空白区域的 Shell 文件夹背景菜单（新建 / 粘贴 / 显示设置）
+- [ ] USN 增量重放（JournalID + NextUsn）与索引持久化（现在冷启动要重建全盘，
+      冷缓存 ~70 s / 热缓存 12.5 s，索引池 1.1 GB @6.5M 条目）
+- [ ] 视频预览：`IPreviewHandler` 走不通（本机没有视频预览处理器），改用 QML `Video` + Media Foundation
+- [ ] `IPreviewHandlerFrame`：PDF 的键盘翻页快捷键目前不转发（鼠标/滚轮正常）
 - [ ] 键盘上下键与多选联动（当前方向键只移动 currentIndex，不改变选择）
+- [ ] 多显示器 DPI 切换（100% ↔ 150%）下原生预览宿主未实机验证
 
 ## 开发文档
 
 - [docs/dev-notes.md](docs/dev-notes.md)：构建/运行/三种验证手段、**测试隔离硬规则**、
   已踩过的坑、并行开发约定、上下文纪律、里程碑验收清单。
-- [docs/adr/](docs/adr/)：架构决策记录（技术栈 / 开发环境 / 原生右键菜单）。
+- [docs/notes-search.md](docs/notes-search.md)：索引与搜索的路线取舍、实测数字、已知缺口。
+- [docs/notes-preview.md](docs/notes-preview.md)：原生预览宿主的 COM / DPI / z-order 细节与降级策略。
+- [docs/adr/](docs/adr/)：架构决策记录（技术栈 / 开发环境 / 原生右键菜单 / 原生预览宿主）。
 
 ## 已知事项
 
