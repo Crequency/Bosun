@@ -28,6 +28,13 @@ namespace
 constexpr DWORD kDwmwaUseImmersiveDarkMode = 20;
 constexpr DWORD kDwmwaUseImmersiveDarkModePre20H1 = 19;
 constexpr DWORD kDwmwaSystemBackdropType = 38;
+constexpr DWORD kDwmwaWindowCornerPreference = 33;
+constexpr DWORD kDwmwaBorderColor = 34;
+
+constexpr int kDwmWcpDoNotRound = 1;
+constexpr int kDwmWcpRound = 2;
+constexpr DWORD kDwmColorDefault = 0xFFFFFFFF;
+constexpr DWORD kDwmColorNone = 0xFFFFFFFE;
 
 constexpr int kDwmsbtMainWindow = 2;      // Mica
 constexpr int kDwmsbtTransientWindow = 3; // Acrylic
@@ -35,6 +42,9 @@ constexpr int kDwmsbtTabbedWindow = 4;    // MicaAlt
 
 /// DWMWA_SYSTEMBACKDROP_TYPE 从 Win11 22621（22H2）开始生效；22000 上设了也不画。
 constexpr DWORD kFirstBuildWithSystemBackdrop = 22621;
+
+/// 圆角与边框色属性从 Win11 22000（21H2）开始支持。
+constexpr DWORD kFirstBuildWithWindowFrameAttributes = 22000;
 
 /// 与 dwmapi.h 的 MARGINS 二进制布局一致；不直接 include 该头文件，是为了让"动态加载"
 /// 这个决定在源码里保持完整——头文件只提供类型，链接时仍然不依赖 dwmapi.lib。
@@ -52,10 +62,12 @@ struct DwmApi
 {
     using SetWindowAttributeFn = HRESULT(WINAPI *)(HWND, DWORD, LPCVOID, DWORD);
     using ExtendFrameIntoClientAreaFn = HRESULT(WINAPI *)(HWND, const DwmMargins *);
+    using GetColorizationColorFn = HRESULT(WINAPI *)(DWORD *, BOOL *);
 
     HMODULE library = nullptr;
     SetWindowAttributeFn setWindowAttribute = nullptr;
     ExtendFrameIntoClientAreaFn extendFrameIntoClientArea = nullptr;
+    GetColorizationColorFn getColorizationColor = nullptr;
 };
 
 /// GetProcAddress 返回 FARPROC，直接 reinterpret_cast 到具体签名会被 -Wcast-function-type
@@ -85,6 +97,8 @@ const DwmApi &dwmApi()
         loaded.extendFrameIntoClientArea =
             resolveFunction<DwmApi::ExtendFrameIntoClientAreaFn>(loaded.library,
                                                                  "DwmExtendFrameIntoClientArea");
+        loaded.getColorizationColor = resolveFunction<DwmApi::GetColorizationColorFn>(
+            loaded.library, "DwmGetColorizationColor");
         return loaded;
     }();
     return api;
@@ -143,6 +157,60 @@ int backdropAttributeValue(bosun::platform::Backdrop kind)
         return kDwmsbtTransientWindow;
     }
     return kDwmsbtMainWindow;
+}
+
+/// 系统强调色，转成 DWM 边框属性要的 COLORREF（0x00BBGGRR）。
+/// 注册表 AccentColor 是 ABGR（0xAABBGGRR）：Win11 改了强调色这里会立刻更新，
+/// 比 DwmGetColorizationColor（会被"透明效果/着色"二次混合）更接近设置里的色板。
+DWORD accentColorRef()
+{
+    DWORD abgr = 0;
+    DWORD size = sizeof(abgr);
+    HKEY key = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM", 0,
+                      KEY_QUERY_VALUE, &key)
+        == ERROR_SUCCESS) {
+        if (RegQueryValueExW(key, L"AccentColor", nullptr, nullptr,
+                             reinterpret_cast<LPBYTE>(&abgr), &size)
+            != ERROR_SUCCESS) {
+            abgr = 0;
+        }
+        RegCloseKey(key);
+    }
+    if (abgr != 0) {
+        const DWORD red = abgr & 0xFF;
+        const DWORD green = (abgr >> 8) & 0xFF;
+        const DWORD blue = (abgr >> 16) & 0xFF;
+        return red | (green << 8) | (blue << 16);
+    }
+
+    const DwmApi &api = dwmApi();
+    if (api.getColorizationColor != nullptr) {
+        DWORD argb = 0;
+        BOOL opaque = FALSE;
+        if (SUCCEEDED(api.getColorizationColor(&argb, &opaque))) {
+            const DWORD red = (argb >> 16) & 0xFF;
+            const DWORD green = (argb >> 8) & 0xFF;
+            const DWORD blue = argb & 0xFF;
+            return red | (green << 8) | (blue << 16);
+        }
+    }
+    return 0;
+}
+
+/// 新属性共用同一套前置检查：窗口为空、跨线程、没有原生句柄都拒绝，返回 false 由调用方忽略。
+bool resolveWindowHandle(QWindow *window, const char *what, HWND *hwnd)
+{
+    if (window == nullptr || hwnd == nullptr) {
+        qWarning().noquote() << "[mica]" << what << "窗口为空";
+        return false;
+    }
+    if (window->thread() != QThread::currentThread()) {
+        qWarning().noquote() << "[mica]" << what << "必须在窗口所属线程调用";
+        return false;
+    }
+    *hwnd = reinterpret_cast<HWND>(window->winId());
+    return *hwnd != nullptr;
 }
 
 /// 暗色标题栏：Win10 1809 起就有（属性 20），更老的 1803 用 19。
@@ -247,6 +315,50 @@ bool applySystemBackdrop(QWindow *window, Backdrop kind, bool darkMode)
     return true;
 }
 
+bool setRoundedCorners(QWindow *window, bool rounded)
+{
+    if (windowsBuildNumber() < kFirstBuildWithWindowFrameAttributes) {
+        return false;
+    }
+    const DwmApi &api = dwmApi();
+    if (api.setWindowAttribute == nullptr) {
+        return false;
+    }
+    HWND hwnd = nullptr;
+    if (!resolveWindowHandle(window, "圆角", &hwnd)) {
+        return false;
+    }
+    const int preference = rounded ? kDwmWcpRound : kDwmWcpDoNotRound;
+    return SUCCEEDED(api.setWindowAttribute(hwnd, kDwmwaWindowCornerPreference, &preference,
+                                            sizeof(preference)));
+}
+
+bool setWindowBorder(QWindow *window, WindowBorder border)
+{
+    if (windowsBuildNumber() < kFirstBuildWithWindowFrameAttributes) {
+        return false;
+    }
+    const DwmApi &api = dwmApi();
+    if (api.setWindowAttribute == nullptr) {
+        return false;
+    }
+    HWND hwnd = nullptr;
+    if (!resolveWindowHandle(window, "边框色", &hwnd)) {
+        return false;
+    }
+
+    DWORD color = kDwmColorDefault;
+    if (border == WindowBorder::None) {
+        color = kDwmColorNone;
+    } else if (border == WindowBorder::Accent) {
+        const DWORD accent = accentColorRef();
+        if (accent != 0) {
+            color = accent;
+        }
+    }
+    return SUCCEEDED(api.setWindowAttribute(hwnd, kDwmwaBorderColor, &color, sizeof(color)));
+}
+
 } // namespace bosun::platform
 
 #else // Q_OS_WIN
@@ -263,6 +375,16 @@ bool applySystemBackdrop(QWindow *, Backdrop, bool)
 {
     // 非 Windows 平台没有系统 backdrop 的概念，QML 侧的半透明面板保持原样即可
     //（没有合成背景可透出时，半透明面板会叠在窗口底色上，仍然可读）。
+    return false;
+}
+
+bool setRoundedCorners(QWindow *, bool)
+{
+    return false;
+}
+
+bool setWindowBorder(QWindow *, WindowBorder)
+{
     return false;
 }
 

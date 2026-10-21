@@ -36,4 +36,25 @@ bool applySystemBackdrop(QWindow *window, Backdrop kind = Backdrop::Mica, bool d
 /// 调用方可以先用它决定是否要为了 backdrop 打开窗口透明，避免在 Win10 上白折腾。
 bool isBackdropSupported();
 
+/// 系统圆角开关（DWMWA_WINDOW_CORNER_PREFERENCE）。
+/// rounded=true 用 DWMWCP_ROUND，false 用 DWMWCP_DONOTROUND（最大化时用，避免屏幕边缘出现圆角）。
+/// 只对普通（有边框）窗口有意义：WS_POPUP 的 frameless 窗口 DWM 根本不给圆角，
+/// 所以调用方必须先补窗口样式（见 bosun::platform::enableSystemDecorations）。
+/// Win11 22000+ 之外返回 false，窗口保持现状。
+bool setRoundedCorners(QWindow *window, bool rounded);
+
+/// 窗口边框颜色档位。最大化时用 None：窗口贴住屏幕边缘，留 1 px 边框会变成"亮边"。
+enum class WindowBorder
+{
+    None,
+    Default,
+    Accent
+};
+
+/// 设置窗口边框颜色：Accent 取系统强调色（HKCU\Software\Microsoft\Windows\DWM\AccentColor，
+/// ABGR），Default 恢复系统默认（DWMWA_COLOR_DEFAULT），None 去掉边框（DWMWA_COLOR_NONE）。
+/// 切换窗口激活状态、最大化状态或系统强调色变化时由调用方重新调用。
+/// Win11 之外属性不被支持，返回 false。
+bool setWindowBorder(QWindow *window, WindowBorder border);
+
 } // namespace bosun::platform

@@ -33,6 +33,17 @@
   会检查 `WS_EX_LAYERED`，不满足直接拒绝；`--native-frame` 作为保留原生标题栏的逃生舱。
 - 自绘标题栏（`Main.qml` 的 `header`）承担拖动、双击最大化、最小化/最大化/关闭；窗口缩放由
   `src/platform/window_chrome.{h,cpp}` 里的原生 `WM_NCHITTEST` 处理，QML 不需要铺边缘热区。
+- **系统窗口装饰与 Mica 兼得**：`enableSystemDecorations()` 清掉 `WS_POPUP`、补
+  `WS_CAPTION | WS_THICKFRAME`，用 **WndProc 子类化**在 `WM_NCCALCSIZE` 里把客户区扩回整窗，
+  DWM 因此按"有边框窗口"绘制阴影、圆角、Snap Layouts 与强调色边框。实测分层窗口未受影响
+  （exstyle 仍含 `WS_EX_LAYERED`、backdrop 仍读回 2）。
+- **子类化是必需的**：用 `QAbstractNativeEventFilter` 截 `WM_NCCALCSIZE` 会让 Qt 错过最大化时的
+  尺寸变化（QWindow 停在旧尺寸、QML 不重排）；子类化窗口过程后几何跟随正常。
+- **最大化走系统 `ShowWindow(SW_MAXIMIZE/SW_RESTORE)`**：补过装饰后 `QWindow::showMaximized()`
+  只改原生 HWND、不同步 QWindow 尺寸与状态；系统路径还能保留最大化/还原动画。
+- **强调色边框**：`DWMWA_BORDER_COLOR`，Active 取 `HKCU\...\DWM\AccentColor`（ABGR），
+  失活恢复系统默认，最大化时去掉边框（`DWMWA_COLOR_NONE`，避免贴边亮线）；
+  `WM_ACTIVATE` 与 `WM_DWMCOLORIZATIONCOLORCHANGED` 负责刷新。
 - 面板底色统一用带 20% alpha 的深色（`#CC1B1B1B`）：Mica 可见的同时保持文字对比度；
   `--no-mica` 时回到不透明 `#1b1b1b`。
 
@@ -41,8 +52,10 @@
 - 优点：系统原生合成，应用侧零绘制成本；随壁纸 / 主题 / 明暗模式自动变化；不引入新依赖。
 - 优点：非 Win11、非分层窗口、DWM 拒绝都无损降级，QML 面板在纯色窗口底色上仍然可读。
 - 代价：必须 frameless，于是窗口 chrome（拖动、缩放、最小化/最大化/关闭、双击切换）都要自己做。
-  实测原生行为完整（Aero Snap、跨屏拖动、最大化到工作区不盖任务栏），但 Win11 的贴靠布局悬停面板
-  （Snap Layouts）需要 `HTMAXBUTTON` 命中区域，当前未实现。
+  实测原生行为完整（Aero Snap、跨屏拖动、最大化到工作区不盖任务栏），Snap Layouts 由
+  `WM_NCHITTEST` 返回 `HTMAXBUTTON` 实现；代价是最大化按钮的 QML hover 高亮被系统接管。
+- 代价：装饰依赖 Win32 窗口过程子类化与 DWM 属性，行为只能靠实机验证（`DWMWA_BORDER_COLOR`
+  甚至无法读回）；Win10 与多显示器不同 DPI 未验证。
 - 代价：视觉结果依赖 DWM 与用户设置（透明效果开关、动态壁纸、远程桌面），只能降级不能保证。
   本机因 Wallpaper Engine 接管壁纸，Mica 实测退化为系统纯色 `#202020`，因此默认与 `--no-mica`
   的静态截图差别很小。

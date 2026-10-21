@@ -1,12 +1,13 @@
 # 系统背景（Mica / MicaAlt / Acrylic）
 
-- 状态：已实现并实机验证。默认 frameless + 自绘标题栏 + Mica；`--no-mica` / `--native-frame` 两条降级路径都验证过。
+- 状态：已实现并实机验证。默认 frameless + 自绘标题栏 + Mica + 系统窗口装饰（圆角/阴影/Snap Layouts/强调色边框）；
+  `--no-mica` / `--native-frame` 两条降级路径都验证过。
 - 日期：2026-10-21
 - 关联：ADR 0005、ADR 0001
 - 代码：`src/platform/mica_effect.{h,cpp}`、`src/platform/window_chrome.{h,cpp}`、`src/main.cpp`、
   `Main.qml`、`FilePane.qml`、`NavigationSidebar.qml`、`PreviewPanel.qml`、`components/Icons.qml`
-- 截图：`D:/Temp/Bosun-Test/shots/mica-default.png`、`mica-maximized.png`、`mica-restored.png`、
-  `frameless-nomica.png`、`mica-moved.png`、`mica-resized.png`
+- 截图：`D:/Temp/Bosun-Test/shots/final-default.png`、`final-maximized-full.png`、
+  `deco-border-active.png`、`deco-nomica.png`、`snap-layouts.png`、`deco-nativeframe.png`
 
 ## 1. 先看结论
 
@@ -22,6 +23,9 @@
 - 本机 Mica 渲染为**纯色 #202020**、不是模糊壁纸：壁纸由 Wallpaper Engine 接管
   （`WallpaperEngineOverride_*.jpg`），DWM 采样不到静态壁纸时回退成系统纯色。没有改动用户系统设置，
   所以没有复测"静态壁纸下的模糊效果"；换静态壁纸应当能看到模糊壁纸。
+- **窗口装饰与 Mica 可以兼得**：给 frameless 窗口补上 `WS_THICKFRAME | WS_CAPTION` 后，
+  `WS_EX_LAYERED` 仍在（实测 exstyle `0x80100`）、backdrop 仍读回 `2`；DWM 的阴影、圆角、
+  Snap Layouts、强调色边框都在分层窗口上正常绘制（见第 11 节）。
 - 因为 Mica 是 #202020、主题窗口色也是 #202020，**默认与 `--no-mica` 的静态截图肉眼差别很小**
   （面板像素差 1 级：`(28,28,28)` vs `(27,27,27)`）。判断 backdrop 是否真的生效要看：
   ① 日志 `[mica] backdrop applied: true`；② 窗口覆盖在亮色桌面上时标题栏仍是均匀 #202020
@@ -175,9 +179,14 @@ engine.rootContext()->setContextProperty("micaEnabled", false);   // 先按不�
 `startSystemResize` / `minimize` / `toggleMaximize` / `close` / `isMaximized`。
 QWindow 的这两个 startSystem* 不是 Q_INVOKABLE，QML 直接调不到，必须包一层。
 
-同一个文件里装了一个 `QAbstractNativeEventFilter`：frameless 窗口没有 `WS_THICKFRAME`，
-系统不会自己给缩放边，所以在 `WM_NCHITTEST` 里对窗口四边/四角 6 px 热区回答
-`HTLEFT/HTTOP/HTTOPRIGHT/...`。其余消息一律放行给 Qt；最大化/全屏时跳过（由系统处理）。
+同一个文件还负责窗口装饰，实现方式是**子类化窗口过程**（`SetWindowLongPtr(GWLP_WNDPROC)`），
+不是 `QAbstractNativeEventFilter`：见第 11 节"为什么必须子类化"。
+
+- `WM_NCCALCSIZE`：把客户区扩到整窗；最大化时收进显示器工作区。
+- `WM_NCHITTEST`：最大化按钮返回 `HTMAXBUTTON`（Snap Layouts），四边/四角 6 px 返回
+  `HTLEFT/HTTOP/...`；其余消息原样交回 Qt。
+- `WM_WINDOWPOSCHANGED` / `WM_ACTIVATE` / `WM_DWMCOLORIZATIONCOLORCHANGED`：先让 Qt 处理，
+  再按最新状态刷新圆角与边框颜色。
 
 ## 10. 验证方法
 
@@ -208,13 +217,98 @@ cmake --build --preset agent-mica
 | `mica-restored.png` | 再点一次还原到 2160×1320 原位置 |
 | `mica-moved.png` | 窗口移到 (400,260) 后：标题栏仍是均匀 #202020（证明 backdrop 在画） |
 | `mica-resized.png` | 缩到 1180×720：布局重排正常 |
+| `final-default.png` | 带系统装饰的默认窗口：圆角、DWM 阴影、Active 强调色边框 |
+| `final-maximized-full.png` | 系统最大化：内容铺满工作区、任务栏可见、四边无亮边 |
+| `deco-border-active.png` | Active 边框实测像素 `(0,120,212)`＝本机强调色 #0078D4 |
+| `deco-nomica.png` | `--no-mica`：仍 frameless + 装饰，底色不透明 |
+| `snap-layouts.png` | 悬停最大化按钮弹出的快速布局面板（Snap Layouts） |
+| `deco-nativeframe.png` | `--native-frame`：不加装饰，系统自己画原生标题栏 |
 
 另外 `Bosun.exe --self-test` 全部 PASS；`--screenshot` 模式正常出图（2160×1320）。
 
-## 11. 已知限制
+## 11. 系统窗口装饰（仅 Windows）
 
-- **自绘标题栏**：Win11 的"最大化按钮悬停弹出贴靠布局（Snap Layouts）"需要窗口暴露
-  `HTMAXBUTTON` 命中区域，当前没实现（点按钮最大化/还原、拖动贴靠、双击切换都正常）。
+需求：圆角、DWM 阴影、最大化按钮的 Snap Layouts、最小化/最大化动画、Active 时的强调色边框。
+入口是 `bosun::platform::enableSystemDecorations(QQuickWindow *)`，只在 frameless 窗口上调用。
+
+### 11.1 做法
+
+frameless 窗口是 `WS_POPUP`，DWM 不给它画阴影/圆角。窗口 show 之后依次做：
+
+1. 清掉 `WS_POPUP`，补 `WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX`；
+2. `SetWindowLongPtrW(GWLP_WNDPROC)` **子类化窗口过程**，在 `WM_NCCALCSIZE` 里把客户区扩回整窗
+   （所以不会出现原生标题栏）；
+3. `SetWindowPos(SWP_FRAMECHANGED ...)` 让 DWM 按"有边框窗口"重新计算；
+4. `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND`、`DWMWA_BORDER_COLOR`。
+
+**分层窗口没有被破坏**：实测补完样式后 exstyle 仍是 `0x80100`（含 `WS_EX_LAYERED`），
+`DwmGetWindowAttribute(38)` 仍读回 `2` → Mica 与系统装饰可以兼得，不需要取舍。
+
+### 11.2 为什么必须子类化，而不是 QAbstractNativeEventFilter
+
+实测：用 native event filter 截 `WM_NCCALCSIZE` 后，Qt 在最大化那一次拿不到尺寸变化——
+QWindow 停在 1440×880，原生 HWND 却已经是工作区大小，QML 内容不重排、最大化后四周一片黑。
+改成子类化窗口过程（其它消息 `CallWindowProc` 交回 Qt）后几何跟随正常。
+结论：NC 计算必须走 WndProc 子类化，Qt 的过滤器链不适合接管这一层。
+
+### 11.3 最大化：用系统 ShowWindow，不用 QWindow::showMaximized
+
+补过装饰之后 `window->showMaximized()` 只把原生 HWND 拉到工作区，QWindow 尺寸与状态不同步
+（`root.visibility` 不变，还原按钮字形都不对）。`toggleMaximize` 改成直接
+`ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE)`：Windows 发
+`WM_SIZE(SIZE_MAXIMIZED)`，Qt 自己更新状态与尺寸，最大化/还原动画也交回系统。
+
+- 最大化实测窗口矩形 `(-11,-11)-(5131,2099)` 物理：工作区外扩 11 px 的不可见边框（Windows 常规行为），
+  客户区由 `WM_NCCALCSIZE` 收进 `(0,0)-(5120,2088)`；任务栏 72 px 没被盖住。
+- 最大化时切 `DWMWCP_DONOTROUND` + `DWMWA_COLOR_NONE`：DWM 的"最大化自动直角"依赖原生
+  最大化几何，客户区覆盖整窗的窗口不满足它的判定，会留圆角和 1~2 px 边框，所以手动切掉。
+
+### 11.4 Snap Layouts
+
+`WM_NCHITTEST` 命中最大化按钮时返回 `HTMAXBUTTON`。按钮矩形按右上角三个 46×32、右 6、上 8、
+间距 8 的布局从客户区尺寸反推（物理像素，乘 `devicePixelRatio`）。实测：
+
+- 悬停会弹出快速布局面板（见 `snap-layouts.png`）；
+- 真实鼠标点击走系统 `SC_MAXIMIZE` 路径（`IsZoomed` 变 true）；
+- 最大化后不再返回 `HTMAXBUTTON`（按钮已经是"还原"，由 QML 处理点击）；
+- 代价：最大化按钮的 QML hover 高亮不亮（悬停事件被系统拿走），面板照常弹出。
+
+### 11.5 强调色边框
+
+- `DWMWA_BORDER_COLOR`：Active 用系统强调色，失活用 `DWMWA_COLOR_DEFAULT`，
+  最大化用 `DWMWA_COLOR_NONE`（见 11.3）。
+- 强调色读 `HKCU\Software\Microsoft\Windows\DWM\AccentColor`（ABGR），转 COLORREF（0x00BBGGRR）：
+  `AccentColor = 0xFFD47800` → `#0078D4`。读不到再回退 `DwmGetColorizationColor`。
+- `WM_ACTIVATE` 切档；`WM_DWMCOLORIZATIONCOLORCHANGED` 重读强调色（系统改主题色即时生效）。
+- 本机实测：Active 边框像素 `(0,120,212)`；失活时是系统默认灰白边框。
+
+### 11.6 动画
+
+最小化/最大化/还原走 `ShowWindow`，没有 `SWP_NOREDRAW`、没有禁用 DWM 动画，动画由系统负责。
+本机实测 `SystemParametersInfo(SPI_GETANIMATION)` 返回 `iMinAnimate = 0`（系统里关闭了窗口动画），
+所以无法用截帧证明动画存在——这是用户系统设置，不是应用覆盖。
+
+### 11.7 失败与降级
+
+| 场景 | 表现 |
+| --- | --- |
+| 非 Windows | `enableSystemDecorations` 返回 false，窗口保持 Qt 默认外观 |
+| `--native-frame` | 不调用装饰，系统自己画标题栏；backdrop 也自动降级 |
+| Win11 22000 以下 | 圆角/边框属性返回 false，窗口保持直角；阴影/贴靠布局仍由系统按样式提供 |
+| 窗口为空 / 跨线程 | 返回 false，不崩 |
+
+## 12. 已知限制
+
+- **最大化按钮的 hover 高亮**：返回 `HTMAXBUTTON` 后悬停事件归系统，QML 那层高亮不会亮；
+  贴靠面板仍然正常弹出。
+- **Snap Layouts 只能用真实光标验证**：面板由系统指针驱动，应用内注入事件不触发；出截图时移动过
+  系统光标，截完已还原原位。
+- **多显示器不同 DPI**：装饰属性的坐标全是物理像素、按窗口当前 `devicePixelRatio` 换算；
+  跨不同缩放的屏幕拖动后未实机复测（窗口重建/缩放变化后应重新调用装饰与边框刷新）。
+- **Win10 上的装饰**：圆角/边框属性不可用；`WS_THICKFRAME` 的阴影与 Snap Layouts 行为不同，
+  本机没有 Win10 环境，未验证。
+- **`DWMWA_BORDER_COLOR` 无法读回**：`DwmGetWindowAttribute(34)` 返回 `E_INVALIDARG`（属性只写），
+  验证只能靠屏幕像素采样。
 - **动态壁纸**：Wallpaper Engine 等接管壁纸时 Mica 退化为系统纯色（本机实测 `#202020`）。
 - **远程桌面 / 虚拟机**：DWM 可能直接禁用背景效果，调用成功但视觉无变化。
 - **窗口重建**：切换 flags / 全屏 / 换父窗口后属性丢失，需要重新调用；当前没有监听重建事件。

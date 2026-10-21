@@ -18,6 +18,7 @@
 #include "core/search_index.h"
 #include "platform/mica_effect.h"
 #include "platform/shell_icons.h"
+#include "platform/window_chrome.h"
 #include "platform/thumbnail_provider.h"
 
 namespace {
@@ -293,9 +294,20 @@ int main(int argc, char *argv[])
     // 窗口创建后再下发 backdrop：先要原生 HWND，也要等 QML 把窗口色和 frameless flag 设好。
     QObject::connect(
         &engine, &QQmlApplicationEngine::objectCreated, &app,
-        [micaRequested, &engine](QObject *object, const QUrl &) {
+        [framelessWindow, micaRequested, &engine](QObject *object, const QUrl &) {
             auto *window = qobject_cast<QQuickWindow *>(object);
-            if (window == nullptr || !micaRequested) {
+            if (window == nullptr) {
+                return;
+            }
+
+            // 补系统窗口装饰（DWM 阴影 / 圆角 / Snap Layouts / 强调色边框）。
+            // --native-frame 下系统自己已经画了，不要重复加样式。
+            if (framelessWindow) {
+                const bool decorated = bosun::platform::enableSystemDecorations(window);
+                qInfo().noquote() << "[chrome] system decorations:" << decorated;
+            }
+
+            if (!micaRequested) {
                 return;
             }
             const bool applied = bosun::platform::applySystemBackdrop(window);
