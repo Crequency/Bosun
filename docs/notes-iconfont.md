@@ -333,3 +333,6 @@ set_source_files_properties(components/Icons.qml PROPERTIES QT_QML_SINGLETON_TYP
   左右互换，上游为此提供了 `_ltr`/`_rtl` 变体。项目当前无 RTL 需求，先不处理。
 - `IconButton` 的图标宽度由字体度量决定，组件不提供 `iconWidth`/`iconHeight`：需要
   精确对齐时调 `iconSize`（字体是等宽图标盒设计，不会出现宽度参差）。
+- 2026-10-21（mica 工作流）：`components/Icons.qml` 增补 `minimize` / `maximize` / `restore` /
+  `close` 四个词条（自绘标题栏的窗口按钮用；码位取自上游 `subtract` / `square` /
+  `square_multiple` / `dismiss` 的 `_20_` 版本）。只加词条，没有改 `IconButton.qml` 的 API。

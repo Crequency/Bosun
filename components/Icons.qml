@@ -63,7 +63,13 @@ QtObject {
         "folder":        [0xE8EB, 0xE8EA],
         "document":      [0xE6E9, 0xE6E8],
         "sync":          [0xE171, 0xE170],
-        "apps":          [0xE07D, 0xE07C]
+        "apps":          [0xE07D, 0xE07C],
+        // 自绘标题栏的窗口控制：Fluent 上游名分别是 subtract / square /
+        // square_multiple / dismiss 的 _20_ 版本，这里是它们 20px 的 regular 与 filled 码位。
+        "minimize":      [0xF1A3, 0xF1A2],
+        "maximize":      [0xF133, 0xF132],
+        "restore":       [0xF149, 0xF148],
+        "close":         [0xE6D3, 0xE6D2]
     })
 
     /// 表里是否登记了该名字。

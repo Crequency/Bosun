@@ -31,7 +31,14 @@ Pane {
     signal newFolderRequested()
 
     padding: 0
-    background: Rectangle { color: "transparent" }
+    /// frameless 之后窗口底色不再兜底，面板必须自己给底色：Mica 开启时留 20% 让系统背景透出，
+    /// 关闭时用原来的不透明深色。列表行的高亮/选中色保持不透明，文字对比度不变。
+    background: Rectangle { color: micaEnabled ? "#CC1B1B1B" : "#1b1b1b" }
+
+    readonly property color panelColor: micaEnabled ? "#CC1B1B1B" : "#1b1b1b"
+    readonly property color headerColor: micaEnabled
+                                          ? (activePane ? "#CC262626" : "#CC1E1E1E")
+                                          : (activePane ? "#262626" : "#1e1e1e")
 
     DirectoryModel {
         id: dirModel
@@ -646,7 +653,7 @@ Pane {
             Layout.fillWidth: true
             Layout.preferredHeight: pane.viewMode === "details" ? 26 : 0
             visible: pane.viewMode === "details"
-            color: pane.activePane ? "#262626" : "#1e1e1e"
+            color: pane.headerColor
 
             RowLayout {
                 anchors.fill: parent
@@ -1135,7 +1142,7 @@ Pane {
         Rectangle {
             Layout.fillWidth: true
             Layout.preferredHeight: 24
-            color: "#1b1b1b"
+            color: pane.panelColor
 
             RowLayout {
                 anchors.fill: parent

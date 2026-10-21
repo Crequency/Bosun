@@ -189,6 +189,10 @@ int main(int argc, char *argv[])
     QCommandLineOption noMicaOption(
         QStringLiteral("no-mica"),
         QStringLiteral("Disable the Windows 11 system backdrop (Mica); panels stay opaque."));
+    QCommandLineOption nativeFrameOption(
+        QStringLiteral("native-frame"),
+        QStringLiteral("Keep the native Windows title bar instead of the custom frameless one "
+                       "(escape hatch for comparison and broken window managers)."));
     parser.addOption(shotOption);
     parser.addOption(selfTestOption);
     parser.addOption(viewOption);
@@ -200,6 +204,7 @@ int main(int argc, char *argv[])
     parser.addOption(demoSearchOption);
     parser.addOption(debugPipeOption);
     parser.addOption(noMicaOption);
+    parser.addOption(nativeFrameOption);
     parser.process(app);
 
     if (parser.isSet(selfTestOption)) {
@@ -213,14 +218,17 @@ int main(int argc, char *argv[])
     QQuickStyle::setStyle(QStringLiteral("FluentWinUI3"));
     qInfo().noquote() << "[Bosun] Qt Quick Controls style request: FluentWinUI3";
 
+    // 默认自绘标题栏（frameless）：只有 frameless 窗口会被 Qt 建成分层窗口（逐像素 alpha），
+    // 客户区才可能透明、Mica 才透得出来。--native-frame 保留系统标题栏，用于对照与异常回退。
+    const bool framelessWindow = !parser.isSet(nativeFrameOption);
+
     // --screenshot 走 grabWindow，抓不到 DWM 合成出来的系统背景；截图模式固定关掉 backdrop，
-    // 保证自动化产出的图与是否支持 Mica 无关。
+    // 但自绘标题栏照常渲染，截图内容仍然完整。
     const bool micaRequested =
         !parser.isSet(noMicaOption) && !parser.isSet(shotOption)
         && bosun::platform::isBackdropSupported();
 
-    // 透明窗口的 alpha buffer 只在创建第一个 QQuickWindow 时生效，必须赶在 QML 建窗之前打开；
-    // 关闭 Mica 时保持不透明，外观与以前完全一致。
+    // 透明窗口的 alpha buffer 只在创建第一个 QQuickWindow 时生效，必须赶在 QML 建窗之前打开。
     QQuickWindow::setDefaultAlphaBuffer(micaRequested);
 
     QQmlApplicationEngine engine;
@@ -276,10 +284,11 @@ int main(int argc, char *argv[])
                                             parser.value(demoSearchOption));
     engine.rootContext()->setContextProperty(QStringLiteral("debugPipe"),
                                             parser.value(debugPipeOption));
-    engine.rootContext()->setContextProperty(QStringLiteral("micaEnabled"), micaRequested);
+    engine.rootContext()->setContextProperty(QStringLiteral("framelessWindow"), framelessWindow);
+    // 先按不透明建窗（避免半透明面板叠在还没上 backdrop 的窗口上），下发成功后再切半透明配色。
+    engine.rootContext()->setContextProperty(QStringLiteral("micaEnabled"), false);
 
-    // 窗口创建后再下发 backdrop：先要原生 HWND，也要等 QML 把窗口色设置好。
-    // 下发失败（DWM 拒绝）时把 micaEnabled 改回 false，QML 立刻退回不透明配色。
+    // 窗口创建后再下发 backdrop：先要原生 HWND，也要等 QML 把窗口色和 frameless flag 设好。
     QObject::connect(
         &engine, &QQmlApplicationEngine::objectCreated, &app,
         [micaRequested, &engine](QObject *object, const QUrl &) {
@@ -290,10 +299,10 @@ int main(int argc, char *argv[])
             const bool applied = bosun::platform::applySystemBackdrop(window);
             qInfo().noquote() << "[mica] backdrop applied:" << applied;
             if (!applied) {
-                engine.rootContext()->setContextProperty(QStringLiteral("micaEnabled"), false);
                 return;
             }
             window->setColor(Qt::transparent);
+            engine.rootContext()->setContextProperty(QStringLiteral("micaEnabled"), true);
         },
         Qt::QueuedConnection);
 

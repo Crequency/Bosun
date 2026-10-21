@@ -11,6 +11,17 @@ ApplicationWindow {
     visible: true
     title: "Bosun"
 
+    /// 默认自绘标题栏（frameless）：只有它会让 Qt 建分层窗口，Mica 才能透到客户区。
+    /// --native-frame 保留原生标题栏作为对照与异常回退。
+    flags: framelessWindow ? Qt.FramelessWindowHint : Qt.Window
+
+    /// Mica 开启时窗口必须真正透明；关闭时退回主题窗口色，外观与接入前一致。
+    color: micaEnabled ? "transparent" : root.palette.window
+
+    WindowChrome {
+        id: titleChrome
+    }
+
     property var activePane: leftPane
     property bool showHidden: false
     property string toastText: ""
@@ -308,35 +319,78 @@ ApplicationWindow {
         }
     } }
 
+    /// 自绘标题栏：拖动、双击最大化、最小化/最大化/关闭都在这里。
+    /// 只有 --native-frame 时系统才另外画一条原生标题栏，这块 UI 仍然保留（搜索框在这里）。
     header: ToolBar {
-        RowLayout {
-            spacing: 8
+        id: titleBar
+        padding: 0
 
-            // 地址栏已经下放到每个 Tab（见 FilePane.qml），这里只保留全局搜索。
-            Label {
-                text: qsTr("Bosun")
-                font.pixelSize: 12
-                font.bold: true
-                opacity: 0.75
+        contentItem: Item {
+            // 拖动区放在底层：按钮和输入框优先收事件，空白处的按下交给系统移动窗口。
+            MouseArea {
+                anchors.fill: parent
+                acceptedButtons: Qt.LeftButton
+                onPressed: titleChrome.startSystemMove(root)
+                onDoubleClicked: titleChrome.toggleMaximize(root)
             }
 
-            Item { Layout.fillWidth: true }
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 12
+                anchors.rightMargin: 6
+                spacing: 8
 
-            TextField {
-                id: searchField
-                Layout.preferredWidth: 260
-                placeholderText: qsTr("全盘搜索…  Ctrl+F")
-                font.pixelSize: 12
-                onTextChanged: root.runSearch()
-                onAccepted: {
-                    root.refreshSearchResults()
-                    if (root.searchResults.length > 0) {
-                        root.revealSearchResult(root.searchResults[0].path)
+                // 地址栏已经下放到每个 Tab（见 FilePane.qml），这里只保留全局搜索。
+                Label {
+                    text: qsTr("Bosun")
+                    font.pixelSize: 12
+                    font.bold: true
+                    opacity: 0.75
+                }
+
+                Item { Layout.fillWidth: true }
+
+                TextField {
+                    id: searchField
+                    Layout.preferredWidth: 260
+                    placeholderText: qsTr("全盘搜索…  Ctrl+F")
+                    font.pixelSize: 12
+                    onTextChanged: root.runSearch()
+                    onAccepted: {
+                        root.refreshSearchResults()
+                        if (root.searchResults.length > 0) {
+                            root.revealSearchResult(root.searchResults[0].path)
+                        }
+                    }
+                    Keys.onEscapePressed: {
+                        searchPopup.close()
+                        text = ""
                     }
                 }
-                Keys.onEscapePressed: {
-                    searchPopup.close()
-                    text = ""
+
+                IconButton {
+                    iconName: "minimize"
+                    size: 36
+                    iconSize: 14
+                    toolTip: qsTr("最小化")
+                    focusPolicy: Qt.NoFocus
+                    onClicked: titleChrome.minimize(root)
+                }
+                IconButton {
+                    iconName: root.visibility === Window.Maximized ? "restore" : "maximize"
+                    size: 36
+                    iconSize: 14
+                    toolTip: root.visibility === Window.Maximized ? qsTr("还原") : qsTr("最大化")
+                    focusPolicy: Qt.NoFocus
+                    onClicked: titleChrome.toggleMaximize(root)
+                }
+                IconButton {
+                    iconName: "close"
+                    size: 36
+                    iconSize: 14
+                    toolTip: qsTr("关闭")
+                    focusPolicy: Qt.NoFocus
+                    onClicked: titleChrome.close(root)
                 }
             }
         }
