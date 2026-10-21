@@ -13,7 +13,9 @@ ApplicationWindow {
 
     /// 默认自绘标题栏（frameless）：只有它会让 Qt 建分层窗口，Mica 才能透到客户区。
     /// --native-frame 保留原生标题栏作为对照与异常回退。
-    flags: framelessWindow ? Qt.FramelessWindowHint : Qt.Window
+    // 注意：这里必须保留 Qt.Window——只写 FramelessWindowHint 会把窗口变成工具窗口，
+    // 任务栏没有按钮、也抢不回前台，用户会以为程序没启动。
+    flags: framelessWindow ? (Qt.Window | Qt.FramelessWindowHint) : Qt.Window
 
     /// Mica 开启时窗口必须真正透明；关闭时退回主题窗口色，外观与接入前一致。
     color: micaEnabled ? "transparent" : root.palette.window
