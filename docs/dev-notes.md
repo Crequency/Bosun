@@ -132,7 +132,7 @@ Get-Content "$env:TEMP\o.log" -Encoding utf8
 - 视频预览走 `IPreviewHandler` 不通（系统无处理器），下一步用 QML `Video` + Media Foundation。
 - `IPreviewHandlerFrame` 未实现，PDF 键盘翻页不转发。
 - 方向键与多选联动、多显示器 DPI 切换实机验证。
-## 9. 自动化 UI 验证配方（需要真实鼠标键盘时）
+## 9. 自动化 UI 验证配方（已被第 11 节的调试接口取代，仅作历史参考）
 
 Bosun 是普通窗口程序，没有测试钩子，交互类功能只能靠合成输入验证。踩过的坑：
 
@@ -149,3 +149,20 @@ Bosun 是普通窗口程序，没有测试钩子，交互类功能只能靠合�
    那种情况仍要 `capture.ps1` 的屏幕抓取，并且必须确保窗口真的在前台。
 4. **验证时读日志比读图省上下文**：临时在 QML 里 `console.log` 断言状态，
    验证完立刻删掉（提交前 grep 一次确认没有残留）。
+## 11. 应用内调试接口（自动化验证首选，别再抢鼠标）
+
+旧办法（SetCursorPos + mouse_event）有三个硬伤：抢用户的鼠标、必须把窗口抢到前台、
+被别的窗口挡住就失效。现在改成**应用内注入**：
+
+```powershell
+$p = Start-Process .\build\debug\bin\Bosun.exe -ArgumentList @("--path","D:\Temp\Bosun-Test","--debug-pipe","bosun-dev") -PassThru
+.\scripts\ui.ps1 -Pipe bosun-dev -Command @('{"cmd":"state"}','{"cmd":"click","x":420,"y":380}','{"cmd":"shot","path":"D:/Temp/Bosun-Test/x.png"}')
+```
+
+- 实现：`src/dev/debug_bridge.cpp`。命名管道 + 一行一个 JSON；鼠标事件用 `QMouseEvent` +
+  `QCoreApplication::sendEvent(window, ...)` 直接投递，键盘用 `QTest::keyClick`，
+  所以窗口不需要前台、不碰系统光标。
+- 坐标是**窗口内逻辑像素**；`shot` 走 `grabWindow`，抓不到原生子窗口（预览宿主）。
+- `state` 返回当前窗格路径、选中集合、视图、搜索词等，断言用它比截图省上下文。
+- 拖拽要分步：`press` → 多次 `move` → `release`（`drag` 是封装好的一步到位版本）。
+- 注意 `QTest` 的键盘事件是排队投递的，发完立刻 `state` 可能还没生效，中间留 100~200ms。

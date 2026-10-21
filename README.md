@@ -97,11 +97,16 @@ cmake --build --preset debug
       几何跟随窗口缩放；没有处理器的格式（如 mp4）或初始化失败时自动降级为面板自带预览，不留空子窗口
 - [x] 右键菜单：条目上弹 **Windows 原生 Shell 菜单**（`IContextMenu`，带出 7-Zip / Git 等扩展项），
       空白区域弹自绘菜单（打开 / 复制 / 剪切 / 粘贴 / 重命名 / 删除 / 新建 / 刷新 / 资源管理器定位）
-- [x] 多选：Ctrl 点击切换、Shift 点击范围、Ctrl+A 全选、Esc 取消、空白区域拖拽框选；
-      复制 / 剪切 / 删除 / 拖出全部走多选路径（重命名限单选）
+- [x] 多选：Ctrl 点击切换、Shift 点击范围、Ctrl+A 全选、Esc 取消、空白区域拖拽框选
+      （拖动过程中实时高亮被框住的项）；复制 / 剪切 / 删除 / 拖出全部走多选路径（重命名限单选）
 - [x] 全盘索引与搜索：NTFS USN 日志优先（需管理员），无权限时 16 线程 `FindFirstFileExW` 回退；
       工具栏搜索框 + 结果浮层（Ctrl+F），百万级条目内存过滤 ≈27 ns/条；
       回车/点击结果直接跳到所在目录并选中该文件（滚动到可见）
+- [x] 界面：Tab 内全宽地址栏（前进/后退/上级/刷新 + 面包屑↔输入态），
+      Fluent System Icons（MIT）图标按钮（`components/Icons.qml`、`components/IconButton.qml`）
+- [x] **应用内调试接口**：`--debug-pipe <名字>` + `scripts/ui.ps1`，用命名管道投递
+      state / click / press / release / move / drag / key / type / resize / shot / quit，
+      事件直接注入窗口事件链，自动化验证不抢系统鼠标、也不需要窗口在前台
 - [x] 自测入口 `--self-test`、快照入口 `--screenshot`、视图参数 `--view`、
       测试隔离参数 `--path <dir>`、搜索验证入口 `--search <q> --search-root <dir>`、
       UI 验证钩子 `--demo-menu` / `--demo-search <text>` / `--demo-preview <file>`
@@ -122,6 +127,7 @@ cmake --build --preset debug
   已踩过的坑、并行开发约定、上下文纪律、里程碑验收清单。
 - [docs/notes-search.md](docs/notes-search.md)：索引与搜索的路线取舍、实测数字、已知缺口。
 - [docs/notes-preview.md](docs/notes-preview.md)：原生预览宿主的 COM / DPI / z-order 细节与降级策略。
+- [docs/notes-iconfont.md](docs/notes-iconfont.md)：图标字体来源与许可、码位表、加图标流程。
 - [docs/adr/](docs/adr/)：架构决策记录（技术栈 / 开发环境 / 原生右键菜单 / 原生预览宿主）。
 
 ## 已知事项
