@@ -408,38 +408,35 @@ ApplicationWindow {
 
             }
 
-            // caption 按钮 hover 高亮：DWM 在 NCCALCSIZE=0 的窗口上不画，我们自己补一层。
-            // 矩形来自 titleChrome.captionButtonRect()，与命中测试同源，所以永远对得上；
-            // QML 内容永远在 DWM 绘制的按钮之下，所以这层看起来就是按钮的系统高亮。
-            Item {
-                id: captionHover
-                readonly property string which: titleChrome.hoveredCaptionButton
-                readonly property var hit: which !== "none" ? titleChrome.captionButtonRect(which)
-                                                            : Qt.rect(0, 0, 0, 0)
-                readonly property bool isClose: which === "close"
-                visible: which !== "none" && hit.width > 0
-                x: hit.x
-                // 关闭键要铺到窗口右缘：DWM 的按钮与窗口边界之间还有一小段边距，
-                // 只画命中矩形会留一条缝，系统自己的高亮是满宽的。
-                y: 0
-                width: isClose ? parent.width - hit.x : hit.width
-                height: isClose ? Math.max(hit.height + hit.y, 0) : hit.height
-
-                Rectangle {
-                    anchors.fill: parent
-                    color: parent.isClose ? "#c42b1c" : "#1affffff"
-                }
-
-                // 这层在 DWM 绘制的字形之上，关闭键铺成不透明红以后会把 × 盖住，
-                // 所以用同一套系统字形补画一个，视觉上与原生按钮完全一致。
-                Label {
-                    anchors.centerIn: parent
-                    visible: parent.isClose
-                    text: "\uE8BB"
-                    font.family: "Segoe Fluent Icons"
-                    font.pixelSize: 10
-                    color: "#ffffff"
-                }
+            // 三个窗口按钮：位置与命中矩形同源（titleChrome.captionButtonRect），点击由系统 NC 命中处理，
+            // 这里只画字形与 hover，所以不会再出现"高亮和图标对不上"。
+            CaptionButton {
+                readonly property var box: titleChrome.captionButtonRect("minimize")
+                x: box.x
+                y: box.y
+                width: box.width
+                height: box.height
+                glyph: "\uE921"
+                systemHover: titleChrome.hoveredCaptionButton === "minimize"
+            }
+            CaptionButton {
+                readonly property var box: titleChrome.captionButtonRect("maximize")
+                x: box.x
+                y: box.y
+                width: box.width
+                height: box.height
+                glyph: root.visibility === Window.Maximized ? "\uE923" : "\uE922"
+                systemHover: titleChrome.hoveredCaptionButton === "maximize"
+            }
+            CaptionButton {
+                readonly property var box: titleChrome.captionButtonRect("close")
+                x: box.x
+                y: box.y
+                width: box.width
+                height: box.height
+                glyph: "\uE8BB"
+                danger: true
+                systemHover: titleChrome.hoveredCaptionButton === "close"
             }
         }
     }

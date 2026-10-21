@@ -263,57 +263,50 @@ QWindow 停在 1440×880，原生 HWND 却已经是工作区大小，QML 内容�
 - 最大化时切 `DWMWCP_DONOTROUND` + `DWMWA_COLOR_NONE`：DWM 的"最大化自动直角"依赖原生
   最大化几何，客户区覆盖整窗的窗口不满足它的判定，会留圆角和 1~2 px 边框，所以手动切掉。
 
-### 11.4 caption 按钮命中与 Snap Layouts
+### 11.4 caption 按钮：DWM 停画、QML 自绘 + 原生命中
 
-DWM 按 `WS_CAPTION` 在右上角画原生最小化/最大化/关闭三个按钮；但客户区覆盖整窗后，点击路由由
-我们的 `WM_NCHITTEST` 决定，必须把三个按钮分别回答成 `HTMINBUTTON` / `HTMAXBUTTON` /
-`HTCLOSE`，否则点击会被当成客户区事件吞掉（回归 bug：之前只回 `HTMAXBUTTON`，最小化和关闭点不动）。
+用户接受"三个按钮完全自绘"，前提是保留 Snap Layouts。实测结论：
 
-几何（实机像素测量，DIP 单位）：每个按钮 **46×32**，右起依次关闭/最大化/最小化、紧邻无间距。
+**让 DWM 停画**：`WS_SYSMENU` 是 DWM 在右上角画 caption 按钮（以及 caption hover）的开关。
+只去掉它：字形消失，但 DWM 仍会给关闭键画一块红底 hover（位置是它自己的旧布局，会和自绘按钮
+错开约 8 DIP）。所以连 `WS_CAPTION` 一起去掉，最终样式：
 
-- 普通状态：右边距约 **8 DIP**，右缘按 DWM 的**可见边框**（`DWMWA_EXTENDED_FRAME_BOUNDS`）算；
-  `GetWindowRect` 的外框含一圈不可见缩放边框（150% 下约 8 DIP），拿它当基准会整体偏一个边距。
-- 最大化状态：窗口外扩到屏幕外，按钮按**客户区右缘**排布，右边距只有约 **2 DIP**
-  （实测关闭按钮中心距屏幕右边 37 px @150%）。
-- `captionButtonRect()` 返回的是 **header contentItem 坐标**，不是窗口坐标：Fluent 样式的 header
-  内容区自带 8 DIP 内边距（`ToolBar.leftPadding/topPadding = 8`），QML 的 hover 层就在这个
-  contentItem 里；不扣掉 `(8, 8)` 高亮会整体偏右一个边距。
+```text
+style   = WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | WS_THICKFRAME | WS_MAXIMIZEBOX
+          （0x16050000；无 WS_CAPTION / WS_SYSMENU / WS_MINIMIZEBOX）
+exstyle = WS_EX_LAYERED | WS_EX_WINDOWEDGE | WS_EX_TOPMOST（0x00080108，Mica 仍在）
+```
 
-实测对齐（窗口内物理像素，150%）：
+- `WS_THICKFRAME`：DWM 阴影 / 圆角 / 缩放边的前提；
+- `WS_MAXIMIZEBOX`：**Snap Layouts 面板必需**（去掉后实测悬停最大化键不再弹面板，字形无关）；
+- 去掉 `WS_CAPTION | WS_SYSMENU` 后阴影、圆角、强调色边框（实测边框像素 `(0,120,212)`）、
+  Snap Layouts 面板全部保留（`fin-corner.png`、`fin-border-active.png`、`fin-snap.png`）。
 
-| 状态·按钮 | 修正前高亮中心 | 修正后高亮中心 | DWM 图标中心 |
-| --- | --- | --- | --- |
-| 普通·最小化 | 1987 | 1975 | 1974 |
-| 普通·关闭 | —（越界） | 2113.5 | 2114 |
-| 最大化·最小化 | 4947 | 4944 | 4943 |
-| 最大化·最大化 | — | 5013 | 5012 |
+**几何（唯一定义在 C++）**：三个 46×32 DIP 的矩形贴着客户区右上角、无缝隙，右起依次
+关闭/最大化/最小化：窗口坐标 `x = W - 46*(k+1)`、`y = 0`（k=0 关闭）。
+`captionButtonRect()` 返回 **header contentItem 坐标**（窗口坐标再减 `(8,8)`——Fluent 的 header
+内容区自带 8 DIP 内边距），QML 直接拿它摆放按钮和高亮，天然零偏移。
 
-注意：QML 的 hover 层画在 DWM 绘制的按钮**之上**，关闭用不透明 `#c42b1c` 时会把"×"图标盖掉，
-建议改成带 alpha 的红（例如 `#66c42b1c`），否则悬停关闭时图标消失。
+**命中与点击**：`WM_NCHITTEST` 把三个矩形分别回答成 `HTCLOSE` / `HTMAXBUTTON` / `HTMINBUTTON`
+（优先于缩放热区，否则贴边的按钮会被边角吃掉）；因为没有 `WS_SYSMENU`，`WM_NCLBUTTONDOWN` 里
+自己执行关闭/最小化/最大化（`ShowWindow`），`HTMAXBUTTON` 的 Snap Layouts 面板仍由系统按命中
+结果弹出。
 
-- 命中优先级：最外 **8 DIP** 缩放热区 → caption 三键 → 右侧 150 DIP 预留空白条 `HTCAPTION`
-  → 其余交给 Qt（`HTCLIENT`）。
-- 为什么只有预留条返回 `HTCAPTION`：`Main.qml` 的 header 里还有全盘搜索框和品牌按钮，整个标题栏
-  返回 `HTCAPTION` 会把它们变成拖动区、点不动。空白处的拖动/双击由 QML 的 MouseArea
-  （`startSystemMove` / `onDoubleClicked`）负责，实测仍然有效。
-- 最大化时照样返回三键命中（关闭/最小化可点；最大化键由系统当成"还原"）。
-- 悬停最大化按钮会弹出快速布局面板（见 `snap-layouts.png`）。
-
-验证（`SendMessageTimeout(WM_NCHITTEST)` 实机返回码，坐标为窗口内物理像素）：
+实测（`SendMessageTimeout(WM_NCHITTEST)`，窗口内物理像素）：
 
 | 位置 | 返回 |
 | --- | --- |
 | 最小化按钮中心 | `HTMINBUTTON` (8) |
 | 最大化按钮中心 | `HTMAXBUTTON` (9) |
 | 关闭按钮中心 | `HTCLOSE` (20) |
+| 左右边 / 右上角（按钮外侧） | `HTLEFT` (10) / `HTRIGHT` (11) / `HTBOTTOMLEFT` (16) / `HTBOTTOMRIGHT` (17) |
 | 标题栏空白（搜索框左侧） | `HTCLIENT` (1) → QML 收到拖动/双击 |
-| 预留条空白（按钮下方） | `HTCAPTION` (2) |
-| 四个角（最外 2 px） | `HTTOPLEFT` (13) / `HTTOPRIGHT` (14) / `HTBOTTOMLEFT` (16) / `HTBOTTOMRIGHT` (17) |
-| 最大化后三个按钮中心 | 同上前三行 |
 
-真实鼠标点击（窗口先激活）：最小化 → `IsIconic=true`；最大化 → `IsZoomed=true`；还原 →
-`IsZoomed=false`；关闭 → 进程退出。双击标题栏空白处 → `IsZoomed=true`。未激活窗口上的第一次
-点击只会先激活窗口，这是 Windows 的常规行为。
+真实鼠标：最小化 → `IsIconic=true`；最大化 → `IsZoomed=true`；双击标题栏空白 → `IsZoomed=true`；
+关闭 → 进程退出。悬停最大化键会弹出快速布局面板（`fin-snap.png`）。
+
+**给 QML 的约束**：三个按钮现在是原生 NC 命中区，QML 上的 `MouseArea` / `onClicked` 收不到点击；
+按钮只负责画，hover 态用 `titleChrome.hoveredCaptionButton`，点击由原生处理。
 
 ### 11.5 强调色边框
 
@@ -366,13 +359,15 @@ QML 侧的接法（Main.qml，Lead 负责）：
 ```qml
 WindowChrome { id: titleChrome }
 // 激活态：把 root.active 的用法换成 titleChrome.windowActive
-// caption hover：titleChrome.hoveredCaptionButton === "close" 之类，
-//   高亮矩形 = titleChrome.captionButtonRect(titleChrome.hoveredCaptionButton)
+// caption 按钮：自绘三个 CaptionButton，位置直接用 captionButtonRect("close"|"maximize"|"minimize")
+//   （返回 header contentItem 坐标，已处理 8 DIP 内边距，零偏移）
+// hover 态：titleChrome.hoveredCaptionButton !== "none" 时给对应按钮画高亮；
+//   按钮本身不要挂 MouseArea/onClicked——三键是原生 NC 命中区，点击由 window_chrome 处理
 ```
 ## 12. 已知限制
 
-- **最大化按钮的 hover 高亮**：返回 `HTMAXBUTTON` 后悬停事件归系统，QML 那层高亮不会亮；
-  贴靠面板仍然正常弹出。
+- **caption 按钮完全自绘**：DWM 已停画（见 11.4），字形与高亮都在 QML；原生只负责命中
+  （`HTMINBUTTON`/`HTMAXBUTTON`/`HTCLOSE`）与执行动作。
 - **Snap Layouts 只能用真实光标验证**：面板由系统指针驱动，应用内注入事件不触发；出截图时移动过
   系统光标，截完已还原原位。
 - **多显示器不同 DPI**：装饰属性的坐标全是物理像素、按窗口当前 `devicePixelRatio` 换算；

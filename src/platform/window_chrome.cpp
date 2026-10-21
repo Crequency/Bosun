@@ -36,9 +36,7 @@ constexpr int kResizeBorderDip = 8;
 /// 顶边贴客户区顶边。最大化时窗口矩形比工作区外扩一圈，按钮会跟着贴到屏幕右缘。
 constexpr int kCaptionButtonWidthDip = 46;
 constexpr int kCaptionButtonHeightDip = 32;
-constexpr int kCaptionRightMarginDip = 8;
-/// 最大化时按钮贴屏幕右缘，右边距只有约 2 DIP（实测关闭按钮中心距屏幕右边 37 px @150%）。
-constexpr int kCaptionRightMarginMaximizedDip = 2;
+
 /// Main.qml 标题栏右侧给原生按钮预留的宽度（3 × 46 + 余量）。
 constexpr int kCaptionStripWidthDip = 150;
 /// Main.qml 的 header 高度，HTCAPTION 只在这个高度内生效。
@@ -99,12 +97,9 @@ void updateFrameState(QWindow *window, bool active)
     }
 }
 
-/// 原生 caption 按钮在客户区坐标系里的位置。客户区覆盖整窗（WM_NCCALCSIZE 的结果），
-/// 所以客户区坐标与窗口坐标只差一个原点。
-///
-/// 右边缘用 DWM 的**可见边框**（DWMWA_EXTENDED_FRAME_BOUNDS），不是 GetWindowRect 的外框：
-/// 带 WS_THICKFRAME 的窗口外框比可见部分大一圈不可见的缩放边框（150% 下约 8 DIP），
-/// DWM 画按钮时不用那一圈，按外框算会让整组按钮偏右一个边框宽度。
+/// caption 按钮的位置。按钮由 QML 自绘（DWM 的 caption 已用去掉 WS_SYSMENU 的方式停画），
+/// 所以几何完全由这里定义，QML 和命中测试共用同一份：右起三个 46×32 DIP 的矩形，
+/// **贴住客户区右上角、无缝隙、无额外边距**（客户区覆盖整窗，见 WM_NCCALCSIZE）。
 struct CaptionMetrics
 {
     int closeRight = 0;
@@ -119,39 +114,17 @@ bool captionMetrics(QWindow *window, HWND hwnd, CaptionMetrics *metrics)
     if (window == nullptr || metrics == nullptr) {
         return false;
     }
-    RECT windowRect{};
-    if (!GetWindowRect(hwnd, &windowRect)) {
+    RECT client{};
+    if (!GetClientRect(hwnd, &client)) {
         return false;
-    }
-    POINT clientOrigin{0, 0};
-    if (!ClientToScreen(hwnd, &clientOrigin)) {
-        return false;
-    }
-
-    // 普通状态：DWM 画 caption 按钮用的是"可见边框"（外框里那圈不可见缩放边框不算）；
-    // 最大化状态反过来，窗口外扩到屏幕外，按钮按客户区（= 屏幕可见区域）右缘排布。
-    const bool maximized = IsZoomed(hwnd) != FALSE;
-    int rightEdge = windowRect.right;
-    if (maximized) {
-        RECT client{};
-        if (GetClientRect(hwnd, &client)) {
-            rightEdge = client.right + clientOrigin.x;
-        }
-    } else {
-        QRect visible;
-        if (bosun::platform::visibleFrameBounds(window, &visible)) {
-            rightEdge = visible.x() + visible.width();
-        }
     }
 
     const qreal dpr = window->devicePixelRatio();
-    const int rightMargin =
-        qRound((maximized ? kCaptionRightMarginMaximizedDip : kCaptionRightMarginDip) * dpr);
     metrics->buttonWidth = qRound(kCaptionButtonWidthDip * dpr);
     metrics->buttonHeight = qRound(kCaptionButtonHeightDip * dpr);
-    metrics->stripRight = rightEdge - clientOrigin.x;
+    metrics->stripRight = client.right;
     metrics->stripLeft = metrics->stripRight - qRound(kCaptionStripWidthDip * dpr);
-    metrics->closeRight = metrics->stripRight - rightMargin;
+    metrics->closeRight = metrics->stripRight;
     return true;
 }
 
@@ -307,14 +280,8 @@ LRESULT CALLBACK chromeWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM
             break;
         }
 
-        // 1) 边框缩放优先（最外 8 DIP）；最大化/全屏时自动跳过。
-        qintptr hit = HTCLIENT;
-        if (resizeBorderHit(window, client, point, &hit)) {
-            return hit;
-        }
-
-        // 2) 原生 caption 按钮：DWM 画在右上角，点击必须交回系统执行
-        //    SC_CLOSE / SC_MINIMIZE / SC_MAXIMIZE（最大化时系统会当成还原）。
+        // 1) caption 按钮优先：自绘按钮贴住客户区右上角，不能被顶部/右侧的缩放热区吞掉
+        //    （Windows 原生窗口也是按钮盖住边框角）。
         CaptionMetrics metrics;
         if (!captionMetrics(window, hwnd, &metrics)) {
             break;
@@ -330,12 +297,36 @@ LRESULT CALLBACK chromeWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM
             break;
         }
 
-        // 3) 右侧给原生按钮预留的空白条：交给系统当标题栏，拖动/双击最大化走原生行为。
-        //    其余标题栏不能返回 HTCAPTION —— Main.qml 的 header 里还有搜索框和品牌按钮，
-        //    返回 HTCAPTION 会把它们变成纯拖动区。
+        // 2) 边框缩放（最外 8 DIP）；最大化/全屏时自动跳过。
+        qintptr hit = HTCLIENT;
+        if (resizeBorderHit(window, client, point, &hit)) {
+            return hit;
+        }
+
+        // 3) 按钮左侧的预留条剩余部分交给系统当标题栏（拖动/双击最大化）；
+        //    其余标题栏保持 HTCLIENT，避免吞掉搜索框与品牌按钮的点击。
         if (point.y >= 0 && point.y < qRound(kTitleBarHeightDip * window->devicePixelRatio())
             && point.x >= metrics.stripLeft && point.x < metrics.stripRight) {
             return HTCAPTION;
+        }
+        break;
+    }
+    case WM_NCLBUTTONDOWN: {
+        // DWM 的 caption 已停画（去掉 WS_SYSMENU），按钮是 QML 自绘的；没有 WS_SYSMENU 时
+        // DefWindowProc 不会替我们执行这些动作，所以这里直接做。Snap Layouts 的悬停面板是
+        // 系统按 WM_NCHITTEST=HTMAXBUTTON 自己弹的，与这里的点击处理无关。
+        switch (wParam) {
+        case HTCLOSE:
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            return 0;
+        case HTMINBUTTON:
+            ShowWindow(hwnd, SW_MINIMIZE);
+            return 0;
+        case HTMAXBUTTON:
+            ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+            return 0;
+        default:
+            break;
         }
         break;
     }
@@ -493,9 +484,16 @@ bool enableSystemDecorations(QQuickWindow *window)
 
     // WS_POPUP 换成标准可缩放窗口，DWM 才会画阴影/圆角/贴靠布局；客户区由上面的
     // WM_NCCALCSIZE 扩回整窗，所以不会出现原生标题栏。
+    //
+    // 只保留 WS_THICKFRAME | WS_MAXIMIZEBOX，其余用于"系统标题栏"的位全部去掉：
+    //  - WS_THICKFRAME：DWM 阴影 / 圆角 / 缩放边的前提；
+    //  - WS_MAXIMIZEBOX：Snap Layouts 面板只对"可最大化"的窗口弹出（去掉后实测面板不再出现）；
+    //  - WS_CAPTION / WS_SYSMENU：DWM 画 caption 按钮与 caption hover 的来源。去掉 WS_SYSMENU
+    //    字形就没了，但 DWM 仍会给关闭按钮画 hover 红底（位置是它自己的旧布局，和自绘按钮错开），
+    //    所以连 WS_CAPTION 一起去掉——实测阴影、圆角、贴靠面板都还在，hover 也彻底干净。
     LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-    style &= ~static_cast<LONG_PTR>(WS_POPUP);
-    style |= WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+    style &= ~static_cast<LONG_PTR>(WS_POPUP | WS_SYSMENU | WS_CAPTION);
+    style |= WS_THICKFRAME | WS_MAXIMIZEBOX;
     SetWindowLongPtrW(hwnd, GWL_STYLE, style);
     SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
                  SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);

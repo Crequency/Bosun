@@ -31,17 +31,14 @@
 - **窗口形态定为 frameless + 自绘标题栏**：实测 Qt 6.8 只把 frameless 的 QQuickWindow 建成分层窗口
   （`WS_EX_LAYERED`），带原生标题栏时客户区不透明，Mica 无法透出。因此 `applySystemBackdrop`
   会检查 `WS_EX_LAYERED`，不满足直接拒绝；`--native-frame` 作为保留原生标题栏的逃生舱。
-- `Main.qml` 的 `header` 只保留拖动区、双击最大化与全盘搜索框；最小化/最大化/关闭交给 DWM 画的原生
-  caption 按钮（窗口有 `WS_CAPTION`），QML 不再重画按钮。窗口缩放与按钮命中由
-  `src/platform/window_chrome.{h,cpp}` 里的原生 `WM_NCHITTEST` 处理。
-- **caption 按钮必须逐键回答命中**：DWM 画出的三个按钮由 `WM_NCHITTEST` 分别返回
-  `HTMINBUTTON` / `HTMAXBUTTON` / `HTCLOSE`（每个 46×32 DIP、右距 8 DIP、顶贴客户区），
-  否则点击会被当成客户区事件吞掉。右侧 150 DIP 预留条返回 `HTCAPTION`；其余标题栏保持
-  `HTCLIENT`，否则 QML 的搜索框和品牌按钮会变成纯拖动区。
-- **按钮几何按 DWM 的基准算**：普通状态右缘用 `DWMWA_EXTENDED_FRAME_BOUNDS`（可见边框；
-  `GetWindowRect` 外框多一圈不可见缩放边框），最大化状态按客户区右缘、右边距 2 DIP；
-  `captionButtonRect()` 返回 header contentItem 坐标（Fluent ToolBar 内容区内边距 8 DIP），
-  否则 QML 的 hover 高亮会整体偏一个边距。
+- **caption 按钮改为 QML 完全自绘，DWM 停画**：`WS_SYSMENU` 是 DWM 画 caption 的开关，去掉后
+  字形消失但 DWM 仍画关闭键的红底 hover（旧布局、与自绘错位），所以连 `WS_CAPTION` 一起去掉。
+  最终样式 `0x16050000`（`WS_THICKFRAME | WS_MAXIMIZEBOX`），`WS_MAXIMIZEBOX` 是 Snap Layouts
+  面板的前提；阴影、圆角、强调色边框、贴靠面板实测都保留。
+- **几何只有一个来源**：三个 46×32 DIP、贴客户区右上角无缝隙的矩形（`x = W - 46*(k+1)`），
+  `WM_NCHITTEST` 回答 `HTMINBUTTON` / `HTMAXBUTTON` / `HTCLOSE`，`captionButtonRect()` 返回
+  header contentItem 坐标（减 8 DIP 内边距）供 QML 摆放按钮与高亮。去掉了 `WS_SYSMENU` 后
+  `WM_NCLBUTTONDOWN` 里自己执行关闭/最小化/最大化；QML 按钮只画、不挂点击。
 - **原生状态回传给 QML**：子类化之后 DWM 不再画 caption hover，QML 的 `window.active` 也会滞后。
   `WindowChrome` 暴露 `windowActive`、`hoveredCaptionButton` 与 `captionButtonRect()`，分别由
   `WM_ACTIVATE`/`WM_NCACTIVATE`、`WM_NCMOUSEMOVE`/`WM_MOUSEMOVE`（+ `TrackMouseEvent`）与
