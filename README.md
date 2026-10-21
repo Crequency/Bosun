@@ -1,0 +1,109 @@
+# Bosun
+
+高性能 Windows 文件资源管理器，对标 OneCommander：多工作区、多视图、文件预览，
+以及更深的 Windows 原生集成（拖拽 / Ctrl C-V / Shell 菜单 / 预览处理器）。
+
+技术栈：**Qt 6.8 LTS + C++20 + MinGW-w64 13.1**（决策见 [docs/adr/](docs/adr/)）。
+
+![UI snapshot](docs/images/ui-snapshot.png)
+
+## 目录结构
+
+```
+Bosun/
+├─ .toolchain/          # 项目内工具链（Qt 6.8.3 + MinGW，约 1.76 GB，不入版本库）
+├─ build/               # 构建产物（不入版本库）
+├─ docs/
+│  ├─ adr/              # 架构决策记录
+│  └─ images/           # UI 快照
+├─ scripts/
+│  ├─ bootstrap.ps1     # 首次引导：建 venv + 下载 Qt / MinGW（多镜像回退）
+│  ├─ env.ps1           # 进入开发环境（仅当前进程）
+│  ├─ build.ps1         # 一键配置 + 构建
+│  ├─ run.ps1           # 一键运行
+│  └─ capture.ps1       # 启动并截取窗口（开发期验证）
+├─ src/
+│  ├─ main.cpp          # 入口（含 --screenshot 快照参数）
+│  ├─ core/             # 纯 C++ 逻辑（索引 / 排序 / 操作队列）
+│  └─ platform/         # Windows 集成层（OLE 拖放 / 剪贴板 / Shell COM）
+├─ Main.qml             # 主窗口
+├─ FilePane.qml         # 文件窗格
+└─ tests/
+```
+
+## 环境
+
+工具链**完全落在项目目录内**，不修改系统 PATH、注册表或用户环境变量。
+删除 `.toolchain/` 即可完全回滚。
+
+当前机器已就绪：
+
+| 组件 | 版本 | 位置 |
+|---|---|---|
+| Qt | 6.8.3 (win64_mingw) | `.toolchain/qt/6.8.3/mingw_64` |
+| MinGW-w64 | 13.1.0 | `.toolchain/qt/Tools/mingw1310_64` |
+| CMake | 4.4.4（系统） | — |
+| Ninja | 1.13.2（系统） | — |
+
+### 重新引导（换机器 / 换版本）
+
+```powershell
+.\scripts\bootstrap.ps1          # 首次，约 1.2 GB 下载
+.\scripts\bootstrap.ps1 -Force   # 强制重装
+```
+
+## 构建与运行
+
+```powershell
+.\scripts\build.ps1              # 配置 + 构建（debug）
+.\scripts\run.ps1                # 运行
+
+# 或者手动：
+. .\scripts\env.ps1
+cmake --preset debug
+cmake --build --preset debug
+.\build\debug\bin\Bosun.exe
+```
+
+### UI 快照（无干扰验证）
+
+程序内置 `--screenshot` 参数，直接把窗口内容渲染成 PNG 后退出，
+不依赖桌面置顶，可用于 develop 期对比和将来的 UI 回归测试：
+
+```powershell
+.\build\debug\bin\Bosun.exe --screenshot build\ui.png
+```
+
+## 当前状态
+
+### 已完成
+
+- [x] 项目内自包含工具链（Qt 6.8.3 LTS + MinGW 13.1）
+- [x] 三栏布局：导航侧栏 / 双窗格 / 预览面板，FluentWinUI3 样式
+- [x] 目录枚举（`FindFirstFileExW` + `FIND_FIRST_EX_LARGE_FETCH`，工作线程 + 分批插入）
+- [x] 多标签（每标签独立模型与历史）、多窗格、会话持久化
+- [x] 详细信息视图（名称/大小/修改时间/类型 + 列头排序）与图标网格视图（`--view icons`）
+- [x] 面包屑导航、地址栏跳转、前进/后退/上一级历史
+- [x] 快速访问（主目录/桌面/文档/下载/图片/音乐/视频）与驱动器列表（带卷标）
+- [x] Shell 类型图标（`SHGetFileInfoW` + `QQuickImageProvider`，按扩展名缓存）
+- [x] 图片缩略图（`IShellItemImageFactory::GetImage`，异步 + 磁盘缓存 + 失败回退图标）
+- [x] 实时名称过滤
+- [x] 文件操作：复制 / 移动 / 回收站删除 / 重命名 / 新建文件夹 / 新建文件（冲突自动改名）
+- [x] 剪贴板：`CF_HDROP` + `Preferred DropEffect`
+- [x] OLE 拖放：拖入（`DropArea`）与拖出（`QDrag`）
+- [x] 预览面板：文本（含 dotfile）/ 图片 / 文件属性
+- [x] 右键菜单（自绘：打开 / 复制 / 剪切 / 粘贴 / 重命名 / 删除 / 新建 / 刷新 / 资源管理器定位）
+- [x] 自测入口 `--self-test`、快照入口 `--screenshot`、视图参数 `--view`
+
+### 待办
+
+- [ ] 真正的 Shell 右键菜单（`IContextMenu`，带出 7-Zip / Git 扩展项）
+- [ ] 多选（Ctrl / Shift 点击、框选）
+- [ ] `IPreviewHandler` 预览宿主（PDF / Office / 视频）
+- [ ] MFT/USN 索引与秒级全盘搜索
+
+## 已知事项
+
+- Qt 官方 MinGW 包使用 **msvcrt** 运行时，不能混用 UCRT 版 MinGW。
+- Qt 6.10+ 的在线仓库目录结构变更，aqtinstall 3.3.0 尚不支持；当前锁定 6.8 LTS。
+- Windows 原生集成（拖放、菜单、预览）只能在宿主验证，容器内不可测（见 ADR 0002）。
