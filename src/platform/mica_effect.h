@@ -1,5 +1,6 @@
 #pragma once
 
+class QRect;
 class QWindow;
 
 namespace bosun::platform
@@ -42,6 +43,14 @@ bool isBackdropSupported();
 /// 所以调用方必须先补窗口样式（见 bosun::platform::enableSystemDecorations）。
 /// Win11 22000+ 之外返回 false，窗口保持现状。
 bool setRoundedCorners(QWindow *window, bool rounded);
+
+/// 窗口的可见边框（DWMWA_EXTENDED_FRAME_BOUNDS，屏幕物理像素）。
+///
+/// 为什么不用 GetWindowRect：带 WS_THICKFRAME 的窗口，GetWindowRect 拿到的外框包含一圈
+/// **不可见**的缩放边框（150% 缩放下约 8 DIP）。DWM 画标题栏按钮、阴影、贴靠布局时用的是
+/// 可见边框，所以按 caption 按钮位置必须用这份 bounds，否则整体会偏一个边框宽度。
+/// 取不到（Win7 之前 / DWM 关闭）时返回 false，调用方回退到 GetWindowRect。
+bool visibleFrameBounds(QWindow *window, QRect *bounds);
 
 /// 窗口边框颜色档位。最大化时用 None：窗口贴住屏幕边缘，留 1 px 边框会变成"亮边"。
 enum class WindowBorder

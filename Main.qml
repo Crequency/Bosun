@@ -421,7 +421,9 @@ ApplicationWindow {
                 y: hit.y
                 width: hit.width
                 height: hit.height
-                color: which === "close" ? "#c42b1c" : "#1affffff"
+                // 半透明：这层会盖在 DWM 绘制的图标之上，不透明会把 × 盖掉，
+                // 所以用带 alpha 的强调色，让系统字形透出来。
+                color: which === "close" ? "#66c42b1c" : "#1affffff"
             }
         }
     }

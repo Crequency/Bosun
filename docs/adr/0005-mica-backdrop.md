@@ -38,6 +38,10 @@
   `HTMINBUTTON` / `HTMAXBUTTON` / `HTCLOSE`（每个 46×32 DIP、右距 8 DIP、顶贴客户区），
   否则点击会被当成客户区事件吞掉。右侧 150 DIP 预留条返回 `HTCAPTION`；其余标题栏保持
   `HTCLIENT`，否则 QML 的搜索框和品牌按钮会变成纯拖动区。
+- **按钮几何按 DWM 的基准算**：普通状态右缘用 `DWMWA_EXTENDED_FRAME_BOUNDS`（可见边框；
+  `GetWindowRect` 外框多一圈不可见缩放边框），最大化状态按客户区右缘、右边距 2 DIP；
+  `captionButtonRect()` 返回 header contentItem 坐标（Fluent ToolBar 内容区内边距 8 DIP），
+  否则 QML 的 hover 高亮会整体偏一个边距。
 - **原生状态回传给 QML**：子类化之后 DWM 不再画 caption hover，QML 的 `window.active` 也会滞后。
   `WindowChrome` 暴露 `windowActive`、`hoveredCaptionButton` 与 `captionButtonRect()`，分别由
   `WM_ACTIVATE`/`WM_NCACTIVATE`、`WM_NCMOUSEMOVE`/`WM_MOUSEMOVE`（+ `TrackMouseEvent`）与

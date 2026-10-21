@@ -37,10 +37,17 @@ constexpr int kResizeBorderDip = 8;
 constexpr int kCaptionButtonWidthDip = 46;
 constexpr int kCaptionButtonHeightDip = 32;
 constexpr int kCaptionRightMarginDip = 8;
+/// 最大化时按钮贴屏幕右缘，右边距只有约 2 DIP（实测关闭按钮中心距屏幕右边 37 px @150%）。
+constexpr int kCaptionRightMarginMaximizedDip = 2;
 /// Main.qml 标题栏右侧给原生按钮预留的宽度（3 × 46 + 余量）。
 constexpr int kCaptionStripWidthDip = 150;
 /// Main.qml 的 header 高度，HTCAPTION 只在这个高度内生效。
 constexpr int kTitleBarHeightDip = 48;
+
+/// Main.qml 里 caption hover 高亮画在 header(ToolBar) 的 contentItem 内；Fluent 样式的 header
+/// 内容区自带 8 DIP 内边距（ToolBar 的 leftPadding/topPadding = 8），所以 contentItem 里的 y=0
+/// 对应窗口 y=8。captionButtonRect() 返回的是 contentItem 坐标，QML 直接摆放就能盖住 DWM 按钮。
+constexpr int kHeaderContentInsetDip = 8;
 
 QSet<quintptr> &decoratedHandles()
 {
@@ -93,8 +100,11 @@ void updateFrameState(QWindow *window, bool active)
 }
 
 /// 原生 caption 按钮在客户区坐标系里的位置。客户区覆盖整窗（WM_NCCALCSIZE 的结果），
-/// 所以客户区坐标与窗口坐标只差一个原点；按钮右边缘按窗口矩形算，最大化时窗口外扩的一圈
-/// 刚好让按钮贴到屏幕右缘。
+/// 所以客户区坐标与窗口坐标只差一个原点。
+///
+/// 右边缘用 DWM 的**可见边框**（DWMWA_EXTENDED_FRAME_BOUNDS），不是 GetWindowRect 的外框：
+/// 带 WS_THICKFRAME 的窗口外框比可见部分大一圈不可见的缩放边框（150% 下约 8 DIP），
+/// DWM 画按钮时不用那一圈，按外框算会让整组按钮偏右一个边框宽度。
 struct CaptionMetrics
 {
     int closeRight = 0;
@@ -118,12 +128,30 @@ bool captionMetrics(QWindow *window, HWND hwnd, CaptionMetrics *metrics)
         return false;
     }
 
+    // 普通状态：DWM 画 caption 按钮用的是"可见边框"（外框里那圈不可见缩放边框不算）；
+    // 最大化状态反过来，窗口外扩到屏幕外，按钮按客户区（= 屏幕可见区域）右缘排布。
+    const bool maximized = IsZoomed(hwnd) != FALSE;
+    int rightEdge = windowRect.right;
+    if (maximized) {
+        RECT client{};
+        if (GetClientRect(hwnd, &client)) {
+            rightEdge = client.right + clientOrigin.x;
+        }
+    } else {
+        QRect visible;
+        if (bosun::platform::visibleFrameBounds(window, &visible)) {
+            rightEdge = visible.x() + visible.width();
+        }
+    }
+
     const qreal dpr = window->devicePixelRatio();
+    const int rightMargin =
+        qRound((maximized ? kCaptionRightMarginMaximizedDip : kCaptionRightMarginDip) * dpr);
     metrics->buttonWidth = qRound(kCaptionButtonWidthDip * dpr);
     metrics->buttonHeight = qRound(kCaptionButtonHeightDip * dpr);
-    metrics->stripRight = windowRect.right - clientOrigin.x;
+    metrics->stripRight = rightEdge - clientOrigin.x;
     metrics->stripLeft = metrics->stripRight - qRound(kCaptionStripWidthDip * dpr);
-    metrics->closeRight = metrics->stripRight - qRound(kCaptionRightMarginDip * dpr);
+    metrics->closeRight = metrics->stripRight - rightMargin;
     return true;
 }
 
@@ -374,7 +402,7 @@ LRESULT CALLBACK chromeWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM
         return result;
     }
     case WM_MOUSEMOVE: {
-        // 客户区内的移动：清掉/更新 caption hover（按钮本身走 WM_NCMOUSEMOVE）。
+        // 客户区内的移动：清掉 caption hover（按钮本身走 WM_NCMOUSEMOVE）。
         POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         updateCaptionHover(hwnd, window, point);
         armMouseLeave(hwnd, false);
@@ -601,8 +629,10 @@ QRect WindowChrome::captionButtonRect(const QString &button) const
     const qreal dpr = m_window->devicePixelRatio();
     const int right = metrics.closeRight - fromRight * metrics.buttonWidth;
     const int left = right - metrics.buttonWidth;
-    return QRect(qRound(left / dpr), 0, qRound(metrics.buttonWidth / dpr),
-                 qRound(metrics.buttonHeight / dpr));
+    // 换成 header contentItem 坐标（QML 的高亮层在 contentItem 里，见 kHeaderContentInsetDip）。
+    const int inset = qRound(kHeaderContentInsetDip * dpr);
+    return QRect(qRound((left - inset) / dpr), -kHeaderContentInsetDip,
+                 qRound(metrics.buttonWidth / dpr), qRound(metrics.buttonHeight / dpr));
 #else
     Q_UNUSED(button);
     return QRect();

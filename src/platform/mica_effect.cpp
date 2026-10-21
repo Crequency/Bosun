@@ -1,5 +1,6 @@
 #include "platform/mica_effect.h"
 
+#include <QRect>
 #include <QtGlobal>
 
 #ifdef Q_OS_WIN
@@ -30,6 +31,7 @@ constexpr DWORD kDwmwaUseImmersiveDarkModePre20H1 = 19;
 constexpr DWORD kDwmwaSystemBackdropType = 38;
 constexpr DWORD kDwmwaWindowCornerPreference = 33;
 constexpr DWORD kDwmwaBorderColor = 34;
+constexpr DWORD kDwmwaExtendedFrameBounds = 9;
 
 constexpr int kDwmWcpDoNotRound = 1;
 constexpr int kDwmWcpRound = 2;
@@ -61,11 +63,13 @@ struct DwmMargins
 struct DwmApi
 {
     using SetWindowAttributeFn = HRESULT(WINAPI *)(HWND, DWORD, LPCVOID, DWORD);
+    using GetWindowAttributeFn = HRESULT(WINAPI *)(HWND, DWORD, LPVOID, DWORD);
     using ExtendFrameIntoClientAreaFn = HRESULT(WINAPI *)(HWND, const DwmMargins *);
     using GetColorizationColorFn = HRESULT(WINAPI *)(DWORD *, BOOL *);
 
     HMODULE library = nullptr;
     SetWindowAttributeFn setWindowAttribute = nullptr;
+    GetWindowAttributeFn getWindowAttribute = nullptr;
     ExtendFrameIntoClientAreaFn extendFrameIntoClientArea = nullptr;
     GetColorizationColorFn getColorizationColor = nullptr;
 };
@@ -94,6 +98,8 @@ const DwmApi &dwmApi()
         }
         loaded.setWindowAttribute =
             resolveFunction<DwmApi::SetWindowAttributeFn>(loaded.library, "DwmSetWindowAttribute");
+        loaded.getWindowAttribute =
+            resolveFunction<DwmApi::GetWindowAttributeFn>(loaded.library, "DwmGetWindowAttribute");
         loaded.extendFrameIntoClientArea =
             resolveFunction<DwmApi::ExtendFrameIntoClientAreaFn>(loaded.library,
                                                                  "DwmExtendFrameIntoClientArea");
@@ -359,6 +365,30 @@ bool setWindowBorder(QWindow *window, WindowBorder border)
     return SUCCEEDED(api.setWindowAttribute(hwnd, kDwmwaBorderColor, &color, sizeof(color)));
 }
 
+bool visibleFrameBounds(QWindow *window, QRect *bounds)
+{
+    if (bounds == nullptr) {
+        return false;
+    }
+    HWND hwnd = nullptr;
+    if (!resolveWindowHandle(window, "visibleFrameBounds", &hwnd)) {
+        return false;
+    }
+    const DwmApi &api = dwmApi();
+    if (api.getWindowAttribute == nullptr) {
+        return false;
+    }
+
+    RECT rect{};
+    const HRESULT result =
+        api.getWindowAttribute(hwnd, kDwmwaExtendedFrameBounds, &rect, sizeof(rect));
+    if (FAILED(result)) {
+        return false;
+    }
+    *bounds = QRect(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
+    return true;
+}
+
 } // namespace bosun::platform
 
 #else // Q_OS_WIN
@@ -384,6 +414,11 @@ bool setRoundedCorners(QWindow *, bool)
 }
 
 bool setWindowBorder(QWindow *, WindowBorder)
+{
+    return false;
+}
+
+bool visibleFrameBounds(QWindow *, QRect *)
 {
     return false;
 }
