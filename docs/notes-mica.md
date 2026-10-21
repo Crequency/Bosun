@@ -263,15 +263,39 @@ QWindow 停在 1440×880，原生 HWND 却已经是工作区大小，QML 内容�
 - 最大化时切 `DWMWCP_DONOTROUND` + `DWMWA_COLOR_NONE`：DWM 的"最大化自动直角"依赖原生
   最大化几何，客户区覆盖整窗的窗口不满足它的判定，会留圆角和 1~2 px 边框，所以手动切掉。
 
-### 11.4 Snap Layouts
+### 11.4 caption 按钮命中与 Snap Layouts
 
-`WM_NCHITTEST` 命中最大化按钮时返回 `HTMAXBUTTON`。按钮矩形按右上角三个 46×32、右 6、上 8、
-间距 8 的布局从客户区尺寸反推（物理像素，乘 `devicePixelRatio`）。实测：
+DWM 按 `WS_CAPTION` 在右上角画原生最小化/最大化/关闭三个按钮；但客户区覆盖整窗后，点击路由由
+我们的 `WM_NCHITTEST` 决定，必须把三个按钮分别回答成 `HTMINBUTTON` / `HTMAXBUTTON` /
+`HTCLOSE`，否则点击会被当成客户区事件吞掉（回归 bug：之前只回 `HTMAXBUTTON`，最小化和关闭点不动）。
 
-- 悬停会弹出快速布局面板（见 `snap-layouts.png`）；
-- 真实鼠标点击走系统 `SC_MAXIMIZE` 路径（`IsZoomed` 变 true）；
-- 最大化后不再返回 `HTMAXBUTTON`（按钮已经是"还原"，由 QML 处理点击）；
-- 代价：最大化按钮的 QML hover 高亮不亮（悬停事件被系统拿走），面板照常弹出。
+几何（实机像素测量，DIP 单位）：每个按钮 **46×32**，右起依次关闭/最大化/最小化、紧邻无间距，
+右边距约 **8 DIP**（等于窗口边框宽度），顶边贴客户区顶边。最大化时窗口矩形外扩的一圈刚好让按钮
+贴到屏幕右缘（实测关闭按钮中心距屏幕右边 37 px）。
+
+- 命中优先级：最外 **8 DIP** 缩放热区 → caption 三键 → 右侧 150 DIP 预留空白条 `HTCAPTION`
+  → 其余交给 Qt（`HTCLIENT`）。
+- 为什么只有预留条返回 `HTCAPTION`：`Main.qml` 的 header 里还有全盘搜索框和品牌按钮，整个标题栏
+  返回 `HTCAPTION` 会把它们变成拖动区、点不动。空白处的拖动/双击由 QML 的 MouseArea
+  （`startSystemMove` / `onDoubleClicked`）负责，实测仍然有效。
+- 最大化时照样返回三键命中（关闭/最小化可点；最大化键由系统当成"还原"）。
+- 悬停最大化按钮会弹出快速布局面板（见 `snap-layouts.png`）。
+
+验证（`SendMessageTimeout(WM_NCHITTEST)` 实机返回码，坐标为窗口内物理像素）：
+
+| 位置 | 返回 |
+| --- | --- |
+| 最小化按钮中心 | `HTMINBUTTON` (8) |
+| 最大化按钮中心 | `HTMAXBUTTON` (9) |
+| 关闭按钮中心 | `HTCLOSE` (20) |
+| 标题栏空白（搜索框左侧） | `HTCLIENT` (1) → QML 收到拖动/双击 |
+| 预留条空白（按钮下方） | `HTCAPTION` (2) |
+| 四个角（最外 2 px） | `HTTOPLEFT` (13) / `HTTOPRIGHT` (14) / `HTBOTTOMLEFT` (16) / `HTBOTTOMRIGHT` (17) |
+| 最大化后三个按钮中心 | 同上前三行 |
+
+真实鼠标点击（窗口先激活）：最小化 → `IsIconic=true`；最大化 → `IsZoomed=true`；还原 →
+`IsZoomed=false`；关闭 → 进程退出。双击标题栏空白处 → `IsZoomed=true`。未激活窗口上的第一次
+点击只会先激活窗口，这是 Windows 的常规行为。
 
 ### 11.5 强调色边框
 

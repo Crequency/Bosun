@@ -1,0 +1,168 @@
+# 开发笔记（接手前必读）
+
+给继任者的操作手册：怎么构建、怎么验证、哪些坑已经踩过、并行开发时谁改哪些文件。
+
+## 1. 现状
+
+里程碑 M1–M11 已完成（目录枚举 / 图标 / 缩略图 / 多标签 / 多窗格 / 文件操作 / 剪贴板 /
+OLE 拖放 / 会话持久化 / 预览面板 / 原生 Shell 上下文菜单）。目标与验收标准始终以
+`README.md` 的「当前状态」为准，本文件只记录**怎么做事**和**为什么这么做**。
+
+## 2. 构建与运行
+
+```powershell
+.\scripts\env.ps1            # 必须用点号 source：只注入当前进程，不写系统环境
+cmake --preset debug
+cmake --build --preset debug
+.\build\debug\bin\Bosun.exe
+```
+
+- 工具链全部在 `.toolchain/`（Qt 6.8.3 mingw_64 + MinGW 13.1），不入版本库，删除即回滚。
+- `CMakeLists.txt` 用 `file(GLOB_RECURSE ... CONFIGURE_DEPENDS)` 收集 `src/**/*.cpp|h`：
+  **新增源文件不用改 CMake**，ninja 会自动重新 glob。QML 里的 `QML_ELEMENT` 类被 glob 到
+  `SOURCES` 后自动注册，所以新文件只要有 `QML_ELEMENT` 就能直接在 QML 里用。
+- Windows 会锁住运行中的 exe：**重新链接前必须先关掉 Bosun**，否则报
+  `ld: cannot open output file bin\Bosun.exe: Permission denied`。
+
+## 3. 测试隔离（硬规则）
+
+**任何自动化 UI 操作（点击、拖拽、删除、重命名、截图）只允许在 D:\Temp\Bosun-Test 下进行。**
+
+- 该目录已经建好夹具：子目录 / 空目录 / 深层嵌套 / 隐藏文件 / 12 个 txt / png / bin / 15MB 大文件，
+  共 25 项，可以随意删改。
+- 启动测试一律带 --path D:\Temp\Bosun-Test：Bosun 会直接导航到该目录，
+  **既不读也不写用户会话**，不会污染真实布局，也不会跑到工作区去。
+- 工作区 D:\Projects\Crequency\Bosun 只用于构建和读代码，**绝不允许**在它上面跑
+  会改文件系统的自动化流程。历史上一次误点就可能删掉源码。
+- 屏幕抓取：scripts\capture.ps1 -Preset debug -AppArgs '--path','D:\Temp\Bosun-Test'
+
+## 4. 验证手段（三种，别混用）
+
+| 手段 | 命令 | 能验证什么 |
+|---|---|---|
+| 逻辑自测 | `Bosun.exe --self-test` | 文件操作（复制/移动/重命名/删除/冲突改名），不依赖窗口 |
+| 场景快照 | `Bosun.exe --screenshot build\x.png` | QML 场景图，1500ms 后 `grabWindow()` 存盘即退出 |
+| 屏幕抓取 | `.\scripts\capture.ps1 -Preset debug` | 真实窗口像素，**包含原生子窗口/HWND** |
+
+关键区别：`grabWindow()` 只抓 Qt 场景图，**抓不到任何原生子 HWND**（IPreviewHandler 预览、
+原生菜单）。验证这类东西必须用屏幕抓取。
+
+程序是 WIN32 子系统（`-mwindows`），控制台默认吞掉 stdout/stderr。命令行验证要这样取日志：
+
+```powershell
+$env:QT_ASSUME_STDERR_HAS_CONSOLE='1'
+$p = Start-Process -FilePath ".\build\debug\bin\Bosun.exe" -ArgumentList @('--search','readme') `
+     -PassThru -Wait -RedirectStandardError "$env:TEMP\o.log"
+Get-Content "$env:TEMP\o.log" -Encoding utf8
+```
+
+直接 `& .\Bosun.exe --search x 2>&1` 是**看不到输出**的，别浪费时间在重定向上试错。
+
+## 5. 已踩过的坑
+
+- **QML `ListView` 没有 `background` 属性**。`Flickable` 子类都没有；想给空白区域加右键菜单
+  必须外层包一个 `Item`，先声明 `MouseArea` 再声明 `ListView`（后声明的在上层），否则运行期
+  报 `Cannot assign to non-existent property "background"` 并直接崩。
+- **QML 运行期错误会静默退出**（无控制台时看不到）。排查顺序：先 `--screenshot`，
+  失败说明场景加载失败；再把 stderr 重定向到文件看第一条 `Cannot assign`。
+- **文件夹图标曾显示成磁盘图标**：`SHGetFileInfoW` 传 `SHGFI_USEFILEATTRIBUTES` 时，目录要同时
+  给 `FILE_ATTRIBUTE_DIRECTORY`，只给路径不会识别。修复在 `src/platform/shell_icons.cpp`。
+- **原生 Shell 菜单的 command id 从 1 开始**，回调里要 `command - 1` 才能得到 `lpVerb` 偏移。
+- Qt 官方 MinGW 包是 **msvcrt** 运行时，不能混 UCRT 版 MinGW；Qt 6.10+ 仓库结构与 aqtinstall
+  3.3.0 不兼容，先别升级。
+- 中文输出在 PowerShell 里按 GBK 解释会乱码，`Get-Content` 加 `-Encoding utf8`。
+
+## 6. 并行开发约定（Team）
+
+多个 agent 共享同一份工作区文件系统时：
+
+- 每个工作流用自己的 **CMake preset + 构建目录**，互不抢 exe 锁：
+  `debug`（Lead）、`agent-search`（索引）、`agent-preview`（预览）。
+- 写作用域必须互斥，写进 Team 任务里。共享文件（`CMakeLists.txt`、`CMakePresets.json`、
+  `src/main.cpp`、`Main.qml`、`FilePane.qml`、`README.md`）只由 Lead 改。
+- 接口先行：Lead 先写好头文件契约（`src/core/search_index.h`、
+  `src/platform/preview_host.h`）和 CLI 验证入口，队友只填实现。
+- `git` 只由 Lead 提交，避免 index.lock 争用；每个里程碑一个 commit 当检查点。
+
+## 7. 上下文纪律（上一任就是死在这里）
+
+上一个会话（CommandCode 渠道）在 turn 15 被 **Cloudflare 1102 Worker exceeded resource limits**
+打断：请求体太大，网关直接把整个 turn 打死，5 次重试全灭，会话报废。教训：
+
+- **上下文到 70% 就必须 compact**，不要指望"再撑一轮"。
+- 大文件永远用 `grep` 定位 + `read` 的 offset/limit 读片段；不要把几万行整文件灌进上下文。
+- 结论写进文档，不要留在对话里靠记忆。
+- 截图、日志这类大块输出只取需要的部分（`Select-Object -Last N`、`Select-String`）。
+
+## 8. 里程碑验收清单
+
+每个里程碑收尾都过一遍：
+
+1. `cmake --build --preset debug` 零错误零新增 warning；
+2. `Bosun.exe --self-test` 全 PASS；
+3. `Bosun.exe --screenshot` 能出图，肉眼确认没有布局崩坏；
+4. 涉及原生窗口/菜单的，用 `capture.ps1` 抓真实像素；
+5. `README.md` 的「已完成 / 待办」同步；
+6. `git commit`（中文提交信息，说清做了什么、怎么验证的）。
+## 10. 2026-10-21 这一轮补上的东西（M12–M15）
+
+| 里程碑 | 内容 | 验证证据 |
+| --- | --- | --- |
+| M12 | 原生 Shell 右键菜单（条目 + 空白背景）、多选（Ctrl/Shift/框选/Ctrl+A/Esc） | 屏幕抓图带出 BowPad/Git/Everything/PowerRename；合成输入实测 Ctrl+A=17 项、框选=10 项 |
+| M13 | 全盘索引与搜索（USN 优先 + 16 线程回退）、工具栏搜索框与结果浮层 | 6.1M 条目 12.5 s 建索引、query 164 ms；20 万条目 4–8 ms；`--search` CLI 有命中 |
+| M14 | 搜索命中直接定位：回车/点击结果跳目录并选中文件 | 实测搜索 note-05 → 回车 → 左窗格选中 index=19 的 note-05.txt |
+| M15 | IPreviewHandler 原生预览宿主（PDF/DOCX）+ 自动降级 | PDF 在面板内真实渲染（截图见 docs/images/ui-preview-pdf.png）；MP4 无处理器干净降级 |
+
+### 这一轮踩到、且容易复发的坑
+
+1. **选择态必须单一来源**。曾经 `selectedPath()` 读选择集合、`selectedIsDir()` 读 `currentIndex`，
+   模型异步分批插入 + 排序后两者指向不同行，导致「回车把文件当目录打开」。现在两个查询都基于选择集合，
+   并且 `selectedIsDir()` 要求恰好选中一项。
+2. **窗口级 Shortcut 会抢走文本框的按键**。`Shortcut { sequences: ["Return"] }` 让搜索框/重命名框的
+   回车失效、`Ctrl+A` 变成全选文件。统一用 `textInputFocused()` 判据把快捷键让路。
+3. **`Popup.open()` 在组件初始化阶段可能不生效**（窗口还没 show）。启动即触发弹层的验证钩子要延迟一拍。
+4. **`ListView` 加 `interactive: false` 才能让空白区域的 MouseArea 收到左键**（Flickable 默认吃掉左键拖拽），
+   滚轮改用 `WheelHandler` 补上；行内拖出仍由 delegate 的 MouseArea 处理，不受影响。
+5. **搜索结果路径与模型路径必须同源**：索引层用 `QDir::toNativeSeparators`，`indexOfPath` 用大小写不敏感比较，
+   否则「定位到文件」永远找不到行。
+
+### 仍未做
+
+- USN 路线需要在管理员终端复验；USN 增量重放与索引持久化未做（冷启动全量重建）。
+- 视频预览走 `IPreviewHandler` 不通（系统无处理器），下一步用 QML `Video` + Media Foundation。
+- `IPreviewHandlerFrame` 未实现，PDF 键盘翻页不转发。
+- 方向键与多选联动、多显示器 DPI 切换实机验证。
+## 9. 自动化 UI 验证配方（已被第 11 节的调试接口取代，仅作历史参考）
+
+Bosun 是普通窗口程序，没有测试钩子，交互类功能只能靠合成输入验证。踩过的坑：
+
+1. **先把窗口变成前台**：`SetForegroundWindow` 在跨进程时经常静默失败，
+   标准做法是先发一次 Alt（`keybd_event(0x12)` 按下抬起）解锁前台限制，
+   再 `BringWindowToTop` + `SetForegroundWindow`，最后用 `GetForegroundWindow()` 断言。
+   更省事的是 `[Microsoft.VisualBasic.Interaction]::AppActivate($pid)`。
+2. **合成鼠标**：`SetCursorPos` + `mouse_event(0x0002/0x0004)`；坐标是**屏幕**坐标，
+   要加上窗口 rect 的 left/top。Ctrl/Shift 用 `keybd_event(0x11/0x10)` 按住再点击。
+   注意 PowerShell 里别把函数命名成 `Mv`/`Cp` 这类别名（`Mv` 是 Move-Item）。
+3. **抓图**：窗口被别的窗口压住时，`CopyFromScreen` 抓到的是压在上面的窗口。
+   此时用 `PrintWindow(hwnd, hdc, 2)` 直接让窗口自己绘制（PW_RENDERFULLCONTENT），
+   与 z 序无关；但它和 `grabWindow` 一样**抓不到原生子 HWND**（预览宿主），
+   那种情况仍要 `capture.ps1` 的屏幕抓取，并且必须确保窗口真的在前台。
+4. **验证时读日志比读图省上下文**：临时在 QML 里 `console.log` 断言状态，
+   验证完立刻删掉（提交前 grep 一次确认没有残留）。
+## 11. 应用内调试接口（自动化验证首选，别再抢鼠标）
+
+旧办法（SetCursorPos + mouse_event）有三个硬伤：抢用户的鼠标、必须把窗口抢到前台、
+被别的窗口挡住就失效。现在改成**应用内注入**：
+
+```powershell
+$p = Start-Process .\build\debug\bin\Bosun.exe -ArgumentList @("--path","D:\Temp\Bosun-Test","--debug-pipe","bosun-dev") -PassThru
+.\scripts\ui.ps1 -Pipe bosun-dev -Command @('{"cmd":"state"}','{"cmd":"click","x":420,"y":380}','{"cmd":"shot","path":"D:/Temp/Bosun-Test/x.png"}')
+```
+
+- 实现：`src/dev/debug_bridge.cpp`。命名管道 + 一行一个 JSON；鼠标事件用 `QMouseEvent` +
+  `QCoreApplication::sendEvent(window, ...)` 直接投递，键盘用 `QTest::keyClick`，
+  所以窗口不需要前台、不碰系统光标。
+- 坐标是**窗口内逻辑像素**；`shot` 走 `grabWindow`，抓不到原生子窗口（预览宿主）。
+- `state` 返回当前窗格路径、选中集合、视图、搜索词等，断言用它比截图省上下文。
+- 拖拽要分步：`press` → 多次 `move` → `release`（`drag` 是封装好的一步到位版本）。
+- 注意 `QTest` 的键盘事件是排队投递的，发完立刻 `state` 可能还没生效，中间留 100~200ms。

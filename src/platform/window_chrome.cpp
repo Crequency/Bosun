@@ -25,18 +25,20 @@
 namespace
 {
 
-/// 窗口四边/四角缩放热区（物理像素）。装饰之后客户区覆盖了整窗，
-/// 系统默认的边框命中被 WM_NCCALCSIZE 抹掉了，只能自己回答。
-constexpr int kResizeBorder = 6;
+/// 窗口四边/四角缩放热区（DIP）。装饰之后客户区覆盖了整窗，系统默认的边框命中被
+/// WM_NCCALCSIZE 抹掉了，只能自己回答；8 DIP 是 Windows 常见的缩放边宽度。
+constexpr int kResizeBorderDip = 8;
 
-/// Main.qml 标题栏右侧 caption 按钮的布局：CaptionButton 46×32、右 6、上 8（48 高的标题栏里居中）、
-/// 间距 8。QML 不归本模块改，所以按约定写死常量；布局改了必须同步，否则 Snap Layouts
-/// 的悬停热区会错位。
-constexpr int kCaptionButtonWidth = 46;
-constexpr int kCaptionButtonHeight = 32;
-constexpr int kCaptionButtonSpacing = 8;
-constexpr int kCaptionRightMargin = 6;
-constexpr int kCaptionTopMargin = 8;
+/// 系统原生 caption 按钮的布局（DIP）。Win11 的 caption 按钮不用 SM_CXSIZE 那套旧度量：
+/// 实机像素测量得到每个 46×32、右起依次关闭/最大化/最小化、右边距约 8 DIP（窗口边框宽度）、
+/// 顶边贴客户区顶边。最大化时窗口矩形比工作区外扩一圈，按钮会跟着贴到屏幕右缘。
+constexpr int kCaptionButtonWidthDip = 46;
+constexpr int kCaptionButtonHeightDip = 32;
+constexpr int kCaptionRightMarginDip = 8;
+/// Main.qml 标题栏右侧给原生按钮预留的宽度（3 × 46 + 余量）。
+constexpr int kCaptionStripWidthDip = 150;
+/// Main.qml 的 header 高度，HTCAPTION 只在这个高度内生效。
+constexpr int kTitleBarHeightDip = 48;
 
 QSet<quintptr> &decoratedHandles()
 {
@@ -80,45 +82,73 @@ void updateFrameState(QWindow *window)
     }
 }
 
-/// 最大化按钮的 HTMAXBUTTON：只有把这一块交还给系统，Win11 才会在悬停时弹 Snap Layouts。
-/// 最大化状态下没有贴靠面板（按钮变成还原），交回 Qt 处理。
-bool hitTestMaximizeButton(QWindow *window, HWND hwnd, LPARAM lParam, qintptr *result)
+/// 原生 caption 按钮在客户区坐标系里的位置。客户区覆盖整窗（WM_NCCALCSIZE 的结果），
+/// 所以客户区坐标与窗口坐标只差一个原点；按钮右边缘按窗口矩形算，最大化时窗口外扩的一圈
+/// 刚好让按钮贴到屏幕右缘。
+struct CaptionMetrics
 {
-    if ((window->flags() & Qt::FramelessWindowHint) == 0
-        || window->visibility() == QWindow::Maximized
-        || window->visibility() == QWindow::FullScreen) {
-        return false;
-    }
+    int closeRight = 0;
+    int stripLeft = 0;
+    int stripRight = 0;
+    int buttonWidth = 0;
+    int buttonHeight = 0;
+};
 
-    POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-    if (!ScreenToClient(hwnd, &point)) {
+bool captionMetrics(QWindow *window, HWND hwnd, CaptionMetrics *metrics)
+{
+    if (window == nullptr || metrics == nullptr) {
         return false;
     }
-    RECT client{};
-    if (!GetClientRect(hwnd, &client)) {
+    RECT windowRect{};
+    if (!GetWindowRect(hwnd, &windowRect)) {
+        return false;
+    }
+    POINT clientOrigin{0, 0};
+    if (!ClientToScreen(hwnd, &clientOrigin)) {
         return false;
     }
 
     const qreal dpr = window->devicePixelRatio();
-    const int buttonWidth = qRound(kCaptionButtonWidth * dpr);
-    const int buttonHeight = qRound(kCaptionButtonHeight * dpr);
-    const int spacing = qRound(kCaptionButtonSpacing * dpr);
-    const int rightMargin = qRound(kCaptionRightMargin * dpr);
-    const int top = qRound(kCaptionTopMargin * dpr);
-
-    // 从右往左：关闭、最大化、最小化。
-    const int maximizeRight = client.right - rightMargin - buttonWidth - spacing;
-    const int maximizeLeft = maximizeRight - buttonWidth;
-    if (point.x >= maximizeLeft && point.x < maximizeRight && point.y >= top
-        && point.y < top + buttonHeight) {
-        *result = HTMAXBUTTON;
-        return true;
-    }
-    return false;
+    metrics->buttonWidth = qRound(kCaptionButtonWidthDip * dpr);
+    metrics->buttonHeight = qRound(kCaptionButtonHeightDip * dpr);
+    metrics->stripRight = windowRect.right - clientOrigin.x;
+    metrics->stripLeft = metrics->stripRight - qRound(kCaptionStripWidthDip * dpr);
+    metrics->closeRight = metrics->stripRight - qRound(kCaptionRightMarginDip * dpr);
+    return true;
 }
 
-/// 四边/四角缩放。客户区坐标（装饰后客户区 = 整窗），全部用物理像素。
-bool hitTestResizeBorder(QWindow *window, HWND hwnd, LPARAM lParam, qintptr *result)
+enum class CaptionButton
+{
+    None,
+    Minimize,
+    Maximize,
+    Close
+};
+
+/// point 是客户区坐标（物理像素）。三键紧邻、右起关闭/最大化/最小化。
+CaptionButton captionButtonAt(const CaptionMetrics &metrics, const POINT &point)
+{
+    if (point.y < 0 || point.y >= metrics.buttonHeight) {
+        return CaptionButton::None;
+    }
+    const int closeLeft = metrics.closeRight - metrics.buttonWidth;
+    const int maximizeLeft = closeLeft - metrics.buttonWidth;
+    const int minimizeLeft = maximizeLeft - metrics.buttonWidth;
+    if (point.x >= closeLeft && point.x < metrics.closeRight) {
+        return CaptionButton::Close;
+    }
+    if (point.x >= maximizeLeft && point.x < closeLeft) {
+        return CaptionButton::Maximize;
+    }
+    if (point.x >= minimizeLeft && point.x < maximizeLeft) {
+        return CaptionButton::Minimize;
+    }
+    return CaptionButton::None;
+}
+
+/// 四边/四角缩放（只在非最大化/全屏时生效）。point 是客户区坐标（物理像素），
+/// 热区限定在最外 8 DIP，避免吞掉 caption 按钮和标题栏的点击。
+bool resizeBorderHit(QWindow *window, const RECT &client, const POINT &point, qintptr *result)
 {
     if ((window->flags() & Qt::FramelessWindowHint) == 0
         || window->visibility() == QWindow::Maximized
@@ -126,19 +156,11 @@ bool hitTestResizeBorder(QWindow *window, HWND hwnd, LPARAM lParam, qintptr *res
         return false;
     }
 
-    POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-    if (!ScreenToClient(hwnd, &point)) {
-        return false;
-    }
-    RECT client{};
-    if (!GetClientRect(hwnd, &client)) {
-        return false;
-    }
-
-    const bool onLeft = point.x >= client.left && point.x < client.left + kResizeBorder;
-    const bool onRight = point.x < client.right && point.x >= client.right - kResizeBorder;
-    const bool onTop = point.y >= client.top && point.y < client.top + kResizeBorder;
-    const bool onBottom = point.y < client.bottom && point.y >= client.bottom - kResizeBorder;
+    const int border = qRound(kResizeBorderDip * window->devicePixelRatio());
+    const bool onLeft = point.x >= client.left && point.x < client.left + border;
+    const bool onRight = point.x < client.right && point.x >= client.right - border;
+    const bool onTop = point.y >= client.top && point.y < client.top + border;
+    const bool onBottom = point.y < client.bottom && point.y >= client.bottom - border;
 
     if (!onLeft && !onRight && !onTop && !onBottom) {
         return false;
@@ -194,12 +216,47 @@ LRESULT CALLBACK chromeWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM
         }
         break;
     case WM_NCHITTEST: {
+        if (window == nullptr || (window->flags() & Qt::FramelessWindowHint) == 0) {
+            break;
+        }
+        POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        if (!ScreenToClient(hwnd, &point)) {
+            break;
+        }
+        RECT client{};
+        if (!GetClientRect(hwnd, &client)) {
+            break;
+        }
+
+        // 1) 边框缩放优先（最外 8 DIP）；最大化/全屏时自动跳过。
         qintptr hit = HTCLIENT;
-        if (window != nullptr && hitTestMaximizeButton(window, hwnd, lParam, &hit)) {
+        if (resizeBorderHit(window, client, point, &hit)) {
             return hit;
         }
-        if (window != nullptr && hitTestResizeBorder(window, hwnd, lParam, &hit)) {
-            return hit;
+
+        // 2) 原生 caption 按钮：DWM 画在右上角，点击必须交回系统执行
+        //    SC_CLOSE / SC_MINIMIZE / SC_MAXIMIZE（最大化时系统会当成还原）。
+        CaptionMetrics metrics;
+        if (!captionMetrics(window, hwnd, &metrics)) {
+            break;
+        }
+        switch (captionButtonAt(metrics, point)) {
+        case CaptionButton::Close:
+            return HTCLOSE;
+        case CaptionButton::Maximize:
+            return HTMAXBUTTON;
+        case CaptionButton::Minimize:
+            return HTMINBUTTON;
+        case CaptionButton::None:
+            break;
+        }
+
+        // 3) 右侧给原生按钮预留的空白条：交给系统当标题栏，拖动/双击最大化走原生行为。
+        //    其余标题栏不能返回 HTCAPTION —— Main.qml 的 header 里还有搜索框和品牌按钮，
+        //    返回 HTCAPTION 会把它们变成纯拖动区。
+        if (point.y >= 0 && point.y < qRound(kTitleBarHeightDip * window->devicePixelRatio())
+            && point.x >= metrics.stripLeft && point.x < metrics.stripRight) {
+            return HTCAPTION;
         }
         break;
     }

@@ -31,8 +31,13 @@
 - **窗口形态定为 frameless + 自绘标题栏**：实测 Qt 6.8 只把 frameless 的 QQuickWindow 建成分层窗口
   （`WS_EX_LAYERED`），带原生标题栏时客户区不透明，Mica 无法透出。因此 `applySystemBackdrop`
   会检查 `WS_EX_LAYERED`，不满足直接拒绝；`--native-frame` 作为保留原生标题栏的逃生舱。
-- 自绘标题栏（`Main.qml` 的 `header`）承担拖动、双击最大化、最小化/最大化/关闭；窗口缩放由
-  `src/platform/window_chrome.{h,cpp}` 里的原生 `WM_NCHITTEST` 处理，QML 不需要铺边缘热区。
+- `Main.qml` 的 `header` 只保留拖动区、双击最大化与全盘搜索框；最小化/最大化/关闭交给 DWM 画的原生
+  caption 按钮（窗口有 `WS_CAPTION`），QML 不再重画按钮。窗口缩放与按钮命中由
+  `src/platform/window_chrome.{h,cpp}` 里的原生 `WM_NCHITTEST` 处理。
+- **caption 按钮必须逐键回答命中**：DWM 画出的三个按钮由 `WM_NCHITTEST` 分别返回
+  `HTMINBUTTON` / `HTMAXBUTTON` / `HTCLOSE`（每个 46×32 DIP、右距 8 DIP、顶贴客户区），
+  否则点击会被当成客户区事件吞掉。右侧 150 DIP 预留条返回 `HTCAPTION`；其余标题栏保持
+  `HTCLIENT`，否则 QML 的搜索框和品牌按钮会变成纯拖动区。
 - **系统窗口装饰与 Mica 兼得**：`enableSystemDecorations()` 清掉 `WS_POPUP`、补
   `WS_CAPTION | WS_THICKFRAME`，用 **WndProc 子类化**在 `WM_NCCALCSIZE` 里把客户区扩回整窗，
   DWM 因此按"有边框窗口"绘制阴影、圆角、Snap Layouts 与强调色边框。实测分层窗口未受影响
@@ -51,9 +56,9 @@
 
 - 优点：系统原生合成，应用侧零绘制成本；随壁纸 / 主题 / 明暗模式自动变化；不引入新依赖。
 - 优点：非 Win11、非分层窗口、DWM 拒绝都无损降级，QML 面板在纯色窗口底色上仍然可读。
-- 代价：必须 frameless，于是窗口 chrome（拖动、缩放、最小化/最大化/关闭、双击切换）都要自己做。
-  实测原生行为完整（Aero Snap、跨屏拖动、最大化到工作区不盖任务栏），Snap Layouts 由
-  `WM_NCHITTEST` 返回 `HTMAXBUTTON` 实现；代价是最大化按钮的 QML hover 高亮被系统接管。
+- 代价：必须 frameless，于是窗口 chrome（拖动、缩放、双击切换）都要自己做，原生 caption 按钮的
+  命中也要自己回答。实测原生行为完整（Aero Snap、跨屏拖动、最大化到工作区不盖任务栏、
+  最小化/最大化/还原、Snap Layouts、关闭），按钮的 hover 高亮由 DWM 自己绘制。
 - 代价：装饰依赖 Win32 窗口过程子类化与 DWM 属性，行为只能靠实机验证（`DWMWA_BORDER_COLOR`
   甚至无法读回）；Win10 与多显示器不同 DPI 未验证。
 - 代价：视觉结果依赖 DWM 与用户设置（透明效果开关、动态壁纸、远程桌面），只能降级不能保证。
