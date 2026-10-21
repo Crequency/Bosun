@@ -176,6 +176,10 @@ int main(int argc, char *argv[])
         QStringLiteral("demo-search"),
         QStringLiteral("Pre-fill the search box with this text at startup (verification aid)."),
         QStringLiteral("text"));
+    QCommandLineOption debugPipeOption(
+        QStringLiteral("debug-pipe"),
+        QStringLiteral("Listen on this local named pipe for in-process UI automation commands."),
+        QStringLiteral("name"));
     QCommandLineOption pathOption(
         QStringLiteral("path"),
         QStringLiteral("Startup directory; skips session restore and session saving "
@@ -190,6 +194,7 @@ int main(int argc, char *argv[])
     parser.addOption(demoPreviewOption);
     parser.addOption(pathOption);
     parser.addOption(demoSearchOption);
+    parser.addOption(debugPipeOption);
     parser.process(app);
 
     if (parser.isSet(selfTestOption)) {
@@ -254,6 +259,8 @@ int main(int argc, char *argv[])
     engine.rootContext()->setContextProperty(QStringLiteral("bootPath"), bootPath);
     engine.rootContext()->setContextProperty(QStringLiteral("demoSearch"),
                                             parser.value(demoSearchOption));
+    engine.rootContext()->setContextProperty(QStringLiteral("debugPipe"),
+                                            parser.value(debugPipeOption));
 
     engine.loadFromModule("Bosun", "Main");
 

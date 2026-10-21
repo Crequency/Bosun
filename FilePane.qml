@@ -20,6 +20,7 @@ Pane {
     readonly property int selectedCount: privateState.selectedCount
     property string pendingReveal: ""
     property int revealAttempts: 0
+    property bool addressEditing: false
 
     signal activated()
     signal filesDropped(var paths)
@@ -77,9 +78,32 @@ Pane {
         ignoreUnknownSignals: true
         function onCountChanged() { pane.autoSelect() }
         function onModelReset() { pane.pruneSelection(); pane.updateSelection() }
+        function onLoadingChanged() { pane.realignCurrentToSelection() }
     }
 
-    function navigate(target) { tabbed.navigate(target) }
+    function navigate(target) {
+        tabbed.navigate(target)
+    }
+
+    /// 地址栏在"面包屑态"和"输入态"之间切换；输入态退出时恢复面包屑。
+    function beginAddressEdit() {
+        addressEditing = true
+        addressEdit.text = currentPath
+        addressEdit.forceActiveFocus()
+        addressEdit.selectAll()
+    }
+
+    function endAddressEdit() {
+        addressEditing = false
+    }
+
+    function commitAddressEdit() {
+        const target = addressEdit.text.trim()
+        addressEditing = false
+        if (target.length > 0) {
+            navigate(target)
+        }
+    }
     function goBack() { tabbed.goBack() }
     function goForward() { tabbed.goForward() }
     function goUp() { tabbed.goUp() }
@@ -245,15 +269,16 @@ Pane {
         syncSelectionCount()
     }
 
-    function selectRowsInRect(rect, additive) {
+    /// 把落在 rect 里的行并进 base 集合（拖动过程中用基线集合，避免反复叠加旧结果）。
+    function selectRowsInRect(rect, base) {
         const view = pane.viewMode === "icons" ? iconGrid : list
         if (!tabbed.current) {
             return
         }
         const map = ({})
-        if (additive) {
-            for (const key in privateState.selection) {
-                if (privateState.selection[key] === true) {
+        if (base) {
+            for (const key in base) {
+                if (base[key] === true) {
                     map[key] = true
                 }
             }
@@ -274,6 +299,31 @@ Pane {
         }
         privateState.selection = map
         syncSelectionCount()
+    }
+
+    /// 模型异步填充 + 排序后，选择集合是路径、currentIndex 是行号，两者可能错位；载入结束对齐一次。
+    function selectionSnapshot() {
+        const map = ({})
+        for (const key in privateState.selection) {
+            if (privateState.selection[key] === true) {
+                map[key] = true
+            }
+        }
+        return map
+    }
+
+    function realignCurrentToSelection() {
+        if (!tabbed.current || tabbed.current.loading) {
+            return
+        }
+        const paths = selectedPaths()
+        if (paths.length !== 1) {
+            return
+        }
+        const index = tabbed.current.indexOfPath(paths[0])
+        if (index >= 0 && index !== currentIndex()) {
+            setCurrentIndex(index)
+        }
     }
 
     function pruneSelection() {
@@ -406,89 +456,190 @@ Pane {
             }
         }
 
-        RowLayout {
+        Rectangle {
             Layout.fillWidth: true
-            Layout.preferredHeight: 30
-            Layout.leftMargin: 8
-            Layout.rightMargin: 8
-            spacing: 4
+            Layout.preferredHeight: 34
+            color: "transparent"
 
-            Item {
-                Layout.fillWidth: true
-                Layout.preferredHeight: 24
-                clip: true
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 6
+                anchors.rightMargin: 6
+                spacing: 2
 
-                Row {
-                    id: crumbRow
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: 0
+                IconButton {
+                    iconName: "back"
+                    size: 26
+                    iconSize: 13
+                    toolTip: qsTr("后退")
+                    focusPolicy: Qt.NoFocus
+                    enabled: pane.canGoBack
+                    onClicked: pane.goBack()
+                }
+                IconButton {
+                    iconName: "forward"
+                    size: 26
+                    iconSize: 13
+                    toolTip: qsTr("前进")
+                    focusPolicy: Qt.NoFocus
+                    enabled: pane.canGoForward
+                    onClicked: pane.goForward()
+                }
+                IconButton {
+                    iconName: "up"
+                    size: 26
+                    iconSize: 13
+                    toolTip: qsTr("上一级")
+                    focusPolicy: Qt.NoFocus
+                    onClicked: pane.goUp()
+                }
+                IconButton {
+                    iconName: "refresh"
+                    size: 26
+                    iconSize: 13
+                    toolTip: qsTr("刷新")
+                    focusPolicy: Qt.NoFocus
+                    onClicked: pane.reload()
+                }
+                Rectangle {
+                    Layout.fillWidth: true
+                    Layout.preferredHeight: 24
+                    radius: 4
+                    clip: true
+                    color: pane.addressEditing ? "#2b2b2b" : "#232323"
+                    border.width: 1
+                    border.color: pane.addressEditing ? palette.accent : "#3a3a3a"
 
-                    Repeater {
-                        model: pane.crumbs
+                    Row {
+                        id: crumbRow
+                        visible: !pane.addressEditing
+                        anchors.left: parent.left
+                        anchors.leftMargin: 6
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 0
 
-                        Row {
-                            spacing: 0
+                        Repeater {
+                            model: pane.crumbs
 
-                            Label {
-                                id: crumbLabel
-                                text: modelData.label
-                                font.pixelSize: 11
-                                padding: 4
-                                color: crumbMouse.containsMouse ? "#8ec0ff" : "#b8bdc2"
+                            Row {
+                                spacing: 0
 
-                                MouseArea {
-                                    id: crumbMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: pane.navigate(modelData.path)
+                                Label {
+                                    id: crumbLabel
+                                    text: modelData.label
+                                    font.pixelSize: 11
+                                    padding: 4
+                                    color: crumbMouse.containsMouse ? "#8ec0ff" : "#b8bdc2"
+
+                                    MouseArea {
+                                        id: crumbMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: pane.navigate(modelData.path)
+                                    }
+                                }
+                                Label {
+                                    text: "\u203A"
+                                    font.pixelSize: 11
+                                    color: "#5a5f64"
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    visible: index < tabbed.breadcrumbs.length - 1
                                 }
                             }
-                            Label {
-                                text: "›"
-                                font.pixelSize: 11
-                                color: "#5a5f64"
-                                anchors.verticalCenter: parent.verticalCenter
-                                visible: index < tabbed.breadcrumbs.length - 1
+                        }
+                    }
+
+                    // 点面包屑空白处进入输入态（全宽地址栏）
+                    MouseArea {
+                        anchors.fill: parent
+                        visible: !pane.addressEditing
+                        onClicked: pane.beginAddressEdit()
+                    }
+
+                    TextField {
+                        id: addressEdit
+                        anchors.fill: parent
+                        visible: pane.addressEditing
+                        leftPadding: 6
+                        font.family: "Cascadia Mono"
+                        font.pixelSize: 11
+                        background: null
+                        onAccepted: pane.commitAddressEdit()
+                        Keys.onEscapePressed: pane.endAddressEdit()
+                        onActiveFocusChanged: {
+                            if (!activeFocus) {
+                                pane.endAddressEdit()
                             }
                         }
                     }
                 }
+
+            }
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.leftMargin: 10
+            Layout.rightMargin: 4
+            Layout.topMargin: 1
+            Layout.bottomMargin: 1
+            spacing: 2
+
+            Label {
+                Layout.fillWidth: true
+                text: tabbed.current ? (tabbed.current.loading ? qsTr("加载中…") : tabbed.current.count + qsTr(" 项")) : ""
+                font.pixelSize: 11
+                color: tabbed.current && tabbed.current.errorString.length > 0 ? "#e06c75" : palette.dim
             }
 
             TextField {
-                Layout.preferredWidth: 110
-                Layout.maximumWidth: 140
+                Layout.preferredWidth: 92
+                Layout.maximumWidth: 130
+                implicitHeight: 22
                 placeholderText: qsTr("筛选…")
                 font.pixelSize: 11
                 text: tabbed.current ? tabbed.current.filter : ""
                 onTextChanged: if (tabbed.current) tabbed.current.filter = text
             }
-
-            ToolButton {
-                text: "☰"
-                font.pixelSize: 12
+            IconButton {
+                iconName: "view-list"
+                size: 24
+                iconSize: 13
+                toolTip: qsTr("详细信息")
                 checkable: true
                 checked: pane.viewMode === "details"
+                focusPolicy: Qt.NoFocus
                 onClicked: pane.viewMode = "details"
             }
-            ToolButton {
-                text: "▦"
-                font.pixelSize: 12
+            IconButton {
+                iconName: "view-grid"
+                size: 24
+                iconSize: 13
+                toolTip: qsTr("图标")
                 checkable: true
                 checked: pane.viewMode === "icons"
+                focusPolicy: Qt.NoFocus
                 onClicked: pane.viewMode = "icons"
             }
-        }
-
-        Label {
-            Layout.fillWidth: true
-            Layout.leftMargin: 10
-            Layout.topMargin: 2
-            Layout.bottomMargin: 4
-            text: tabbed.current ? (tabbed.current.loading ? qsTr("加载中…") : tabbed.current.count + qsTr(" 项")) : ""
-            font.pixelSize: 11
-            color: tabbed.current && tabbed.current.errorString.length > 0 ? "#e06c75" : palette.dim
+            IconButton {
+                iconName: pane.showHidden ? "visible" : "hidden"
+                size: 24
+                iconSize: 13
+                toolTip: qsTr("隐藏项")
+                checkable: true
+                checked: pane.showHidden
+                focusPolicy: Qt.NoFocus
+                onToggled: pane.showHidden = checked
+            }
+            IconButton {
+                iconName: "new-folder"
+                size: 24
+                iconSize: 13
+                toolTip: qsTr("新建文件夹")
+                focusPolicy: Qt.NoFocus
+                onClicked: pane.newFolderRequested()
+            }
         }
 
         Rectangle {
@@ -574,6 +725,7 @@ Pane {
                 property real originX: 0
                 property real originY: 0
                 property bool banding: false
+                property var bandBase: ({})
 
                 onPressed: function (mouse) {
                     if (mouse.button === Qt.RightButton) {
@@ -587,7 +739,10 @@ Pane {
                         return
                     }
                     pane.activated()
-                    pane.clearSelection()
+                    if ((mouse.modifiers & Qt.ControlModifier) === 0) {
+                        pane.clearSelection()
+                    }
+                    bandBase = pane.selectionSnapshot()
                     originX = mouse.x
                     originY = mouse.y
                     banding = true
@@ -605,6 +760,8 @@ Pane {
                     band.y = Math.min(originY, mouse.y)
                     band.width = Math.abs(mouse.x - originX)
                     band.height = Math.abs(mouse.y - originY)
+                    // 拖动过程中实时高亮：框住哪些就选哪些（以起始选择为基线，避免反复叠加）
+                    pane.selectRowsInRect(Qt.rect(band.x, band.y, band.width, band.height), bandBase)
                 }
                 onReleased: function (mouse) {
                     if (!banding) {
@@ -613,8 +770,9 @@ Pane {
                     banding = false
                     band.visible = false
                     if (band.width >= 3 || band.height >= 3) {
-                        pane.selectRowsInRect(Qt.rect(band.x, band.y, band.width, band.height),
-                                              (mouse.modifiers & Qt.ControlModifier) !== 0)
+                        pane.selectRowsInRect(Qt.rect(band.x, band.y, band.width, band.height), bandBase)
+                    } else {
+                        pane.clearSelection()
                     }
                 }
             }
@@ -778,6 +936,7 @@ Pane {
                 property real originX: 0
                 property real originY: 0
                 property bool banding: false
+                property var bandBase: ({})
 
                 onPressed: function (mouse) {
                     if (mouse.button === Qt.RightButton) {
@@ -791,7 +950,10 @@ Pane {
                         return
                     }
                     pane.activated()
-                    pane.clearSelection()
+                    if ((mouse.modifiers & Qt.ControlModifier) === 0) {
+                        pane.clearSelection()
+                    }
+                    bandBase = pane.selectionSnapshot()
                     originX = mouse.x
                     originY = mouse.y
                     banding = true
@@ -809,6 +971,7 @@ Pane {
                     iconBand.y = Math.min(originY, mouse.y)
                     iconBand.width = Math.abs(mouse.x - originX)
                     iconBand.height = Math.abs(mouse.y - originY)
+                    pane.selectRowsInRect(Qt.rect(iconBand.x, iconBand.y, iconBand.width, iconBand.height), bandBase)
                 }
                 onReleased: function (mouse) {
                     if (!banding) {
@@ -817,8 +980,9 @@ Pane {
                     banding = false
                     iconBand.visible = false
                     if (iconBand.width >= 3 || iconBand.height >= 3) {
-                        pane.selectRowsInRect(Qt.rect(iconBand.x, iconBand.y, iconBand.width, iconBand.height),
-                                              (mouse.modifiers & Qt.ControlModifier) !== 0)
+                        pane.selectRowsInRect(Qt.rect(iconBand.x, iconBand.y, iconBand.width, iconBand.height), bandBase)
+                    } else {
+                        pane.clearSelection()
                     }
                 }
             }

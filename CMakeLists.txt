@@ -8,7 +8,8 @@ set(CMAKE_AUTOMOC ON)
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
-find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Quick QuickControls2)
+# Test 只为调试接口里的事件注入（QTest::mouseClick/keyClick）而链接，不跑单元测试框架。
+find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Quick QuickControls2 Test)
 
 qt_standard_project_setup()
 
@@ -22,6 +23,7 @@ target_include_directories(Bosun PRIVATE
     src
     src/core
     src/platform
+    src/dev
 )
 
 qt_add_qml_module(Bosun
@@ -33,6 +35,10 @@ qt_add_qml_module(Bosun
         FilePane.qml
         NavigationSidebar.qml
         PreviewPanel.qml
+        components/Icons.qml
+        components/IconButton.qml
+    RESOURCES
+        assets/fonts/FluentSystemIcons-Resizable.ttf
     SOURCES
         ${BOSUN_HEADERS}
 )
@@ -42,6 +48,7 @@ target_link_libraries(Bosun PRIVATE
     Qt6::Gui
     Qt6::Quick
     Qt6::QuickControls2
+    Qt6::Test
     shell32
     ole32
     uuid

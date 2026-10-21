@@ -21,12 +21,39 @@ ApplicationWindow {
         id: session
     }
 
+    DebugBridge {
+        id: debugBridge
+    }
+
     SearchIndex {
         id: fileIndex
         onStateChanged: if (searchPopup.visible && state === SearchIndex.Ready) root.refreshSearchResults()
     }
 
+    /// --debug-pipe：把窗口与状态暴露给应用内调试接口（自动化验证用，不抢系统鼠标）。
+    function startDebugBridge() {
+        if (debugPipe.length === 0) {
+            return
+        }
+        debugBridge.attach(root)
+        debugBridge.setStateProvider(function () {
+            const pane = root.activePane
+            return {
+                "path": pane ? pane.currentPath : "",
+                "viewMode": pane ? pane.viewMode : "",
+                "selectedCount": pane ? pane.selectedCount : 0,
+                "selected": pane ? pane.selectedPaths() : [],
+                "search": searchField.text,
+                "searchResults": root.searchResults.length,
+                "showHidden": root.showHidden,
+                "activePaneIsLeft": root.activePane === leftPane
+            }
+        })
+        debugBridge.start(debugPipe)
+    }
+
     Component.onCompleted: {
+        root.startDebugBridge()
         // --path 用于自动化测试：固定到临时目录，且不读也不写用户会话。
         if (bootPath.length > 0) {
             leftPane.navigate(bootPath)
@@ -59,10 +86,6 @@ ApplicationWindow {
         root.sessionReady = true
         root.persistSession()
         root.applyDemoSearch()
-        // 会话恢复会在绑定建立前后多次改路径，这里补一次对齐，避免地址栏停在旧路径。
-        Qt.callLater(function () {
-            addressField.text = root.activePane ? root.activePane.currentPath : ""
-        })
     }
 
     onClosing: root.persistSession()
@@ -95,8 +118,7 @@ ApplicationWindow {
 
     onActivePaneChanged: {
         if (activePane) {
-            addressField.text = activePane.currentPath
-            addressField.cursorPosition = 0
+            activePane.forceActiveFocus()
         }
     }
 
@@ -288,69 +310,21 @@ ApplicationWindow {
 
     header: ToolBar {
         RowLayout {
-            spacing: 6
+            spacing: 8
 
-            ToolButton {
-                text: "◀"
-                font.pixelSize: 11
-                enabled: root.activePane ? root.activePane.canGoBack : false
-                onClicked: root.activePane.goBack()
-            }
-            ToolButton {
-                text: "▶"
-                font.pixelSize: 11
-                enabled: root.activePane ? root.activePane.canGoForward : false
-                onClicked: root.activePane.goForward()
-            }
-            ToolButton {
-                text: "↑"
-                font.pixelSize: 13
-                onClicked: root.activePane.goUp()
-            }
-
-            TextField {
-                id: addressField
-                Layout.fillWidth: true
-                Layout.maximumWidth: 720
-                font.family: "Cascadia Mono"
+            // 地址栏已经下放到每个 Tab（见 FilePane.qml），这里只保留全局搜索。
+            Label {
+                text: qsTr("Bosun")
                 font.pixelSize: 12
-                cursorPosition: 0
-                text: root.activePane ? root.activePane.currentPath : ""
-                onAccepted: {
-                    if (root.activePane) {
-                        root.activePane.navigate(text.trim())
-                    }
-                    addressField.text = root.activePane ? root.activePane.currentPath : ""
-                }
-                Connections {
-                    target: root.activePane
-                    ignoreUnknownSignals: true
-                    function onCurrentPathChanged() {
-                        addressField.text = root.activePane ? root.activePane.currentPath : ""
-                        addressField.cursorPosition = 0
-                    }
-                }
+                font.bold: true
+                opacity: 0.75
             }
 
-            ToolButton {
-                text: qsTr("刷新")
-                onClicked: if (root.activePane) root.activePane.reload()
-            }
-            ToolButton {
-                text: qsTr("新建")
-                onClicked: root.beginNewFolder()
-            }
-            ToolButton {
-                text: qsTr("隐藏项")
-                checkable: true
-                checked: root.showHidden
-                onToggled: root.showHidden = checked
-            }
             Item { Layout.fillWidth: true }
 
             TextField {
                 id: searchField
-                Layout.preferredWidth: 230
+                Layout.preferredWidth: 260
                 placeholderText: qsTr("全盘搜索…  Ctrl+F")
                 font.pixelSize: 12
                 onTextChanged: root.runSearch()

@@ -1,0 +1,55 @@
+#pragma once
+
+#include <QJSValue>
+#include <QObject>
+#include <QQuickWindow>
+#include <QString>
+#include <QtQml/qqmlregistration.h>
+
+#include <memory>
+
+/// 应用内调试接口：本地命名管道 + 一行一个 JSON 的请求/响应协议。
+///
+/// 鼠标与键盘事件直接注入 QQuickWindow 的事件链（QMouseEvent + QTest::keyClick），
+/// 因此**不需要窗口在前台、也不占用系统鼠标**——自动化验证不再和用户抢设备。
+///
+/// 支持的命令（每行一个 JSON 对象）：
+///   {"cmd":"ping"}                                              -> {"ok":true}
+///   {"cmd":"state"}                                             -> 由 QML 注册的实现返回应用状态
+///   {"cmd":"click","x":..,"y":..,"button":"left|right","modifier":"ctrl|shift|alt"}
+///   {"cmd":"press"|"release","x":..,"y":..,"button":"left"}
+///   {"cmd":"move","x":..,"y":..}                                拖动时按按住状态发 Move
+///   {"cmd":"drag","from":[x,y],"to":[x,y],"steps":8}             按下 -> 中间 Move -> 抬起
+///   {"cmd":"key","key":"Return|Escape|F5|...","modifier":"ctrl"}
+///   {"cmd":"type","text":"note-05"}                             逐字符输入
+///   {"cmd":"resize","width":1200,"height":800}
+///   {"cmd":"shot","path":"D:/Temp/x.png"}                       窗口截图（不含原生子窗口）
+///   {"cmd":"quit"}
+///
+/// 坐标是窗口内逻辑像素；返回 {"ok":true,...} 或 {"ok":false,"error":"..."}。
+class DebugBridge : public QObject
+{
+    Q_OBJECT
+    QML_ELEMENT
+
+public:
+    explicit DebugBridge(QObject *parent = nullptr);
+    ~DebugBridge() override;
+
+    /// QML 侧传入 ApplicationWindow，事件注入的目标窗口。
+    Q_INVOKABLE void attach(QQuickWindow *window);
+
+    /// QML 侧注册一个返回 QVariantMap 的函数，state 命令会调用它。
+    Q_INVOKABLE void setStateProvider(const QJSValue &provider);
+
+    /// 监听命名管道，返回实际使用的名字；失败返回空串。
+    Q_INVOKABLE QString start(const QString &pipeName);
+    Q_INVOKABLE void stop();
+
+signals:
+    void commandHandled(const QString &cmd);
+
+private:
+    class Impl;
+    std::unique_ptr<Impl> m_impl;
+};
