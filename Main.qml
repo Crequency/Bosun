@@ -408,35 +408,28 @@ ApplicationWindow {
 
             }
 
-            // 三个窗口按钮：位置与命中矩形同源（titleChrome.captionButtonRect），点击由系统 NC 命中处理，
-            // 这里只画字形与 hover，所以不会再出现"高亮和图标对不上"。
-            CaptionButton {
-                readonly property var box: titleChrome.captionButtonRect("minimize")
-                x: box.x
-                y: box.y
-                width: box.width
-                height: box.height
-                glyph: "\uE921"
-                systemHover: titleChrome.hoveredCaptionButton === "minimize"
-            }
-            CaptionButton {
-                readonly property var box: titleChrome.captionButtonRect("maximize")
-                x: box.x
-                y: box.y
-                width: box.width
-                height: box.height
-                glyph: root.visibility === Window.Maximized ? "\uE923" : "\uE922"
-                systemHover: titleChrome.hoveredCaptionButton === "maximize"
-            }
-            CaptionButton {
-                readonly property var box: titleChrome.captionButtonRect("close")
-                x: box.x
-                y: box.y
-                width: box.width
-                height: box.height
-                glyph: "\uE8BB"
-                danger: true
-                systemHover: titleChrome.hoveredCaptionButton === "close"
+            // 三个窗口按钮：贴窗口右上角 46x32 无缝隙，与原生 NC 命中区重合。
+            // 用 anchors 抵消 Fluent header 内容区的 8 DIP 内边距，不依赖 C++ 返回的坐标偏移。
+            Row {
+                anchors.top: parent.top
+                anchors.right: parent.right
+                anchors.topMargin: -8
+                anchors.rightMargin: -8
+                spacing: 0
+
+                CaptionButton {
+                    glyph: "\uE921"
+                    systemHover: titleChrome.hoveredCaptionButton === "minimize"
+                }
+                CaptionButton {
+                    glyph: root.visibility === Window.Maximized ? "\uE923" : "\uE922"
+                    systemHover: titleChrome.hoveredCaptionButton === "maximize"
+                }
+                CaptionButton {
+                    glyph: "\uE8BB"
+                    danger: true
+                    systemHover: titleChrome.hoveredCaptionButton === "close"
+                }
             }
         }
     }
