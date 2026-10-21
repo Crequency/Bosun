@@ -104,6 +104,34 @@ Get-Content "$env:TEMP\o.log" -Encoding utf8
 4. 涉及原生窗口/菜单的，用 `capture.ps1` 抓真实像素；
 5. `README.md` 的「已完成 / 待办」同步；
 6. `git commit`（中文提交信息，说清做了什么、怎么验证的）。
+## 10. 2026-10-21 这一轮补上的东西（M12–M15）
+
+| 里程碑 | 内容 | 验证证据 |
+| --- | --- | --- |
+| M12 | 原生 Shell 右键菜单（条目 + 空白背景）、多选（Ctrl/Shift/框选/Ctrl+A/Esc） | 屏幕抓图带出 BowPad/Git/Everything/PowerRename；合成输入实测 Ctrl+A=17 项、框选=10 项 |
+| M13 | 全盘索引与搜索（USN 优先 + 16 线程回退）、工具栏搜索框与结果浮层 | 6.1M 条目 12.5 s 建索引、query 164 ms；20 万条目 4–8 ms；`--search` CLI 有命中 |
+| M14 | 搜索命中直接定位：回车/点击结果跳目录并选中文件 | 实测搜索 note-05 → 回车 → 左窗格选中 index=19 的 note-05.txt |
+| M15 | IPreviewHandler 原生预览宿主（PDF/DOCX）+ 自动降级 | PDF 在面板内真实渲染（截图见 docs/images/ui-preview-pdf.png）；MP4 无处理器干净降级 |
+
+### 这一轮踩到、且容易复发的坑
+
+1. **选择态必须单一来源**。曾经 `selectedPath()` 读选择集合、`selectedIsDir()` 读 `currentIndex`，
+   模型异步分批插入 + 排序后两者指向不同行，导致「回车把文件当目录打开」。现在两个查询都基于选择集合，
+   并且 `selectedIsDir()` 要求恰好选中一项。
+2. **窗口级 Shortcut 会抢走文本框的按键**。`Shortcut { sequences: ["Return"] }` 让搜索框/重命名框的
+   回车失效、`Ctrl+A` 变成全选文件。统一用 `textInputFocused()` 判据把快捷键让路。
+3. **`Popup.open()` 在组件初始化阶段可能不生效**（窗口还没 show）。启动即触发弹层的验证钩子要延迟一拍。
+4. **`ListView` 加 `interactive: false` 才能让空白区域的 MouseArea 收到左键**（Flickable 默认吃掉左键拖拽），
+   滚轮改用 `WheelHandler` 补上；行内拖出仍由 delegate 的 MouseArea 处理，不受影响。
+5. **搜索结果路径与模型路径必须同源**：索引层用 `QDir::toNativeSeparators`，`indexOfPath` 用大小写不敏感比较，
+   否则「定位到文件」永远找不到行。
+
+### 仍未做
+
+- USN 路线需要在管理员终端复验；USN 增量重放与索引持久化未做（冷启动全量重建）。
+- 视频预览走 `IPreviewHandler` 不通（系统无处理器），下一步用 QML `Video` + Media Foundation。
+- `IPreviewHandlerFrame` 未实现，PDF 键盘翻页不转发。
+- 方向键与多选联动、多显示器 DPI 切换实机验证。
 ## 9. 自动化 UI 验证配方（需要真实鼠标键盘时）
 
 Bosun 是普通窗口程序，没有测试钩子，交互类功能只能靠合成输入验证。踩过的坑：
