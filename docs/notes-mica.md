@@ -321,6 +321,36 @@ DWM 按 `WS_CAPTION` 在右上角画原生最小化/最大化/关闭三个按钮
 | Win11 22000 以下 | 圆角/边框属性返回 false，窗口保持直角；阴影/贴靠布局仍由系统按样式提供 |
 | 窗口为空 / 跨线程 | 返回 false，不崩 |
 
+### 11.8 原生状态镜像（激活 / caption hover）与还原重绘
+
+WndProc 子类化后有三处状态不能只靠 Qt：
+
+1. **激活状态**：强调色边框用原生 `WM_ACTIVATE` 驱动；QML 的 `window.active` 在这条路径上会滞后。
+   `WindowChrome` 新增 `windowActive` 属性（`NOTIFY windowActiveChanged`），在 `WM_ACTIVATE`
+   和 `WM_NCACTIVATE` 里更新；后者用来兜底最小化还原/任务栏点击这类消息到达顺序不定的场景。
+   实测：失活时边框像素 `(65,65,65)`（系统默认），激活时 `(0,120,212)`（本机强调色）。
+   `--native-frame` 没有 WndProc 子类化，退回 Qt 的 `QWindow::activeChanged`。
+2. **caption hover**：DWM 不给"客户区覆盖整窗"的窗口画按钮 hover，所以改由 QML 画。C++ 侧只负责
+   算鼠标在哪个按钮上：`WindowChrome.hoveredCaptionButton`（`QString`：`"none"` / `"minimize"` /
+   `"maximize"` / `"close"`，`NOTIFY hoveredCaptionButtonChanged`），来源是 `WM_NCMOUSEMOVE`
+   （按钮上走非客户区消息）与 `WM_MOUSEMOVE`（客户区），用 `TrackMouseEvent` 的
+   `WM_MOUSELEAVE` / `WM_NCMOUSELEAVE` 清空。QML 画高亮块的位置用
+   `Q_INVOKABLE QRect captionButtonRect("minimize"|"maximize"|"close")` 取（窗口内容逻辑像素，
+   与命中矩形同源，QML 不再维护第二套常量）。
+3. **最小化还原后画面空白**：分层窗口恢复时 DWM 会保留旧帧，Qt 也没提交新帧。
+   `WindowChrome::scheduleRepaint(forceFrame)` 在 `WM_SHOWWINDOW(TRUE)` 与恢复激活时执行：
+   先 `SetWindowPos(..., SWP_FRAMECHANGED)` 强制 DWM 重新取帧，再 `update()` + 排队一次
+   `update()`；`WM_SIZE` 只投递 update（不 FRAMECHANGED，避免递归触发尺寸消息）。
+   实测：最小化↔还原、最大化↔还原各连续 3 次，内容都在（`state-min-1..3`、`state-max-1..3`）。
+
+QML 侧的接法（Main.qml，Lead 负责）：
+
+```qml
+WindowChrome { id: titleChrome }
+// 激活态：把 root.active 的用法换成 titleChrome.windowActive
+// caption hover：titleChrome.hoveredCaptionButton === "close" 之类，
+//   高亮矩形 = titleChrome.captionButtonRect(titleChrome.hoveredCaptionButton)
+```
 ## 12. 已知限制
 
 - **最大化按钮的 hover 高亮**：返回 `HTMAXBUTTON` 后悬停事件归系统，QML 那层高亮不会亮；

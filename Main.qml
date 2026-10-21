@@ -25,6 +25,9 @@ ApplicationWindow {
     }
 
     property var activePane: leftPane
+    /// 窗口是否真的处于激活态：由 titleChrome 从 WM_ACTIVATE/WM_NCACTIVATE 跟踪，
+    /// 比 QWindow::active 可靠（子类化 WndProc 后 Qt 的 active 会滞后）。
+    readonly property bool windowActive: titleChrome.windowActive
     property bool showHidden: false
     property string toastText: ""
     property bool toastOk: true
@@ -403,8 +406,22 @@ ApplicationWindow {
                     }
                 }
 
-                // 窗口按钮交给 DWM 原生绘制（WS_CAPTION 补回来后系统会自己画最小化/最大化/关闭），
-                // 这里只把右侧空间让出来，避免搜索框被原生按钮盖住。
+            }
+
+            // caption 按钮 hover 高亮：DWM 在 NCCALCSIZE=0 的窗口上不画，我们自己补一层。
+            // 矩形来自 titleChrome.captionButtonRect()，与命中测试同源，所以永远对得上；
+            // QML 内容永远在 DWM 绘制的按钮之下，所以这层看起来就是按钮的系统高亮。
+            Rectangle {
+                id: captionHover
+                readonly property string which: titleChrome.hoveredCaptionButton
+                readonly property var hit: which !== "none" ? titleChrome.captionButtonRect(which)
+                                                            : Qt.rect(0, 0, 0, 0)
+                visible: which !== "none" && hit.width > 0
+                x: hit.x
+                y: hit.y
+                width: hit.width
+                height: hit.height
+                color: which === "close" ? "#c42b1c" : "#1affffff"
             }
         }
     }
@@ -432,7 +449,7 @@ ApplicationWindow {
                 SplitView.minimumWidth: 300
                 title: qsTr("左窗格")
                 initialPath: "D:\\Projects\\Crequency\\Bosun"
-                activePane: root.activePane === leftPane
+                activePane: root.activePane === leftPane && root.windowActive
                 onActivated: root.focusPane(leftPane)
                 onFilesDropped: function (paths) {
                     root.handleDrop(leftPane, paths)
@@ -450,7 +467,7 @@ ApplicationWindow {
                 SplitView.minimumWidth: 300
                 title: qsTr("右窗格")
                 initialPath: "D:\\Projects"
-                activePane: root.activePane === rightPane
+                activePane: root.activePane === rightPane && root.windowActive
                 onActivated: root.focusPane(rightPane)
                 onFilesDropped: function (paths) {
                     root.handleDrop(rightPane, paths)

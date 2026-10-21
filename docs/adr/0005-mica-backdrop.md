@@ -38,6 +38,11 @@
   `HTMINBUTTON` / `HTMAXBUTTON` / `HTCLOSE`（每个 46×32 DIP、右距 8 DIP、顶贴客户区），
   否则点击会被当成客户区事件吞掉。右侧 150 DIP 预留条返回 `HTCAPTION`；其余标题栏保持
   `HTCLIENT`，否则 QML 的搜索框和品牌按钮会变成纯拖动区。
+- **原生状态回传给 QML**：子类化之后 DWM 不再画 caption hover，QML 的 `window.active` 也会滞后。
+  `WindowChrome` 暴露 `windowActive`、`hoveredCaptionButton` 与 `captionButtonRect()`，分别由
+  `WM_ACTIVATE`/`WM_NCACTIVATE`、`WM_NCMOUSEMOVE`/`WM_MOUSEMOVE`（+ `TrackMouseEvent`）与
+  命中矩形同源计算；最小化还原后的空白用 `scheduleRepaint()`（`SWP_FRAMECHANGED` + 两帧
+  `update()`）修复，在 `WM_SHOWWINDOW`、恢复激活与 `WM_SIZE` 时触发。
 - **系统窗口装饰与 Mica 兼得**：`enableSystemDecorations()` 清掉 `WS_POPUP`、补
   `WS_CAPTION | WS_THICKFRAME`，用 **WndProc 子类化**在 `WM_NCCALCSIZE` 里把客户区扩回整窗，
   DWM 因此按"有边框窗口"绘制阴影、圆角、Snap Layouts 与强调色边框。实测分层窗口未受影响

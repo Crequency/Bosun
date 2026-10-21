@@ -1,6 +1,9 @@
 #pragma once
 
 #include <QObject>
+#include <QPointer>
+#include <QRect>
+#include <QString>
 #include <QtQml/qqmlregistration.h>
 
 class QQuickWindow;
@@ -14,7 +17,7 @@ namespace bosun::platform
 /// 为什么需要它：Qt 的 frameless 窗口是 WS_POPUP，DWM 既不画阴影/圆角，也不给贴靠布局。
 /// 做法是把窗口样式补成标准可缩放窗口（WS_THICKFRAME | WS_CAPTION），再用 WndProc 子类化
 /// 接管 WM_NCCALCSIZE（客户区覆盖整窗）——DWM 仍按"有边框窗口"绘制装饰，客户区仍然是
-/// 应用自己的内容；WM_NCHITTEST 负责缩放边与最大化按钮的 HTMAXBUTTON。
+/// 应用自己的内容；WM_NCHITTEST 负责缩放边与三个 caption 按钮的命中。
 ///
 /// 关键取舍（都是实测结论，细节见 docs/notes-mica.md 第 11 节）：
 ///  - 必须用 SetWindowLongPtr(GWLP_WNDPROC) 子类化，不能挂在 QAbstractNativeEventFilter 上：
@@ -31,10 +34,14 @@ bool enableSystemDecorations(QQuickWindow *window);
 
 } // namespace bosun::platform
 
-/// 自绘标题栏需要的最小窗口操作。
+/// 自绘标题栏需要的最小窗口操作，以及原生窗口状态的 QML 镜像。
 ///
 /// 为什么需要这层包装：QWindow::startSystemMove / startSystemResize 不是 Q_INVOKABLE，QML 调不到；
 /// 而自己搬坐标会丢掉 Aero Snap、跨屏拖动、系统最小尺寸、最大化动画这些原生行为。
+///
+/// 为什么还要镜像 active / hover：窗口过程被我们子类化后，DWM 在"客户区覆盖整窗"的窗口上
+/// 不画 caption 按钮的 hover 高亮；而 QML 的 window.active 在部分路径上不跟着 WM_ACTIVATE 刷新。
+/// 这里把原生侧的真实状态算好，QML 只负责画。
 ///
 /// 约束：
 ///  - 只接受已创建的顶层窗口；window 为空时全部静默忽略，不会崩。
@@ -46,8 +53,20 @@ class WindowChrome : public QObject
     Q_OBJECT
     QML_ELEMENT
 
+    /// 窗口是否真的处于激活状态，跟随原生 WM_ACTIVATE（不是 Qt 的 window.active）。
+    Q_PROPERTY(bool windowActive READ windowActive NOTIFY windowActiveChanged)
+    /// 鼠标当前悬停的原生 caption 按钮："none" / "minimize" / "maximize" / "close"。
+    Q_PROPERTY(QString hoveredCaptionButton READ hoveredCaptionButton NOTIFY hoveredCaptionButtonChanged)
+
 public:
     explicit WindowChrome(QObject *parent = nullptr);
+
+    bool windowActive() const { return m_windowActive; }
+    QString hoveredCaptionButton() const { return m_hoveredCaptionButton; }
+
+    /// 三个原生 caption 按钮在窗口内容坐标系里的矩形（逻辑像素），QML 画 hover 高亮用。
+    /// button 取 "minimize" / "maximize" / "close"；未知名字返回空矩形。
+    Q_INVOKABLE QRect captionButtonRect(const QString &button) const;
 
     /// 把当前这次按下交给系统的窗口移动循环（保留 Aero Snap 等原生行为）。
     Q_INVOKABLE void startSystemMove(QQuickWindow *window);
@@ -59,4 +78,25 @@ public:
     Q_INVOKABLE void toggleMaximize(QQuickWindow *window);
     Q_INVOKABLE void close(QQuickWindow *window);
     Q_INVOKABLE bool isMaximized(QQuickWindow *window) const;
+
+    // 以下由原生窗口过程/装饰安装时调用，QML 侧只读。
+    /// nativeActivation=true 时激活状态只信原生 WM_ACTIVATE（装饰窗口）；
+    /// false 时退回 Qt 的 activeChanged（--native-frame 没有子类化窗口过程）。
+    void attachWindow(QQuickWindow *window, bool nativeActivation = false);
+    void setWindowActive(bool active);
+    void setHoveredCaptionButton(const QString &button);
+    /// 分层窗口从最小化恢复时 DWM 可能保留旧帧：强制 DWM 重取一帧并让 Qt 重画。
+    /// forceFrame=true 时额外下发 SWP_FRAMECHANGED（只在 show/激活恢复时用，别在 WM_SIZE 里用，
+    /// 否则会递归触发尺寸消息）。
+    void scheduleRepaint(bool forceFrame = false);
+
+signals:
+    void windowActiveChanged();
+    void hoveredCaptionButtonChanged();
+
+private:
+    QPointer<QQuickWindow> m_window;
+    bool m_nativeActivation = false;
+    bool m_windowActive = false;
+    QString m_hoveredCaptionButton = QStringLiteral("none");
 };

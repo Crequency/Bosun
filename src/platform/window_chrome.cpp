@@ -3,8 +3,10 @@
 #include "platform/mica_effect.h"
 
 #include <QCoreApplication>
+#include <QMetaObject>
 #include <QQuickWindow>
 #include <QThread>
+#include <QTimer>
 #include <QtGlobal>
 
 #ifdef Q_OS_WIN
@@ -64,9 +66,17 @@ QWindow *windowForHandle(quintptr handle)
     return nullptr;
 }
 
+/// QML 里的 WindowChrome 实例（Main.qml: WindowChrome { id: titleChrome }）。
+/// 窗口过程用它把原生状态（激活、caption hover）同步给 QML。
+WindowChrome *chromeForWindow(QWindow *window)
+{
+    return window != nullptr ? window->findChild<WindowChrome *>() : nullptr;
+}
+
 /// 最大化/还原与激活状态变化时刷新 DWM 边框属性。
 /// 最大化的窗口贴着屏幕边缘：必须去掉边框、切成直角，否则边缘会露出 1~2 px 亮线。
-void updateFrameState(QWindow *window)
+/// active 用我们跟踪的原生状态，不用 QWindow::isActive()（子类化窗口上它会滞后）。
+void updateFrameState(QWindow *window, bool active)
 {
     if (window == nullptr) {
         return;
@@ -77,8 +87,8 @@ void updateFrameState(QWindow *window)
         bosun::platform::setWindowBorder(window, bosun::platform::WindowBorder::None);
     } else {
         bosun::platform::setWindowBorder(window,
-                                         window->isActive() ? bosun::platform::WindowBorder::Accent
-                                                            : bosun::platform::WindowBorder::Default);
+                                         active ? bosun::platform::WindowBorder::Accent
+                                                : bosun::platform::WindowBorder::Default);
     }
 }
 
@@ -144,6 +154,47 @@ CaptionButton captionButtonAt(const CaptionMetrics &metrics, const POINT &point)
         return CaptionButton::Minimize;
     }
     return CaptionButton::None;
+}
+
+/// 把"鼠标在哪个 caption 按钮上"算出来并同步给 QML（高亮由 QML 画）。
+/// DWM 在客户区覆盖整窗的窗口上不画 caption hover，所以这部分只能自己算。
+void updateCaptionHover(HWND hwnd, QWindow *window, const POINT &clientPoint)
+{
+    WindowChrome *chrome = chromeForWindow(window);
+    if (chrome == nullptr) {
+        return;
+    }
+    QString name = QStringLiteral("none");
+    CaptionMetrics metrics;
+    if (window != nullptr && captionMetrics(window, hwnd, &metrics)) {
+        switch (captionButtonAt(metrics, clientPoint)) {
+        case CaptionButton::Minimize:
+            name = QStringLiteral("minimize");
+            break;
+        case CaptionButton::Maximize:
+            name = QStringLiteral("maximize");
+            break;
+        case CaptionButton::Close:
+            name = QStringLiteral("close");
+            break;
+        case CaptionButton::None:
+            break;
+        }
+    }
+    chrome->setHoveredCaptionButton(name);
+}
+
+/// 让系统在鼠标离开客户区/非客户区时发 WM_*MOUSELEAVE，用来清空 hover 状态。
+void armMouseLeave(HWND hwnd, bool nonClient)
+{
+    TRACKMOUSEEVENT track{};
+    track.cbSize = sizeof(track);
+    track.dwFlags = TME_LEAVE;
+    if (nonClient) {
+        track.dwFlags |= TME_NONCLIENT;
+    }
+    track.hwndTrack = hwnd;
+    TrackMouseEvent(&track);
 }
 
 /// 四边/四角缩放（只在非最大化/全屏时生效）。point 是客户区坐标（物理像素），
@@ -260,15 +311,105 @@ LRESULT CALLBACK chromeWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM
         }
         break;
     }
-    case WM_WINDOWPOSCHANGED:
-    case WM_ACTIVATE:
-    case WM_DWMCOLORIZATIONCOLORCHANGED: {
-        // 先让 Qt 处理（激活状态、几何都要更新），再按最新状态刷新 DWM 边框属性。
+    case WM_WINDOWPOSCHANGED: {
+        // 先让 Qt 处理几何，再按最新状态刷新 DWM 边框属性。
         const LRESULT result = previous != nullptr
                                    ? CallWindowProcW(previous, hwnd, message, wParam, lParam)
                                    : DefWindowProcW(hwnd, message, wParam, lParam);
-        updateFrameState(window);
+        WindowChrome *chrome = chromeForWindow(window);
+        updateFrameState(window, chrome != nullptr ? chrome->windowActive()
+                                                   : (window != nullptr && window->isActive()));
         return result;
+    }
+    case WM_ACTIVATE: {
+        // 激活状态以原生 WM_ACTIVATE 为准：同步给 QML（windowActive），刷新强调色边框。
+        const LRESULT result = previous != nullptr
+                                   ? CallWindowProcW(previous, hwnd, message, wParam, lParam)
+                                   : DefWindowProcW(hwnd, message, wParam, lParam);
+        const bool active = LOWORD(wParam) != WA_INACTIVE;
+        WindowChrome *chrome = chromeForWindow(window);
+        if (chrome != nullptr) {
+            chrome->setWindowActive(active);
+            if (active) {
+                // 从最小化/后台恢复时补一次重绘，避免分层窗口停在旧帧。
+                chrome->scheduleRepaint(true);
+            }
+        }
+        updateFrameState(window, active);
+        return result;
+    }
+    case WM_SHOWWINDOW: {
+        const LRESULT result = previous != nullptr
+                                   ? CallWindowProcW(previous, hwnd, message, wParam, lParam)
+                                   : DefWindowProcW(hwnd, message, wParam, lParam);
+        WindowChrome *chrome = chromeForWindow(window);
+        if (chrome != nullptr) {
+            if (wParam != FALSE) {
+                // 最小化还原后画面空白：强制 DWM 重取一帧并让 Qt 重新上屏。
+                chrome->scheduleRepaint(true);
+            } else {
+                chrome->setHoveredCaptionButton(QStringLiteral("none"));
+            }
+        }
+        return result;
+    }
+    case WM_SIZE: {
+        const LRESULT result = previous != nullptr
+                                   ? CallWindowProcW(previous, hwnd, message, wParam, lParam)
+                                   : DefWindowProcW(hwnd, message, wParam, lParam);
+        // 尺寸变化（还原/最大化/拖拽）之后让 Qt 补一帧；只投递 update，不再触发 FRAMECHANGED。
+        WindowChrome *chrome = chromeForWindow(window);
+        if (chrome != nullptr) {
+            chrome->scheduleRepaint(false);
+        }
+        return result;
+    }
+    case WM_DWMCOLORIZATIONCOLORCHANGED: {
+        const LRESULT result = previous != nullptr
+                                   ? CallWindowProcW(previous, hwnd, message, wParam, lParam)
+                                   : DefWindowProcW(hwnd, message, wParam, lParam);
+        WindowChrome *chrome = chromeForWindow(window);
+        updateFrameState(window, chrome != nullptr ? chrome->windowActive()
+                                                   : (window != nullptr && window->isActive()));
+        return result;
+    }
+    case WM_MOUSEMOVE: {
+        // 客户区内的移动：清掉/更新 caption hover（按钮本身走 WM_NCMOUSEMOVE）。
+        POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        updateCaptionHover(hwnd, window, point);
+        armMouseLeave(hwnd, false);
+        break;
+    }
+    case WM_NCMOUSEMOVE: {
+        POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        if (!ScreenToClient(hwnd, &point)) {
+            break;
+        }
+        updateCaptionHover(hwnd, window, point);
+        armMouseLeave(hwnd, true);
+        break;
+    }
+    case WM_NCACTIVATE: {
+        // DWM 在激活状态变化时也会发 WM_NCACTIVATE（最小化还原、任务栏点击都会走到），
+        // 用它兜底一次激活状态，避免只依赖 WM_ACTIVATE 的到达时机。
+        const LRESULT result = previous != nullptr
+                                   ? CallWindowProcW(previous, hwnd, message, wParam, lParam)
+                                   : DefWindowProcW(hwnd, message, wParam, lParam);
+        const bool active = wParam != FALSE;
+        WindowChrome *chrome = chromeForWindow(window);
+        if (chrome != nullptr) {
+            chrome->setWindowActive(active);
+        }
+        updateFrameState(window, active);
+        return result;
+    }
+    case WM_MOUSELEAVE:
+    case WM_NCMOUSELEAVE: {
+        WindowChrome *chrome = chromeForWindow(window);
+        if (chrome != nullptr) {
+            chrome->setHoveredCaptionButton(QStringLiteral("none"));
+        }
+        break;
     }
     default:
         break;
@@ -294,7 +435,14 @@ bool enableSystemDecorations(QQuickWindow *window)
         qWarning().noquote() << "[chrome] enableSystemDecorations 必须在窗口所属线程调用";
         return false;
     }
-    if ((window->flags() & Qt::FramelessWindowHint) == 0) {
+
+    // 先把窗口挂到 QML 的 WindowChrome 上：即使 --native-frame 不做装饰，
+    // QML 也需要 windowActive 这个可靠来源。
+    const bool frameless = (window->flags() & Qt::FramelessWindowHint) != 0;
+    if (WindowChrome *chrome = chromeForWindow(window)) {
+        chrome->attachWindow(window, frameless);
+    }
+    if (!frameless) {
         // 原生标题栏已经有系统装饰，重复补样式只会打架。
         return false;
     }
@@ -327,7 +475,15 @@ bool enableSystemDecorations(QQuickWindow *window)
     if (!setRoundedCorners(window, true)) {
         qWarning().noquote() << "[chrome] 系统不支持圆角属性（需要 Win11 22000+），窗口保持直角";
     }
-    setWindowBorder(window, window->isActive() ? WindowBorder::Accent : WindowBorder::Default);
+
+    // 把窗口挂到 QML 的 WindowChrome 实例上：原生状态（激活、caption hover）要靠它回传 QML。
+    WindowChrome *chrome = chromeForWindow(window);
+    const bool active = window->isActive();
+    if (chrome != nullptr) {
+        chrome->attachWindow(window);
+        chrome->setWindowActive(active);
+    }
+    updateFrameState(window, active);
     return true;
 }
 
@@ -351,6 +507,106 @@ bool enableSystemDecorations(QQuickWindow *)
 WindowChrome::WindowChrome(QObject *parent)
     : QObject(parent)
 {
+}
+
+void WindowChrome::attachWindow(QQuickWindow *window, bool nativeActivation)
+{
+    if (m_window == window) {
+        return;
+    }
+    m_window = window;
+    m_nativeActivation = nativeActivation;
+    if (window == nullptr) {
+        return;
+    }
+
+    // --native-frame 没有 WndProc 子类化，只能退回 Qt 的激活信号。
+    QObject::connect(window, &QWindow::activeChanged, this, [this, window]() {
+        if (!m_nativeActivation) {
+            setWindowActive(window->isActive());
+        }
+    });
+    setWindowActive(window->isActive());
+}
+
+void WindowChrome::setWindowActive(bool active)
+{
+    if (m_windowActive == active) {
+        return;
+    }
+    m_windowActive = active;
+    emit windowActiveChanged();
+}
+
+void WindowChrome::setHoveredCaptionButton(const QString &button)
+{
+    if (m_hoveredCaptionButton == button) {
+        return;
+    }
+    m_hoveredCaptionButton = button;
+    emit hoveredCaptionButtonChanged();
+}
+
+void WindowChrome::scheduleRepaint(bool forceFrame)
+{
+#ifdef Q_OS_WIN
+    if (m_window == nullptr) {
+        return;
+    }
+    QQuickWindow *window = m_window;
+    if (forceFrame) {
+        const HWND hwnd = reinterpret_cast<HWND>(window->winId());
+        if (hwnd != nullptr) {
+            // 分层窗口从最小化恢复时 DWM 会保留旧帧：补一次 FRAMECHANGED 让合成器重新取帧。
+            SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+                             | SWP_FRAMECHANGED);
+        }
+    }
+    window->update();
+    QMetaObject::invokeMethod(window, "update", Qt::QueuedConnection);
+    QTimer::singleShot(0, window, [window]() { window->update(); });
+#else
+    Q_UNUSED(forceFrame);
+#endif
+}
+
+QRect WindowChrome::captionButtonRect(const QString &button) const
+{
+#ifdef Q_OS_WIN
+    if (m_window == nullptr) {
+        return QRect();
+    }
+    const HWND hwnd = reinterpret_cast<HWND>(m_window->winId());
+    if (hwnd == nullptr) {
+        return QRect();
+    }
+    CaptionMetrics metrics;
+    if (!captionMetrics(m_window, hwnd, &metrics)) {
+        return QRect();
+    }
+
+    int fromRight = -1;
+    if (button == QStringLiteral("close")) {
+        fromRight = 0;
+    } else if (button == QStringLiteral("maximize")) {
+        fromRight = 1;
+    } else if (button == QStringLiteral("minimize")) {
+        fromRight = 2;
+    }
+    if (fromRight < 0) {
+        return QRect();
+    }
+
+    const qreal dpr = m_window->devicePixelRatio();
+    const int right = metrics.closeRight - fromRight * metrics.buttonWidth;
+    const int left = right - metrics.buttonWidth;
+    return QRect(qRound(left / dpr), 0, qRound(metrics.buttonWidth / dpr),
+                 qRound(metrics.buttonHeight / dpr));
+#else
+    Q_UNUSED(button);
+    return QRect();
+#endif
 }
 
 void WindowChrome::startSystemMove(QQuickWindow *window)
