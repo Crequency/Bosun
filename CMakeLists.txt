@@ -38,9 +38,11 @@ qt_add_qml_module(Bosun
         components/Icons.qml
         components/IconButton.qml
         components/CaptionButton.qml
+        components/AboutDialog.qml
     RESOURCES
         assets/fonts/FluentSystemIcons-Resizable.ttf
         assets/logo/bosun-64.png
+        assets/logo/bosun-256.png
         assets/logo/bosun.ico
     SOURCES
         ${BOSUN_HEADERS}

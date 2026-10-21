@@ -342,21 +342,45 @@ ApplicationWindow {
                 anchors.rightMargin: 6
                 spacing: 8
 
-                // 自绘 Logo + 标题；窗口按钮用系统 caption 字形，看起来就是原生工具箱。
-                Image {
-                    source: "qrc:/qt/qml/Bosun/assets/logo/bosun-64.png"
-                    sourceSize.width: 18
-                    sourceSize.height: 18
-                    Layout.preferredWidth: 18
-                    Layout.preferredHeight: 18
-                    fillMode: Image.PreserveAspectFit
-                    smooth: true
-                }
-                Label {
-                    text: qsTr("Bosun")
-                    font.pixelSize: 12
-                    font.bold: true
-                    opacity: 0.8
+                // Logo + 标题合成一个可点击的圆角区域，点击弹出关于面板。
+                Rectangle {
+                    id: brandArea
+                    Layout.preferredHeight: 24
+                    Layout.preferredWidth: brandRow.implicitWidth + 16
+                    radius: 6
+                    color: brandMouse.containsMouse ? "#1affffff" : "transparent"
+
+                    Row {
+                        id: brandRow
+                        anchors.centerIn: parent
+                        spacing: 6
+
+                        Image {
+                            source: "qrc:/qt/qml/Bosun/assets/logo/bosun-64.png"
+                            sourceSize.width: 18
+                            sourceSize.height: 18
+                            width: 18
+                            height: 18
+                            anchors.verticalCenter: parent.verticalCenter
+                            fillMode: Image.PreserveAspectFit
+                            smooth: true
+                        }
+                        Label {
+                            text: "Bosun"
+                            font.pixelSize: 12
+                            font.bold: true
+                            opacity: 0.8
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                    }
+
+                    MouseArea {
+                        id: brandMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: aboutDialog.open()
+                    }
                 }
 
                 Item { Layout.fillWidth: true }
@@ -481,6 +505,10 @@ ApplicationWindow {
                 opacity: 0.4
             }
         }
+    }
+
+    AboutDialog {
+        id: aboutDialog
     }
 
     Popup {
