@@ -340,12 +340,21 @@ ApplicationWindow {
                 anchors.rightMargin: 6
                 spacing: 8
 
-                // 地址栏已经下放到每个 Tab（见 FilePane.qml），这里只保留全局搜索。
+                // 自绘 Logo + 标题；窗口按钮用系统 caption 字形，看起来就是原生工具箱。
+                Image {
+                    source: "qrc:/qt/qml/Bosun/assets/logo/bosun-64.png"
+                    sourceSize.width: 18
+                    sourceSize.height: 18
+                    Layout.preferredWidth: 18
+                    Layout.preferredHeight: 18
+                    fillMode: Image.PreserveAspectFit
+                    smooth: true
+                }
                 Label {
                     text: qsTr("Bosun")
                     font.pixelSize: 12
                     font.bold: true
-                    opacity: 0.75
+                    opacity: 0.8
                 }
 
                 Item { Layout.fillWidth: true }
@@ -368,28 +377,17 @@ ApplicationWindow {
                     }
                 }
 
-                IconButton {
-                    iconName: "minimize"
-                    size: 36
-                    iconSize: 14
-                    toolTip: qsTr("最小化")
-                    focusPolicy: Qt.NoFocus
+                CaptionButton {
+                    glyph: "\uE921"
                     onClicked: titleChrome.minimize(root)
                 }
-                IconButton {
-                    iconName: root.visibility === Window.Maximized ? "restore" : "maximize"
-                    size: 36
-                    iconSize: 14
-                    toolTip: root.visibility === Window.Maximized ? qsTr("还原") : qsTr("最大化")
-                    focusPolicy: Qt.NoFocus
+                CaptionButton {
+                    glyph: root.visibility === Window.Maximized ? "\uE923" : "\uE922"
                     onClicked: titleChrome.toggleMaximize(root)
                 }
-                IconButton {
-                    iconName: "close"
-                    size: 36
-                    iconSize: 14
-                    toolTip: qsTr("关闭")
-                    focusPolicy: Qt.NoFocus
+                CaptionButton {
+                    glyph: "\uE8BB"
+                    danger: true
                     onClicked: titleChrome.close(root)
                 }
             }

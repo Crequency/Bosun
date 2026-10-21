@@ -3,6 +3,7 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QGuiApplication>
+#include <QIcon>
 #include <QImage>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
@@ -144,6 +145,7 @@ int main(int argc, char *argv[])
     app.setApplicationDisplayName(QStringLiteral("Bosun"));
     app.setOrganizationName(QStringLiteral("Crequency"));
     app.setApplicationVersion(QStringLiteral("0.1.0"));
+    app.setWindowIcon(QIcon(QStringLiteral(":/qt/qml/Bosun/assets/logo/bosun.ico")));
 
     QCommandLineParser parser;
     parser.setApplicationDescription(QStringLiteral("Bosun - high performance file manager"));
