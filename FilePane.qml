@@ -534,9 +534,12 @@ Pane {
                 onPressed: function (mouse) {
                     if (mouse.button === Qt.RightButton) {
                         pane.clearSelection()
-                        contextMenu.targetIndex = -1
-                        contextMenu.onEmpty = true
-                        contextMenu.popup()
+                        const globalPoint = detailsEmpty.mapToGlobal(mouse.x, mouse.y)
+                        if (!shellMenu.showForFolder(pane, pane.currentPath, globalPoint.x, globalPoint.y)) {
+                            contextMenu.targetIndex = -1
+                            contextMenu.onEmpty = true
+                            contextMenu.popup()
+                        }
                         return
                     }
                     pane.activated()
@@ -735,9 +738,12 @@ Pane {
                 onPressed: function (mouse) {
                     if (mouse.button === Qt.RightButton) {
                         pane.clearSelection()
-                        contextMenu.targetIndex = -1
-                        contextMenu.onEmpty = true
-                        contextMenu.popup()
+                        const globalPoint = iconsEmpty.mapToGlobal(mouse.x, mouse.y)
+                        if (!shellMenu.showForFolder(pane, pane.currentPath, globalPoint.x, globalPoint.y)) {
+                            contextMenu.targetIndex = -1
+                            contextMenu.onEmpty = true
+                            contextMenu.popup()
+                        }
                         return
                     }
                     pane.activated()

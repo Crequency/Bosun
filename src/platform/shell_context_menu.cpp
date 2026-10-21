@@ -37,6 +37,47 @@ struct PidlList
     }
 };
 
+HWND windowHandle(QQuickItem *source)
+{
+    QQuickWindow *window = source ? source->window() : nullptr;
+    return window ? reinterpret_cast<HWND>(window->winId()) : nullptr;
+}
+
+/// 让 Shell 填菜单 + 弹原生菜单 + 执行选中的命令。自定义条目通过回调交给调用方。
+UINT trackShellMenu(IContextMenu *contextMenu, HWND hwnd, int screenX, int screenY)
+{
+    HMENU menu = CreatePopupMenu();
+    if (!menu) {
+        return 0;
+    }
+
+    contextMenu->QueryContextMenu(menu, 0, 1, 0x6FFF, CMF_NORMAL | CMF_EXPLORE);
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kCustomCopyPath, L"复制路径");
+    AppendMenuW(menu, MF_STRING, kCustomReveal, L"在资源管理器中显示");
+
+    const UINT flags = TPM_RETURNCMD | TPM_LEFTBUTTON | TPM_RIGHTBUTTON | TPM_SCREENCOORD;
+    const int command = TrackPopupMenu(menu, flags, screenX, screenY, 0, hwnd, nullptr);
+    DestroyMenu(menu);
+    return static_cast<UINT>(command);
+}
+
+void invokeShellCommand(IContextMenu *contextMenu, HWND hwnd, UINT command)
+{
+    if (command == 0 || command >= kCustomIdBase) {
+        return;
+    }
+    CMINVOKECOMMANDINFOEX info{};
+    info.cbSize = sizeof(info);
+    info.fMask = CMIC_MASK_UNICODE;
+    info.hwnd = hwnd;
+    info.lpVerb = MAKEINTRESOURCEA(static_cast<WORD>(command - 1));
+    info.lpVerbW = MAKEINTRESOURCEW(static_cast<WORD>(command - 1));
+    info.nShow = SW_SHOWNORMAL;
+    contextMenu->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&info));
+}
+
 } // namespace
 
 ShellContextMenu::ShellContextMenu(QObject *parent)
@@ -53,26 +94,11 @@ void ShellContextMenu::setClipboardText(const QString &text)
 
 bool ShellContextMenu::show(QQuickItem *source, const QStringList &paths, int screenX, int screenY)
 {
-    QQuickWindow *window = source ? source->window() : nullptr;
-    qInfo().noquote() << "[menu] called, window=" << static_cast<const void *>(window)
-                      << "paths=" << paths.size();
-
-    if (!window) {
-        qWarning().noquote() << "[menu] abort: no window";
-        return false;
-    }
-    if (paths.isEmpty()) {
-        qWarning().noquote() << "[menu] abort: empty paths";
+    HWND hwnd = windowHandle(source);
+    if (!hwnd || paths.isEmpty()) {
         return false;
     }
 
-    HWND hwnd = reinterpret_cast<HWND>(window->winId());
-    if (!hwnd) {
-        qWarning().noquote() << "[menu] abort: no hwnd";
-        return false;
-    }
-
-    // 1. 把每个路径转成绝对 PIDL
     PidlList pidls;
     for (const QString &path : paths) {
         const std::wstring wide = QDir::toNativeSeparators(path).toStdWString();
@@ -86,9 +112,6 @@ bool ShellContextMenu::show(QQuickItem *source, const QStringList &paths, int sc
         return false;
     }
 
-    qInfo().noquote() << "[menu] paths:" << paths.size() << "hwnd:" << hwnd;
-
-    // 2. 绑定父目录的 IShellFolder，并取相对子项 PIDL
     PIDLIST_ABSOLUTE parentPidl = ILClone(pidls.items.front());
     if (!parentPidl) {
         return false;
@@ -117,57 +140,72 @@ bool ShellContextMenu::show(QQuickItem *source, const QStringList &paths, int sc
                                      nullptr,
                                      reinterpret_cast<void **>(&contextMenu));
     parentFolder->Release();
-
     if (FAILED(hr) || !contextMenu) {
         qWarning().noquote() << "[menu] GetUIObjectOf failed, hr=" << Qt::hex << hr;
         return false;
     }
-    qInfo().noquote() << "[menu] context menu acquired";
 
-    // 3. 让 Shell 往菜单里填条目（第三方扩展也在这里出现）
-    HMENU menu = CreatePopupMenu();
-    if (!menu) {
-        contextMenu->Release();
+    const UINT command = trackShellMenu(contextMenu, hwnd, screenX, screenY);
+
+    bool handled = false;
+    if (command == kCustomCopyPath) {
+        emit commandTriggered(QStringLiteral("copy-path"), paths);
+        handled = true;
+    } else if (command == kCustomReveal) {
+        emit commandTriggered(QStringLiteral("reveal"), paths);
+        handled = true;
+    } else if (command > 0) {
+        invokeShellCommand(contextMenu, hwnd, command);
+        handled = true;
+    }
+
+    contextMenu->Release();
+    emit commandTriggered(QStringLiteral("menu-closed"), paths);
+    return handled;
+}
+
+bool ShellContextMenu::showForFolder(QQuickItem *source, const QString &folderPath, int screenX, int screenY)
+{
+    HWND hwnd = windowHandle(source);
+    if (!hwnd || folderPath.isEmpty()) {
         return false;
     }
 
-    contextMenu->QueryContextMenu(menu, 0, 1, 0x6FFF, CMF_NORMAL | CMF_EXPLORE);
+    const std::wstring wide = QDir::toNativeSeparators(folderPath).toStdWString();
+    PIDLIST_ABSOLUTE pidl = ILCreateFromPathW(wide.c_str());
+    if (!pidl) {
+        return false;
+    }
 
-    // 4. 追加自己的条目
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, kCustomCopyPath, L"复制路径");
-    AppendMenuW(menu, MF_STRING, kCustomReveal, L"在资源管理器中显示");
+    IShellFolder *folder = nullptr;
+    HRESULT hr = SHBindToObject(nullptr, pidl, nullptr, IID_PPV_ARGS(&folder));
+    ILFree(pidl);
 
-    // 5. 弹出原生菜单
-    const UINT flags = TPM_RETURNCMD | TPM_LEFTBUTTON | TPM_RIGHTBUTTON | TPM_SCREENCOORD;
-    qInfo().noquote() << "[menu] popping up at" << screenX << screenY;
-    const int command = TrackPopupMenu(menu, flags, screenX, screenY, 0, hwnd, nullptr);
-    qInfo().noquote() << "[menu] command:" << command;
+    IContextMenu *contextMenu = nullptr;
+    if (SUCCEEDED(hr) && folder) {
+        hr = folder->CreateViewObject(hwnd, IID_IContextMenu, reinterpret_cast<void **>(&contextMenu));
+        folder->Release();
+    }
+    if (FAILED(hr) || !contextMenu) {
+        qWarning().noquote() << "[menu] folder background menu unavailable, hr=" << Qt::hex << hr;
+        return false;
+    }
+
+    const UINT command = trackShellMenu(contextMenu, hwnd, screenX, screenY);
 
     bool handled = false;
-    if (command == static_cast<int>(kCustomCopyPath)) {
-        emit commandTriggered(QStringLiteral("copy-path"), paths);
+    if (command == kCustomCopyPath) {
+        emit commandTriggered(QStringLiteral("copy-path"), {folderPath});
         handled = true;
-    } else if (command == static_cast<int>(kCustomReveal)) {
-        emit commandTriggered(QStringLiteral("reveal"), paths);
+    } else if (command == kCustomReveal) {
+        emit commandTriggered(QStringLiteral("reveal"), {folderPath});
         handled = true;
-    } else if (command > 0 && command < static_cast<int>(kCustomIdBase)) {
-        // Shell 自己的命令：交给它执行（打开、复制、删除、属性、7-Zip 等）
-        CMINVOKECOMMANDINFOEX info{};
-        info.cbSize = sizeof(info);
-        info.fMask = CMIC_MASK_UNICODE;
-        info.hwnd = hwnd;
-        info.lpVerb = MAKEINTRESOURCEA(static_cast<WORD>(command - 1));
-        info.lpVerbW = MAKEINTRESOURCEW(static_cast<WORD>(command - 1));
-        info.nShow = SW_SHOWNORMAL;
-        contextMenu->InvokeCommand(reinterpret_cast<LPCMINVOKECOMMANDINFO>(&info));
+    } else if (command > 0) {
+        invokeShellCommand(contextMenu, hwnd, command);
         handled = true;
     }
 
-    DestroyMenu(menu);
     contextMenu->Release();
-
-    // 菜单关闭后，文件可能已被 Shell 改动，通知调用方刷新
-    emit commandTriggered(QStringLiteral("menu-closed"), paths);
+    emit commandTriggered(QStringLiteral("menu-closed"), {folderPath});
     return handled;
 }

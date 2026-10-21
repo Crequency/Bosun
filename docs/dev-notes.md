@@ -104,3 +104,20 @@ Get-Content "$env:TEMP\o.log" -Encoding utf8
 4. 涉及原生窗口/菜单的，用 `capture.ps1` 抓真实像素；
 5. `README.md` 的「已完成 / 待办」同步；
 6. `git commit`（中文提交信息，说清做了什么、怎么验证的）。
+## 9. 自动化 UI 验证配方（需要真实鼠标键盘时）
+
+Bosun 是普通窗口程序，没有测试钩子，交互类功能只能靠合成输入验证。踩过的坑：
+
+1. **先把窗口变成前台**：`SetForegroundWindow` 在跨进程时经常静默失败，
+   标准做法是先发一次 Alt（`keybd_event(0x12)` 按下抬起）解锁前台限制，
+   再 `BringWindowToTop` + `SetForegroundWindow`，最后用 `GetForegroundWindow()` 断言。
+   更省事的是 `[Microsoft.VisualBasic.Interaction]::AppActivate($pid)`。
+2. **合成鼠标**：`SetCursorPos` + `mouse_event(0x0002/0x0004)`；坐标是**屏幕**坐标，
+   要加上窗口 rect 的 left/top。Ctrl/Shift 用 `keybd_event(0x11/0x10)` 按住再点击。
+   注意 PowerShell 里别把函数命名成 `Mv`/`Cp` 这类别名（`Mv` 是 Move-Item）。
+3. **抓图**：窗口被别的窗口压住时，`CopyFromScreen` 抓到的是压在上面的窗口。
+   此时用 `PrintWindow(hwnd, hdc, 2)` 直接让窗口自己绘制（PW_RENDERFULLCONTENT），
+   与 z 序无关；但它和 `grabWindow` 一样**抓不到原生子 HWND**（预览宿主），
+   那种情况仍要 `capture.ps1` 的屏幕抓取，并且必须确保窗口真的在前台。
+4. **验证时读日志比读图省上下文**：临时在 QML 里 `console.log` 断言状态，
+   验证完立刻删掉（提交前 grep 一次确认没有残留）。

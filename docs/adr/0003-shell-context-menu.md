@@ -46,5 +46,7 @@ Qt Quick 自绘的 `Menu` 拿不到这些项：Shell 扩展只在 `IContextMenu`
   调试期用 `--demo-menu` 参数 3 秒后自动弹出，便于无人值守抓图。
 - 代价：`TrackPopupMenu` 阻塞期间 QML 动画/动画计时器停摆（模态消息循环的共同代价），
   目前可接受。
-- 待办：空白区域（非条目）右键目前仍弹自绘菜单；要改成 Shell 的文件夹背景 `IContextMenu`
-  （`新建 / 粘贴 / 显示设置`）需要再走一遍 `IShellFolder::CreateViewObject(IID_IContextMenu)`。
+- 空白区域（非条目）右键走同一套壳：`IShellFolder::CreateViewObject(IID_IContextMenu)` 拿
+  文件夹背景菜单（`新建 / 粘贴 / 属性 / 显示设置`，以及 BowPad / Git / Everything 这类扩展项）；
+  拿不到（某些虚拟目录）时回退到自绘 QML 菜单。两条路径共用 `trackShellMenu` 的弹出与
+  `invokeShellCommand` 的命令回放，命令 id 段 `0x7000+` 仍保留给自绘条目。
