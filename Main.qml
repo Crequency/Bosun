@@ -415,17 +415,22 @@ ApplicationWindow {
                 anchors.right: parent.right
                 anchors.topMargin: -8
                 anchors.rightMargin: -8
+                // 按钮铺满整条标题栏（contentItem 被 8 DIP 上下 padding 收窄过，这里补回来）
+                height: 48
                 spacing: 0
 
                 CaptionButton {
+                    height: 48
                     glyph: "\uE921"
                     systemHover: titleChrome.hoveredCaptionButton === "minimize"
                 }
                 CaptionButton {
+                    height: 48
                     glyph: root.visibility === Window.Maximized ? "\uE923" : "\uE922"
                     systemHover: titleChrome.hoveredCaptionButton === "maximize"
                 }
                 CaptionButton {
+                    height: 48
                     glyph: "\uE8BB"
                     danger: true
                     systemHover: titleChrome.hoveredCaptionButton === "close"
