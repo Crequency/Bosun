@@ -282,10 +282,11 @@ exstyle = WS_EX_LAYERED | WS_EX_WINDOWEDGE | WS_EX_TOPMOST（0x00080108，Mica �
 - 去掉 `WS_CAPTION | WS_SYSMENU` 后阴影、圆角、强调色边框（实测边框像素 `(0,120,212)`）、
   Snap Layouts 面板全部保留（`fin-corner.png`、`fin-border-active.png`、`fin-snap.png`）。
 
-**几何（唯一定义在 C++）**：三个 46×32 DIP 的矩形贴着客户区右上角、无缝隙，右起依次
-关闭/最大化/最小化：窗口坐标 `x = W - 46*(k+1)`、`y = 0`（k=0 关闭）。
+**几何（唯一定义在 C++）**：三个 46×**48** DIP 的矩形（高度 = 整条顶栏）贴着客户区右上角、
+无缝隙，右起依次关闭/最大化/最小化：窗口坐标 `x = W - 46*(k+1)`、`y = 0..48`（k=0 关闭）。
 `captionButtonRect()` 返回 **header contentItem 坐标**（窗口坐标再减 `(8,8)`——Fluent 的 header
 内容区自带 8 DIP 内边距），QML 直接拿它摆放按钮和高亮，天然零偏移。
+命中区高度必须同样是 48 DIP（`y = 0..72` 物理 @150%），否则按钮下半截点不到。
 
 **命中与点击**：`WM_NCHITTEST` 把三个矩形分别回答成 `HTCLOSE` / `HTMAXBUTTON` / `HTMINBUTTON`
 （优先于缩放热区，否则贴边的按钮会被边角吃掉）；因为没有 `WS_SYSMENU`，`WM_NCLBUTTONDOWN` 里
@@ -296,9 +297,10 @@ exstyle = WS_EX_LAYERED | WS_EX_WINDOWEDGE | WS_EX_TOPMOST（0x00080108，Mica �
 
 | 位置 | 返回 |
 | --- | --- |
-| 最小化按钮中心 | `HTMINBUTTON` (8) |
-| 最大化按钮中心 | `HTMAXBUTTON` (9) |
-| 关闭按钮中心 | `HTCLOSE` (20) |
+| 最小化按钮中心 / 顶边 / 底边 | `HTMINBUTTON` (8) / (8) / (8) |
+| 最大化按钮中心 / 顶边 / 底边 | `HTMAXBUTTON` (9) / (9) / (9) |
+| 关闭按钮中心 / 顶边 / 底边 | `HTCLOSE` (20) / (20) / (20) |
+| 按钮下沿再往下 4 px | `HTCLIENT` (1) |
 | 左右边 / 右上角（按钮外侧） | `HTLEFT` (10) / `HTRIGHT` (11) / `HTBOTTOMLEFT` (16) / `HTBOTTOMRIGHT` (17) |
 | 标题栏空白（搜索框左侧） | `HTCLIENT` (1) → QML 收到拖动/双击 |
 
@@ -310,12 +312,15 @@ exstyle = WS_EX_LAYERED | WS_EX_WINDOWEDGE | WS_EX_TOPMOST（0x00080108，Mica �
 
 ### 11.5 强调色边框
 
-- `DWMWA_BORDER_COLOR`：Active 用系统强调色，失活用 `DWMWA_COLOR_DEFAULT`，
-  最大化用 `DWMWA_COLOR_NONE`（见 11.3）。
+- `DWMWA_BORDER_COLOR`：Active 用系统强调色，**失活用固定深色 `#1B1B1B`**，最大化用
+  `DWMWA_COLOR_NONE`（见 11.3）。
+- 失活**不能**回落到 `DWMWA_COLOR_DEFAULT`：窗口去掉 `WS_CAPTION` 后，系统默认边框是浅色的，
+  会在窗口四周留一圈白线（用户反馈的就是它）。改成显式深色后与面板底色连续。
 - 强调色读 `HKCU\Software\Microsoft\Windows\DWM\AccentColor`（ABGR），转 COLORREF（0x00BBGGRR）：
   `AccentColor = 0xFFD47800` → `#0078D4`。读不到再回退 `DwmGetColorizationColor`。
 - `WM_ACTIVATE` 切档；`WM_DWMCOLORIZATIONCOLORCHANGED` 重读强调色（系统改主题色即时生效）。
-- 本机实测：Active 边框像素 `(0,120,212)`；失活时是系统默认灰白边框。
+- 本机实测（150%，四边都采样）：Active 上/左/右/下 `(0,120,212)`；失活 `(27,27,27)`（即 `#1B1B1B`）；
+  最大化时四边都是内容色（`32,32,32` / `28,28,28`），没有浅色线。
 
 ### 11.6 动画
 

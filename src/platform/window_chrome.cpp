@@ -31,15 +31,13 @@ namespace
 /// WM_NCCALCSIZE 抹掉了，只能自己回答；8 DIP 是 Windows 常见的缩放边宽度。
 constexpr int kResizeBorderDip = 8;
 
-/// 系统原生 caption 按钮的布局（DIP）。Win11 的 caption 按钮不用 SM_CXSIZE 那套旧度量：
-/// 实机像素测量得到每个 46×32、右起依次关闭/最大化/最小化、右边距约 8 DIP（窗口边框宽度）、
-/// 顶边贴客户区顶边。最大化时窗口矩形比工作区外扩一圈，按钮会跟着贴到屏幕右缘。
+/// caption 按钮的布局（DIP）：每个 46 宽、**高度等于整条顶栏**，右起依次关闭/最大化/最小化，
+/// 贴住客户区右上角、无缝隙。QML 按同一份矩形自绘（captionButtonRect()），命中区也用它。
 constexpr int kCaptionButtonWidthDip = 46;
-constexpr int kCaptionButtonHeightDip = 32;
 
 /// Main.qml 标题栏右侧给原生按钮预留的宽度（3 × 46 + 余量）。
 constexpr int kCaptionStripWidthDip = 150;
-/// Main.qml 的 header 高度，HTCAPTION 只在这个高度内生效。
+/// Main.qml 的 header 高度：caption 按钮与 HTCAPTION 预留条都用它。
 constexpr int kTitleBarHeightDip = 48;
 
 /// Main.qml 里 caption hover 高亮画在 header(ToolBar) 的 contentItem 内；Fluent 样式的 header
@@ -93,13 +91,14 @@ void updateFrameState(QWindow *window, bool active)
     } else {
         bosun::platform::setWindowBorder(window,
                                          active ? bosun::platform::WindowBorder::Accent
-                                                : bosun::platform::WindowBorder::Default);
+                                                : bosun::platform::WindowBorder::Dark);
     }
 }
 
 /// caption 按钮的位置。按钮由 QML 自绘（DWM 的 caption 已用去掉 WS_SYSMENU 的方式停画），
-/// 所以几何完全由这里定义，QML 和命中测试共用同一份：右起三个 46×32 DIP 的矩形，
-/// **贴住客户区右上角、无缝隙、无额外边距**（客户区覆盖整窗，见 WM_NCCALCSIZE）。
+/// 所以几何完全由这里定义，QML 和命中测试共用同一份：右起三个 46×48 DIP 的矩形
+/// （宽度固定、高度等于整条顶栏），**贴住客户区右上角、无缝隙、无额外边距**
+/// （客户区覆盖整窗，见 WM_NCCALCSIZE）。
 struct CaptionMetrics
 {
     int closeRight = 0;
@@ -121,7 +120,9 @@ bool captionMetrics(QWindow *window, HWND hwnd, CaptionMetrics *metrics)
 
     const qreal dpr = window->devicePixelRatio();
     metrics->buttonWidth = qRound(kCaptionButtonWidthDip * dpr);
-    metrics->buttonHeight = qRound(kCaptionButtonHeightDip * dpr);
+    // 高度 = 整条顶栏：QML 把三个按钮从顶栏顶边画到底边，命中区必须一样高，
+    // 否则按钮下半截点不到。
+    metrics->buttonHeight = qRound(kTitleBarHeightDip * dpr);
     metrics->stripRight = client.right;
     metrics->stripLeft = metrics->stripRight - qRound(kCaptionStripWidthDip * dpr);
     metrics->closeRight = metrics->stripRight;

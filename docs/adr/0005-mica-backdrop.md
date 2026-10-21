@@ -35,7 +35,8 @@
   字形消失但 DWM 仍画关闭键的红底 hover（旧布局、与自绘错位），所以连 `WS_CAPTION` 一起去掉。
   最终样式 `0x16050000`（`WS_THICKFRAME | WS_MAXIMIZEBOX`），`WS_MAXIMIZEBOX` 是 Snap Layouts
   面板的前提；阴影、圆角、强调色边框、贴靠面板实测都保留。
-- **几何只有一个来源**：三个 46×32 DIP、贴客户区右上角无缝隙的矩形（`x = W - 46*(k+1)`），
+- **几何只有一个来源**：三个 46×48 DIP（高度 = 整条顶栏）、贴客户区右上角无缝隙的矩形
+  （`x = W - 46*(k+1)`，`y = 0..48`），
   `WM_NCHITTEST` 回答 `HTMINBUTTON` / `HTMAXBUTTON` / `HTCLOSE`，`captionButtonRect()` 返回
   header contentItem 坐标（减 8 DIP 内边距）供 QML 摆放按钮与高亮。去掉了 `WS_SYSMENU` 后
   `WM_NCLBUTTONDOWN` 里自己执行关闭/最小化/最大化；QML 按钮只画、不挂点击。
@@ -44,8 +45,8 @@
   `WM_ACTIVATE`/`WM_NCACTIVATE`、`WM_NCMOUSEMOVE`/`WM_MOUSEMOVE`（+ `TrackMouseEvent`）与
   命中矩形同源计算；最小化还原后的空白用 `scheduleRepaint()`（`SWP_FRAMECHANGED` + 两帧
   `update()`）修复，在 `WM_SHOWWINDOW`、恢复激活与 `WM_SIZE` 时触发。
-- **系统窗口装饰与 Mica 兼得**：`enableSystemDecorations()` 清掉 `WS_POPUP`、补
-  `WS_CAPTION | WS_THICKFRAME`，用 **WndProc 子类化**在 `WM_NCCALCSIZE` 里把客户区扩回整窗，
+- **系统窗口装饰与 Mica 兼得**：`enableSystemDecorations()` 清掉 `WS_POPUP`、保留
+  `WS_THICKFRAME | WS_MAXIMIZEBOX`，用 **WndProc 子类化**在 `WM_NCCALCSIZE` 里把客户区扩回整窗，
   DWM 因此按"有边框窗口"绘制阴影、圆角、Snap Layouts 与强调色边框。实测分层窗口未受影响
   （exstyle 仍含 `WS_EX_LAYERED`、backdrop 仍读回 2）。
 - **子类化是必需的**：用 `QAbstractNativeEventFilter` 截 `WM_NCCALCSIZE` 会让 Qt 错过最大化时的
@@ -53,7 +54,8 @@
 - **最大化走系统 `ShowWindow(SW_MAXIMIZE/SW_RESTORE)`**：补过装饰后 `QWindow::showMaximized()`
   只改原生 HWND、不同步 QWindow 尺寸与状态；系统路径还能保留最大化/还原动画。
 - **强调色边框**：`DWMWA_BORDER_COLOR`，Active 取 `HKCU\...\DWM\AccentColor`（ABGR），
-  失活恢复系统默认，最大化时去掉边框（`DWMWA_COLOR_NONE`，避免贴边亮线）；
+  失活用固定深色 `#1B1B1B`（不能回落到系统默认——去掉 `WS_CAPTION` 后默认边框是浅色的，
+  会留一圈白线），最大化时去掉边框（`DWMWA_COLOR_NONE`，避免贴边亮线）；
   `WM_ACTIVATE` 与 `WM_DWMCOLORIZATIONCOLORCHANGED` 负责刷新。
 - 面板底色统一用带 20% alpha 的深色（`#CC1B1B1B`）：Mica 可见的同时保持文字对比度；
   `--no-mica` 时回到不透明 `#1b1b1b`。

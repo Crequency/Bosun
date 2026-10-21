@@ -47,12 +47,14 @@ bool setRoundedCorners(QWindow *window, bool rounded);
 enum class WindowBorder
 {
     None,
-    Default,
+    /// 失活态的显式深色。不能用系统默认（DWMWA_COLOR_DEFAULT）：窗口去掉 WS_CAPTION 后，
+    /// 系统默认边框是浅色的，会在窗口四周留一圈白线。
+    Dark,
     Accent
 };
 
 /// 设置窗口边框颜色：Accent 取系统强调色（HKCU\Software\Microsoft\Windows\DWM\AccentColor，
-/// ABGR），Default 恢复系统默认（DWMWA_COLOR_DEFAULT），None 去掉边框（DWMWA_COLOR_NONE）。
+/// ABGR），Dark 用固定深色（#1B1B1B，与面板底色一致），None 去掉边框（DWMWA_COLOR_NONE）。
 /// 切换窗口激活状态、最大化状态或系统强调色变化时由调用方重新调用。
 /// Win11 之外属性不被支持，返回 false。
 bool setWindowBorder(QWindow *window, WindowBorder border);

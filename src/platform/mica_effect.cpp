@@ -33,8 +33,9 @@ constexpr DWORD kDwmwaBorderColor = 34;
 
 constexpr int kDwmWcpDoNotRound = 1;
 constexpr int kDwmWcpRound = 2;
-constexpr DWORD kDwmColorDefault = 0xFFFFFFFF;
 constexpr DWORD kDwmColorNone = 0xFFFFFFFE;
+/// 失活态边框色：COLORREF 0x00BBGGRR，#1B1B1B（与面板底色一致）。
+constexpr DWORD kDwmBorderDark = 0x001B1B1B;
 
 constexpr int kDwmsbtMainWindow = 2;      // Mica
 constexpr int kDwmsbtTransientWindow = 3; // Acrylic
@@ -347,7 +348,7 @@ bool setWindowBorder(QWindow *window, WindowBorder border)
         return false;
     }
 
-    DWORD color = kDwmColorDefault;
+    DWORD color = kDwmBorderDark;
     if (border == WindowBorder::None) {
         color = kDwmColorNone;
     } else if (border == WindowBorder::Accent) {
