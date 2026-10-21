@@ -15,6 +15,7 @@
 
 #include "core/file_operations.h"
 #include "core/search_index.h"
+#include "platform/mica_effect.h"
 #include "platform/shell_icons.h"
 #include "platform/thumbnail_provider.h"
 
@@ -185,6 +186,9 @@ int main(int argc, char *argv[])
         QStringLiteral("Startup directory; skips session restore and session saving "
                        "(automated UI tests must stay inside a scratch directory)."),
         QStringLiteral("dir"));
+    QCommandLineOption noMicaOption(
+        QStringLiteral("no-mica"),
+        QStringLiteral("Disable the Windows 11 system backdrop (Mica); panels stay opaque."));
     parser.addOption(shotOption);
     parser.addOption(selfTestOption);
     parser.addOption(viewOption);
@@ -195,6 +199,7 @@ int main(int argc, char *argv[])
     parser.addOption(pathOption);
     parser.addOption(demoSearchOption);
     parser.addOption(debugPipeOption);
+    parser.addOption(noMicaOption);
     parser.process(app);
 
     if (parser.isSet(selfTestOption)) {
@@ -207,6 +212,16 @@ int main(int argc, char *argv[])
 
     QQuickStyle::setStyle(QStringLiteral("FluentWinUI3"));
     qInfo().noquote() << "[Bosun] Qt Quick Controls style request: FluentWinUI3";
+
+    // --screenshot 走 grabWindow，抓不到 DWM 合成出来的系统背景；截图模式固定关掉 backdrop，
+    // 保证自动化产出的图与是否支持 Mica 无关。
+    const bool micaRequested =
+        !parser.isSet(noMicaOption) && !parser.isSet(shotOption)
+        && bosun::platform::isBackdropSupported();
+
+    // 透明窗口的 alpha buffer 只在创建第一个 QQuickWindow 时生效，必须赶在 QML 建窗之前打开；
+    // 关闭 Mica 时保持不透明，外观与以前完全一致。
+    QQuickWindow::setDefaultAlphaBuffer(micaRequested);
 
     QQmlApplicationEngine engine;
 
@@ -261,6 +276,26 @@ int main(int argc, char *argv[])
                                             parser.value(demoSearchOption));
     engine.rootContext()->setContextProperty(QStringLiteral("debugPipe"),
                                             parser.value(debugPipeOption));
+    engine.rootContext()->setContextProperty(QStringLiteral("micaEnabled"), micaRequested);
+
+    // 窗口创建后再下发 backdrop：先要原生 HWND，也要等 QML 把窗口色设置好。
+    // 下发失败（DWM 拒绝）时把 micaEnabled 改回 false，QML 立刻退回不透明配色。
+    QObject::connect(
+        &engine, &QQmlApplicationEngine::objectCreated, &app,
+        [micaRequested, &engine](QObject *object, const QUrl &) {
+            auto *window = qobject_cast<QQuickWindow *>(object);
+            if (window == nullptr || !micaRequested) {
+                return;
+            }
+            const bool applied = bosun::platform::applySystemBackdrop(window);
+            qInfo().noquote() << "[mica] backdrop applied:" << applied;
+            if (!applied) {
+                engine.rootContext()->setContextProperty(QStringLiteral("micaEnabled"), false);
+                return;
+            }
+            window->setColor(Qt::transparent);
+        },
+        Qt::QueuedConnection);
 
     engine.loadFromModule("Bosun", "Main");
 
