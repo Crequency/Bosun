@@ -33,6 +33,7 @@ ApplicationWindow {
             rightPane.navigate(bootPath)
             fileIndex.setRoots([bootPath])
             root.sessionReady = true
+            root.applyDemoSearch()
             return
         }
         const saved = session.load()
@@ -57,6 +58,7 @@ ApplicationWindow {
         }
         root.sessionReady = true
         root.persistSession()
+        root.applyDemoSearch()
         // 会话恢复会在绑定建立前后多次改路径，这里补一次对齐，避免地址栏停在旧路径。
         Qt.callLater(function () {
             addressField.text = root.activePane ? root.activePane.currentPath : ""
@@ -174,6 +176,14 @@ ApplicationWindow {
         renameDialog.open()
         renameField.forceActiveFocus()
         renameField.selectAll()
+    }
+
+    /// --demo-search：启动即填好搜索词并展开结果，方便无人值守验证搜索/定位链路。
+    function applyDemoSearch() {
+        if (demoSearch.length > 0) {
+            searchField.text = demoSearch
+            root.runSearch()
+        }
     }
 
     property var searchResults: []

@@ -124,7 +124,7 @@ Pane {
                 pane.setCurrentIndex(index)
                 pane.selectOnly(index)
                 const view = pane.viewMode === "icons" ? iconGrid : list
-                view.positionViewAtIndex(index, ListView.Contain)
+                view.positionViewAtIndex(index, ListView.Center)
                 pane.pendingReveal = ""
             }
         }

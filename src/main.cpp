@@ -172,6 +172,10 @@ int main(int argc, char *argv[])
         QStringLiteral("demo-preview"),
         QStringLiteral("Attach the native preview host for this file at startup."),
         QStringLiteral("file"));
+    QCommandLineOption demoSearchOption(
+        QStringLiteral("demo-search"),
+        QStringLiteral("Pre-fill the search box with this text at startup (verification aid)."),
+        QStringLiteral("text"));
     QCommandLineOption pathOption(
         QStringLiteral("path"),
         QStringLiteral("Startup directory; skips session restore and session saving "
@@ -185,6 +189,7 @@ int main(int argc, char *argv[])
     parser.addOption(searchRootOption);
     parser.addOption(demoPreviewOption);
     parser.addOption(pathOption);
+    parser.addOption(demoSearchOption);
     parser.process(app);
 
     if (parser.isSet(selfTestOption)) {
@@ -247,6 +252,8 @@ int main(int argc, char *argv[])
         bootPath = QDir(bootPath).absolutePath();
     }
     engine.rootContext()->setContextProperty(QStringLiteral("bootPath"), bootPath);
+    engine.rootContext()->setContextProperty(QStringLiteral("demoSearch"),
+                                            parser.value(demoSearchOption));
 
     engine.loadFromModule("Bosun", "Main");
 
