@@ -10,7 +10,11 @@
 #include <QQuickWindow>
 #include <QTimer>
 
+#include <QElapsedTimer>
+#include <QVariantMap>
+
 #include "core/file_operations.h"
+#include "core/search_index.h"
 #include "platform/shell_icons.h"
 #include "platform/thumbnail_provider.h"
 
@@ -89,6 +93,47 @@ int runSelfTest()
     return g_failures == 0 ? 0 : 1;
 }
 
+/// 索引 + 搜索的命令行验证入口：不依赖窗口，用于开发期和 CI 里确认索引后端可用。
+int runSearch(const QStringList &roots, const QString &query, int limit)
+{
+    SearchIndex index;
+    if (!roots.isEmpty()) {
+        index.setRoots(roots);
+    }
+
+    QEventLoop loop;
+    QObject::connect(&index, &SearchIndex::buildFinished, &loop, &QEventLoop::quit);
+
+    QElapsedTimer timer;
+    timer.start();
+    index.build();
+    if (index.state() == SearchIndex::Building) {
+        loop.exec();
+    }
+    const qint64 buildMs = timer.elapsed();
+
+    qInfo().noquote() << QStringLiteral("[search] entries=%1 buildMs=%2 source=%3")
+                             .arg(index.entryCount())
+                             .arg(buildMs)
+                             .arg(index.statusText());
+
+    timer.restart();
+    const QVariantList hits = index.query(query, limit);
+    const qint64 queryMs = timer.elapsed();
+
+    for (const QVariant &hit : hits) {
+        const QVariantMap map = hit.toMap();
+        qInfo().noquote() << QStringLiteral("  %1  [%2]")
+                                 .arg(map.value(QStringLiteral("path")).toString())
+                                 .arg(map.value(QStringLiteral("isDir")).toBool()
+                                          ? QStringLiteral("dir")
+                                          : QStringLiteral("file"));
+    }
+    qInfo().noquote() << QStringLiteral("[search] hits=%1 queryMs=%2").arg(hits.size()).arg(queryMs);
+
+    return (index.state() == SearchIndex::Ready && !hits.isEmpty()) ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char *argv[])
@@ -115,14 +160,39 @@ int main(int argc, char *argv[])
     QCommandLineOption demoMenuOption(
         QStringLiteral("demo-menu"),
         QStringLiteral("Pop up the native Shell context menu at (400,300) for verification."));
+    QCommandLineOption searchOption(
+        QStringLiteral("search"),
+        QStringLiteral("Build the file index, run this query, print hits and exit."),
+        QStringLiteral("query"));
+    QCommandLineOption searchRootOption(
+        QStringLiteral("search-root"),
+        QStringLiteral("Restrict indexing to this directory (repeatable)."),
+        QStringLiteral("dir"));
+    QCommandLineOption demoPreviewOption(
+        QStringLiteral("demo-preview"),
+        QStringLiteral("Attach the native preview host for this file at startup."),
+        QStringLiteral("file"));
+    QCommandLineOption pathOption(
+        QStringLiteral("path"),
+        QStringLiteral("Startup directory; skips session restore and session saving "
+                       "(automated UI tests must stay inside a scratch directory)."),
+        QStringLiteral("dir"));
     parser.addOption(shotOption);
     parser.addOption(selfTestOption);
     parser.addOption(viewOption);
     parser.addOption(demoMenuOption);
+    parser.addOption(searchOption);
+    parser.addOption(searchRootOption);
+    parser.addOption(demoPreviewOption);
+    parser.addOption(pathOption);
     parser.process(app);
 
     if (parser.isSet(selfTestOption)) {
         return runSelfTest();
+    }
+    if (parser.isSet(searchOption)) {
+        const int limit = 30;
+        return runSearch(parser.values(searchRootOption), parser.value(searchOption), limit);
     }
 
     QQuickStyle::setStyle(QStringLiteral("FluentWinUI3"));
@@ -170,6 +240,13 @@ int main(int argc, char *argv[])
     const bool demoMenu = parser.isSet(demoMenuOption);
     qInfo().noquote() << "[Bosun] demoMenuMode:" << demoMenu;
     engine.rootContext()->setContextProperty(QStringLiteral("demoMenuMode"), demoMenu);
+    engine.rootContext()->setContextProperty(QStringLiteral("demoPreviewPath"),
+                                            parser.value(demoPreviewOption));
+    QString bootPath = parser.value(pathOption);
+    if (!bootPath.isEmpty()) {
+        bootPath = QDir(bootPath).absolutePath();
+    }
+    engine.rootContext()->setContextProperty(QStringLiteral("bootPath"), bootPath);
 
     engine.loadFromModule("Bosun", "Main");
 

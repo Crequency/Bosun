@@ -184,6 +184,16 @@ QString DirectoryModel::nameAt(int row) const
     return m_entries[static_cast<size_t>(row)].name;
 }
 
+int DirectoryModel::indexOfPath(const QString &path) const
+{
+    for (size_t i = 0; i < m_entries.size(); ++i) {
+        if (m_entries[i].path.compare(path, Qt::CaseInsensitive) == 0) {
+            return int(i);
+        }
+    }
+    return -1;
+}
+
 bool DirectoryModel::isDirAt(int row) const
 {
     if (row < 0 || row >= int(m_entries.size())) {

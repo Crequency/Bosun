@@ -74,6 +74,7 @@ public:
 
     Q_INVOKABLE QString pathAt(int row) const;
     Q_INVOKABLE QString nameAt(int row) const;
+    Q_INVOKABLE int indexOfPath(const QString &path) const;
     Q_INVOKABLE bool isDirAt(int row) const;
     Q_INVOKABLE void reload();
     Q_INVOKABLE QString parentPath() const;

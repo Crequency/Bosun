@@ -15,7 +15,8 @@ Bosun/
 ├─ build/               # 构建产物（不入版本库）
 ├─ docs/
 │  ├─ adr/              # 架构决策记录
-│  └─ images/           # UI 快照
+│  ├─ images/           # UI 快照
+│  └─ dev-notes.md      # 开发笔记：构建/验证/测试隔离/踩坑（接手必读）
 ├─ scripts/
 │  ├─ bootstrap.ps1     # 首次引导：建 venv + 下载 Qt / MinGW（多镜像回退）
 │  ├─ env.ps1           # 进入开发环境（仅当前进程）
@@ -92,15 +93,25 @@ cmake --build --preset debug
 - [x] 剪贴板：`CF_HDROP` + `Preferred DropEffect`
 - [x] OLE 拖放：拖入（`DropArea`）与拖出（`QDrag`）
 - [x] 预览面板：文本（含 dotfile）/ 图片 / 文件属性
-- [x] 右键菜单（自绘：打开 / 复制 / 剪切 / 粘贴 / 重命名 / 删除 / 新建 / 刷新 / 资源管理器定位）
-- [x] 自测入口 `--self-test`、快照入口 `--screenshot`、视图参数 `--view`
+- [x] 右键菜单：条目上弹 **Windows 原生 Shell 菜单**（`IContextMenu`，带出 7-Zip / Git 等扩展项），
+      空白区域弹自绘菜单（打开 / 复制 / 剪切 / 粘贴 / 重命名 / 删除 / 新建 / 刷新 / 资源管理器定位）
+- [x] 多选：Ctrl 点击切换、Shift 点击范围、Ctrl+A 全选、Esc 取消、空白区域拖拽框选；
+      复制 / 剪切 / 删除 / 拖出全部走多选路径（重命名限单选）
+- [x] 自测入口 `--self-test`、快照入口 `--screenshot`、视图参数 `--view`、
+      测试隔离参数 `--path <dir>`
 
 ### 待办
 
-- [ ] 真正的 Shell 右键菜单（`IContextMenu`，带出 7-Zip / Git 扩展项）
-- [ ] 多选（Ctrl / Shift 点击、框选）
-- [ ] `IPreviewHandler` 预览宿主（PDF / Office / 视频）
-- [ ] MFT/USN 索引与秒级全盘搜索
+- [ ] `IPreviewHandler` 预览宿主（PDF / Office / 视频）（进行中）
+- [ ] MFT/USN 索引与秒级全盘搜索（后端进行中，搜索框 UI 待接）
+- [ ] 空白区域的 Shell 文件夹背景菜单（新建 / 粘贴 / 显示设置）
+- [ ] 键盘上下键与多选联动（当前方向键只移动 currentIndex，不改变选择）
+
+## 开发文档
+
+- [docs/dev-notes.md](docs/dev-notes.md)：构建/运行/三种验证手段、**测试隔离硬规则**、
+  已踩过的坑、并行开发约定、上下文纪律、里程碑验收清单。
+- [docs/adr/](docs/adr/)：架构决策记录（技术栈 / 开发环境 / 原生右键菜单）。
 
 ## 已知事项
 

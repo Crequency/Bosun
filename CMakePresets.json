@@ -28,10 +28,24 @@
       "inherits": "base",
       "displayName": "MinGW Release",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "agent-search",
+      "inherits": "base",
+      "displayName": "MinGW Debug（并行工作流：搜索索引）",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+    },
+    {
+      "name": "agent-preview",
+      "inherits": "base",
+      "displayName": "MinGW Debug（并行工作流：预览宿主）",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
     }
   ],
   "buildPresets": [
     { "name": "debug", "configurePreset": "debug" },
-    { "name": "release", "configurePreset": "release" }
+    { "name": "release", "configurePreset": "release" },
+    { "name": "agent-search", "configurePreset": "agent-search" },
+    { "name": "agent-preview", "configurePreset": "agent-preview" }
   ]
 }

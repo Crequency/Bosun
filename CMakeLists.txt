@@ -12,22 +12,11 @@ find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Quick QuickControls2)
 
 qt_standard_project_setup()
 
-qt_add_executable(Bosun WIN32
-    src/main.cpp
-    src/core/file_utils.cpp
-    src/core/directory_model.cpp
-    src/core/tabbed_directory.cpp
-    src/core/session_store.cpp
-    src/core/file_operations.cpp
-    src/core/clipboard_helper.cpp
-    src/platform/win_fs.cpp
-    src/platform/shell_icons.cpp
-    src/platform/drag_helper.cpp
-    src/platform/system_places.cpp
-    src/platform/file_inspector.cpp
-    src/platform/thumbnail_provider.cpp
-    src/platform/shell_context_menu.cpp
-)
+# 新增源文件不需要改本文件：CONFIGURE_DEPENDS 让 ninja 在目录变化时自动重新 glob。
+file(GLOB_RECURSE BOSUN_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
+file(GLOB_RECURSE BOSUN_HEADERS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.h")
+
+qt_add_executable(Bosun WIN32 ${BOSUN_SOURCES})
 
 target_include_directories(Bosun PRIVATE
     src
@@ -45,15 +34,7 @@ qt_add_qml_module(Bosun
         NavigationSidebar.qml
         PreviewPanel.qml
     SOURCES
-        src/core/directory_model.h
-        src/core/tabbed_directory.h
-        src/core/session_store.h
-        src/core/file_operations.h
-        src/core/clipboard_helper.h
-        src/platform/drag_helper.h
-        src/platform/system_places.h
-        src/platform/file_inspector.h
-        src/platform/shell_context_menu.h
+        ${BOSUN_HEADERS}
 )
 
 target_link_libraries(Bosun PRIVATE

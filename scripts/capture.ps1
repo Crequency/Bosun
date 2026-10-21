@@ -6,9 +6,11 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('debug','release')][string]$Preset = 'debug',
+    [string]$Preset = 'debug',
     [int]$WaitMs = 6000,
-    [string]$OutFile = ''
+    [string]$OutFile = '',
+    # 传给 Bosun 的额外参数，例如 -AppArgs '--path','D:\Temp\Bosun-Test'
+    [string[]]$AppArgs = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -31,6 +33,9 @@ public class BosunCapture {
 }
 
 $root = Split-Path -Parent $PSScriptRoot
+if (-not (Test-Path (Join-Path $root "build\$Preset\CMakeCache.txt"))) {
+    throw "Unknown preset '$Preset'（build\$Preset 未配置）"
+}
 $exe = Join-Path $root "build\$Preset\bin\Bosun.exe"
 if (-not (Test-Path $exe)) { throw "Not built: $exe" }
 
@@ -40,7 +45,7 @@ if (-not $OutFile) {
     $OutFile = Join-Path $root ("build\capture-" + (Get-Date -Format 'yyyyMMdd-HHmmss') + ".png")
 }
 
-$p = Start-Process -FilePath $exe -PassThru -RedirectStandardError $log -RedirectStandardOutput ($log + '.out')
+$p = Start-Process -FilePath $exe -ArgumentList $AppArgs -PassThru -RedirectStandardError $log -RedirectStandardOutput ($log + '.out')
 Start-Sleep -Milliseconds $WaitMs
 $p.Refresh()
 

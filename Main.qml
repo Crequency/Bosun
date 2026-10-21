@@ -22,6 +22,13 @@ ApplicationWindow {
     }
 
     Component.onCompleted: {
+        // --path 用于自动化测试：固定到临时目录，且不读也不写用户会话。
+        if (bootPath.length > 0) {
+            leftPane.navigate(bootPath)
+            rightPane.navigate(bootPath)
+            root.sessionReady = true
+            return
+        }
         const saved = session.load()
         if (saved.leftTabs && saved.leftTabs.length > 0) {
             leftPane.restoreTabs(saved.leftTabs)
@@ -44,6 +51,10 @@ ApplicationWindow {
         }
         root.sessionReady = true
         root.persistSession()
+        // 会话恢复会在绑定建立前后多次改路径，这里补一次对齐，避免地址栏停在旧路径。
+        Qt.callLater(function () {
+            addressField.text = root.activePane ? root.activePane.currentPath : ""
+        })
     }
 
     onClosing: root.persistSession()
@@ -56,7 +67,7 @@ ApplicationWindow {
     }
 
     function persistSession() {
-        if (!root.sessionReady) {
+        if (!root.sessionReady || bootPath.length > 0) {
             return
         }
         session.save({
@@ -137,13 +148,17 @@ ApplicationWindow {
     }
 
     function beginRename() {
-        const path = root.activePane ? root.activePane.selectedPath() : ""
-        if (!path) {
+        const paths = root.activePane ? root.activePane.selectedPaths() : []
+        if (paths.length === 0) {
             root.toast(qsTr("请先选中一个项目"), false)
             return
         }
+        if (paths.length > 1) {
+            root.toast(qsTr("重命名一次只能处理一个项目"), false)
+            return
+        }
         renameField.text = root.activePane.selectedName()
-        renameDialog.targetPath = path
+        renameDialog.targetPath = paths[0]
         renameDialog.open()
         renameField.forceActiveFocus()
         renameField.selectAll()
@@ -193,6 +208,8 @@ ApplicationWindow {
     Shortcut { sequences: [StandardKey.Close]; onActivated: if (root.activePane) root.activePane.closeCurrentTab() }
     Shortcut { sequences: ["Ctrl+Shift+N"]; onActivated: root.beginNewFolder() }
     Shortcut { sequences: ["Backspace"]; onActivated: if (root.activePane) root.activePane.goUp() }
+    Shortcut { sequences: [StandardKey.SelectAll]; onActivated: if (root.activePane) root.activePane.selectAllRows() }
+    Shortcut { sequences: ["Escape"]; onActivated: if (root.activePane) root.activePane.clearSelection() }
     Shortcut { sequences: ["Return"]; onActivated: {
         if (root.activePane && root.activePane.selectedIsDir()) {
             root.activePane.navigate(root.activePane.selectedPath())

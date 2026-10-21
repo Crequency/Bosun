@@ -1,0 +1,106 @@
+# 开发笔记（接手前必读）
+
+给继任者的操作手册：怎么构建、怎么验证、哪些坑已经踩过、并行开发时谁改哪些文件。
+
+## 1. 现状
+
+里程碑 M1–M11 已完成（目录枚举 / 图标 / 缩略图 / 多标签 / 多窗格 / 文件操作 / 剪贴板 /
+OLE 拖放 / 会话持久化 / 预览面板 / 原生 Shell 上下文菜单）。目标与验收标准始终以
+`README.md` 的「当前状态」为准，本文件只记录**怎么做事**和**为什么这么做**。
+
+## 2. 构建与运行
+
+```powershell
+.\scripts\env.ps1            # 必须用点号 source：只注入当前进程，不写系统环境
+cmake --preset debug
+cmake --build --preset debug
+.\build\debug\bin\Bosun.exe
+```
+
+- 工具链全部在 `.toolchain/`（Qt 6.8.3 mingw_64 + MinGW 13.1），不入版本库，删除即回滚。
+- `CMakeLists.txt` 用 `file(GLOB_RECURSE ... CONFIGURE_DEPENDS)` 收集 `src/**/*.cpp|h`：
+  **新增源文件不用改 CMake**，ninja 会自动重新 glob。QML 里的 `QML_ELEMENT` 类被 glob 到
+  `SOURCES` 后自动注册，所以新文件只要有 `QML_ELEMENT` 就能直接在 QML 里用。
+- Windows 会锁住运行中的 exe：**重新链接前必须先关掉 Bosun**，否则报
+  `ld: cannot open output file bin\Bosun.exe: Permission denied`。
+
+## 3. 测试隔离（硬规则）
+
+**任何自动化 UI 操作（点击、拖拽、删除、重命名、截图）只允许在 D:\Temp\Bosun-Test 下进行。**
+
+- 该目录已经建好夹具：子目录 / 空目录 / 深层嵌套 / 隐藏文件 / 12 个 txt / png / bin / 15MB 大文件，
+  共 25 项，可以随意删改。
+- 启动测试一律带 --path D:\Temp\Bosun-Test：Bosun 会直接导航到该目录，
+  **既不读也不写用户会话**，不会污染真实布局，也不会跑到工作区去。
+- 工作区 D:\Projects\Crequency\Bosun 只用于构建和读代码，**绝不允许**在它上面跑
+  会改文件系统的自动化流程。历史上一次误点就可能删掉源码。
+- 屏幕抓取：scripts\capture.ps1 -Preset debug -AppArgs '--path','D:\Temp\Bosun-Test'
+
+## 4. 验证手段（三种，别混用）
+
+| 手段 | 命令 | 能验证什么 |
+|---|---|---|
+| 逻辑自测 | `Bosun.exe --self-test` | 文件操作（复制/移动/重命名/删除/冲突改名），不依赖窗口 |
+| 场景快照 | `Bosun.exe --screenshot build\x.png` | QML 场景图，1500ms 后 `grabWindow()` 存盘即退出 |
+| 屏幕抓取 | `.\scripts\capture.ps1 -Preset debug` | 真实窗口像素，**包含原生子窗口/HWND** |
+
+关键区别：`grabWindow()` 只抓 Qt 场景图，**抓不到任何原生子 HWND**（IPreviewHandler 预览、
+原生菜单）。验证这类东西必须用屏幕抓取。
+
+程序是 WIN32 子系统（`-mwindows`），控制台默认吞掉 stdout/stderr。命令行验证要这样取日志：
+
+```powershell
+$env:QT_ASSUME_STDERR_HAS_CONSOLE='1'
+$p = Start-Process -FilePath ".\build\debug\bin\Bosun.exe" -ArgumentList @('--search','readme') `
+     -PassThru -Wait -RedirectStandardError "$env:TEMP\o.log"
+Get-Content "$env:TEMP\o.log" -Encoding utf8
+```
+
+直接 `& .\Bosun.exe --search x 2>&1` 是**看不到输出**的，别浪费时间在重定向上试错。
+
+## 5. 已踩过的坑
+
+- **QML `ListView` 没有 `background` 属性**。`Flickable` 子类都没有；想给空白区域加右键菜单
+  必须外层包一个 `Item`，先声明 `MouseArea` 再声明 `ListView`（后声明的在上层），否则运行期
+  报 `Cannot assign to non-existent property "background"` 并直接崩。
+- **QML 运行期错误会静默退出**（无控制台时看不到）。排查顺序：先 `--screenshot`，
+  失败说明场景加载失败；再把 stderr 重定向到文件看第一条 `Cannot assign`。
+- **文件夹图标曾显示成磁盘图标**：`SHGetFileInfoW` 传 `SHGFI_USEFILEATTRIBUTES` 时，目录要同时
+  给 `FILE_ATTRIBUTE_DIRECTORY`，只给路径不会识别。修复在 `src/platform/shell_icons.cpp`。
+- **原生 Shell 菜单的 command id 从 1 开始**，回调里要 `command - 1` 才能得到 `lpVerb` 偏移。
+- Qt 官方 MinGW 包是 **msvcrt** 运行时，不能混 UCRT 版 MinGW；Qt 6.10+ 仓库结构与 aqtinstall
+  3.3.0 不兼容，先别升级。
+- 中文输出在 PowerShell 里按 GBK 解释会乱码，`Get-Content` 加 `-Encoding utf8`。
+
+## 6. 并行开发约定（Team）
+
+多个 agent 共享同一份工作区文件系统时：
+
+- 每个工作流用自己的 **CMake preset + 构建目录**，互不抢 exe 锁：
+  `debug`（Lead）、`agent-search`（索引）、`agent-preview`（预览）。
+- 写作用域必须互斥，写进 Team 任务里。共享文件（`CMakeLists.txt`、`CMakePresets.json`、
+  `src/main.cpp`、`Main.qml`、`FilePane.qml`、`README.md`）只由 Lead 改。
+- 接口先行：Lead 先写好头文件契约（`src/core/search_index.h`、
+  `src/platform/preview_host.h`）和 CLI 验证入口，队友只填实现。
+- `git` 只由 Lead 提交，避免 index.lock 争用；每个里程碑一个 commit 当检查点。
+
+## 7. 上下文纪律（上一任就是死在这里）
+
+上一个会话（CommandCode 渠道）在 turn 15 被 **Cloudflare 1102 Worker exceeded resource limits**
+打断：请求体太大，网关直接把整个 turn 打死，5 次重试全灭，会话报废。教训：
+
+- **上下文到 70% 就必须 compact**，不要指望"再撑一轮"。
+- 大文件永远用 `grep` 定位 + `read` 的 offset/limit 读片段；不要把几万行整文件灌进上下文。
+- 结论写进文档，不要留在对话里靠记忆。
+- 截图、日志这类大块输出只取需要的部分（`Select-Object -Last N`、`Select-String`）。
+
+## 8. 里程碑验收清单
+
+每个里程碑收尾都过一遍：
+
+1. `cmake --build --preset debug` 零错误零新增 warning；
+2. `Bosun.exe --self-test` 全 PASS；
+3. `Bosun.exe --screenshot` 能出图，肉眼确认没有布局崩坏；
+4. 涉及原生窗口/菜单的，用 `capture.ps1` 抓真实像素；
+5. `README.md` 的「已完成 / 待办」同步；
+6. `git commit`（中文提交信息，说清做了什么、怎么验证的）。
