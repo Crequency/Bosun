@@ -352,7 +352,9 @@ LRESULT CALLBACK chromeWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM
         // 系统按 WM_NCHITTEST=HTMAXBUTTON 自己弹的，与这里的点击处理无关。
         switch (wParam) {
         case HTCLOSE:
-            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+            // 和 min/max 一样走系统命令：SC_CLOSE 由 DefWindowProc 派发 WM_CLOSE，
+            // Qt 照常收到 closeEvent（会话保存不受影响），DWM 也能播关闭过渡。
+            SendMessageW(hwnd, WM_SYSCOMMAND, SC_CLOSE, 0);
             return 0;
         case HTMINBUTTON:
             // 用系统命令而不是直接 ShowWindow：SC_* 由 DefWindowProc 处理，走完整的窗口状态
@@ -768,9 +770,17 @@ void WindowChrome::toggleMaximize(QQuickWindow *window)
 
 void WindowChrome::close(QQuickWindow *window)
 {
-    if (window != nullptr) {
-        window->close();
+    if (window == nullptr) {
+        return;
     }
+#ifdef Q_OS_WIN
+    // 走系统命令而不是 QWindow::close()：后者直接销毁窗口，DWM 的关闭过渡来不及播。
+    if (const HWND hwnd = reinterpret_cast<HWND>(window->winId())) {
+        SendMessageW(hwnd, WM_SYSCOMMAND, SC_CLOSE, 0);
+        return;
+    }
+#endif
+    window->close();
 }
 
 bool WindowChrome::isMaximized(QQuickWindow *window) const

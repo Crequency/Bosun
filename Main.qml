@@ -15,9 +15,9 @@ ApplicationWindow {
     // 分层窗口按 alpha 命中，透明边缘还会让鼠标点穿（右边框拖不动）。
     background: Rectangle {
         anchors.fill: parent
-        // 204 太透：Mica 的亮色会从没被面板盖住的边缘透出来，在窗口四周形成一圈浅灰
-        // （用户报的"灰圈"）。提到 230 后边缘亮度落到接近面板色，仍保留一点 Mica。
-        color: micaEnabled ? "#E61B1B1B" : "#1b1b1b"
+        // Mica 模式下这一层必须完全透明：它会垫在所有面板下面，任何不透明都会和面板的
+        // 半透明叠加（0.9 + 0.8×0.1 ≈ 0.98），Mica 就彻底看不见了。
+        color: micaEnabled ? "transparent" : "#1b1b1b"
     }
 
     /// 默认自绘标题栏（frameless）：只有它会让 Qt 建分层窗口，Mica 才能透到客户区。
@@ -359,7 +359,8 @@ ApplicationWindow {
         // 这里给它一条与侧栏同色的底，让标题栏和其余面板一致。
         background: Rectangle {
             implicitHeight: 48
-            color: micaEnabled ? "#E61B1B1B" : "#1b1b1b"
+            // 与侧栏/文件面板同一个 alpha：整窗均匀透出 Mica，不会只有边缘一圈变色。
+            color: micaEnabled ? "#A61B1B1B" : "#1b1b1b"
         }
 
         contentItem: Item {
@@ -539,7 +540,7 @@ ApplicationWindow {
 
         background: Rectangle {
             implicitHeight: 30
-            color: micaEnabled ? "#E61B1B1B" : "#1b1b1b"
+            color: micaEnabled ? "#A61B1B1B" : "#1b1b1b"
         }
 
         RowLayout {

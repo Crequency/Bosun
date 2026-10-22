@@ -44,7 +44,7 @@ Pane {
     padding: 0
     clip: true
     /// 窗口 frameless 后没有兜底底色，面板自己给；Mica 开启时带 20% alpha 让系统背景透出。
-    background: Rectangle { color: micaEnabled ? "#CC1B1B1B" : "#1b1b1b" }
+    background: Rectangle { color: micaEnabled ? "#A61B1B1B" : "#1b1b1b" }
 
     FileInspector {
         id: inspector
