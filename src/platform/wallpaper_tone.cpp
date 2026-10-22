@@ -55,11 +55,11 @@ double wallpaperLuminance()
 double surfaceAlphaForLuminance(double luminance)
 {
     if (luminance < 0.0) {
-        return 0.55;
+        return 0.50;
     }
-    // 0.42..0.72：暗壁纸下留出接近一半的透明度，Mica 的磨砂层次才立得住；
-    // 亮壁纸仍然收到 0.72 保证文字对比度。
-    return 0.42 + 0.30 * qBound(0.0, luminance, 1.0);
+    // 0.35..0.65：暗壁纸下透出六成，Mica 的磨砂层次和壁纸明暗都能看出来；
+    // 亮壁纸收到 0.65，深色文字压在透亮背景上仍然可读。
+    return 0.35 + 0.30 * qBound(0.0, luminance, 1.0);
 }
 
 } // namespace bosun::platform
