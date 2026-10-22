@@ -205,3 +205,31 @@ $p = Start-Process .\build\debug\bin\Bosun.exe -ArgumentList @("--path","D:\Temp
   那次刷新；直接 `CopyFromScreen` 很可能抓到压在它上面的窗口（同样大小的实例会
   完全重叠在同一个默认位置）。
 
+## 13. Mica 边缘发亮 与 ToolBar 隐式高度（同一天踩到的两件事）
+
+### 13.1 那圈灰来自"没被面板盖住的半透明窗口底"
+
+不用靠屏幕：`--path` 实例 + `shot`（`grabWindow`）抓 QML 层，逐像素看 **alpha** 就能定位。
+
+- 窗口顶部整条标题栏（48 DIP）、底部状态栏：alpha = **204**（只有 `#CC1B1B1B` 窗口底）；
+- 左右面板：alpha = **245~255**（基本不透明）。
+
+Mica 的亮色就从这两条半透明带透出来，表现成窗口上下沿一圈浅灰。修法：`header` /
+`footer` 各给自己一条底，窗口底 204 → 230；改完同一位置抓图 alpha 253、rgb 26,26,26。
+
+**代价**：窗口底透明度 20% → 7%，Mica 可见度明显变淡。要更明显的 Mica 就得接受边缘发亮，
+这是同一件事，不要指望两全。
+
+### 13.2 给 `ToolBar` 换 `background` 会让它塌高
+
+Fluent 的 `ToolBar` 隐式高度来自样式自己的 `background`。把它换成自定义 `Rectangle` 后，
+`implicitHeight` 退回 `contentItem.implicitHeight`（我们的 contentItem 是裸 `Item`，= 0），
+header 直接塌掉，Tab 条与列表顶到标题栏上。
+
+修法：显式写回 `implicitHeight`。header 必须是 **48**（等于 `WindowChrome` 的
+`kTitleBarHeightDip`，否则三个自绘 caption 按钮的命中区错位），footer 30；`background`
+里也各带一个 `implicitHeight` 兜底。
+
+判断是否塌了：抓整窗图，量 Tab 条顶部到窗口顶的距离，正常是 48 DIP（150% 下 72 物理像素）。
+
+
