@@ -232,29 +232,31 @@ header 直接塌掉，Tab 条与列表顶到标题栏上。
 
 判断是否塌了：抓整窗图，量 Tab 条顶部到窗口顶的距离，正常是 48 DIP（150% 下 72 物理像素）。
 
-## 14. Mica（分层窗口）与原生窗口动画互斥
+## 14. 原生窗口动画的前提：保留 WS_CAPTION / WS_SYSMENU
 
-要 Windows 自带的最小化 / 最大化 / 还原过渡，窗口就**不能是分层窗口**（`WS_EX_LAYERED`）：
-Windows 把分层窗口的内容合成交给应用，DWM 的 window transitions 会退化成瞬切。
-而 Mica 需要逐像素 alpha，Qt 只在 `QQuickWindow::setDefaultAlphaBuffer(true)` + frameless
-时才把窗口建成分层窗口。
+症状：最小化 / 最大化 / 还原全是瞬切，无论用 `ShowWindow` 还是 `WM_SYSCOMMAND`。
 
-所以这两件事只能二选一，现在的取舍是**默认给动画**：
+**一度误判成「Mica 的分层窗口吃掉了动画」**——这个结论是错的，记在这里免得再走一遍：
+改成不透明窗口（`exstyle & WS_EX_LAYERED == 0`）之后仍然瞬切。真正的原因是样式位：
+之前为了不让 DWM 画重复的 caption 按钮，把 `WS_CAPTION | WS_SYSMENU` 一起清掉了，
+系统就不再把这个窗口当**标准窗口**，三种状态切换一律原地瞬切。
 
-- 默认（不透明窗口，`exstyle` 里没有 `WS_EX_LAYERED`）：有原生动画，没有 Mica；
-- `--mica`：有 Mica（分层窗口），三个 caption 按钮瞬切。
+修法：只清 `WS_POPUP`，保留 `WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MAXIMIZEBOX |
+WS_MINIMIZEBOX`；客户区仍由 `WM_NCCALCSIZE` 扩回整窗，DWM 不会画出真标题栏。
+分层窗口（Mica）是否另外影响动画，没有单独验证过——如果要再确认，就拿 `--mica` 与
+默认模式各点一次三键对比。
 
-顺带改掉的：
+顺带的两个结论：
 
-- 三键一律走 `WM_SYSCOMMAND`（`SC_MINIMIZE / SC_MAXIMIZE / SC_RESTORE`），并补上
-  `WS_MINIMIZEBOX`。直接 `ShowWindow` 也能切状态，但系统命令才是「用户在点 caption 按钮」
-  的那条路径，DWM 按正常流程播过渡。注意 `WS_MINIMIZEBOX` 单独加**不会**让 DWM 画按钮
-  （画按钮需要 `WS_SYSMENU` + `WS_CAPTION`），所以样式仍然干净。
-- 判断当前是不是分层窗口：`GetWindowLongPtr(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED`，
-  默认模式应当是 0。
+- 三键走 `WM_SYSCOMMAND`（`SC_MINIMIZE / SC_MAXIMIZE / SC_RESTORE`）比直接 `ShowWindow`
+  更接近「用户点 caption 按钮」的那条路径，保留这个写法。
+- 判断是不是分层窗口：`GetWindowLongPtr(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED`。Mica 模式为真，
+  默认（不透明）为假。
 
-**教训**：凡是「要不要透明」这类需求，先想清楚它会不会把窗口变成分层窗口——那是一个
-会连带影响窗口动画、DWM 边框、点击穿透、合成帧的一揽子开关，不是纯视觉选项。
+**教训**：frameless 窗口最容易踩的不是「怎么去掉标题栏」，而是「去掉之后系统还认不认它是
+标准窗口」——动画、Snap Layouts、任务栏行为都挂在那些样式位上。每次拿掉一个样式位，
+都要把这几件事重新验一遍。
 
-
+<!-- 2026-10-22 的错误结论，留一行存档：当时以为「分层窗口吃掉了动画」，
+     后来实测非分层窗口同样瞬切，真正的缺口是 WS_CAPTION / WS_SYSMENU。 -->
 

@@ -548,9 +548,13 @@ bool enableSystemDecorations(QQuickWindow *window)
     //  - WS_CAPTION / WS_SYSMENU：DWM 画 caption 按钮与 caption hover 的来源。去掉 WS_SYSMENU
     //    字形就没了，但 DWM 仍会给关闭按钮画 hover 红底（位置是它自己的旧布局，和自绘按钮错开），
     //    所以连 WS_CAPTION 一起去掉——实测阴影、圆角、贴靠面板都还在，hover 也彻底干净。
+    // 关键：**保留 WS_CAPTION | WS_SYSMENU**。Windows 只给"标准窗口"播
+    // minimize/maximize/restore 过渡；把这两个位去掉后，系统把窗口当成没有标题栏的
+    // 裸窗口，三种状态切换一律瞬切（实测：去掉后怎么调 ShowWindow/SC_* 都没有动画）。
+    // 客户区仍由上面的 WM_NCCALCSIZE 扩回整窗，DWM 不会真的画出标题栏。
     LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-    style &= ~static_cast<LONG_PTR>(WS_POPUP | WS_SYSMENU | WS_CAPTION);
-    style |= WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX;
+    style &= ~static_cast<LONG_PTR>(WS_POPUP);
+    style |= WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_CAPTION | WS_SYSMENU;
     SetWindowLongPtrW(hwnd, GWL_STYLE, style);
     SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
                  SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
