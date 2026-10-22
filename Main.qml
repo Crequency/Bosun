@@ -109,16 +109,6 @@ ApplicationWindow {
         root.sessionReady = true
         root.persistSession()
         root.applyDemoSearch()
-
-        // 首次合成时窗口边缘可能残留旧帧（一圈灰边），轻微 nudge 一次强制整窗重绘。
-        // 真因是会话恢复在首帧之后改窗口尺寸，分层窗口那一圈没被重绘。
-        Qt.callLater(function () {
-            const w = root.width
-            root.width = w + 1
-            Qt.callLater(function () {
-                root.width = w
-            })
-        })
     }
 
     onClosing: root.persistSession()
