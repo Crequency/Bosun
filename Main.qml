@@ -15,7 +15,9 @@ ApplicationWindow {
     // 分层窗口按 alpha 命中，透明边缘还会让鼠标点穿（右边框拖不动）。
     background: Rectangle {
         anchors.fill: parent
-        color: micaEnabled ? "#CC1B1B1B" : "#1b1b1b"
+        // 204 太透：Mica 的亮色会从没被面板盖住的边缘透出来，在窗口四周形成一圈浅灰
+        // （用户报的"灰圈"）。提到 230 后边缘亮度落到接近面板色，仍保留一点 Mica。
+        color: micaEnabled ? "#E61B1B1B" : "#1b1b1b"
     }
 
     /// 默认自绘标题栏（frameless）：只有它会让 Qt 建分层窗口，Mica 才能透到客户区。
@@ -347,6 +349,12 @@ ApplicationWindow {
         id: titleBar
         padding: 0
 
+        // ToolBar 默认不画背景，整条标题栏只有窗口的半透明底，Mica 会在最上沿透出一圈亮边。
+        // 这里给它一条与侧栏同色的底，让标题栏和其余面板一致。
+        background: Rectangle {
+            color: micaEnabled ? "#E61B1B1B" : "#1b1b1b"
+        }
+
         contentItem: Item {
             // 拖动区放在底层：按钮和输入框优先收事件，空白处的按下交给系统移动窗口。
             MouseArea {
@@ -518,6 +526,11 @@ ApplicationWindow {
     }
 
     footer: ToolBar {
+        // 同 header：footer 也要自己的底，否则窗口最下沿同样会透出一圈 Mica 亮边。
+        background: Rectangle {
+            color: micaEnabled ? "#E61B1B1B" : "#1b1b1b"
+        }
+
         RowLayout {
             spacing: 12
 
