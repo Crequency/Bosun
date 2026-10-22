@@ -384,7 +384,8 @@ ApplicationWindow {
         background: Rectangle {
             implicitHeight: 48
             // 与侧栏/文件面板同一个 alpha：整窗均匀透出 Mica，不会只有边缘一圈变色。
-            color: micaEnabled ? "#A61B1B1B" : "#1b1b1b"
+            // surfaceAlpha 由壁纸平均亮度自适应（wallpaper_tone.cpp）。
+            color: micaEnabled ? Qt.rgba(0.10588, 0.10588, 0.10588, surfaceAlpha) : "#1b1b1b"
         }
 
         contentItem: Item {
@@ -564,7 +565,7 @@ ApplicationWindow {
 
         background: Rectangle {
             implicitHeight: 30
-            color: micaEnabled ? "#A61B1B1B" : "#1b1b1b"
+            color: micaEnabled ? Qt.rgba(0.10588, 0.10588, 0.10588, surfaceAlpha) : "#1b1b1b"
         }
 
         RowLayout {

@@ -17,6 +17,7 @@
 #include "core/file_operations.h"
 #include "core/search_index.h"
 #include "platform/mica_effect.h"
+#include "platform/wallpaper_tone.h"
 #include "platform/shell_icons.h"
 #include "platform/window_chrome.h"
 #include "platform/thumbnail_provider.h"
@@ -296,6 +297,14 @@ int main(int argc, char *argv[])
     engine.rootContext()->setContextProperty(QStringLiteral("framelessWindow"), framelessWindow);
     // 先按不透明建窗（避免半透明面板叠在还没上 backdrop 的窗口上），下发成功后再切半透明配色。
     engine.rootContext()->setContextProperty(QStringLiteral("micaEnabled"), false);
+
+    // 面板不透明度按壁纸整体明暗自适应（见 wallpaper_tone.h）：亮壁纸更实、暗壁纸更透。
+    // 只需要算一次：壁纸切换要重启才生效，换来的是渲染路径上零成本。
+    const double wallpaperLuminance = bosun::platform::wallpaperLuminance();
+    const double surfaceAlpha = bosun::platform::surfaceAlphaForLuminance(wallpaperLuminance);
+    qInfo().noquote() << "[mica] wallpaper luminance:" << wallpaperLuminance
+                      << "surface alpha:" << surfaceAlpha;
+    engine.rootContext()->setContextProperty(QStringLiteral("surfaceAlpha"), surfaceAlpha);
 
     // 窗口创建后再下发 backdrop：先要原生 HWND，也要等 QML 把窗口色和 frameless flag 设好。
     QObject::connect(
