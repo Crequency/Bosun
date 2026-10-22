@@ -556,7 +556,10 @@ bool enableSystemDecorations(QQuickWindow *window)
     // 客户区仍由上面的 WM_NCCALCSIZE 扩回整窗，DWM 不会真的画出标题栏。
     LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
     style &= ~static_cast<LONG_PTR>(WS_POPUP);
-    style |= WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_CAPTION | WS_SYSMENU;
+    // 只保留 WS_CAPTION（窗口过渡动画需要它），**不加 WS_SYSMENU**：DWM 画 caption 按钮
+    // 字形靠的是 WS_SYSMENU，去掉后它不再画（最多在 hover 时画一圈红底，位置也由我们的
+    // WM_NCHITTEST 控制）。
+    style |= WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_CAPTION;
     SetWindowLongPtrW(hwnd, GWL_STYLE, style);
     SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
                  SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);

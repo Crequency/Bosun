@@ -124,7 +124,31 @@ ApplicationWindow {
         onTriggered: titleChrome.requestRepaint()
     }
 
-    onClosing: root.persistSession()
+    // 关闭过渡：自绘窗口上系统不给播关闭动画（Qt 直接销毁窗口），这里先淡出 130ms 再真正关闭。
+    // 用窗口自身的 opacity（分层窗口上走 SetLayeredWindowAttributes，效果就是整窗淡出）；
+    // 第二次 close() 时 closingFadeDone 已经是 true，直接放行。
+    property bool closingFadeDone: false
+    onClosing: function (close) {
+        root.persistSession()
+        if (root.closingFadeDone) {
+            return
+        }
+        close.accepted = false
+        closingFade.start()
+    }
+
+    NumberAnimation {
+        id: closingFade
+        target: root
+        property: "opacity"
+        to: 0
+        duration: 130
+        easing.type: Easing.InQuad
+        onFinished: {
+            root.closingFadeDone = true
+            root.close()
+        }
+    }
 
     Timer {
         interval: 20000
