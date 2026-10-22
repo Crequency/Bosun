@@ -260,3 +260,54 @@ WS_MINIMIZEBOX`；客户区仍由 `WM_NCCALCSIZE` 扩回整窗，DWM 不会画�
 <!-- 2026-10-22 的错误结论，留一行存档：当时以为「分层窗口吃掉了动画」，
      后来实测非分层窗口同样瞬切，真正的缺口是 WS_CAPTION / WS_SYSMENU。 -->
 
+## 15. Mica 可见性、caption 按钮归属、关闭过渡（2026-10-22 晚）
+
+### 15.1 Mica 被两层不透明叠死了
+
+一度以为「Mica 开了但看不出来」，原因不是 backdrop 没生效，而是**两层半透明叠在一起**：
+窗口 `background` 是 `#E6`（90%），面板是 `#CC`（80%），合成后 ≈ 98%，backdrop 全被挡住。
+
+正解：
+
+- 窗口 `background` 在 Mica 模式下必须**完全透明**（它会垫在所有面板下面，任何不透明都会被放大）；
+- 面板自己决定透明度，全部走同一个 `surfaceAlpha`。
+
+### 15.2 面板透明度按壁纸亮度自适应
+
+`src/platform/wallpaper_tone.cpp`：`SPI_GETDESKWALLPAPER` 拿壁纸路径 → 加载 → 缩到 16×16 →
+Rec.601 加权平均亮度 `L`（0..1，读不到返回 -1）。启动时算一次，渲染路径零成本。
+
+`surfaceAlpha = 0.35 + 0.30 × L`（未知 0.50）：亮壁纸更实（保文字对比度），暗壁纸更透
+（Mica 是壁纸的模糊镜像，暗壁纸下不透根本看不出来）。本机壁纸 L=0.161 → alpha 0.398。
+
+**注意物理上限**：暗壁纸下 Mica 本身就是暗的，透到 60% 也只是“更暗的磨砂”，不是发光。
+想验证 Mica 是否工作，换一张亮色壁纸最快。
+
+### 15.3 画重复 caption 按钮的是 WS_SYSMENU，不是 WS_CAPTION
+
+为了恢复窗口过渡动画加回 `WS_CAPTION` 后，DWM 又画了一套模糊的 `− □ ×`。实测：
+
+- `WS_CAPTION | WS_SYSMENU` → DWM 画字形；
+- **只留 `WS_CAPTION`、去掉 `WS_SYSMENU`** → DWM 不画字形，**而最小化/最大化/还原动画照常**。
+
+所以现在样式是 `WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_CAPTION`，
+客户区仍由 `WM_NCCALCSIZE` 扩回整窗。
+
+### 15.4 关闭过渡只能自己做
+
+`QWindow::close()` 直接销毁窗口，DWM 的关闭过渡来不及播（`SC_CLOSE` 也一样）。
+现在 `Main.qml` 里 `onClosing` 先拒绝这次关闭、跑 130ms 的 `opacity` 动画（分层窗口上
+走 `SetLayeredWindowAttributes`，是整窗真淡出），`onFinished` 再置 `closingFadeDone` 并
+二次 `close()` 放行。实测 `WM_CLOSE` 后 326ms 内正常退出，会话保存不受影响。
+
+### 15.5 排查时最容易骗过自己的一步：抓屏抓到的是别人的窗口
+
+中途我两次判定「Mica 模式下窗口全透明、只有 PrintWindow 能看到界面」，全是假的——
+屏幕上压着一个全屏视频窗口，`SetForegroundWindow` 静默失败，`CopyFromScreen` 抓的一直是它。
+
+- 判断窗口是否真的在前台：`GetForegroundWindow() == hwnd`，别信 `SetForegroundWindow` 的返回值；
+- 成功率最高的置前写法：`AttachThreadInput(当前线程, 前台窗口线程, true)` → `BringWindowToTop`
+  → `SetForegroundWindow` → 解绑；
+- 窗口自绘内容用 `PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT)` 抓，与 z 序无关。
+
+
