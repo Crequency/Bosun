@@ -79,6 +79,12 @@ public:
     Q_INVOKABLE void close(QQuickWindow *window);
     Q_INVOKABLE bool isMaximized(QQuickWindow *window) const;
 
+    /// 让系统重取一帧窗口框架（圆角/边框/阴影）并让 Qt 重画整窗。
+    /// 用于"首帧之后几何才定下来"的场景（会话恢复会把宽高改成上次保存的值）：DWM 不会
+    /// 自动补画窗口最外一圈，表现为边缘残留一条浅色带，直到下一次交互式 resize 才消失。
+    /// 只刷新帧、不改几何，所以不会像在 QML 里改窗口宽高那样把启动流程弄崩。
+    Q_INVOKABLE void requestRepaint();
+
     // 以下由原生窗口过程/装饰安装时调用，QML 侧只读。
     /// nativeActivation=true 时激活状态只信原生 WM_ACTIVATE（装饰窗口）；
     /// false 时退回 Qt 的 activeChanged（--native-frame 没有子类化窗口过程）。

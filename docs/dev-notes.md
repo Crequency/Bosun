@@ -166,3 +166,42 @@ $p = Start-Process .\build\debug\bin\Bosun.exe -ArgumentList @("--path","D:\Temp
 - `state` 返回当前窗格路径、选中集合、视图、搜索词等，断言用它比截图省上下文。
 - 拖拽要分步：`press` → 多次 `move` → `release`（`drag` 是封装好的一步到位版本）。
 - 注意 `QTest` 的键盘事件是排队投递的，发完立刻 `state` 可能还没生效，中间留 100~200ms。
+
+## 12. 启动后窗口最外一圈的"灰圈"（DWM 框架不跟着首帧之后的几何变化刷新）
+
+现象：刚启动时窗口四周有一条浅灰色带，用户最先注意到的是上边缘；拖拽一次窗口
+调整尺寸就消失。
+
+排查结论（都是实测，别再重复走一遍）：
+
+- **不是 QML 没铺满**：`--path` 实例用 `grabWindow` 抓的图，最外一像素就是
+  `#1B1B1B`（alpha 204），`ApplicationWindow.background` 已经覆盖整窗。
+- **不是客户区留了边框**：`GetWindowRect` 与 `GetClientRect`（同一进程内先
+  `SetProcessDPIAware`，150% 缩放）四边差值都是 0，`WM_NCCALCSIZE` 生效。
+- **不是 DWM 边框色没生效**：`DwmGetWindowAttribute(34, DWMWA_BORDER_COLOR)`
+  返回 `E_INVALIDARG`（该属性在部分构建上不可读），但 `updateFrameState` 在
+  激活/尺寸变化时都会重新下发圆角与边框色。
+- **与是否走会话恢复无关**：`--path` 启动与"恢复上次宽高"两条路径，从启动后
+  20ms 起逐帧采样，四边最外像素都是 `#1B1B1B`。
+
+真正可控的那条链路是"首帧之后几何才定下来"：会话恢复会在 `Component.onCompleted`
+里改 `width/height`，DWM 不会自动为这次尺寸变化补画窗口框架（圆角/边框/阴影）；
+用户拖拽 resize 恰好走 `WM_EXITSIZEMOVE → scheduleRepaint(true)`，所以"拖一下就没了"。
+
+修复：`WindowChrome.requestRepaint()`（QML 可调用）＝ 清掉帧状态缓存 →
+`updateFrameState` 重算圆角/边框 → `scheduleRepaint(true)` 下发 `SWP_FRAMECHANGED`。
+`Main.qml` 在 `sessionReady` 之后 260ms 调一次。
+
+**不要在 QML 里"改一下宽度再改回来"来强制重绘**（`ad96f0d`）：在
+`Component.onCompleted` 期间改窗口几何会让进程直接退出，已回滚（`f54160e`）。
+
+排查时的两个操作陷阱：
+
+- 用 `Start-Process` 启动实例前必须 `. .\scripts\env.ps1`，否则 PATH 里没有
+  Qt 的 bin，进程以 `0xC0000135`（STATUS_DLL_NOT_FOUND）立即退出——`Get-Process`
+  看它会显示"活着但 4 线程 6MB、0 CPU"，很容易误判成卡死。
+- 抓窗口边缘像素前先 `SetWindowPos(HWND_TOPMOST, SWP_NOACTIVATE | SWP_NOMOVE |
+  SWP_NOSIZE)` 把它提到最上面：只改 z 序不改几何、不激活，不会触发会掩盖问题的
+  那次刷新；直接 `CopyFromScreen` 很可能抓到压在它上面的窗口（同样大小的实例会
+  完全重叠在同一个默认位置）。
+

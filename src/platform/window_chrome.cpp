@@ -651,6 +651,20 @@ void WindowChrome::scheduleRepaint(bool forceFrame)
 #endif
 }
 
+void WindowChrome::requestRepaint()
+{
+#ifdef Q_OS_WIN
+    if (m_window != nullptr) {
+        // 先丢掉帧状态缓存再重算一遍：启动时窗口往往还没激活，DWM 会退回默认边框色
+        // （浅灰），在深色界面外圈就是用户说的"灰圈"。重算会重新下发圆角与边框色，
+        // 等价于用户拖拽一次 resize 触发的那次刷新。
+        frameStates().remove(reinterpret_cast<quintptr>(m_window->winId()));
+        updateFrameState(m_window, m_windowActive);
+    }
+#endif
+    scheduleRepaint(true);
+}
+
 QRect WindowChrome::captionButtonRect(const QString &button) const
 {
 #ifdef Q_OS_WIN

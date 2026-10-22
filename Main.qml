@@ -111,6 +111,16 @@ ApplicationWindow {
         root.applyDemoSearch()
     }
 
+    // 会话恢复是在首帧之后才把宽高改成上次保存的值，DWM 不会跟着补画窗口框架，
+    // 最外一圈会停在旧色（用户看到的"灰圈"），要等下一次拖拽 resize 才消失。
+    // 这里等尺寸生效后让系统重取一帧：只刷帧、不改几何，启动流程不受影响。
+    Timer {
+        interval: 260
+        running: root.sessionReady
+        repeat: false
+        onTriggered: titleChrome.requestRepaint()
+    }
+
     onClosing: root.persistSession()
 
     Timer {
