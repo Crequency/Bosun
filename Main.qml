@@ -349,9 +349,15 @@ ApplicationWindow {
         id: titleBar
         padding: 0
 
+        // ToolBar 的隐式高度来自样式自己的 background；一旦换成我们自己的 Rectangle，
+        // 高度就会塌到 contentItem 的隐式高度，标题栏被内容侵占。这里把高度写死成
+        // 与 WindowChrome 的 kTitleBarHeightDip（48）一致，三键命中区才对得上。
+        implicitHeight: 48
+
         // ToolBar 默认不画背景，整条标题栏只有窗口的半透明底，Mica 会在最上沿透出一圈亮边。
         // 这里给它一条与侧栏同色的底，让标题栏和其余面板一致。
         background: Rectangle {
+            implicitHeight: 48
             color: micaEnabled ? "#E61B1B1B" : "#1b1b1b"
         }
 
@@ -526,8 +532,12 @@ ApplicationWindow {
     }
 
     footer: ToolBar {
-        // 同 header：footer 也要自己的底，否则窗口最下沿同样会透出一圈 Mica 亮边。
+        // 同 header：footer 也要自己的底，否则窗口最下沿同样会透出一圈 Mica 亮边；
+        // 同样要把高度补回来（状态栏一行文字 30 DIP 足够）。
+        implicitHeight: 30
+
         background: Rectangle {
+            implicitHeight: 30
             color: micaEnabled ? "#E61B1B1B" : "#1b1b1b"
         }
 
