@@ -296,6 +296,7 @@ bool applySystemBackdrop(QWindow *window, Backdrop kind, bool darkMode)
 
     // Mica 只透出"没有内容覆盖"的像素，DWM 需要把边框扩展到整个客户区，
     // 应用才能用透明背景把系统背景露出来。失败不致命：backdrop 仍会在标题栏生效。
+    // 边距 -1 = 整个客户区都算系统框架区，这是 Mica 在客户区透出的前提（微软示例同款）。
     const DwmMargins margins{-1, -1, -1, -1};
     if (api.extendFrameIntoClientArea != nullptr) {
         const HRESULT frameResult = api.extendFrameIntoClientArea(hwnd, &margins);

@@ -230,12 +230,11 @@ int main(int argc, char *argv[])
     // 客户区才可能透明、Mica 才透得出来。--native-frame 保留系统标题栏，用于对照与异常回退。
     const bool framelessWindow = !parser.isSet(nativeFrameOption);
 
-    // Mica 必须建分层窗口（逐像素 alpha），而分层窗口拿不到 DWM 的 minimize/maximize
-    // 过渡动画——Windows 把分层窗口的内容合成交给应用，系统的窗口动画会退化成瞬切。
-    // 所以默认给"原生窗口动画"（不透明窗口），需要 Mica 时显式 --mica。
+    // Mica 需要逐像素 alpha，Qt 只在开启 alpha buffer 时才把窗口建成分层窗口；
+    // 系统窗口动画与分层窗口无关（见 docs/dev-notes.md 第 14 节），所以默认开启。
     // --screenshot 走 grabWindow，抓不到 DWM 合成出来的系统背景，固定关掉 backdrop。
     const bool micaRequested =
-        parser.isSet(micaOption) && !parser.isSet(noMicaOption) && !parser.isSet(shotOption)
+        !parser.isSet(noMicaOption) && !parser.isSet(shotOption)
         && bosun::platform::isBackdropSupported();
 
     // 透明窗口的 alpha buffer 只在创建第一个 QQuickWindow 时生效，必须赶在 QML 建窗之前打开。
