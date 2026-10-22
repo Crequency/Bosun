@@ -232,4 +232,29 @@ header 直接塌掉，Tab 条与列表顶到标题栏上。
 
 判断是否塌了：抓整窗图，量 Tab 条顶部到窗口顶的距离，正常是 48 DIP（150% 下 72 物理像素）。
 
+## 14. Mica（分层窗口）与原生窗口动画互斥
+
+要 Windows 自带的最小化 / 最大化 / 还原过渡，窗口就**不能是分层窗口**（`WS_EX_LAYERED`）：
+Windows 把分层窗口的内容合成交给应用，DWM 的 window transitions 会退化成瞬切。
+而 Mica 需要逐像素 alpha，Qt 只在 `QQuickWindow::setDefaultAlphaBuffer(true)` + frameless
+时才把窗口建成分层窗口。
+
+所以这两件事只能二选一，现在的取舍是**默认给动画**：
+
+- 默认（不透明窗口，`exstyle` 里没有 `WS_EX_LAYERED`）：有原生动画，没有 Mica；
+- `--mica`：有 Mica（分层窗口），三个 caption 按钮瞬切。
+
+顺带改掉的：
+
+- 三键一律走 `WM_SYSCOMMAND`（`SC_MINIMIZE / SC_MAXIMIZE / SC_RESTORE`），并补上
+  `WS_MINIMIZEBOX`。直接 `ShowWindow` 也能切状态，但系统命令才是「用户在点 caption 按钮」
+  的那条路径，DWM 按正常流程播过渡。注意 `WS_MINIMIZEBOX` 单独加**不会**让 DWM 画按钮
+  （画按钮需要 `WS_SYSMENU` + `WS_CAPTION`），所以样式仍然干净。
+- 判断当前是不是分层窗口：`GetWindowLongPtr(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED`，
+  默认模式应当是 0。
+
+**教训**：凡是「要不要透明」这类需求，先想清楚它会不会把窗口变成分层窗口——那是一个
+会连带影响窗口动画、DWM 边框、点击穿透、合成帧的一揽子开关，不是纯视觉选项。
+
+
 

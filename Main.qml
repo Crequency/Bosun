@@ -26,8 +26,9 @@ ApplicationWindow {
     // 任务栏没有按钮、也抢不回前台，用户会以为程序没启动。
     flags: framelessWindow ? (Qt.Window | Qt.FramelessWindowHint) : Qt.Window
 
-    /// Mica 开启时窗口必须真正透明；关闭时退回主题窗口色，外观与接入前一致。
-    color: micaEnabled ? "transparent" : root.palette.window
+    /// Mica 开启时窗口必须真正透明（分层窗口）；关闭时用固定的深色底——此时窗口不透明，
+    /// DWM 才会给最小化/最大化播原生过渡动画。
+    color: micaEnabled ? "transparent" : "#1b1b1b"
 
     WindowChrome {
         id: titleChrome

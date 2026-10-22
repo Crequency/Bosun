@@ -189,9 +189,13 @@ int main(int argc, char *argv[])
         QStringLiteral("Startup directory; skips session restore and session saving "
                        "(automated UI tests must stay inside a scratch directory)."),
         QStringLiteral("dir"));
+    QCommandLineOption micaOption(
+        QStringLiteral("mica"),
+        QStringLiteral("Enable the Windows 11 system backdrop (Mica). This needs a layered "
+                       "window, which costs the native minimize/maximize animations."));
     QCommandLineOption noMicaOption(
         QStringLiteral("no-mica"),
-        QStringLiteral("Disable the Windows 11 system backdrop (Mica); panels stay opaque."));
+        QStringLiteral("Deprecated alias for the default: no system backdrop."));
     QCommandLineOption nativeFrameOption(
         QStringLiteral("native-frame"),
         QStringLiteral("Keep the native Windows title bar instead of the custom frameless one "
@@ -206,6 +210,7 @@ int main(int argc, char *argv[])
     parser.addOption(pathOption);
     parser.addOption(demoSearchOption);
     parser.addOption(debugPipeOption);
+    parser.addOption(micaOption);
     parser.addOption(noMicaOption);
     parser.addOption(nativeFrameOption);
     parser.process(app);
@@ -225,10 +230,12 @@ int main(int argc, char *argv[])
     // 客户区才可能透明、Mica 才透得出来。--native-frame 保留系统标题栏，用于对照与异常回退。
     const bool framelessWindow = !parser.isSet(nativeFrameOption);
 
-    // --screenshot 走 grabWindow，抓不到 DWM 合成出来的系统背景；截图模式固定关掉 backdrop，
-    // 但自绘标题栏照常渲染，截图内容仍然完整。
+    // Mica 必须建分层窗口（逐像素 alpha），而分层窗口拿不到 DWM 的 minimize/maximize
+    // 过渡动画——Windows 把分层窗口的内容合成交给应用，系统的窗口动画会退化成瞬切。
+    // 所以默认给"原生窗口动画"（不透明窗口），需要 Mica 时显式 --mica。
+    // --screenshot 走 grabWindow，抓不到 DWM 合成出来的系统背景，固定关掉 backdrop。
     const bool micaRequested =
-        !parser.isSet(noMicaOption) && !parser.isSet(shotOption)
+        parser.isSet(micaOption) && !parser.isSet(noMicaOption) && !parser.isSet(shotOption)
         && bosun::platform::isBackdropSupported();
 
     // 透明窗口的 alpha buffer 只在创建第一个 QQuickWindow 时生效，必须赶在 QML 建窗之前打开。

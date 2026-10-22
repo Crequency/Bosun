@@ -355,10 +355,12 @@ LRESULT CALLBACK chromeWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
             return 0;
         case HTMINBUTTON:
-            ShowWindow(hwnd, SW_MINIMIZE);
+            // 用系统命令而不是直接 ShowWindow：SC_* 由 DefWindowProc 处理，走完整的窗口状态
+            // 切换流程，DWM 的 minimize/maximize 过渡才不会在这一步被跳过。
+            SendMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0);
             return 0;
         case HTMAXBUTTON:
-            ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+            SendMessageW(hwnd, WM_SYSCOMMAND, IsZoomed(hwnd) ? SC_RESTORE : SC_MAXIMIZE, 0);
             return 0;
         default:
             break;
@@ -540,7 +542,7 @@ bool enableSystemDecorations(QQuickWindow *window)
     // WS_POPUP 换成标准可缩放窗口，DWM 才会画阴影/圆角/贴靠布局；客户区由上面的
     // WM_NCCALCSIZE 扩回整窗，所以不会出现原生标题栏。
     //
-    // 只保留 WS_THICKFRAME | WS_MAXIMIZEBOX，其余用于"系统标题栏"的位全部去掉：
+    // 保留 WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX，其余用于"系统标题栏"的位全部去掉：
     //  - WS_THICKFRAME：DWM 阴影 / 圆角 / 缩放边的前提；
     //  - WS_MAXIMIZEBOX：Snap Layouts 面板只对"可最大化"的窗口弹出（去掉后实测面板不再出现）；
     //  - WS_CAPTION / WS_SYSMENU：DWM 画 caption 按钮与 caption hover 的来源。去掉 WS_SYSMENU
@@ -548,7 +550,7 @@ bool enableSystemDecorations(QQuickWindow *window)
     //    所以连 WS_CAPTION 一起去掉——实测阴影、圆角、贴靠面板都还在，hover 也彻底干净。
     LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
     style &= ~static_cast<LONG_PTR>(WS_POPUP | WS_SYSMENU | WS_CAPTION);
-    style |= WS_THICKFRAME | WS_MAXIMIZEBOX;
+    style |= WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX;
     SetWindowLongPtrW(hwnd, GWL_STYLE, style);
     SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
                  SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -723,9 +725,18 @@ void WindowChrome::startSystemResize(QQuickWindow *window, int edges)
 
 void WindowChrome::minimize(QQuickWindow *window)
 {
-    if (window != nullptr) {
-        window->showMinimized();
+    if (window == nullptr) {
+        return;
     }
+#ifdef Q_OS_WIN
+    // 和 maximize 一样走系统命令：SC_MINIMIZE 让窗口过程拿到完整的最小化流程，
+    // DWM 才会播过渡动画（QWindow::showMinimized 在子类化窗口上会跳过一部分）。
+    if (const HWND hwnd = reinterpret_cast<HWND>(window->winId())) {
+        SendMessageW(hwnd, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+        return;
+    }
+#endif
+    window->showMinimized();
 }
 
 void WindowChrome::toggleMaximize(QQuickWindow *window)
@@ -741,7 +752,7 @@ void WindowChrome::toggleMaximize(QQuickWindow *window)
     if (hwnd == nullptr) {
         return;
     }
-    ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+    SendMessageW(hwnd, WM_SYSCOMMAND, IsZoomed(hwnd) ? SC_RESTORE : SC_MAXIMIZE, 0);
 #else
     if (window->visibility() == QWindow::Maximized) {
         window->showNormal();
