@@ -69,7 +69,13 @@ QtObject {
         "minimize":      [0xF1A3, 0xF1A2],
         "maximize":      [0xF133, 0xF132],
         "restore":       [0xF149, 0xF148],
-        "close":         [0xE6D3, 0xE6D2]
+        "close":         [0xE6D3, 0xE6D2],
+        // 布局与分栏：上游 ic_fluent_panel_right / split_horizontal / split_vertical 的 _20_ 版本。
+        // 注意 split_horizontal 是「被一条水平线切开」= 上下两半，split_vertical 才是左右两半。
+        "panel-right":      [0xED3F, 0xED3E],
+        "split-horizontal": [0xF11F, 0xF11E],
+        "split-vertical":   [0xF121, 0xF120],
+        "preview":          [0xE883, 0xE882]
     })
 
     /// 表里是否登记了该名字。

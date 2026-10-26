@@ -358,4 +358,37 @@ Component 类型属性赋 null 在不同版本行为不一致）。同时 `Overl
 写法是 `Layout.fillHeight: true` 配 `Layout.topMargin/bottomMargin: -8`——
 不要直接写 `Layout.preferredHeight: 48`（会被布局挤掉，或者压到内容区去）。
 
+## 17. 右侧工具边栏（2026-10-26）
+
+### 17.1 `components/` 里的文件引用不到模块根的类型
+
+把 `RightSidebar.qml` 先放进 `components/`，里面写 `PreviewPanel { }`，启动直接是：
+
+```
+qrc:/qt/qml/Bosun/Main.qml:595:9: Type RightSidebar unavailable
+qrc:/qt/qml/Bosun/components/RightSidebar.qml:40:13: PreviewPanel is not a type
+```
+
+反过来（模块根的文件用 `components/` 里的组件，比如 `FilePane` 用 `IconButton`）是通的。
+**结论：会引用其它大面板的组件一律放模块根**（`Main/FilePane/PreviewPanel/NavigationSidebar/RightSidebar`），
+`components/` 只放彼此独立的小控件（`Icons` / `IconButton` / `CaptionButton` / `AboutDialog`）。
+
+### 17.2 首帧布局会把子项先摆到最小宽度
+
+边栏的 `SplitView.preferredWidth` 绑定在 `root.sidebarWidth` 上、又在 `onWidthChanged` 里写回
+`root.sidebarWidth` 时，首帧布局会先把子项摆到 `minimumWidth`（200）再摆到 preferredWidth（280），
+那次 200 被当成“用户拖动结果”写回，绑定随即把 preferredWidth 锁成 200——边栏一起步就是最窄。
+
+修法：加一个 700ms 后才置位的 `sidebarWidthReady`，在此之前不写回。别试图用
+“值 == 最小值就跳过”这类启发式，用户真的拖到最窄时它就失效了。
+
+### 17.3 关掉边栏不要只改 `visible`
+
+`SplitView` 不会因为子项 `visible: false` 就把它从布局里摘掉（它也收不到零宽），
+只改可见性会在右侧留一条空的分隔条。现在同时把 `preferredWidth / minimumWidth /
+maximumWidth` 收成 0：抓图逐像素确认，关掉后 x=2130..2159 与面板同色 `#1C1C1C`，没有残留列。
+
+另外注意 Fluent 的 `SplitView` 手柄只有 **1~2 DIP 宽**（`sidebar.x = 1160` 时，1159 能拖、1156 拖到的是窗格）。
+要测拖拽就按几何从 `state` 里拿 `sidebarGeometry`，别猜坐标。
+
 

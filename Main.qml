@@ -39,6 +39,13 @@ ApplicationWindow {
     /// 比 QWindow::active 可靠（子类化 WndProc 后 Qt 的 active 会滞后）。
     readonly property bool windowActive: titleChrome.windowActive
     property bool showHidden: false
+    /// 右侧工具边栏：可见性、宽度、当前工具都要进会话。
+    property bool sidebarVisible: true
+    property int sidebarWidth: 280
+    property string sidebarTool: "preview"
+    /// 首帧布局会把子项先摆到最小宽度再摆到 preferredWidth，期间 width 会跳变；
+    /// 在那之前写回 sidebarWidth 会把"最小值"当成用户拖动结果，从此锁死在最窄。
+    property bool sidebarWidthReady: false
     property string toastText: ""
     property bool toastOk: true
     property bool sessionReady: false
@@ -72,7 +79,10 @@ ApplicationWindow {
                 "search": searchField.text,
                 "searchResults": root.searchResults.length,
                 "showHidden": root.showHidden,
-                "previewPath": previewPanel.activePath,
+                "previewPath": sidebar.activePreviewPath,
+                "sidebarVisible": root.sidebarVisible,
+                "sidebarWidth": root.sidebarWidth,
+                "sidebarGeometry": [sidebar.x, sidebar.width],
                 "activePaneIsLeft": root.activePane === leftPane
             }
         })
@@ -104,6 +114,17 @@ ApplicationWindow {
         if (saved.showHidden !== undefined) {
             root.showHidden = saved.showHidden
         }
+        if (saved.sidebar) {
+            if (saved.sidebar.visible !== undefined) {
+                root.sidebarVisible = saved.sidebar.visible
+            }
+            if (saved.sidebar.width !== undefined) {
+                root.sidebarWidth = saved.sidebar.width
+            }
+            if (saved.sidebar.tool !== undefined) {
+                root.sidebarTool = saved.sidebar.tool
+            }
+        }
         if (saved.width !== undefined) {
             root.width = saved.width
         }
@@ -123,6 +144,13 @@ ApplicationWindow {
         running: root.sessionReady
         repeat: false
         onTriggered: titleChrome.requestRepaint()
+    }
+
+    Timer {
+        interval: 700
+        running: root.sessionReady
+        repeat: false
+        onTriggered: root.sidebarWidthReady = true
     }
 
     // 关闭过渡：自绘窗口上系统不给播关闭动画（Qt 直接销毁窗口），这里先淡出 130ms 再真正关闭。
@@ -168,7 +196,12 @@ ApplicationWindow {
             "showHidden": root.showHidden,
             "width": root.width,
             "height": root.height,
-            "activeLeft": root.activePane === leftPane
+            "activeLeft": root.activePane === leftPane,
+            "sidebar": {
+                "visible": root.sidebarVisible,
+                "width": root.sidebarWidth,
+                "tool": root.sidebarTool
+            }
         })
     }
 
@@ -363,6 +396,7 @@ ApplicationWindow {
     Shortcut { sequences: [StandardKey.SelectAll]; enabled: !root.textInputFocused(); onActivated: if (root.activePane) root.activePane.selectAllRows() }
     Shortcut { sequences: [StandardKey.Find]; onActivated: searchField.forceActiveFocus() }
     Shortcut { sequences: ["Escape"]; onActivated: if (root.activePane) root.activePane.clearSelection() }
+    Shortcut { sequences: ["Ctrl+Alt+P"]; onActivated: root.sidebarVisible = !root.sidebarVisible }
     Shortcut { sequences: ["Return"]; enabled: !root.textInputFocused(); onActivated: {
         if (root.activePane && root.activePane.selectedIsDir()) {
             root.activePane.navigate(root.activePane.selectedPath())
@@ -470,6 +504,17 @@ ApplicationWindow {
                     }
                 }
 
+                // 工具边栏开关：紧挨着搜索框，和右侧三键留出 150 的原生命中区。
+                IconButton {
+                    iconName: "panel-right"
+                    iconFilled: root.sidebarVisible
+                    size: 26
+                    iconSize: 14
+                    toolTip: qsTr("工具边栏  Ctrl+Alt+P")
+                    focusPolicy: Qt.NoFocus
+                    onClicked: root.sidebarVisible = !root.sidebarVisible
+                }
+
             }
 
             // 三个窗口按钮：贴窗口右上角 46x32 无缝隙，与原生 NC 命中区重合。
@@ -557,11 +602,22 @@ ApplicationWindow {
             }
         }
 
-        PreviewPanel {
-            id: previewPanel
-            SplitView.preferredWidth: 280
-            SplitView.minimumWidth: 200
-            filePath: root.activePane ? root.activePane.selectionPath : ""
+        /// 右侧工具边栏。关掉时把可见性与三个宽度约束一起收成 0，SplitView 才不会
+        /// 留下一条空的分隔条。宽度拖动结果写回 root.sidebarWidth 供下次启动恢复。
+        RightSidebar {
+            id: sidebar
+            visible: root.sidebarVisible
+            SplitView.preferredWidth: root.sidebarVisible ? root.sidebarWidth : 0
+            SplitView.minimumWidth: root.sidebarVisible ? 200 : 0
+            SplitView.maximumWidth: root.sidebarVisible ? 420 : 0
+            activeTool: root.sidebarTool
+            previewPath: root.activePane ? root.activePane.selectionPath : ""
+            onActiveToolChanged: root.sidebarTool = activeTool
+            onWidthChanged: {
+                if (root.sidebarWidthReady && root.sidebarVisible && Math.abs(root.sidebarWidth - width) >= 1) {
+                    root.sidebarWidth = width
+                }
+            }
         }
     }
 
