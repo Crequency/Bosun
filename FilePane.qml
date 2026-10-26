@@ -21,12 +21,22 @@ Pane {
     property string pendingReveal: ""
     property int revealAttempts: 0
     property bool addressEditing: false
+    /// 分栏按钮只在活动窗格里露出；enable 与否由布局层按窗格尺寸和总数算好。
+    property bool showSplitButtons: false
+    property bool canSplitRow: false
+    property bool canSplitColumn: false
+    /// 窗格变窄时先丢掉"修改时间/类型"两列，名称与大小优先。
+    readonly property bool narrow: width < 720
 
     /// 列表左侧的固定空白：行的命中区与高亮都从这里开始，于是贴着左边缘也能起手拖框，
     /// 而不会先落到某一行上。列头与行内容的缩进在此基础上叠加。
     readonly property int gutter: 14
 
     signal activated()
+    /// 请求把本窗格一分为二，orientation 取 "row"（左右）或 "column"（上下）。
+    signal splitRequested(string orientation)
+    /// 本窗格只剩一个页签时又有人要关它：交给布局层决定是移除窗格还是拒绝。
+    signal lastTabCloseRequested()
     signal filesDropped(var paths)
     signal copyRequested(bool cut)
     signal pasteRequested()
@@ -122,7 +132,16 @@ Pane {
     function goUp() { tabbed.goUp() }
     function reload() { tabbed.reload() }
     function addTab(target) { tabbed.addTab(target === undefined ? tabbed.currentPath : target) }
-    function closeCurrentTab() { tabbed.closeTab(tabbed.currentIndex) }
+    /// 关页签的统一入口。窗格里最后一个页签不能直接关：交给布局层决定是
+    /// "整格消失"（还有别的窗格）还是"什么都不做"（只有这一个窗格）。
+    function requestCloseTab(index) {
+        if (tabbed.count <= 1) {
+            lastTabCloseRequested()
+            return
+        }
+        tabbed.closeTab(index)
+    }
+    function closeCurrentTab() { requestCloseTab(tabbed.currentIndex) }
     function serializeTabs() { return tabbed.serialize() }
     function restoreTabs(state) { if (state && state.length > 0) { tabbed.restore(state) } }
     function initDefaultPath() { if (initialPath.length > 0) { tabbed.navigate(initialPath) } }
@@ -574,15 +593,15 @@ Pane {
 
                             onClicked: function (mouse) {
                                 if (tabItem.closeContains(mouse.x, mouse.y)) {
-                                    tabbed.closeTab(tabItem.tabIndex)
+                                    pane.requestCloseTab(tabItem.tabIndex)
                                 } else {
                                     tabbed.currentIndex = tabItem.tabIndex
                                 }
                             }
-                            onDoubleClicked: tabbed.closeTab(tabItem.tabIndex)
+                            onDoubleClicked: pane.requestCloseTab(tabItem.tabIndex)
                             onPressed: function (mouse) {
                                 if (mouse.button === Qt.MiddleButton) {
-                                    tabbed.closeTab(tabItem.tabIndex)
+                                    pane.requestCloseTab(tabItem.tabIndex)
                                 }
                             }
                         }
@@ -791,6 +810,30 @@ Pane {
                 focusPolicy: Qt.NoFocus
                 onClicked: pane.newFolderRequested()
             }
+
+            // 分栏按钮只出现在活动窗格的工具栏：四个窗格各摆一排同样的按钮没有意义。
+            IconButton {
+                visible: pane.showSplitButtons
+                iconName: "split-vertical"
+                size: 24
+                iconSize: 13
+                enabled: pane.canSplitRow
+                toolTip: pane.canSplitRow ? qsTr("左右分栏  Ctrl+\\")
+                                          : qsTr("窗格太小或已达 4 格上限")
+                focusPolicy: Qt.NoFocus
+                onClicked: pane.splitRequested("row")
+            }
+            IconButton {
+                visible: pane.showSplitButtons
+                iconName: "split-horizontal"
+                size: 24
+                iconSize: 13
+                enabled: pane.canSplitColumn
+                toolTip: pane.canSplitColumn ? qsTr("上下分栏  Ctrl+Shift+\\")
+                                             : qsTr("窗格太小或已达 4 格上限")
+                focusPolicy: Qt.NoFocus
+                onClicked: pane.splitRequested("column")
+            }
         }
 
         Rectangle {
@@ -833,6 +876,7 @@ Pane {
                     }
                 }
                 Label {
+                    visible: !pane.narrow
                     Layout.preferredWidth: 108
                     font.pixelSize: 11
                     color: palette.dim
@@ -846,6 +890,7 @@ Pane {
                     }
                 }
                 Label {
+                    visible: !pane.narrow
                     Layout.preferredWidth: 62
                     font.pixelSize: 11
                     color: palette.dim
@@ -1019,11 +1064,13 @@ Pane {
                         horizontalAlignment: Text.AlignRight
                     }
                     Label {
+                        visible: !pane.narrow
                         text: modifiedText
                         color: hidden ? "#777777" : "#9aa0a6"
                         Layout.preferredWidth: 108
                     }
                     Label {
+                        visible: !pane.narrow
                         text: typeText
                         color: hidden ? "#6e6e6e" : "#7f868c"
                         Layout.preferredWidth: 62

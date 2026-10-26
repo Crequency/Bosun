@@ -391,4 +391,53 @@ maximumWidth` 收成 0：抓图逐像素确认，关掉后 x=2130..2159 与面�
 另外注意 Fluent 的 `SplitView` 手柄只有 **1~2 DIP 宽**（`sidebar.x = 1160` 时，1159 能拖、1156 拖到的是窗格）。
 要测拖拽就按几何从 `state` 里拿 `sidebarGeometry`，别猜坐标。
 
+## 18. 分栏布局（2026-10-26）
+
+### 18.1 QML 不能写递归组件
+
+先试了 `SplitNode.qml` 里直接实例化自己：
+
+```
+qrc:/qt/qml/Bosun/SplitNode.qml:68:13: SplitNode is instantiated recursively
+```
+
+拆成 `SplitNode.qml` + `SplitBranch.qml` 互相引用也不行，编译器看得更远：
+
+```
+qt.qml.typeresolution.cycle: Cyclic dependency detected between
+  "qrc:/qt/qml/Bosun/SplitNode.qml" and "qrc:/qt/qml/Bosun/SplitBranch.qml"
+```
+
+**结论：树的递归不要放在 QML 类型层。** 现在的做法是 `PaneArea.qml` 里用 JS 递归算出所有矩形
+（`computeRects`），再用 `Repeater` + 绝对定位摆放窗格与分隔条。
+
+### 18.2 分栏比例不要用“宽度变化”来记
+
+首帧布局会先把子项摆成极小尺寸再摆到目标尺寸；监听 `onWidthChanged` 写 `ratio` 就是在那一帧
+把比例写成 0.15（或更极端）。现在只在三个时机按**实际几何**量：拖动结束、结构变化前、保存会话时。
+量法是与渲染方式无关的那一种：`paneHost.mapToItem(paneArea, 0, 0)` 求并集。
+
+### 18.3 分隔条要自己画才抓得住
+
+`SplitView` 的默认手柄只有 **1~2 DIP**（`sidebar.x = 1160` 时 1159 能拖、1156 拖到的是窗格）。
+既然布局已经自己算矩形，就直接画 6 DIP 的分隔条，并把“按下”交给一层铺满工作区、位于窗格**下层**的
+`MouseArea`：窗格铺满自己的矩形，空隙是唯一没被覆盖的区域，所以按在空隙上必然是拖分隔条；
+拖起来之后鼠标被它抓住，移出空隙也照常跟随。
+
+### 18.4 结构变化会重建窗格，状态要提前抄走
+
+`Repeater` 的 model 一变就重建全部 `PaneHost`（连同 `FilePane`）。所以任何结构变化前先
+`capturePaneStates()` 把每格的页签/路径写进 `layout.panes`，重建时 `PaneHost` 从那里恢复。
+同时给 `unregisterPaneHost(id, host)` 加了身份校验——重建时新旧宿主可能交替注册/销毁，
+只按键删除会把刚注册的新宿主一起摘掉。
+
+### 18.5 自动化测试的两处边界
+
+- `{"cmd":"key"}` 的 `key` 必须是 `Qt::Key` 的**枚举名**（`Key_Escape` / `Key_Backslash`），
+  写 `"Escape"` 会得到 `unknown key`；
+- 合成鼠标事件造不出 `MouseArea.onDoubleClicked`：把“第二次按下”翻译成 `MouseButtonDblClick`
+  是平台层的职责，`QCoreApplication::sendEvent` 直接塞进去不会触发。试过在调试接口里补一个
+  `dblclick` 命令（Press→Release→DblClick→Release），行双击与分隔条双击都不响应，已回退。
+  双击相关的行为只能人工验证。
+
 

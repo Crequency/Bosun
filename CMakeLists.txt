@@ -36,6 +36,8 @@ qt_add_qml_module(Bosun
         NavigationSidebar.qml
         PreviewPanel.qml
         RightSidebar.qml
+        PaneArea.qml
+        PaneHost.qml
         components/Icons.qml
         components/IconButton.qml
         components/CaptionButton.qml

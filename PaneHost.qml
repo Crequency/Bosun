@@ -1,0 +1,130 @@
+import QtQuick
+
+/// 一个分栏窗格的宿主。
+///
+/// 存在的理由：FilePane 同时承担"看目录"和"作为布局单元"两件事，分栏之后这两件事要分开——
+/// 布局树、活动窗格、拆分/移除都在 Main.qml，PaneHost 只负责把 FilePane 的信号与能力
+/// 收口成布局层要的接口，并把"最后一个页签被关掉"翻译成"移除这个窗格"。
+Item {
+    id: host
+
+    property string paneId: ""
+    /// Main.qml 根对象：布局与文件操作的公共入口。
+    property var owner
+    /// 是否是当前活动窗格（决定高亮与焦点）。
+    property bool active: false
+
+    readonly property var paneItem: pane
+    readonly property string currentPath: pane.currentPath
+    readonly property string selectionPath: pane.selectionPath
+    readonly property int selectedCount: pane.selectedCount
+    readonly property string viewMode: pane.viewMode
+
+    /// 能否在当前窗格里再分一栏：两半都不能小于窗格最小尺寸。
+    /// 依赖 owner.layoutVersion 是为了让窗格数量变化后这两个绑定重新求值。
+    readonly property bool splitAllowedRow: {
+        if (!owner) {
+            return false
+        }
+        owner.layoutVersion
+        return owner.canAddPane() && width >= 2 * 260 + 12
+    }
+    readonly property bool splitAllowedColumn: {
+        if (!owner) {
+            return false
+        }
+        owner.layoutVersion
+        return owner.canAddPane() && height >= 2 * 200 + 12
+    }
+
+    FilePane {
+        id: pane
+        anchors.fill: parent
+        initialPath: host.owner ? host.owner.defaultPath() : ""
+        activePane: host.active && (host.owner ? host.owner.windowActive : true)
+        showHidden: host.owner ? host.owner.showHidden : false
+        showSplitButtons: host.active
+        canSplitRow: host.splitAllowedRow
+        canSplitColumn: host.splitAllowedColumn
+
+        onActivated: if (host.owner) {
+            host.owner.activatePane(host.paneId)
+        }
+        onSplitRequested: function (orientation) {
+            if (host.owner) {
+                host.owner.splitPane(host.paneId, orientation)
+            }
+        }
+        onLastTabCloseRequested: if (host.owner) {
+            host.owner.closePane(host.paneId)
+        }
+        onFilesDropped: function (paths) {
+            if (host.owner) {
+                host.owner.handleDrop(host, paths)
+            }
+        }
+        onCopyRequested: function (cut) {
+            if (host.owner) {
+                host.owner.focusPane(host)
+                host.owner.copySelection(cut)
+            }
+        }
+        onPasteRequested: if (host.owner) {
+            host.owner.focusPane(host)
+            host.owner.pasteSelection()
+        }
+        onRenameRequested: if (host.owner) {
+            host.owner.focusPane(host)
+            host.owner.beginRename()
+        }
+        onDeleteRequested: if (host.owner) {
+            host.owner.focusPane(host)
+            host.owner.deleteSelection()
+        }
+        onNewFolderRequested: if (host.owner) {
+            host.owner.focusPane(host)
+            host.owner.beginNewFolder()
+        }
+    }
+
+    /// 布局层只通过这些转发与窗格打交道，避免各处直接抓 FilePane 的内部成员。
+    function navigate(target) { pane.navigate(target) }
+    function goBack() { pane.goBack() }
+    function goForward() { pane.goForward() }
+    function goUp() { pane.goUp() }
+    function reload() { pane.reload() }
+    function addTab(target) { pane.addTab(target) }
+    function closeCurrentTab() { pane.closeCurrentTab() }
+    function selectAllRows() { pane.selectAllRows() }
+    function clearSelection() { pane.clearSelection() }
+    function selectedPaths() { return pane.selectedPaths() }
+    function selectedName() { return pane.selectedName() }
+    function selectedIsDir() { return pane.selectedIsDir() }
+    function serializeTabs() { return pane.serializeTabs() }
+    function restoreTabs(state) { pane.restoreTabs(state) }
+    function initDefaultPath() { pane.initDefaultPath() }
+    function revealPath(target) { pane.revealPath(target) }
+    function currentIndex() { return pane.currentIndex() }
+
+    Component.onCompleted: {
+        if (!owner) {
+            return
+        }
+        owner.registerPaneHost(paneId, host)
+        const state = owner.paneStateFor(paneId)
+        if (state && state.tabs && state.tabs.length > 0) {
+            pane.restoreTabs(state.tabs)
+        } else if (state && state.path && state.path.length > 0) {
+            pane.navigate(state.path)
+        } else {
+            pane.initDefaultPath()
+        }
+        if (state && state.viewMode) {
+            pane.viewMode = state.viewMode
+        }
+    }
+
+    Component.onDestruction: if (owner) {
+        owner.unregisterPaneHost(paneId, host)
+    }
+}

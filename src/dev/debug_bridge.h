@@ -20,7 +20,7 @@
 ///   {"cmd":"press"|"release","x":..,"y":..,"button":"left"}
 ///   {"cmd":"move","x":..,"y":..}                                拖动时按按住状态发 Move
 ///   {"cmd":"drag","from":[x,y],"to":[x,y],"steps":8}             按下 -> 中间 Move -> 抬起
-///   {"cmd":"key","key":"Return|Escape|F5|...","modifier":"ctrl"}
+///   {"cmd":"key","key":"Key_Return|Key_Escape|Key_F5","modifier":"ctrl"}  名字按 Qt::Key 枚举（QMetaEnum）
 ///   {"cmd":"type","text":"note-05"}                             逐字符输入
 ///   {"cmd":"resize","width":1200,"height":800}
 ///   {"cmd":"shot","path":"D:/Temp/x.png"}                       窗口截图（不含原生子窗口）

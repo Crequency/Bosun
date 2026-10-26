@@ -34,7 +34,17 @@ ApplicationWindow {
         id: titleChrome
     }
 
-    property var activePane: leftPane
+    /// 布局：一棵分栏树 + 每格的页签状态。默认单窗格、单页签。
+    property var layoutTree: ({ "kind": "pane", "paneId": "p1" })
+    property var paneStates: ({})
+    property string activePaneId: "p1"
+    property int nextPaneSerial: 2
+    /// 布局结构变化的计数器：窗格数量变过之后，绑定在 canSplit* 上的求值靠它刷新。
+    property int layoutVersion: 0
+    /// 当前活动窗格（PaneHost）。由 activePaneId 解析出来，不要直接赋值。
+    property var activePane: null
+    /// paneId → PaneHost 的登记表，窗格销毁时自己摘除。
+    property var paneHosts: ({})
     /// 窗口是否真的处于激活态：由 titleChrome 从 WM_ACTIVATE/WM_NCACTIVATE 跟踪，
     /// 比 QWindow::active 可靠（子类化 WndProc 后 Qt 的 active 会滞后）。
     readonly property bool windowActive: titleChrome.windowActive
@@ -83,7 +93,12 @@ ApplicationWindow {
                 "sidebarVisible": root.sidebarVisible,
                 "sidebarWidth": root.sidebarWidth,
                 "sidebarGeometry": [sidebar.x, sidebar.width],
-                "activePaneIsLeft": root.activePane === leftPane
+                "activePaneIsLeft": root.activePaneId === "p1",
+                "activePaneId": root.activePaneId,
+                "paneCount": root.paneCount(),
+                "paneIds": root.paneIds(),
+                "tree": root.layoutTree,
+                "paneRects": root.paneRects()
             }
         })
         debugBridge.start(debugPipe)
@@ -93,24 +108,14 @@ ApplicationWindow {
         root.startDebugBridge()
         // --path 用于自动化测试：固定到临时目录，且不读也不写用户会话。
         if (bootPath.length > 0) {
-            leftPane.navigate(bootPath)
-            rightPane.navigate(bootPath)
+            // --path 只用于自动化：单窗格，初始目录直接由 PaneHost 取 defaultPath()。
             fileIndex.setRoots([bootPath])
             root.sessionReady = true
             root.applyDemoSearch()
             return
         }
         const saved = session.load()
-        if (saved.leftTabs && saved.leftTabs.length > 0) {
-            leftPane.restoreTabs(saved.leftTabs)
-        } else {
-            leftPane.initDefaultPath()
-        }
-        if (saved.rightTabs && saved.rightTabs.length > 0) {
-            rightPane.restoreTabs(saved.rightTabs)
-        } else {
-            rightPane.initDefaultPath()
-        }
+        root.restoreLayout(saved)
         if (saved.showHidden !== undefined) {
             root.showHidden = saved.showHidden
         }
@@ -190,13 +195,17 @@ ApplicationWindow {
         if (!root.sessionReady || bootPath.length > 0) {
             return
         }
+        root.captureLayout()
         session.save({
-            "leftTabs": leftPane.serializeTabs(),
-            "rightTabs": rightPane.serializeTabs(),
+            "layout": {
+                "tree": root.layoutTree,
+                "panes": root.paneStates,
+                "activePaneId": root.activePaneId,
+                "nextSerial": root.nextPaneSerial
+            },
             "showHidden": root.showHidden,
             "width": root.width,
             "height": root.height,
-            "activeLeft": root.activePane === leftPane,
             "sidebar": {
                 "visible": root.sidebarVisible,
                 "width": root.sidebarWidth,
@@ -205,19 +214,285 @@ ApplicationWindow {
         })
     }
 
-    onShowHiddenChanged: {
-        if (leftPane) { leftPane.showHidden = showHidden }
-        if (rightPane) { rightPane.showHidden = showHidden }
-    }
-
     onActivePaneChanged: {
         if (activePane) {
-            activePane.forceActiveFocus()
+            activePane.paneItem.forceActiveFocus()
         }
     }
 
     function focusPane(p) {
-        activePane = p
+        if (!p || !p.paneId) {
+            return
+        }
+        root.activatePane(p.paneId)
+    }
+
+    // ---- 布局：分栏树的增删改查 -------------------------------------------
+
+    /// 窗格的默认起始目录（--path 测试实例用它；会话恢复不走这里）。
+    function defaultPath() {
+        return bootPath.length > 0 ? bootPath : "D:\\Projects"
+    }
+
+    function paneIdsOf(node) {
+        if (!node) {
+            return []
+        }
+        if (node.kind === "pane") {
+            return [node.paneId]
+        }
+        return root.paneIdsOf(node.first).concat(root.paneIdsOf(node.second))
+    }
+
+    function paneIds() { return root.paneIdsOf(root.layoutTree) }
+    function paneCount() { return root.paneIds().length }
+    function canAddPane() { return root.paneCount() < 4 }
+
+    function paneStateFor(id) { return root.paneStates[id] }
+
+    /// 各窗格在窗口内容区里的矩形，自动化断言分隔条位置用。
+    function paneRects() {
+        const ids = root.paneIds()
+        const out = ({})
+        for (let i = 0; i < ids.length; ++i) {
+            const host = root.paneHosts[ids[i]]
+            if (!host) {
+                continue
+            }
+            const origin = host.mapToItem(root.contentItem, 0, 0)
+            out[ids[i]] = [Math.round(origin.x), Math.round(origin.y),
+                           Math.round(host.width), Math.round(host.height)]
+        }
+        return out
+    }
+
+    function registerPaneHost(id, host) {
+        root.paneHosts[id] = host
+        root.syncActivePane()
+    }
+
+    function unregisterPaneHost(id, host) {
+        // 结构变化时新窗格可能先注册、旧窗格后销毁：只摘自己那一条。
+        if (root.paneHosts[id] === host) {
+            delete root.paneHosts[id]
+        }
+        root.syncActivePane()
+    }
+
+    function syncActivePane() {
+        const host = root.paneHosts[root.activePaneId]
+        if (host && root.activePane !== host) {
+            root.activePane = host
+        }
+    }
+
+    function activatePane(id) {
+        if (!id) {
+            return
+        }
+        if (root.activePaneId !== id) {
+            root.activePaneId = id
+        }
+        root.syncActivePane()
+        const host = root.paneHosts[id]
+        if (host) {
+            host.paneItem.forceActiveFocus()
+        }
+    }
+
+    /// 把每个窗格当前的页签/路径抄进 paneStates。结构变化前必须先跑一次：
+    /// 窗格会被重建，重建时能拿到的最新状态只有这里存下来的。
+    function capturePaneStates() {
+        const ids = root.paneIds()
+        const next = ({})
+        for (let i = 0; i < ids.length; ++i) {
+            const id = ids[i]
+            const host = root.paneHosts[id]
+            const old = root.paneStates[id] || ({})
+            next[id] = host
+                ? ({ "tabs": host.serializeTabs(), "path": host.currentPath, "viewMode": host.viewMode })
+                : old
+        }
+        root.paneStates = next
+    }
+
+    /// 用实际几何量出每个分栏节点怎么分的。
+    /// 不靠 SplitView 的拖动信号：首帧的半成品尺寸会把比例写成极端值，
+    /// 而"量这几个窗格现在占了多少"任何时候都成立。
+    function measureExtent(node, out) {
+        if (!node) {
+            return
+        }
+        if (node.kind === "pane") {
+            const host = root.paneHosts[node.paneId]
+            if (!host) {
+                return
+            }
+            const origin = host.mapToItem(paneArea, 0, 0)
+            out.x0 = Math.min(out.x0, origin.x)
+            out.y0 = Math.min(out.y0, origin.y)
+            out.x1 = Math.max(out.x1, origin.x + host.width)
+            out.y1 = Math.max(out.y1, origin.y + host.height)
+            return
+        }
+        root.measureExtent(node.first, out)
+        root.measureExtent(node.second, out)
+    }
+
+    function capturedRatio(node) {
+        const first = ({ "x0": 1e9, "y0": 1e9, "x1": -1e9, "y1": -1e9 })
+        const whole = ({ "x0": 1e9, "y0": 1e9, "x1": -1e9, "y1": -1e9 })
+        root.measureExtent(node, whole)
+        root.measureExtent(node.first, first)
+        if (node.orientation === "row") {
+            const span = whole.x1 - whole.x0
+            return span > 0 ? (first.x1 - whole.x0) / span : node.ratio
+        }
+        const span = whole.y1 - whole.y0
+        return span > 0 ? (first.y1 - whole.y0) / span : node.ratio
+    }
+
+    function captureRatios(node) {
+        if (!node || node.kind !== "split") {
+            return
+        }
+        const ratio = root.capturedRatio(node)
+        if (ratio > 0.05 && ratio < 0.95) {
+            node.ratio = ratio
+        }
+        root.captureRatios(node.first)
+        root.captureRatios(node.second)
+    }
+
+    function captureLayout() {
+        root.capturePaneStates()
+        root.captureRatios(root.layoutTree)
+    }
+
+    /// 只克隆"根 → 目标窗格"这一条路径，其余子树保持同一对象：
+    /// QML 因此只重建受影响的子树，旁边的窗格不会跟着重新枚举目录。
+    function replacePaneNode(node, paneId, replacement) {
+        if (!node) {
+            return node
+        }
+        if (node.kind === "pane") {
+            return node.paneId === paneId ? replacement : node
+        }
+        const first = root.replacePaneNode(node.first, paneId, replacement)
+        const second = root.replacePaneNode(node.second, paneId, replacement)
+        if (first === node.first && second === node.second) {
+            return node
+        }
+        return ({ "kind": "split", "orientation": node.orientation, "ratio": node.ratio,
+                  "first": first, "second": second })
+    }
+
+    function removePaneNode(node, paneId) {
+        if (!node || node.kind === "pane") {
+            return node
+        }
+        if (node.first.kind === "pane" && node.first.paneId === paneId) {
+            return node.second
+        }
+        if (node.second.kind === "pane" && node.second.paneId === paneId) {
+            return node.first
+        }
+        const first = root.removePaneNode(node.first, paneId)
+        const second = root.removePaneNode(node.second, paneId)
+        if (first === node.first && second === node.second) {
+            return node
+        }
+        return ({ "kind": "split", "orientation": node.orientation, "ratio": node.ratio,
+                  "first": first, "second": second })
+    }
+
+    /// 把活动窗格一分为二：新窗格继承当前路径，并接走焦点。
+    function splitPane(id, orientation) {
+        if (!root.canAddPane()) {
+            return false
+        }
+        root.captureLayout()
+        const host = root.paneHosts[id]
+        const path = host && host.currentPath.length > 0 ? host.currentPath : root.defaultPath()
+        const newId = "p" + root.nextPaneSerial
+        const states = ({})
+        for (const key in root.paneStates) {
+            states[key] = root.paneStates[key]
+        }
+        states[newId] = ({ "tabs": [{ "path": path, "history": [path], "index": 0 }],
+                           "path": path,
+                           "viewMode": host ? host.viewMode : startupView })
+        root.paneStates = states
+        root.nextPaneSerial = root.nextPaneSerial + 1
+        root.layoutTree = root.replacePaneNode(root.layoutTree, id, ({
+            "kind": "split", "orientation": orientation, "ratio": 0.5,
+            "first": { "kind": "pane", "paneId": id },
+            "second": { "kind": "pane", "paneId": newId }
+        }))
+        root.layoutVersion++
+        root.activePaneId = newId
+        root.syncActivePane()
+        return true
+    }
+
+    /// 移除一个窗格（只剩最后一个时不做事）：兄弟节点上提吸收空出来的空间。
+    function closePane(id) {
+        if (!id || root.paneCount() <= 1) {
+            return false
+        }
+        root.captureLayout()
+        const states = ({})
+        for (const key in root.paneStates) {
+            if (key !== id) {
+                states[key] = root.paneStates[key]
+            }
+        }
+        root.paneStates = states
+        const tree = root.removePaneNode(root.layoutTree, id)
+        const remaining = root.paneIdsOf(tree)
+        if (remaining.length === 0) {
+            return false
+        }
+        root.layoutTree = tree
+        root.layoutVersion++
+        if (root.activePaneId === id) {
+            root.activePaneId = remaining[0]
+        }
+        root.syncActivePane()
+        return true
+    }
+
+    function restoreLayout(saved) {
+        if (saved && saved.layout && saved.layout.tree) {
+            root.paneStates = saved.layout.panes || ({})
+            root.activePaneId = saved.layout.activePaneId || "p1"
+            root.nextPaneSerial = saved.layout.nextSerial || 2
+            root.layoutTree = saved.layout.tree
+            root.layoutVersion++
+            return
+        }
+        // 旧会话（左右两个固定窗格）迁移：某一侧没有页签就退化成单窗格。
+        const leftTabs = (saved && saved.leftTabs) ? saved.leftTabs : []
+        const rightTabs = (saved && saved.rightTabs) ? saved.rightTabs : []
+        root.nextPaneSerial = 3
+        if (leftTabs.length > 0 && rightTabs.length > 0) {
+            root.paneStates = ({ "p1": ({ "tabs": leftTabs }), "p2": ({ "tabs": rightTabs }) })
+            root.layoutTree = ({
+                "kind": "split", "orientation": "row", "ratio": 0.5,
+                "first": { "kind": "pane", "paneId": "p1" },
+                "second": { "kind": "pane", "paneId": "p2" }
+            })
+            root.activePaneId = (saved && saved.activeLeft === false) ? "p2" : "p1"
+        } else if (leftTabs.length > 0) {
+            root.paneStates = ({ "p1": ({ "tabs": leftTabs }) })
+            root.layoutTree = ({ "kind": "pane", "paneId": "p1" })
+            root.activePaneId = "p1"
+        } else if (rightTabs.length > 0) {
+            root.paneStates = ({ "p1": ({ "tabs": rightTabs }) })
+            root.layoutTree = ({ "kind": "pane", "paneId": "p1" })
+            root.activePaneId = "p1"
+        }
+        root.layoutVersion++
     }
 
     /// 文本输入框聚焦时，窗口级快捷键要让路，否则 Enter / Ctrl+A 会被抢走。
@@ -397,6 +672,8 @@ ApplicationWindow {
     Shortcut { sequences: [StandardKey.Find]; onActivated: searchField.forceActiveFocus() }
     Shortcut { sequences: ["Escape"]; onActivated: if (root.activePane) root.activePane.clearSelection() }
     Shortcut { sequences: ["Ctrl+Alt+P"]; onActivated: root.sidebarVisible = !root.sidebarVisible }
+    Shortcut { sequences: ["Ctrl+\\"]; onActivated: root.splitPane(root.activePaneId, "row") }
+    Shortcut { sequences: ["Ctrl+Shift+\\"]; onActivated: root.splitPane(root.activePaneId, "column") }
     Shortcut { sequences: ["Return"]; enabled: !root.textInputFocused(); onActivated: {
         if (root.activePane && root.activePane.selectedIsDir()) {
             root.activePane.navigate(root.activePane.selectedPath())
@@ -562,44 +839,14 @@ ApplicationWindow {
             }
         }
 
-        SplitView {
+        /// 工作区：分栏树在这里被摆成一群绝对定位的窗格 + 可拖分隔条。
+        PaneArea {
+            id: paneArea
             SplitView.fillWidth: true
-
-            FilePane {
-                id: leftPane
-                SplitView.preferredWidth: 420
-                SplitView.minimumWidth: 300
-                title: qsTr("左窗格")
-                initialPath: "D:\\Projects\\Crequency\\Bosun"
-                activePane: root.activePane === leftPane && root.windowActive
-                onActivated: root.focusPane(leftPane)
-                onFilesDropped: function (paths) {
-                    root.handleDrop(leftPane, paths)
-                }
-                onCopyRequested: function (cut) { root.focusPane(leftPane); root.copySelection(cut) }
-                onPasteRequested: { root.focusPane(leftPane); root.pasteSelection() }
-                onRenameRequested: { root.focusPane(leftPane); root.beginRename() }
-                onDeleteRequested: { root.focusPane(leftPane); root.deleteSelection() }
-                onNewFolderRequested: { root.focusPane(leftPane); root.beginNewFolder() }
-            }
-
-            FilePane {
-                id: rightPane
-                SplitView.preferredWidth: 420
-                SplitView.minimumWidth: 300
-                title: qsTr("右窗格")
-                initialPath: "D:\\Projects"
-                activePane: root.activePane === rightPane && root.windowActive
-                onActivated: root.focusPane(rightPane)
-                onFilesDropped: function (paths) {
-                    root.handleDrop(rightPane, paths)
-                }
-                onCopyRequested: function (cut) { root.focusPane(rightPane); root.copySelection(cut) }
-                onPasteRequested: { root.focusPane(rightPane); root.pasteSelection() }
-                onRenameRequested: { root.focusPane(rightPane); root.beginRename() }
-                onDeleteRequested: { root.focusPane(rightPane); root.deleteSelection() }
-                onNewFolderRequested: { root.focusPane(rightPane); root.beginNewFolder() }
-            }
+            SplitView.fillHeight: true
+            model: root.layoutTree
+            activePaneId: root.activePaneId
+            host: root
         }
 
         /// 右侧工具边栏。关掉时把可见性与三个宽度约束一起收成 0，SplitView 才不会
