@@ -79,10 +79,17 @@ layout.nextSerial = 2
 点别的工具图标切换并展开——不再单独准备开关按钮。列宽语义是“图标栏 + 内容宽”，
 会话里只存内容宽；收起时整条边栏只剩 36 DIP。`Ctrl+Alt+P` 仍可切换。
 
-关于面板的背景做 backdrop-blur：C++ `BackdropGrabber` 抓窗口一帧 → 压到面板底色上
-→ 盒式模糊 → `file://` 图片，QML 侧 `Image` 铺满 overlay 再压一层暗色。
-（`MultiEffect` / `ShaderEffectSource` 在“分层窗口 + Popup overlay”这套组合下实测不生效，
-`grabToImage` 的结果 URL 也喂不进 `Image`，细节见 dev-notes §19.2。）
+关于面板的背景做 backdrop-blur，按渲染后端分两条路：
+
+- **有 GPU**（`QSGRendererInterface::graphicsApi()` 不是 Software/Null/Unknown）：
+  `ShaderEffectSource { hideSource: true; live: true }` 接管身后工作区，`MultiEffect` 实时高斯模糊，
+  再压一层暗色；
+- **没有 GPU**：软件后端下 ShaderEffect 一律不生效，直接铺不透明底（overlay `#f21b1b1e`、
+  卡片 `#FF1E1E20`），不给“说不清颜色”的半透明。
+
+探测在 `src/platform/gpu_info.cpp`，`sceneGraphInitialized` 之后才判定，之前一律按有 GPU 处理。
+踩坑记录见 dev-notes §19.2（`ShaderEffectSource` 用 `visible: false` 时既不出纹理也不出画面，
+这是前三次“效果不生效”的真正原因）。
 
 ### 会话格式与迁移
 

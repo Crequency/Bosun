@@ -525,14 +525,8 @@ ApplicationWindow {
 
     /// 关于弹窗要把身后界面虚化，所以先抓一张当前界面当底图再打开：
     /// 弹窗自己还在 overlay 里没显示，抓图不会把弹窗拍进去。
-    /// 打开关于面板前先抓一张模糊的背景（C++ 侧抓窗口 + 盒式模糊）。
     function openAbout() {
-        aboutDialog.backdropUrl = backdrop.capture(mainSplit, 18)
         aboutDialog.open()
-    }
-
-    BackdropGrabber {
-        id: backdrop
     }
 
     function copySelection(cut) {
@@ -928,6 +922,8 @@ ApplicationWindow {
 
     AboutDialog {
         id: aboutDialog
+        backdropSource: mainSplit
+        gpuBlur: graphicsInfo.accelerated
     }
 
     Popup {

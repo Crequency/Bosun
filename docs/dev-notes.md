@@ -420,9 +420,15 @@ qt.qml.typeresolution.cycle: Cyclic dependency detected between
 ### 18.3 分隔条要自己画才抓得住
 
 `SplitView` 的默认手柄只有 **1~2 DIP**（`sidebar.x = 1160` 时 1159 能拖、1156 拖到的是窗格）。
-既然布局已经自己算矩形，就直接画 6 DIP 的分隔条，并把“按下”交给一层铺满工作区、位于窗格**下层**的
-`MouseArea`：窗格铺满自己的矩形，空隙是唯一没被覆盖的区域，所以按在空隙上必然是拖分隔条；
-拖起来之后鼠标被它抓住，移出空隙也照常跟随。
+既然布局已经自己算矩形，就直接画 6 DIP 的分隔条，每条自带 `MouseArea`。
+
+**不要用“铺满工作区的透明 MouseArea + 命中测试”那套**（第一版就是）：它虽然只在 6 DIP 的空隙里
+才算命中，但只要它 `hoverEnabled`，在窗格里 hover 时事件也会落到它身上，
+`cursorShape` 一旦被设成分割光标，文件列表上就一直是拖拽指针。
+改成每条分隔条自己的 `MouseArea` 之后，窗格区域没有任何覆盖层，光标回归箭头。
+
+分隔条的 delegate 数量写死为 3（4 格上限 = 3 条），拖动过程中 `relayout()` 只是换一份
+`splitterRects` 数组、让几何重新绑定，正在拖的那个 `MouseArea` 不会被销毁。
 
 ### 18.4 结构变化会重建窗格，状态要提前抄走
 
@@ -451,22 +457,29 @@ qt.qml.typeresolution.cycle: Cyclic dependency detected between
 修法：布局变化之后让窗口重取一帧——`root.requestRepaint()` → 80ms 去抖 → `titleChrome.requestRepaint()`。
 挂在：边栏宽度变化、边栏收起/展开、分隔条拖动结束、分栏/关格之后。
 
-### 19.2 关于面板的 backdrop-blur 只能用“抓图 + 自己糊”
+### 19.2 关于面板的 backdrop-blur：GPU 实时做，没有 GPU 就不透明
 
-试过三条路，全部不通，记下来省得再走：
+试过四条路，只有最后一条成立：
 
 | 方案 | 结果 |
 | --- | --- |
 | `MultiEffect { source: 主界面 }`（QtQuick.Effects） | 加载正常、无报错，**画面上毫无变化** |
-| `ShaderEffectSource` 抓主界面再交给 `MultiEffect` | 同上，纹理像是空的 |
+| `ShaderEffectSource` + `visible: false` 再交给 `MultiEffect` | 同理，纹理是空的 |
 | `grabToImage()` 的结果 URL 给 `Image.source` | 抓图成功（`saveToFile` 写出 422KB PNG），Image 一片空白 |
+| **`ShaderEffectSource { hideSource: true; live: true }` + `MultiEffect { source: 它 }`** | **成立**：主界面被吃掉，模糊画面盖上来 |
 
-最终做法：C++ 侧 `BackdropGrabber::capture(item, radius)`——`QQuickWindow::grabWindow()` 抓一帧、
-压到面板底色 `#1b1b1b` 上（窗口是半透明的，不压底色会把桌面也糊进去）、分离式盒式模糊（滑动窗口求和，
-O(像素) 而不是 O(像素×半径)）、存成 `AppLocalData/backdrop.png` 返回 `file://` URL。
-QML 侧 `Image` + `sourceSize` 再缩到 1/3 解码放大，等于再叠一道模糊，也省内存。
+关键就是 `ShaderEffectSource` 必须**真的绘制**（`hideSource: true` 让它接管源画面），`visible: false` 时
+它既不画也不出纹理，`MultiEffect` 拿到空纹理，于是什么都不显示——早先三次“不生效”都是这个原因。
 
-弹窗是模态的、背后画面静止，所以抓一次就够，不存在“抓到自己”的递归。
+现在是两条路：
+
+- **有 GPU**：`gpu_info.cpp` 在 `sceneGraphInitialized` 后读 `QSGRendererInterface::graphicsApi()`，
+  不是 `Software / Null / Unknown` 就算有 GPU；`globalContext` 里挂一个可通知的 `graphicsInfo`，
+  QML 侧 `AboutDialog.gpuBlur: graphicsInfo.accelerated`。成立时走 ShaderEffectSource + MultiEffect 实时模糊 + 一层暗色。
+- **没有 GPU**：效果模块在软件后端下不生效，与其给一块说不清颜色的半透明，不如直接铺不透明底
+  （overlay `#f21b1b1e`，卡片 `#FF1E1E20`）。
+
+判断后端时点：`sceneGraphInitialized` 之前一律按“有 GPU”处理，避免首帧闪一下不透明。
 
 ### 19.3 边栏的开关就是工具图标本身
 

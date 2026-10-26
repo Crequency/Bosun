@@ -9,6 +9,8 @@
 #include <QQmlContext>
 #include <QQuickStyle>
 #include <QQuickWindow>
+
+#include "platform/gpu_info.h"
 #include <QTimer>
 
 #include <QElapsedTimer>
@@ -306,6 +308,10 @@ int main(int argc, char *argv[])
                       << "surface alpha:" << surfaceAlpha;
     engine.rootContext()->setContextProperty(QStringLiteral("surfaceAlpha"), surfaceAlpha);
 
+    // 关于面板要不要做实时背景模糊，取决于渲染后端是不是真 GPU（见 gpu_info.h）。
+    auto *graphicsInfo = new bosun::platform::GpuInfo(&app);
+    engine.rootContext()->setContextProperty(QStringLiteral("graphicsInfo"), graphicsInfo);
+
     // 窗口创建后再下发 backdrop：先要原生 HWND，也要等 QML 把窗口色和 frameless flag 设好。
     QObject::connect(
         &engine, &QQmlApplicationEngine::objectCreated, &app,
@@ -334,6 +340,13 @@ int main(int argc, char *argv[])
         Qt::QueuedConnection);
 
     engine.loadFromModule("Bosun", "Main");
+
+    // 关于面板的实时背景模糊依赖 GPU：软件后端下效果模块不生效，界面上会只剩一层暗色。
+    if (!engine.rootObjects().isEmpty()) {
+        if (auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst())) {
+            graphicsInfo->attach(window);
+        }
+    }
 
     return app.exec();
 }

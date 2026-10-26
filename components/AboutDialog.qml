@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Effects
 import QtQuick.Layouts
 
 /// 仿 Apple「关于本机」面板：居中卡片、大图标、居中排版、克制到几乎只有信息本身。
@@ -20,27 +21,38 @@ Dialog {
     height: 452
     anchors.centerIn: Overlay.overlay
 
-    /// 背景虚化图（file:// URL），由 Main.qml 打开前用 BackdropGrabber 抓好传进来。
-    property url backdropUrl: ""
+    /// 背后要做模糊的主工作区 item，由 Main.qml 传进来。
+    property var backdropSource: null
+    /// 是否有 GPU 在渲染。false 时不做模糊，直接给不透明背景。
+    property bool gpuBlur: true
 
-    /// 背景做 backdrop-blur：一张预先糊好的界面截图 + 一层暗色。
-    /// 截图由 C++ 侧（BackdropGrabber）抓窗口并做盒式模糊，避开 QML 效果模块在本窗口上
-    /// 不生效的问题；弹窗是模态的、背后画面静止，抓一次就够。
+    /// 背景：有 GPU 就把身后界面抓成纹理做实时高斯模糊，再压一层暗色；
+    /// 没有 GPU（软件后端）时效果模块完全不生效，直接铺不透明底——
+    /// 与其给一块说不清颜色，不如让弹窗老老实实不透明。
     Overlay.modal: Item {
-        Image {
+        ShaderEffectSource {
+            id: backdropTexture
             anchors.fill: parent
-            source: dialog.backdropUrl
-            fillMode: Image.Stretch
-            smooth: true
-            // 图片按 1/3 尺寸解码再放大，等于再叠一道模糊，也省内存。
-            sourceSize.width: Math.max(1, Math.round(width / 3))
-            sourceSize.height: Math.max(1, Math.round(height / 3))
-            visible: dialog.backdropUrl.toString().length > 0
+            sourceItem: dialog.backdropSource
+            hideSource: dialog.gpuBlur
+            live: true
+            visible: false
+        }
+
+        MultiEffect {
+            anchors.fill: parent
+            visible: dialog.gpuBlur
+            source: backdropTexture
+            autoPaddingEnabled: false
+            blurEnabled: true
+            blur: 1.0
+            blurMax: 48
+            saturation: 0.9
         }
 
         Rectangle {
             anchors.fill: parent
-            color: "#4d000000"
+            color: dialog.gpuBlur ? "#4d000000" : "#f21b1b1e"
         }
     }
 
@@ -50,7 +62,8 @@ Dialog {
 
     contentItem: Rectangle {
         radius: 20
-        color: "#F51E1E20"
+        // 无 GPU 时不透明：模糊图层不存在，半透明卡片会显得脏。
+        color: dialog.gpuBlur ? "#F51E1E20" : "#FF1E1E20"
         border.width: 1
         border.color: "#26FFFFFF"
 
