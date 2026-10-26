@@ -20,7 +20,11 @@ Dialog {
     height: 452
     anchors.centerIn: Overlay.overlay
 
-    Overlay.modal: Rectangle { color: "#66000000" }
+    Overlay.modal: Rectangle { color: "#55000000" }
+
+    /// 卡片自己画在 contentItem 里，所以这里必须给一个什么都不画的 background。
+    /// 不设的话 Fluent 的 Popup 背景会在卡片背后再画一层圆角矩形，看起来像双层描边。
+    background: Item {}
 
     contentItem: Rectangle {
         radius: 20

@@ -22,6 +22,10 @@ Pane {
     property int revealAttempts: 0
     property bool addressEditing: false
 
+    /// 列表左侧的固定空白：行的命中区与高亮都从这里开始，于是贴着左边缘也能起手拖框，
+    /// 而不会先落到某一行上。列头与行内容的缩进在此基础上叠加。
+    readonly property int gutter: 14
+
     signal activated()
     signal filesDropped(var paths)
     signal copyRequested(bool cut)
@@ -207,13 +211,13 @@ Pane {
         privateState.selectedCount = count
     }
 
+    /// 清空选择必须连"当前项"一起退掉：预览绑定的是 selectionPath，而 selectionPath
+    /// 跟着 currentIndex 走——只清选中表，右侧预览会继续停在刚才那个文件上。
     function clearSelection() {
-        if (privateState.selectedCount === 0 && privateState.anchorIndex < 0) {
-            return
-        }
         privateState.selection = ({})
         privateState.anchorIndex = -1
         privateState.selectedCount = 0
+        setCurrentIndex(-1)
     }
 
     function selectOnly(index) {
@@ -797,7 +801,7 @@ Pane {
 
             RowLayout {
                 anchors.fill: parent
-                anchors.leftMargin: 10
+                anchors.leftMargin: pane.gutter + 10
                 anchors.rightMargin: 30
                 spacing: 8
 
@@ -873,6 +877,8 @@ Pane {
                 property real originY: 0
                 property bool banding: false
                 property var bandBase: ({})
+                /// 按下时是否按着 Ctrl：松开时要据此决定"点空白"是否保留原有选择。
+                property bool ctrlAtPress: false
 
                 onPressed: function (mouse) {
                     if (mouse.button === Qt.RightButton) {
@@ -886,7 +892,8 @@ Pane {
                         return
                     }
                     pane.activated()
-                    if ((mouse.modifiers & Qt.ControlModifier) === 0) {
+                    ctrlAtPress = (mouse.modifiers & Qt.ControlModifier) !== 0
+                    if (!ctrlAtPress) {
                         pane.clearSelection()
                     }
                     bandBase = pane.selectionSnapshot()
@@ -918,7 +925,11 @@ Pane {
                     band.visible = false
                     if (band.width >= 3 || band.height >= 3) {
                         pane.selectRowsInRect(Qt.rect(band.x, band.y, band.width, band.height), bandBase)
-                    } else {
+                        // 框了一圈却一个都没框到：等同于点了空白，连当前项一起清掉。
+                        if (pane.selectedCount === 0) {
+                            pane.clearSelection()
+                        }
+                    } else if (!ctrlAtPress) {
                         pane.clearSelection()
                     }
                 }
@@ -960,19 +971,28 @@ Pane {
 
                 width: list.width
                 height: 30
-                color: privateState.selection[path] === true
-                       ? (pane.activePane ? "#2f4d76" : "#3a3a3a")
-                       : (rowMouse.containsMouse ? "#242424" : "transparent")
+                color: "transparent"
+
+                // 高亮与命中区都从 gutter 起：左侧这 14 DIP 始终是面板底色，任意一行的高度
+                // 上都能从最左边缘起手拖框，不会先选中该行。
+                Rectangle {
+                    anchors.fill: parent
+                    anchors.leftMargin: pane.gutter
+                    color: privateState.selection[path] === true
+                           ? (pane.activePane ? "#2f4d76" : "#3a3a3a")
+                           : (rowMouse.containsMouse ? "#242424" : "transparent")
+                }
 
                 Rectangle {
                     width: 3
                     height: parent.height
+                    x: pane.gutter
                     color: list.currentIndex === index && pane.activePane ? "#4c9aff" : "transparent"
                 }
 
                 RowLayout {
                     anchors.fill: parent
-                    anchors.leftMargin: 10
+                    anchors.leftMargin: pane.gutter + 10
                     anchors.rightMargin: 30
                     spacing: 8
 
@@ -1014,6 +1034,7 @@ Pane {
                 MouseArea {
                     id: rowMouse
                     anchors.fill: parent
+                    anchors.leftMargin: pane.gutter
                     hoverEnabled: true
                     acceptedButtons: Qt.LeftButton | Qt.RightButton
 
@@ -1084,6 +1105,7 @@ Pane {
                 property real originY: 0
                 property bool banding: false
                 property var bandBase: ({})
+                property bool ctrlAtPress: false
 
                 onPressed: function (mouse) {
                     if (mouse.button === Qt.RightButton) {
@@ -1097,7 +1119,8 @@ Pane {
                         return
                     }
                     pane.activated()
-                    if ((mouse.modifiers & Qt.ControlModifier) === 0) {
+                    ctrlAtPress = (mouse.modifiers & Qt.ControlModifier) !== 0
+                    if (!ctrlAtPress) {
                         pane.clearSelection()
                     }
                     bandBase = pane.selectionSnapshot()
@@ -1128,7 +1151,10 @@ Pane {
                     iconBand.visible = false
                     if (iconBand.width >= 3 || iconBand.height >= 3) {
                         pane.selectRowsInRect(Qt.rect(iconBand.x, iconBand.y, iconBand.width, iconBand.height), bandBase)
-                    } else {
+                        if (pane.selectedCount === 0) {
+                            pane.clearSelection()
+                        }
+                    } else if (!ctrlAtPress) {
                         pane.clearSelection()
                     }
                 }

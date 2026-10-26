@@ -310,4 +310,52 @@ Rec.601 加权平均亮度 `L`（0..1，读不到返回 -1）。启动时算一�
   → `SetForegroundWindow` → 解绑；
 - 窗口自绘内容用 `PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT)` 抓，与 z 序无关。
 
+## 16. 选择态、列表左侧留白、关于面板背景（2026-10-26）
+
+### 16.1 预览跟的是 currentIndex，不是选择表
+
+`FilePane.qml` 里 `selectionPath` 由 `updateSelection()` 从 `currentIndex()` 推出，
+`clearSelection()` 原来只清 `privateState.selection`，不动 currentIndex——于是点空白看似
+“取消选中”（列表高亮没了），右侧预览却还停在上一个文件上。
+
+修法：`clearSelection()` 一并 `setCurrentIndex(-1)`，由既有的
+`Connections { target: list; onCurrentIndexChanged }` 把 `selectionPath` 置空。
+另外框选结束但一个都没框到时也要走这条路径，否则同样会留着预览。
+
+**Ctrl 语义**：按下时记 `ctrlAtPress`，松开时才决定是否清空——不能只看松开那一刻的
+modifiers（用户可能中途松开 Ctrl）。
+
+### 16.2 左侧留白必须让“命中区”一起让
+
+只给行内容加左缩进不够：行的 `MouseArea` 仍从 x=0 铺满，贴着左边缘按下会先落到行上。
+要让出的是**命中区**：
+
+- `rowMouse.anchors.leftMargin = gutter`（14 DIP）；
+- 行的底色 / 选中高亮矩形同样从 gutter 起画（视觉与命中区一致，左侧空白不会有 hover 色）；
+- 列头 RowLayout 的 `leftMargin` 加同样的 gutter，列才对得齐。
+
+命中区让开之后，空白处的按下会继续传给底下那个铺满视图的 `detailsEmpty`
+（ListView 的 `interactive: false` 不接鼠标），框选手势天然可用。
+
+### 16.3 自绘卡片的 Dialog 必须显式给 background
+
+`components/AboutDialog.qml` 只写了 `contentItem: Rectangle { ... }`，没写 `background`。
+Fluent 的 `Dialog` 自带一层 Popup 背景，卡片后面又画了一个圆角矩形——
+用户看到的就是“奇怪的背景/双层边框”。
+
+修法：`background: Item {}`（给一个什么都不画的 component，比 `background: null` 稳妥，
+Component 类型属性赋 null 在不同版本行为不一致）。同时 `Overlay.modal` 调到
+`#55000000`，遮罩轻一点。
+
+**验证陷阱**：Fluent 的 Popup 有入场动画，点开后立刻 `shot` 会抓到半透明中间帧
+（卡片像“透底”、遮罩像“没生效”）。等 900ms 再抓，或直接比像素：遮罩生效时
+背景从 `#1C1C1C` 变 `#0C0C0C`（0x55/0xFF ≈ 33%）。
+
+### 16.4 标题栏内容区上下各内缩 8 DIP
+
+`ToolBar` 的 contentItem 不贴边：三个自绘 caption 按钮要靠 `anchors.topMargin: -8`
+配 `height: 48` 才能盖满整条标题栏。同理，把 Brand 热区从 24 高放大到整条 48 高，
+写法是 `Layout.fillHeight: true` 配 `Layout.topMargin/bottomMargin: -8`——
+不要直接写 `Layout.preferredHeight: 48`（会被布局挤掉，或者压到内容区去）。
+
 

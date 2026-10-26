@@ -72,6 +72,7 @@ ApplicationWindow {
                 "search": searchField.text,
                 "searchResults": root.searchResults.length,
                 "showHidden": root.showHidden,
+                "previewPath": previewPanel.activePath,
                 "activePaneIsLeft": root.activePane === leftPane
             }
         })
@@ -406,9 +407,14 @@ ApplicationWindow {
                 // Logo + 标题合成一个可点击的圆角区域，点击弹出关于面板。
                 Rectangle {
                     id: brandArea
-                    Layout.preferredHeight: 24
-                    Layout.preferredWidth: brandRow.implicitWidth + 16
-                    radius: 6
+                    // 热区撑满整条 48 DIP 标题栏：ToolBar 的 contentItem 被样式上下各内缩 8 DIP，
+                    // 这里用负 margin 补回来，与三个窗口按钮的可点区域同高。
+                    // （原来只有 24 高，鼠标稍微偏一点就点不中。）
+                    Layout.fillHeight: true
+                    Layout.topMargin: -8
+                    Layout.bottomMargin: -8
+                    Layout.preferredWidth: brandRow.implicitWidth + 24
+                    radius: 8
                     color: brandMouse.containsMouse ? "#1affffff" : "transparent"
 
                     Row {
@@ -552,6 +558,7 @@ ApplicationWindow {
         }
 
         PreviewPanel {
+            id: previewPanel
             SplitView.preferredWidth: 280
             SplitView.minimumWidth: 200
             filePath: root.activePane ? root.activePane.selectionPath : ""
