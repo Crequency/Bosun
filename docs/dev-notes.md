@@ -440,4 +440,43 @@ qt.qml.typeresolution.cycle: Cyclic dependency detected between
   `dblclick` 命令（Press→Release→DblClick→Release），行双击与分隔条双击都不响应，已回退。
   双击相关的行为只能人工验证。
 
+## 19. 残影、边栏开关与关于面板的背景虚化（2026-10-27）
+
+### 19.1 分层窗口会留下“上一帧的残影”
+
+用户看到的现象：拖过分隔条之后，侧边栏里有一块颜色不同的矩形，边界笔直，不随布局移动。
+不是原生子窗口（用 EnumChildWindows 对比过：预览宿主的子窗口 rect 会跟着边栏一起移动），
+而是分层窗口（Mica）下半透明面板**没被重画**：Qt 认为那块区域没变，系统就保留了上一帧的合成结果。
+
+修法：布局变化之后让窗口重取一帧——`root.requestRepaint()` → 80ms 去抖 → `titleChrome.requestRepaint()`。
+挂在：边栏宽度变化、边栏收起/展开、分隔条拖动结束、分栏/关格之后。
+
+### 19.2 关于面板的 backdrop-blur 只能用“抓图 + 自己糊”
+
+试过三条路，全部不通，记下来省得再走：
+
+| 方案 | 结果 |
+| --- | --- |
+| `MultiEffect { source: 主界面 }`（QtQuick.Effects） | 加载正常、无报错，**画面上毫无变化** |
+| `ShaderEffectSource` 抓主界面再交给 `MultiEffect` | 同上，纹理像是空的 |
+| `grabToImage()` 的结果 URL 给 `Image.source` | 抓图成功（`saveToFile` 写出 422KB PNG），Image 一片空白 |
+
+最终做法：C++ 侧 `BackdropGrabber::capture(item, radius)`——`QQuickWindow::grabWindow()` 抓一帧、
+压到面板底色 `#1b1b1b` 上（窗口是半透明的，不压底色会把桌面也糊进去）、分离式盒式模糊（滑动窗口求和，
+O(像素) 而不是 O(像素×半径)）、存成 `AppLocalData/backdrop.png` 返回 `file://` URL。
+QML 侧 `Image` + `sourceSize` 再缩到 1/3 解码放大，等于再叠一道模糊，也省内存。
+
+弹窗是模态的、背后画面静止，所以抓一次就够，不存在“抓到自己”的递归。
+
+### 19.3 边栏的开关就是工具图标本身
+
+图标栏**常驻**（收起时整条边栏只剩右侧 36 DIP 的图标栏），点已激活的工具图标收起、点别的工具图标切换并展开。
+这样不需要额外的开关按钮，收起后也还有地方点回来。标题栏那个按钮因此删掉了。
+宽度语义变成“图标栏 + 内容宽”，会话里只存内容宽。
+
+### 19.4 取坐标时别忘了 SplitView 的起点在 header 下面
+
+`sidebarGeometry` 里的 x/y 是 SplitView 坐标系（SplitView 从窗口 y=48 开始）。
+想点边栏图标栏里的按钮，窗口坐标要 `48 + 8 + 15`，直接拿 23 去点是点在标题栏上。
+
 

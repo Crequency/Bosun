@@ -75,8 +75,14 @@ layout.nextSerial = 2
 ### 右侧工具边栏
 
 `RightSidebar.qml`：工具内容 `StackLayout` + 右侧 36 DIP 竖直图标栏，工具用数组注册
-（现在只有 `preview`）。开关在标题栏（`Ctrl+Alt+P`），默认开；关闭时把可见性和三条宽度约束一起
-收成 0，不留分隔条残列；宽度与 `visible`/`tool` 进会话。
+（现在只有 `preview`）。**图标栏常驻**，它本身就是开关：点已激活的工具图标收起内容区，
+点别的工具图标切换并展开——不再单独准备开关按钮。列宽语义是“图标栏 + 内容宽”，
+会话里只存内容宽；收起时整条边栏只剩 36 DIP。`Ctrl+Alt+P` 仍可切换。
+
+关于面板的背景做 backdrop-blur：C++ `BackdropGrabber` 抓窗口一帧 → 压到面板底色上
+→ 盒式模糊 → `file://` 图片，QML 侧 `Image` 铺满 overlay 再压一层暗色。
+（`MultiEffect` / `ShaderEffectSource` 在“分层窗口 + Popup overlay”这套组合下实测不生效，
+`grabToImage` 的结果 URL 也喂不进 `Image`，细节见 dev-notes §19.2。）
 
 ### 会话格式与迁移
 

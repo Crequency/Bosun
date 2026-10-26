@@ -98,7 +98,8 @@ ApplicationWindow {
                 "paneCount": root.paneCount(),
                 "paneIds": root.paneIds(),
                 "tree": root.layoutTree,
-                "paneRects": root.paneRects()
+                "paneRects": root.paneRects(),
+                "aboutVisible": aboutDialog.visible
             }
         })
         debugBridge.start(debugPipe)
@@ -156,6 +157,19 @@ ApplicationWindow {
         running: root.sessionReady
         repeat: false
         onTriggered: root.sidebarWidthReady = true
+    }
+
+    /// 分层窗口（Mica）下子项移动/缩放后，Qt 不一定把腾空的那块区域重画掉，
+    /// 会留下上一帧的面板残影（表现为一块颜色不同的矩形，且不随布局移动）。
+    /// 让窗口重取一帧即可；合并成一次调度，拖动分栏时不会反复触发。
+    function requestRepaint() {
+        repaintDebounce.restart()
+    }
+
+    Timer {
+        id: repaintDebounce
+        interval: 80
+        onTriggered: titleChrome.requestRepaint()
     }
 
     // 关闭过渡：自绘窗口上系统不给播关闭动画（Qt 直接销毁窗口），这里先淡出 130ms 再真正关闭。
@@ -432,6 +446,7 @@ ApplicationWindow {
         root.layoutVersion++
         root.activePaneId = newId
         root.syncActivePane()
+        root.requestRepaint()
         return true
     }
 
@@ -459,6 +474,7 @@ ApplicationWindow {
             root.activePaneId = remaining[0]
         }
         root.syncActivePane()
+        root.requestRepaint()
         return true
     }
 
@@ -505,6 +521,18 @@ ApplicationWindow {
         root.toastText = text
         root.toastOk = ok
         toastTimer.restart()
+    }
+
+    /// 关于弹窗要把身后界面虚化，所以先抓一张当前界面当底图再打开：
+    /// 弹窗自己还在 overlay 里没显示，抓图不会把弹窗拍进去。
+    /// 打开关于面板前先抓一张模糊的背景（C++ 侧抓窗口 + 盒式模糊）。
+    function openAbout() {
+        aboutDialog.backdropUrl = backdrop.capture(mainSplit, 18)
+        aboutDialog.open()
+    }
+
+    BackdropGrabber {
+        id: backdrop
     }
 
     function copySelection(cut) {
@@ -718,13 +746,11 @@ ApplicationWindow {
                 // Logo + 标题合成一个可点击的圆角区域，点击弹出关于面板。
                 Rectangle {
                     id: brandArea
-                    // 热区撑满整条 48 DIP 标题栏：ToolBar 的 contentItem 被样式上下各内缩 8 DIP，
-                    // 这里用负 margin 补回来，与三个窗口按钮的可点区域同高。
-                    // （原来只有 24 高，鼠标稍微偏一点就点不中。）
-                    Layout.fillHeight: true
-                    Layout.topMargin: -8
-                    Layout.bottomMargin: -8
-                    Layout.preferredWidth: brandRow.implicitWidth + 24
+                    // 热区比原来大（24 → 32），但不像窗口按钮那样顶到标题栏上下边：
+                    // 留出上下各 8 DIP，hover 底色才不会贴着脸。
+                    Layout.preferredHeight: 32
+                    Layout.alignment: Qt.AlignVCenter
+                    Layout.preferredWidth: brandRow.implicitWidth + 22
                     radius: 8
                     color: brandMouse.containsMouse ? "#1affffff" : "transparent"
 
@@ -757,7 +783,7 @@ ApplicationWindow {
                         anchors.fill: parent
                         hoverEnabled: true
                         cursorShape: Qt.PointingHandCursor
-                        onClicked: aboutDialog.open()
+                        onClicked: root.openAbout()
                     }
                 }
 
@@ -779,17 +805,6 @@ ApplicationWindow {
                         searchPopup.close()
                         text = ""
                     }
-                }
-
-                // 工具边栏开关：紧挨着搜索框，和右侧三键留出 150 的原生命中区。
-                IconButton {
-                    iconName: "panel-right"
-                    iconFilled: root.sidebarVisible
-                    size: 26
-                    iconSize: 14
-                    toolTip: qsTr("工具边栏  Ctrl+Alt+P")
-                    focusPolicy: Qt.NoFocus
-                    onClicked: root.sidebarVisible = !root.sidebarVisible
                 }
 
             }
@@ -826,6 +841,7 @@ ApplicationWindow {
     }
 
     SplitView {
+        id: mainSplit
         anchors.fill: parent
 
         NavigationSidebar {
@@ -849,21 +865,28 @@ ApplicationWindow {
             host: root
         }
 
-        /// 右侧工具边栏。关掉时把可见性与三个宽度约束一起收成 0，SplitView 才不会
-        /// 留下一条空的分隔条。宽度拖动结果写回 root.sidebarWidth 供下次启动恢复。
+        /// 右侧工具边栏：图标栏常驻，收起只收内容区。宽度 = 图标栏 + 内容宽。
+        /// 拖动结果写回 root.sidebarWidth（只记内容宽），供下次启动恢复。
         RightSidebar {
             id: sidebar
-            visible: root.sidebarVisible
-            SplitView.preferredWidth: root.sidebarVisible ? root.sidebarWidth : 0
-            SplitView.minimumWidth: root.sidebarVisible ? 200 : 0
-            SplitView.maximumWidth: root.sidebarVisible ? 420 : 0
+            expanded: root.sidebarVisible
+            onExpandedChanged: {
+                root.sidebarVisible = expanded
+                root.requestRepaint()
+            }
+            SplitView.preferredWidth: sidebar.stripWidth + (root.sidebarVisible ? root.sidebarWidth : 0)
+            SplitView.minimumWidth: sidebar.stripWidth
+            SplitView.maximumWidth: sidebar.stripWidth + 420
             activeTool: root.sidebarTool
             previewPath: root.activePane ? root.activePane.selectionPath : ""
             onActiveToolChanged: root.sidebarTool = activeTool
             onWidthChanged: {
-                if (root.sidebarWidthReady && root.sidebarVisible && Math.abs(root.sidebarWidth - width) >= 1) {
-                    root.sidebarWidth = width
+                const content = width - stripWidth
+                if (root.sidebarWidthReady && root.sidebarVisible && content >= 200
+                        && Math.abs(root.sidebarWidth - content) >= 1) {
+                    root.sidebarWidth = content
                 }
+                root.requestRepaint()
             }
         }
     }

@@ -2,12 +2,14 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-/// 右侧边栏：贴窗口右边缘的一条竖直工具图标栏 + 工具内容区。
+/// 右侧工具边栏：内容区（可收起）+ 常驻右边缘的工具图标栏。
 ///
-/// 现在只有"预览"一个工具，但宿主按"数组注册 + StackLayout 切换"写：以后加
-/// 属性/版本历史/终端，只要往 tools 里追一项、再往 StackLayout 里加一个内容项。
-/// 用 StackLayout 而不是 Loader，是因为这些面板要保活——预览宿主进程和缩略图
-/// 缓存都挂在里面，切走再切回不该重建。
+/// 图标栏**常驻**是刻意的：收起/展开只做内容区，图标本身就是开关——
+/// 点已激活的工具图标收起，点别的工具图标切换并展开。这样不需要额外的开关按钮，
+/// 收起后也还有地方把面板点回来。
+///
+/// 工具按数组注册，内容区用 StackLayout 保活（预览宿主进程、缩略图缓存都挂在里面），
+/// 以后加属性/版本历史/终端只要往 tools 里追一项、再往 StackLayout 里加一个内容项。
 Pane {
     id: sidebar
 
@@ -15,10 +17,15 @@ Pane {
     property string activeTool: "preview"
     /// 要在预览里显示的文件，由 Main.qml 绑定活动窗格的选中项。
     property string previewPath: ""
+    /// 内容区是否展开。收起时整条边栏只剩右侧图标栏。
+    property bool expanded: true
 
     readonly property var tools: [
         { "id": "preview", "icon": "preview", "title": qsTr("预览") }
     ]
+
+    /// 图标栏宽度。收起状态下整条边栏就是这个宽度。
+    readonly property int stripWidth: 36
 
     /// 预览面板当前真正在显示的文件，供调试接口断言（选中清空后它应为空）。
     readonly property string activePreviewPath: preview.activePath
@@ -35,6 +42,7 @@ Pane {
         StackLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
+            visible: sidebar.expanded
             currentIndex: 0
 
             PreviewPanel {
@@ -45,9 +53,9 @@ Pane {
             }
         }
 
-        /// 工具图标栏：宽度固定 36，比内容区略深一档，让"这条是导航"读得出来。
+        /// 工具图标栏：贴窗口右边缘一条，宽度固定，比内容区略深一档。
         Rectangle {
-            Layout.preferredWidth: 36
+            Layout.preferredWidth: sidebar.stripWidth
             Layout.fillHeight: true
             color: Qt.rgba(0, 0, 0, 0.14)
 
@@ -71,16 +79,26 @@ Pane {
                         Rectangle {
                             anchors.fill: parent
                             radius: 4
-                            color: sidebar.activeTool === modelData.id ? "#2b3a4d" : "transparent"
+                            color: sidebar.expanded && sidebar.activeTool === modelData.id ? "#2b3a4d"
+                                                                                          : "transparent"
                         }
 
                         IconButton {
                             anchors.fill: parent
                             iconName: modelData.icon
                             iconSize: 15
-                            toolTip: modelData.title
+                            toolTip: sidebar.activeTool === modelData.id
+                                     ? (sidebar.expanded ? qsTr("收起边栏") : qsTr("展开边栏"))
+                                     : modelData.title
                             focusPolicy: Qt.NoFocus
-                            onClicked: sidebar.activeTool = modelData.id
+                            onClicked: {
+                                if (sidebar.activeTool === modelData.id) {
+                                    sidebar.expanded = !sidebar.expanded
+                                } else {
+                                    sidebar.activeTool = modelData.id
+                                    sidebar.expanded = true
+                                }
+                            }
                         }
                     }
                 }

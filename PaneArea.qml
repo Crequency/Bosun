@@ -192,16 +192,22 @@ Item {
             }
             const hit = area.splitterAt(point.x, point.y)
             hoveredRect = hit
-            if (hit) {
-                cursorShape = hit.horizontal ? Qt.SplitHCursor : Qt.SplitVCursor
-            }
+            // 必须给 else 分支：光标是粘的，进了窗格不重置就一直是分割光标。
+            cursorShape = hit ? (hit.horizontal ? Qt.SplitHCursor : Qt.SplitVCursor)
+                              : Qt.ArrowCursor
         }
         onReleased: {
             dragging = false
             target = null
             area.relayout()
+            if (area.host) {
+                area.host.requestRepaint()
+            }
         }
-        onExited: hoveredRect = null
+        onExited: {
+            hoveredRect = null
+            cursorShape = Qt.ArrowCursor
+        }
         onDoubleClicked: function (mouse) {
             const hit = area.splitterAt(mouse.x, mouse.y)
             if (hit) {

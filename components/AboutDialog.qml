@@ -20,7 +20,29 @@ Dialog {
     height: 452
     anchors.centerIn: Overlay.overlay
 
-    Overlay.modal: Rectangle { color: "#55000000" }
+    /// 背景虚化图（file:// URL），由 Main.qml 打开前用 BackdropGrabber 抓好传进来。
+    property url backdropUrl: ""
+
+    /// 背景做 backdrop-blur：一张预先糊好的界面截图 + 一层暗色。
+    /// 截图由 C++ 侧（BackdropGrabber）抓窗口并做盒式模糊，避开 QML 效果模块在本窗口上
+    /// 不生效的问题；弹窗是模态的、背后画面静止，抓一次就够。
+    Overlay.modal: Item {
+        Image {
+            anchors.fill: parent
+            source: dialog.backdropUrl
+            fillMode: Image.Stretch
+            smooth: true
+            // 图片按 1/3 尺寸解码再放大，等于再叠一道模糊，也省内存。
+            sourceSize.width: Math.max(1, Math.round(width / 3))
+            sourceSize.height: Math.max(1, Math.round(height / 3))
+            visible: dialog.backdropUrl.toString().length > 0
+        }
+
+        Rectangle {
+            anchors.fill: parent
+            color: "#4d000000"
+        }
+    }
 
     /// 卡片自己画在 contentItem 里，所以这里必须给一个什么都不画的 background。
     /// 不设的话 Fluent 的 Popup 背景会在卡片背后再画一层圆角矩形，看起来像双层描边。
