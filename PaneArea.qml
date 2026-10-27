@@ -58,6 +58,19 @@ Item {
     property var bandBases: ({})
     property var bandRect: Qt.rect(0, 0, 0, 0)
 
+    // ---- 空白区单击 / 双击 ------------------------------------------------
+    //
+    // 空白处单击只该清"当前窗格"。双击的第一下必然先触发一次单击，所以单击要推迟到
+    // 双击窗口之后执行；真双击进来时作废这一次，改由 clearAllPaneSelections() 一次清干净。
+    // 250ms 取 Windows 双击间隔的常用下限：再短会把正常的双击拆成两次单击。
+
+    /// 单击空白的延迟（毫秒）。
+    readonly property int blankClickDelay: 250
+    /// 待执行的"只清这个窗格"的单击；空串表示没有待办。
+    property string pendingBlankPaneId: ""
+    /// 双击已经把整轮处理掉了，紧随其后的那次 release 不要再排一次单击。
+    property bool blankClickConsumed: false
+
     function leavesOf(node) {
         if (!node) {
             return []
@@ -148,6 +161,10 @@ Item {
     /// fromRow：从列表行上起手——行会被先选中，但那一笔红利在转成框选时要能被框结果覆盖掉，
     /// 所以基线一律按"非 Ctrl 就清空"处理。
     function bandPress(paneId, x, y, extend, fromRow) {
+        // 新的一轮按下：上一轮的待办单击作废（双击的第二下也走这里，作废后由双击入口接管），
+        // 顺便把"双击已消费"标记复位，避免它泄漏到之后某一次普通单击上。
+        area.cancelPendingBlankClick()
+        area.blankClickConsumed = false
         area.bandPaneId = paneId
         area.bandOriginX = x
         area.bandOriginY = y
@@ -183,6 +200,50 @@ Item {
         area.bandActive = false
         area.bandMoved = false
         area.bandFromRow = false
+    }
+
+    /// 空白单击：只清起始窗格。推迟到双击窗口之后再执行，真双击会把它作废。
+    function requestBlankClickClear(paneId) {
+        if (area.blankClickConsumed) {
+            // 这一次 release 属于刚刚处理过的双击，别再排一次单击。
+            area.blankClickConsumed = false
+            return
+        }
+        area.pendingBlankPaneId = paneId
+        blankClickTimer.restart()
+    }
+
+    function cancelPendingBlankClick() {
+        blankClickTimer.stop()
+        area.pendingBlankPaneId = ""
+    }
+
+    function applyPendingBlankClick() {
+        const paneId = area.pendingBlankPaneId
+        area.pendingBlankPaneId = ""
+        // 延迟期间又开始拖框了：这一下已经不是"单击空白"，不要再补一刀。
+        if (paneId.length === 0 || area.bandActive) {
+            return
+        }
+        const paneHost = area.host && area.host.paneHosts ? area.host.paneHosts[paneId] : null
+        if (paneHost) {
+            paneHost.clearSelection()
+        }
+    }
+
+    /// 双击空白：所有窗格的选择一起清空。
+    /// 这是唯一一个跨窗格的清除入口——单击刻意不这么做：多选做到一半手滑点了空白，
+    /// 不该把其它窗格里已经挑好的东西一起带走。
+    function clearAllPaneSelections() {
+        area.cancelPendingBlankClick()
+        area.blankClickConsumed = true
+        const ids = area.leafIds
+        for (let i = 0; i < ids.length; ++i) {
+            const paneHost = area.host && area.host.paneHosts ? area.host.paneHosts[ids[i]] : null
+            if (paneHost) {
+                paneHost.clearSelection()
+            }
+        }
     }
 
     function bandMove(x, y) {
@@ -248,27 +309,19 @@ Item {
         }
         area.bandLastX = x
         area.bandLastY = y
-        const ids = area.leafIds
         if (!area.bandMoved) {
-            // 没拖动 = 单击。空白处：非 Ctrl 时清空；行上起手：选择已经由按下那一笔设好，不要动。
+            // 没拖动 = 单击。行上起手：选择已经由按下那一笔设好，不要动。
             if (area.bandFromRow) {
                 area.bandActive = false
                 area.bandMoved = false
                 area.bandFromRow = false
                 return
             }
-            for (let i = 0; i < ids.length; ++i) {
-                const paneHost = area.host.paneHosts[ids[i]]
-                if (!paneHost) {
-                    continue
-                }
-                if (ids[i] === area.bandPaneId) {
-                    if (!extend) {
-                        paneHost.clearSelection()
-                    }
-                } else {
-                    paneHost.applySelection(area.bandBases[ids[i]])
-                }
+            // 空白处单击：只清起始窗格，其它窗格原样不动。
+            // 清除本身要延迟——双击的第一下也是单击，直接清会先闪一次再被双击的清空覆盖。
+            // Ctrl 单击空白保持原语义：什么都不做（叠加模式不该减少选择）。
+            if (!extend) {
+                area.requestBlankClickClear(area.bandPaneId)
             }
         } else {
             area.applyBand()
@@ -283,6 +336,14 @@ Item {
         area.bandActive = false
         area.bandMoved = false
         area.bandFromRow = false
+    }
+
+    /// 空白单击的延迟执行器。双击到达时由 cancelPendingBlankClick() 停掉。
+    Timer {
+        id: blankClickTimer
+        interval: area.blankClickDelay
+        repeat: false
+        onTriggered: area.applyPendingBlankClick()
     }
 
     /// Alt 是"随时可以松"的：拖动中手不动时 QML 拿不到修饰键，只能轮询。

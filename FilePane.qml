@@ -126,6 +126,8 @@ Pane {
     }
 
     /// 地址栏在"面包屑态"和"输入态"之间切换；输入态退出时恢复面包屑。
+    /// 进入编辑就全选：用户几乎总是要"换成另一个路径"，全选之后直接敲键即可覆盖，
+    /// 不用先按 Ctrl+A 或手动拖选。
     function beginAddressEdit() {
         addressEditing = true
         addressEdit.text = currentPath
@@ -133,14 +135,23 @@ Pane {
         addressEdit.selectAll()
     }
 
+    /// 放弃输入：输入框内容必须退回当前路径。
+    /// 不这样做的话，下一次进入编辑会因为"先设 text 再聚焦"而看似正常，
+    /// 但失焦那一瞬间用户还能从输入框里读到一个没提交的半截路径，容易误以为已经跳转。
     function endAddressEdit() {
         addressEditing = false
+        addressEdit.text = currentPath
     }
 
+    /// 回车提交。校验走 FileInspector.info()：它内部是 QFileInfo，路径不存在时返回空表。
+    /// 无效路径不弹窗、不发错误——面包屑已经显示着真实位置，退回它本身就是最清楚的反馈。
     function commitAddressEdit() {
         const target = addressEdit.text.trim()
+        const info = target.length > 0 ? inspector.info(target) : ({})
+        const valid = info && info.name !== undefined && info.isDir === true
         addressEditing = false
-        if (target.length > 0) {
+        addressEdit.text = currentPath
+        if (valid) {
             navigate(target)
         }
     }
@@ -733,6 +744,7 @@ Pane {
                     onClicked: pane.reload()
                 }
                 Rectangle {
+                    id: addressBar
                     Layout.fillWidth: true
                     Layout.preferredHeight: 24
                     radius: 4
@@ -740,6 +752,61 @@ Pane {
                     color: pane.addressEditing ? "#2b2b2b" : "#232323"
                     border.width: 1
                     border.color: pane.addressEditing ? palette.accent : "#3a3a3a"
+
+                    /// 溢出判定必须量"完整面包屑"，所以另起一行隐形行去量：
+                    /// 拿显示行来判会变成"折叠→变窄→判定放得下→展开→又放不下"的自我打架。
+                    readonly property bool crumbsOverflow: crumbMeasure.implicitWidth > width - 12
+
+                    /// 放得下就原样显示；放不下时保留首末两段、中间折成「…」。
+                    /// 只留末段会连盘符都丢掉，只留首段又看不出当前在哪一层。
+                    property var crumbView: {
+                        const all = pane.crumbs
+                        if (all.length === 0) {
+                            return []
+                        }
+                        if (!crumbsOverflow || all.length <= 2) {
+                            return all
+                        }
+                        return [all[0], { "label": "\u2026", "path": "", "ellipsis": true }, all[all.length - 1]]
+                    }
+
+                    /// 只用于量宽：始终绑完整面包屑，内容不随折叠变化。
+                    Row {
+                        id: crumbMeasure
+                        visible: false
+                        spacing: 0
+
+                        Repeater {
+                            model: pane.crumbs
+
+                            Row {
+                                spacing: 0
+                                Label {
+                                    text: modelData.label
+                                    font.pixelSize: 11
+                                    padding: 4
+                                }
+                                Label {
+                                    text: "\u203A"
+                                    font.pixelSize: 11
+                                    visible: index < pane.crumbs.length - 1
+                                }
+                            }
+                        }
+                    }
+
+                    /// 点空白进入输入态。它必须排在面包屑之前（z 序更低），
+                    /// 否则会盖住每一段面包屑的命中区，点哪一段都变成"进入编辑"。
+                    MouseArea {
+                        anchors.fill: parent
+                        visible: !pane.addressEditing
+                        onClicked: pane.beginAddressEdit()
+
+                        /// 面包屑被折叠或裁掉时，悬停这块空白仍能读出完整路径。
+                        ToolTip.visible: containsMouse
+                        ToolTip.text: pane.currentPath
+                        ToolTip.delay: 700
+                    }
 
                     Row {
                         id: crumbRow
@@ -750,7 +817,7 @@ Pane {
                         spacing: 0
 
                         Repeater {
-                            model: pane.crumbs
+                            model: addressBar.crumbView
 
                             Row {
                                 spacing: 0
@@ -760,14 +827,25 @@ Pane {
                                     text: modelData.label
                                     font.pixelSize: 11
                                     padding: 4
-                                    color: crumbMouse.containsMouse ? "#8ec0ff" : "#b8bdc2"
+                                    color: modelData.ellipsis === true
+                                           ? "#7f868c"
+                                           : (crumbMouse.containsMouse ? "#8ec0ff" : "#b8bdc2")
 
                                     MouseArea {
                                         id: crumbMouse
                                         anchors.fill: parent
                                         hoverEnabled: true
-                                        cursorShape: Qt.PointingHandCursor
+                                        enabled: modelData.ellipsis !== true
+                                        cursorShape: modelData.ellipsis === true
+                                                     ? Qt.ArrowCursor : Qt.PointingHandCursor
                                         onClicked: pane.navigate(modelData.path)
+
+                                        /// 折叠后这一行本身已经读不出位置，悬停时补上完整路径；
+                                        /// 未折叠的段则给出它自己指向的目录。
+                                        ToolTip.visible: containsMouse
+                                        ToolTip.text: modelData.ellipsis === true
+                                                      ? pane.currentPath : modelData.path
+                                        ToolTip.delay: 300
                                     }
                                 }
                                 Label {
@@ -775,17 +853,10 @@ Pane {
                                     font.pixelSize: 11
                                     color: "#5a5f64"
                                     anchors.verticalCenter: parent.verticalCenter
-                                    visible: index < tabbed.breadcrumbs.length - 1
+                                    visible: index < addressBar.crumbView.length - 1
                                 }
                             }
                         }
-                    }
-
-                    // 点面包屑空白处进入输入态（全宽地址栏）
-                    MouseArea {
-                        anchors.fill: parent
-                        visible: !pane.addressEditing
-                        onClicked: pane.beginAddressEdit()
                     }
 
                     TextField {
@@ -1020,6 +1091,11 @@ Pane {
                         pane.clearSelection()
                     }
                 }
+                /// 双击空白：清空所有窗格的选择。单击只清本窗格，而且要等 250ms——
+                /// 双击的第一下会被 PaneArea 当作单击排队，双击进来时再作废。
+                onDoubleClicked: if (pane.bandController) {
+                    pane.bandController.clearAllPaneSelections()
+                }
             }
 
             WheelHandler {
@@ -1055,6 +1131,7 @@ Pane {
                 required property string extension
                 required property bool isDir
                 required property bool hidden
+                required property bool isLink
 
                 width: list.width
                 height: 30
@@ -1099,7 +1176,10 @@ Pane {
                     spacing: 8
 
                     Image {
-                        source: "image://shell-icon/" + (isDir ? "folder" : (extension.length > 0 ? extension : "file"))
+                        // 快捷方式/符号链接要戴角标，只能按路径问 shell（按扩展名那套认不出重解析点）。
+                        source: isLink
+                                ? ("image://shell-icon-path/" + encodeURIComponent(path) + "?badge=1")
+                                : ("image://shell-icon/" + (isDir ? "folder" : (extension.length > 0 ? extension : "file")))
                         sourceSize.width: 16
                         sourceSize.height: 16
                         Layout.preferredWidth: 18
@@ -1288,6 +1368,11 @@ Pane {
                         pane.clearSelection()
                     }
                 }
+                /// 图标视图的空白区与详细列表的 gutter 保持同一语义：
+                /// 单击只清本窗格（延迟 250ms），双击清所有窗格。
+                onDoubleClicked: if (pane.bandController) {
+                    pane.bandController.clearAllPaneSelections()
+                }
             }
 
             WheelHandler {
@@ -1323,6 +1408,7 @@ Pane {
                 required property bool isDir
                 required property bool isImage
                 required property bool hidden
+                required property bool isLink
 
                 width: iconGrid.cellWidth
                 height: iconGrid.cellHeight
@@ -1348,7 +1434,9 @@ Pane {
                         height: 48
                         source: cell.isImage
                                 ? ("image://thumbnail/" + encodeURIComponent(cell.path))
-                                : ("image://shell-icon/" + (cell.isDir ? "folder" : (cell.extension.length > 0 ? cell.extension : "file")))
+                                : (cell.isLink
+                                   ? ("image://shell-icon-path/" + encodeURIComponent(cell.path) + "?badge=1")
+                                   : ("image://shell-icon/" + (cell.isDir ? "folder" : (cell.extension.length > 0 ? cell.extension : "file"))))
                         sourceSize.width: cell.isImage ? 96 : 32
                         sourceSize.height: cell.isImage ? 96 : 32
                         fillMode: Image.PreserveAspectFit
