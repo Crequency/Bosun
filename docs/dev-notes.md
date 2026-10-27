@@ -339,7 +339,7 @@ modifiers（用户可能中途松开 Ctrl）。
 
 ### 16.3 自绘卡片的 Dialog 必须显式给 background
 
-`components/AboutDialog.qml` 只写了 `contentItem: Rectangle { ... }`，没写 `background`。
+`qml/AboutDialog.qml` 只写了 `contentItem: Rectangle { ... }`，没写 `background`。
 Fluent 的 `Dialog` 自带一层 Popup 背景，卡片后面又画了一个圆角矩形——
 用户看到的就是“奇怪的背景/双层边框”。
 
@@ -360,18 +360,21 @@ Component 类型属性赋 null 在不同版本行为不一致）。同时 `Overl
 
 ## 17. 右侧工具边栏（2026-10-26）
 
-### 17.1 `components/` 里的文件引用不到模块根的类型
+### 17.1 子目录里的 QML 引用不到父目录的类型（2026-10-28 已整并，见 §24）
 
-把 `RightSidebar.qml` 先放进 `components/`，里面写 `PreviewPanel { }`，启动直接是：
+当时 `RightSidebar.qml` 放在 `components/` 子目录里，里面写 `PreviewPanel { }`，启动直接是：
 
 ```
 qrc:/qt/qml/Bosun/Main.qml:595:9: Type RightSidebar unavailable
 qrc:/qt/qml/Bosun/components/RightSidebar.qml:40:13: PreviewPanel is not a type
 ```
 
-反过来（模块根的文件用 `components/` 里的组件，比如 `FilePane` 用 `IconButton`）是通的。
-**结论：会引用其它大面板的组件一律放模块根**（`Main/FilePane/PreviewPanel/NavigationSidebar/RightSidebar`），
-`components/` 只放彼此独立的小控件（`Icons` / `IconButton` / `CaptionButton` / `AboutDialog`）。
+反过来（父目录的文件用子目录里的组件，比如 `FilePane` 用 `IconButton`）是通的——**只有子靠父会断**。
+
+**规则**：Qt 的 QML 模块是「目录即 URI」，子目录会被当成子模块（URI 变成 `Bosun.components`），
+所以子目录里的文件看不见父目录的类型；同一目录内的文件才互为隐式 import。
+
+2026-10-28 起所有 QML 都拍平到 `qml/` 一个目录，这条限制自然消失（见 §24）。
 
 ### 17.2 首帧布局会把子项先摆到最小宽度
 
@@ -624,6 +627,39 @@ v0.2.0 把它的点击语义定死：
 
 
 
+
+## 24. 目录规整：所有 QML 收进 qml/（2026-10-28）
+
+原来 QML 分散在仓库根（7 个面板/布局类型）与 components/（5 个通用控件）。用户的疑问很合理：
+Qt 项目的 UI 描述文件为什么散在根目录？
+
+### 为什么原来在根目录
+
+Qt 的 QML 模块是「目录即 URI」：类型名 = 文件名，一个文件的隐式 import 就是它自己所在目录。
+qt_add_qml_module(URI Bosun ...) 的模块目录是调用它的那个 CMake 目录（这里是仓库根），
+所以根目录的文件是模块根类型，components/ 则变成子模块 Bosun.components——
+子模块里的文件看不见父模块的类型（§17.1 记录的 PreviewPanel is not a type 就是这么来的）。
+
+### 现在怎么做
+
+12 个 QML 全部 git mv 进 qml/ 并拍平（components/ 删除）：
+
+- 模块 URI 仍是 Bosun、模块目录仍是仓库根，所以 engine.loadFromModule(Bosun, Main) 不用改；
+- qrc 里 QML 变成 qrc:/qt/qml/Bosun/qml/<文件名>.qml，assets 仍是 qrc:/qt/qml/Bosun/assets/*（没动），
+  因此 qml/Main.qml、qml/AboutDialog.qml 里的 logo 绝对路径与 main.cpp 的图标路径全部照旧；
+- qml/Icons.qml 的字体相对路径 ../assets/fonts/... 在源码树（qml/ → assets/）和 qrc 里都成立；
+- CMakeLists.txt 的 QML_FILES 改成 qml/xxx.qml，并加 qt_policy(SET QTP0004 NEW)
+  （它只会给子目录补一份内容为 prefer :/qt/qml/Bosun/ 的 qmldir，不会生成竞争子模块）。
+
+**试过但不可行**：把模块声明搬进 qml/CMakeLists.txt + 根目录 add_subdirectory(qml)，让模块源目录变成 qml/。
+构建挂在类型注册上：qt6bosun_debug_metatypes.json 是 0 字节，qmltyperegistrar 直接 Failed to parse JSON——
+target 建在父目录、模块声明在子目录时，类型注册拿不到 AUTOMOC 生成 metatypes 的顺序依赖。
+要救就得手写依赖去贴 Qt 内部细节，不值。
+
+### 以后加 QML
+
+新文件直接放 qml/（不要再建子目录，否则又回到子模块看不见父类型的坑），并加进 CMakeLists.txt 的 QML_FILES。
+
 ## 23. 搜索改成 Everything-only，以及"选择不能依赖委托实例化"（2026-10-28）
 
 ### 23.1 `*.pdf` 搜不出来的真正原因
@@ -672,7 +708,7 @@ v0.2.0 把它的点击语义定死：
 `ScrollBar.vertical: ScrollBar {}` 在本项目的 Fluent 样式 + `interactive: false` 的视图上等于不存在，而原来的 `WheelHandler`
 是直接改 `contentY`（硬跳、无动画）。现在的分工是：
 
-- `components/SmoothScrollBar.qml` 负责**所有**滚动入口（拖滑块、点轨道翻页、滚轮 `stepBy`），内部统一走一个
+- `qml/SmoothScrollBar.qml` 负责**所有**滚动入口（拖滑块、点轨道翻页、滚轮 `stepBy`），内部统一走一个
   180ms OutCubic 的 `NumberAnimation`，作用在 `contentY` 上；
 - `FilePane` 的 WheelHandler 不再自己算 `contentY`，只把事件转给滚动条——**两处都写 `contentY` 必然打架**；
 - 滑块几何 = 轨道长 × 视口/内容，下限 24 DIP；内容不超出时整个滚动条隐藏；静置 0.35 透明度、

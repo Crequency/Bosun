@@ -160,13 +160,12 @@ Bosun/
 │  ├─ core/          # directory model, tabs, file operations, clipboard, session, search client
 │  ├─ platform/      # Windows integration: chrome, Mica, shell menu, preview host, icons, drag & drop
 │  └─ dev/           # in-app debug bridge
-├─ components/       # reusable QML controls (icons, buttons, scrollbar, about dialog)
-├─ Main.qml          # application window and workspace wiring
-├─ PaneArea.qml      # split tree rendering, dividers, rubber-band selection
-├─ FilePane.qml      # one pane: tabs, views, address bar, selection
-├─ PreviewPanel.qml  # preview tool content
-├─ NavigationSidebar.qml
-├─ RightSidebar.qml  # tool rail + tool content
+├─ qml/              # all QML types (one flat directory = one QML module)
+│  ├─ Main.qml       # application window and workspace wiring
+│  ├─ PaneArea.qml   # split tree rendering, dividers, rubber-band selection
+│  ├─ FilePane.qml   # one pane: tabs, views, address bar, selection
+│  ├─ PreviewPanel.qml / RightSidebar.qml / NavigationSidebar.qml
+│  └─ Icons.qml / IconButton.qml / CaptionButton.qml / AboutDialog.qml / SmoothScrollBar.qml
 └─ docs/             # ADRs, dev notes, screenshots
 ```
 

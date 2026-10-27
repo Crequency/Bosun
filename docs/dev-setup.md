@@ -57,7 +57,7 @@ cmake --build --preset debug
 Bosun/
 ├─ .toolchain/          # 项目内工具链（Qt + MinGW，不入库）
 ├─ build/               # 构建产物（不入库）
-├─ components/          # 通用 QML 控件（Icons / IconButton / CaptionButton / AboutDialog / SmoothScrollBar）
+├─ qml/                 # 全部 QML 类型（拍平，一个目录 = 一个 QML 模块）
 ├─ docs/
 │  ├─ adr/              # 架构决策记录
 │  ├─ images/           # README 用的界面截图

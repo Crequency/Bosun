@@ -15,9 +15,9 @@ import QtQuick
 ///         font.pixelSize: 16
 ///     }
 ///
-/// 约束：FontLoader.source 相对本文件解析，所以本文件必须留在 QML 目录的
-/// components/ 下、字体必须留在 assets/fonts/ 下。进 Qt 资源后两者的相对关系
-/// 不变，同一份相对路径在源码树和 qrc 里都成立。
+/// 约束：FontLoader.source 相对本文件解析。QML 在 qml/、字体在 assets/fonts/，两者都只在
+/// 仓库根下一层，所以 "../assets/..." 在源码树（<repo>/qml/ → <repo>/assets/）和 qrc
+/// （/qt/qml/Bosun/qml/ → /qt/qml/Bosun/assets/）里指向同一个位置，不需要按运行环境分叉。
 QtObject {
     id: icons
 

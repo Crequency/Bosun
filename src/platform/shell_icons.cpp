@@ -192,7 +192,7 @@ QImage iconFromFileInfo(const QString &path)
 }
 
 /// Fluent 字形码位，取自 assets/fonts/FluentSystemIcons-Resizable.json。
-/// 与 components/Icons.qml 的 map 同一来源，只是那边不需要这两个名字，所以没登记进去。
+/// 与 qml/Icons.qml 的 map 同一来源，只是那边不需要这两个名字，所以没登记进去。
 constexpr ushort kGlyphArrowUpRight = 0xE1AD; ///< ic_fluent_arrow_up_right_20_regular
 constexpr ushort kGlyphLink = 0xEB68;         ///< ic_fluent_link_20_regular
 

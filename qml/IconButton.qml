@@ -24,7 +24,7 @@ import QtQuick.Layouts
 AbstractButton {
     id: control
 
-    /// 语义图标名，见 components/Icons.qml 的 map；空串表示只显示文字。
+    /// 语义图标名，见 Icons.qml 的 map；空串表示只显示文字。
     property string iconName: ""
     /// 选中/激活时改用实心字形（上游 filled 版本），纯视觉差异，不改语义。
     property bool iconFilled: false

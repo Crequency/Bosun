@@ -3,7 +3,7 @@
 - 状态：组件与字体已就绪，并在等价的 Qt 资源布局下验证通过（临时工程截图见第 9 节）
 - 日期：2026-10-21
 - 关联：ADR 0001（技术栈：Qt 6.8.3 + QML + FluentWinUI3 控件风格）
-- 代码：`components/Icons.qml`、`components/IconButton.qml`
+- 代码：`qml/Icons.qml`、`qml/IconButton.qml`
 - 资源：`assets/fonts/FluentSystemIcons-Resizable.{ttf,json}`、
   `assets/fonts/LICENSE-FluentSystemIcons.txt`、`assets/fonts/README.md`
 
@@ -15,8 +15,8 @@
 | `assets/fonts/FluentSystemIcons-Resizable.json` | 上游名字 → 码位映射，查表与升级时用（不参与构建） |
 | `assets/fonts/LICENSE-FluentSystemIcons.txt` | 上游 MIT 许可证原文 |
 | `assets/fonts/README.md` | 来源快照、文件清单、升级步骤 |
-| `components/Icons.qml` | 字体注册 + 语义名 → 码位的唯一映射表 |
-| `components/IconButton.qml` | 图标按钮（图标 + 可选文字 + hover/down/checked/disabled/focus） |
+| `qml/Icons.qml` | 字体注册 + 语义名 → 码位的唯一映射表 |
+| `qml/IconButton.qml` | 图标按钮（图标 + 可选文字 + hover/down/checked/disabled/focus） |
 
 **还没有接进 `Main.qml` / `FilePane.qml`**（那两个文件在别人手里重构），接入只需给
 `CMakeLists.txt` 的 `qt_add_qml_module` 加三行，见第 4 节。
@@ -72,8 +72,8 @@ qt_add_qml_module(Bosun
         FilePane.qml
         NavigationSidebar.qml
         PreviewPanel.qml
-        components/Icons.qml          # 新增：没有它 IconButton 加载不了
-        components/IconButton.qml     # 新增
+        qml/Icons.qml          # 新增：没有它 IconButton 加载不了
+        qml/IconButton.qml     # 新增
     RESOURCES
         assets/fonts/FluentSystemIcons-Resizable.ttf   # 新增
     SOURCES
@@ -88,15 +88,15 @@ qt_add_qml_module(Bosun
   `:/qt/qml/Bosun/assets/fonts/FluentSystemIcons-Resizable.ttf`，
   `QFile::exists()` 为 true。
 - `IconButton.qml` 里的字体路径写成 `"../assets/fonts/FluentSystemIcons-Resizable.ttf"`，
-  相对 QML 文件自身解析：源码树里是 `components/../assets/fonts/…`，进 qrc 后是
-  `:/qt/qml/Bosun/components/../assets/fonts/…`，**同一份路径两边都成立**，不需要
+  相对 QML 文件自身解析：源码树里是 `qml/../assets/fonts/…`，进 qrc 后是
+  `:/qt/qml/Bosun/qml/../assets/fonts/…`，**同一份路径两边都成立**，不需要
   为 qrc 再写一套路径，也不需要 `Qt.resolvedUrl` 之类的运行时探测。
 - 体积代价：1.5 MB 的 TTF 进 qrc，rcc 用 zlib 压到约 0.55 MB，对 27 MB 的 debug exe
   可以忽略。
 
 ## 5. 组件 API
 
-### 5.1 `components/Icons.qml`（`QtObject`）
+### 5.1 `qml/Icons.qml`（`QtObject`）
 
 | 成员 | 说明 |
 | --- | --- |
@@ -120,7 +120,7 @@ Label {
 }
 ```
 
-### 5.2 `components/IconButton.qml`（继承 `AbstractButton`）
+### 5.2 `qml/IconButton.qml`（继承 `AbstractButton`）
 
 | 属性 | 默认 | 说明 |
 | --- | --- | --- |
@@ -212,7 +212,7 @@ IconButton {
    搜 `ic_fluent_<上游名>_20_regular`，记下十进制值；再搜 `_20_filled` 记下第二个值。
    没有 filled 版本（该图标只有 regular）时两个位置都写 regular。
 2. 转成十六进制：`57627 → 0xE11B`（PowerShell：`'0x{0:X4}' -f 57627`）。
-3. 在 `components/Icons.qml` 的 `map` 里加一行，语义名用连字符小写，别直接用上游
+3. 在 `qml/Icons.qml` 的 `map` 里加一行，语义名用连字符小写，别直接用上游
    `ic_fluent_*` 名字（上游改名/重排时满仓替换更痛）。
 4. 在本文件第 6 节的表格补一行（用途一栏写清楚用在哪，否则下一个人不知道该不该删）。
 5. 跑第 9 节的验证工程看截图：字形对不上就是不认识该码位（会显示豆腐块或空白）。
@@ -257,7 +257,7 @@ qml.exe build/agent-icon/iconfont-verify.qml
 
 `build/agent-icon/qrc-check/` 是一个临时独立 CMake 工程：`qt_add_qml_module` 用
 **`URI Bosun` + `RESOURCE_PREFIX /qt/qml`**，`QML_FILES` 加两个组件、`RESOURCES`
-加字体——就是第 4 节那三行的样子，只是把组件和字体换成本目录里的拷贝（`components/`、
+加字体——就是第 4 节那三行的样子，只是把组件和字体换成本目录里的拷贝（`qml/`、
 `assets/fonts/`）。`main.cpp` 用 `QTest::mouseMove` 往窗口里注入事件（不用
 `SetCursorPos`/`mouse_event`，不抢系统鼠标），`QQuickWindow::grabWindow()` 截图：
 
@@ -319,7 +319,7 @@ Bosun 的 `qmldir` 是 `qt_add_qml_module` 按 `QML_FILES` 生成的，声明 si
 如果以后允许改 CMake，切 singleton 只需要一步：
 
 ```cmake
-set_source_files_properties(components/Icons.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
+set_source_files_properties(qml/Icons.qml PROPERTIES QT_QML_SINGLETON_TYPE TRUE)
 ```
 
 组件代码不用动，调用点从 `Icons { id: icons }` + `icons.glyph(...)` 变成
@@ -333,6 +333,6 @@ set_source_files_properties(components/Icons.qml PROPERTIES QT_QML_SINGLETON_TYP
   左右互换，上游为此提供了 `_ltr`/`_rtl` 变体。项目当前无 RTL 需求，先不处理。
 - `IconButton` 的图标宽度由字体度量决定，组件不提供 `iconWidth`/`iconHeight`：需要
   精确对齐时调 `iconSize`（字体是等宽图标盒设计，不会出现宽度参差）。
-- 2026-10-21（mica 工作流）：`components/Icons.qml` 增补 `minimize` / `maximize` / `restore` /
+- 2026-10-21（mica 工作流）：`qml/Icons.qml` 增补 `minimize` / `maximize` / `restore` /
   `close` 四个词条（自绘标题栏的窗口按钮用；码位取自上游 `subtract` / `square` /
   `square_multiple` / `dismiss` 的 `_20_` 版本）。只加词条，没有改 `IconButton.qml` 的 API。

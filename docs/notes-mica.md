@@ -5,7 +5,7 @@
 - 日期：2026-10-21
 - 关联：ADR 0005、ADR 0001
 - 代码：`src/platform/mica_effect.{h,cpp}`、`src/platform/window_chrome.{h,cpp}`、`src/main.cpp`、
-  `Main.qml`、`FilePane.qml`、`NavigationSidebar.qml`、`PreviewPanel.qml`、`components/Icons.qml`
+  `Main.qml`、`FilePane.qml`、`NavigationSidebar.qml`、`PreviewPanel.qml`、`qml/Icons.qml`
 - 截图：`D:/Temp/Bosun-Test/shots/final-default.png`、`final-maximized-full.png`、
   `deco-border-active.png`、`deco-nomica.png`、`snap-layouts.png`、`deco-nativeframe.png`
 

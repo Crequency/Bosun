@@ -5,7 +5,7 @@ Bosun 的图标全部来自微软官方的 [Fluent System Icons](https://github.
 
 | 文件 | 作用 | 大小 |
 | --- | --- | --- |
-| `FluentSystemIcons-Resizable.ttf` | 运行时字体，由 `components/Icons.qml` 的 `FontLoader` 加载 | 1,585,940 B |
+| `FluentSystemIcons-Resizable.ttf` | 运行时字体，由 `qml/Icons.qml` 的 `FontLoader` 加载 | 1,585,940 B |
 | `FluentSystemIcons-Resizable.json` | 上游的名字 → 码位映射（构建不读它，只用来查表与升级） | 276,234 B |
 | `LICENSE-FluentSystemIcons.txt` | 上游 MIT 许可证原文（分发时必须随字体一起带上） | 1,078 B |
 
@@ -25,6 +25,6 @@ Bosun 的图标全部来自微软官方的 [Fluent System Icons](https://github.
 ## 升级字体
 
 1. 覆盖上述三个文件（许可证也要一起更新）。
-2. 打开 JSON 核对 `components/Icons.qml` 里的码位是否仍然对应得上（上游偶尔会重排码位）。
+2. 打开 JSON 核对 `qml/Icons.qml` 里的码位是否仍然对应得上（上游偶尔会重排码位）。
 3. 跑 `build/agent-icon/qrc-check` 那套临时验证工程（见 `docs/notes-iconfont.md` 的「自验证」一节），
    看截图里字形有没有变成豆腐块。
