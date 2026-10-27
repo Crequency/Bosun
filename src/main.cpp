@@ -24,6 +24,7 @@
 #include "platform/shell_icons.h"
 #include "platform/window_chrome.h"
 #include "platform/thumbnail_provider.h"
+#include "platform/video_frame_provider.h"
 
 namespace {
 
@@ -276,6 +277,8 @@ int main(int argc, char *argv[])
 
     engine.addImageProvider(QStringLiteral("shell-icon"), new ShellIconProvider);
     engine.addImageProvider(QStringLiteral("thumbnail"), new ThumbnailProvider(128));
+    // 视频静帧：image://videoframe/<encodeURIComponent(绝对路径)>，由 ffmpeg 抽帧（见 video_frame_provider.h）。
+    engine.addImageProvider(QStringLiteral("videoframe"), new VideoFrameProvider(1280));
 
     engine.rootContext()->setContextProperty(QStringLiteral("qtVersion"),
                                             QString::fromLatin1(qVersion()));
