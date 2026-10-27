@@ -55,6 +55,9 @@ ApplicationWindow {
     property bool sidebarVisible: true
     property int sidebarWidth: 280
     property string sidebarTool: "preview"
+    /// 正在预览的那一项：由预览面板决定（图片查看器翻页会改它），反向下发给各窗格画
+    /// gutter 小眼睛。它与选中集是两件事——翻页不改选择，所以这条回路必须独立于选择集。
+    readonly property string previewingPath: sidebar.activePreviewPath
     /// 首帧布局会把子项先摆到最小宽度再摆到 preferredWidth，期间 width 会跳变；
     /// 在那之前写回 sidebarWidth 会把"最小值"当成用户拖动结果，从此锁死在最窄。
     property bool sidebarWidthReady: false
@@ -92,6 +95,8 @@ ApplicationWindow {
                 "searchResults": root.searchResults.length,
                 "showHidden": root.showHidden,
                 "previewPath": sidebar.activePreviewPath,
+                "previewingPath": root.previewingPath,
+                "previewCount": sidebar.previewPaths.length,
                 "sidebarVisible": root.sidebarVisible,
                 "sidebarWidth": root.sidebarWidth,
                 "sidebarGeometry": [sidebar.x, sidebar.width],
@@ -876,6 +881,7 @@ ApplicationWindow {
             SplitView.maximumWidth: sidebar.stripWidth + 420
             activeTool: root.sidebarTool
             previewPath: root.activePane ? root.activePane.selectionPath : ""
+            previewPaths: root.activePane ? root.activePane.selectedPaths() : []
             onActiveToolChanged: root.sidebarTool = activeTool
             onWidthChanged: {
                 const content = width - stripWidth

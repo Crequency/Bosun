@@ -17,6 +17,8 @@ Pane {
     property string activeTool: "preview"
     /// 要在预览里显示的文件，由 Main.qml 绑定活动窗格的选中项。
     property string previewPath: ""
+    /// 预览的对象集合（同一选中集，多选聚合与图片查看器要用）：单路径表达不了"已选 N 项"。
+    property var previewPaths: []
     /// 内容区是否展开。收起时整条边栏只剩右侧图标栏。
     property bool expanded: true
 
@@ -50,6 +52,7 @@ Pane {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 filePath: sidebar.previewPath
+                previewPaths: sidebar.previewPaths
             }
         }
 

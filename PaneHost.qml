@@ -18,6 +18,9 @@ Item {
     readonly property string currentPath: pane.currentPath
     readonly property string selectionPath: pane.selectionPath
     readonly property int selectedCount: pane.selectedCount
+    /// 正在预览的那一项，来自窗口根对象：预览面板决定、由 Main 反向下发，
+    /// 这里只做搬运——预览项的真相在预览面板，布局层不参与计算。
+    readonly property string previewingPath: owner ? owner.previewingPath : ""
     readonly property string viewMode: pane.viewMode
 
     /// 能否在当前窗格里再分一栏：两半都不能小于窗格最小尺寸。
@@ -42,6 +45,7 @@ Item {
         anchors.fill: parent
         initialPath: host.owner ? host.owner.defaultPath() : ""
         activePane: host.active && (host.owner ? host.owner.windowActive : true)
+        previewingPath: host.previewingPath
         showHidden: host.owner ? host.owner.showHidden : false
         showSplitButtons: host.active
         canSplitRow: host.splitAllowedRow

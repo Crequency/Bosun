@@ -16,6 +16,9 @@ Pane {
     readonly property bool canGoForward: tabbed.canGoForward
     readonly property var fileModel: tabbed.current
     readonly property string selectionPath: privateState.selectionPath
+    /// 正在预览的那一项。可能不是选中项——图片查看器左右翻页只移动预览、不动选中集，
+    /// 所以它必须是与 selectionPath 并列的独立输入，gutter 里的小眼睛画的就是它。
+    property string previewingPath: ""
     readonly property var crumbs: tabbed.breadcrumbs
     readonly property int selectedCount: privateState.selectedCount
     property string pendingReveal: ""
@@ -42,7 +45,9 @@ Pane {
 
     /// 列表左侧的固定空白：行的命中区与高亮都从这里开始，于是贴着左边缘也能起手拖框，
     /// 而不会先落到某一行上。列头与行内容的缩进在此基础上叠加。
-    readonly property int gutter: 14
+    /// 加宽到 28 DIP 是为了放"正在预览"的小眼睛：它得自成一块视觉区，
+    /// 不能跟行首的类型图标挤在一起，否则分不清哪个是预览、哪个是文件类型。
+    readonly property int gutter: 28
 
     signal activated()
     /// 请求把本窗格一分为二，orientation 取 "row"（左右）或 "column"（上下）。
@@ -1070,6 +1075,21 @@ Pane {
                     height: parent.height
                     x: pane.gutter
                     color: list.currentIndex === index && pane.activePane ? "#4c9aff" : "transparent"
+                }
+
+                // gutter 里的"正在预览"标记。它与选中态是两件事（查看器翻页会移动它却不动
+                // 选中集），所以不能靠行高亮表达，只能单独画一个眼睛；宽度占满整个 gutter
+                // 让字形居中，鼠标仍然落在下方的空白命中区里，框选不受影响。
+                Label {
+                    width: pane.gutter
+                    height: parent.height
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                    visible: pane.previewingPath.length > 0 && pane.previewingPath === path
+                    text: tabIcons.glyph("visible")
+                    font.family: tabIcons.fontFamily
+                    font.pixelSize: 12
+                    color: pane.activePane ? "#8ec0ff" : "#9aa0a6"
                 }
 
                 RowLayout {
