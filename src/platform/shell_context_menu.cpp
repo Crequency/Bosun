@@ -37,8 +37,6 @@ namespace {
 constexpr UINT TPM_SCREENCOORD = 0x0100;
 #endif
 
-// ---------------- 基础 ----------------
-
 /// Shell 命令 id 的范围（QueryContextMenu 的 idCmdFirst/idCmdLast）。
 constexpr UINT kShellIdFirst = 1;
 constexpr UINT kShellIdLast = 0x6FFF;
@@ -53,11 +51,11 @@ constexpr UINT kCustomShowMore = kCustomIdBase + 5;
 constexpr UINT kCustomOpen = kCustomIdBase + 6;
 
 // 菜单尺寸全部按 DIP 定义，绘制时再乘 DPI；和 Win11 的观感对齐。
-constexpr int kMenuWidthDip = 300;
-constexpr int kMenuMaxWidthDip = 460;
+constexpr int kMenuWidthDip = 320;
+constexpr int kMenuMaxWidthDip = 480;
 constexpr int kRowHeightDip = 34;
 constexpr int kSeparatorHeightDip = 9;
-constexpr int kActionBarHeightDip = 74;
+constexpr int kActionBarHeightDip = 76;
 constexpr int kListPaddingDip = 4;
 constexpr int kIconDip = 16;
 constexpr int kActionGlyphDip = 20;
@@ -68,8 +66,10 @@ constexpr int kCornerDip = 8;
 constexpr int kEdgeMarginDip = 8;
 constexpr int kTextSizeDip = 13;
 constexpr int kActionLabelSizeDip = 11;
-constexpr int kSubmenuTimerId = 1;
 constexpr UINT kSubmenuDelayMs = 260;
+constexpr UINT kMenuTimerId = 1;
+constexpr UINT kMenuTimerTickMs = 90;
+constexpr int kMenuMaxSubmenuDepth = 3;
 
 int dip(int value, int dpi)
 {
@@ -133,6 +133,8 @@ bool systemAppsDarkMode()
     return light == 0;
 }
 
+/// 菜单配色。底色带 alpha：菜单窗口启用了 DWM 系统背景（Transient/Acrylic），
+/// 纯不透明底色会把系统材质整个盖住，这里留出透明度让它透出来。
 struct MenuTheme
 {
     bool dark = true;
@@ -150,21 +152,21 @@ MenuTheme currentMenuTheme()
     MenuTheme theme;
     theme.dark = systemAppsDarkMode();
     if (theme.dark) {
-        theme.background = QColor(32, 32, 32);
+        theme.background = QColor(30, 30, 30, 200);
         theme.text = QColor(255, 255, 255);
-        theme.textDisabled = QColor(138, 138, 138);
-        theme.hover = QColor(51, 51, 51);
-        theme.separator = QColor(61, 61, 61);
-        theme.border = QColor(70, 70, 70);
-        theme.arrow = QColor(200, 200, 200);
+        theme.textDisabled = QColor(150, 150, 150, 220);
+        theme.hover = QColor(255, 255, 255, 26);
+        theme.separator = QColor(255, 255, 255, 36);
+        theme.border = QColor(255, 255, 255, 46);
+        theme.arrow = QColor(215, 215, 215);
     } else {
-        theme.background = QColor(249, 249, 249);
-        theme.text = QColor(26, 26, 26);
-        theme.textDisabled = QColor(150, 150, 150);
-        theme.hover = QColor(233, 233, 233);
-        theme.separator = QColor(229, 229, 229);
-        theme.border = QColor(214, 214, 214);
-        theme.arrow = QColor(90, 90, 90);
+        theme.background = QColor(250, 250, 250, 205);
+        theme.text = QColor(24, 24, 24);
+        theme.textDisabled = QColor(130, 130, 130, 220);
+        theme.hover = QColor(0, 0, 0, 22);
+        theme.separator = QColor(0, 0, 0, 30);
+        theme.border = QColor(0, 0, 0, 35);
+        theme.arrow = QColor(80, 80, 80);
     }
     return theme;
 }
@@ -217,6 +219,16 @@ const wchar_t kNativeMenuClass[] = L"#32768";
 
 using DwmSetWindowAttributeFn = HRESULT(WINAPI *)(HWND, DWORD, LPCVOID, DWORD);
 
+/// DwmExtendFrameIntoClientArea 的入参（MARGINS 的布局；MinGW 头里不一定有 dwmapi.h 的 MARGINS）。
+struct DwmMargins
+{
+    int left;
+    int right;
+    int top;
+    int bottom;
+};
+using DwmExtendFrameIntoClientAreaFn = HRESULT(WINAPI *)(HWND, const DwmMargins *);
+
 void setDwmAttribute(HWND hwnd, DWORD attribute, const void *value, DWORD size)
 {
     static const auto dwmSetWindowAttribute = []() {
@@ -230,6 +242,29 @@ void setDwmAttribute(HWND hwnd, DWORD attribute, const void *value, DWORD size)
         dwmSetWindowAttribute(hwnd, attribute, value, size);
     }
 }
+
+void extendFrameIntoClientArea(HWND hwnd)
+{
+    static const auto extendFrame = []() {
+        HMODULE dwmapi = LoadLibraryW(L"dwmapi.dll");
+        if (dwmapi == nullptr) {
+            return static_cast<DwmExtendFrameIntoClientAreaFn>(nullptr);
+        }
+        return resolveFunction<DwmExtendFrameIntoClientAreaFn>(dwmapi,
+                                                               "DwmExtendFrameIntoClientArea");
+    }();
+    if (extendFrame == nullptr) {
+        return;
+    }
+    const DwmMargins margins{-1, -1, -1, -1};
+    extendFrame(hwnd, &margins);
+}
+
+/// DWMWA_SYSTEMBACKDROP_TYPE：2 = Mica（主窗口那种），3 = Acrylic/Transient（瞬态窗口，菜单用它）。
+constexpr DWORD kDwmwaSystemBackdropType = 38;
+constexpr DWORD kDwmwaWindowCornerPreference = 33;
+constexpr int kDwmsbtTransient = 3;
+constexpr int kDwmWcpRound = 2;
 
 bool g_nativeMenuDark = true;
 HHOOK g_nativeMenuHook = nullptr;
@@ -245,8 +280,8 @@ LRESULT CALLBACK nativeMenuCbtProc(int code, WPARAM wParam, LPARAM lParam)
             && lstrcmpiW(className, kNativeMenuClass) == 0 && g_nativeMenuDark) {
             const COLORREF border = RGB(61, 61, 61);
             setDwmAttribute(window, 34 /* DWMWA_BORDER_COLOR */, &border, sizeof(border));
-            const int corner = 2; // DWMWCP_ROUND
-            setDwmAttribute(window, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, &corner, sizeof(corner));
+            const int corner = kDwmWcpRound;
+            setDwmAttribute(window, kDwmwaWindowCornerPreference, &corner, sizeof(corner));
             BOOL immersive = TRUE;
             setDwmAttribute(window, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &immersive,
                             sizeof(immersive));
@@ -469,6 +504,9 @@ void enumerateMenu(HMENU hmenu, int depth, std::vector<MenuEntry> &out)
         if (!GetMenuItemInfoW(hmenu, static_cast<UINT>(index), TRUE, &info)) {
             continue;
         }
+        if (info.wID >= kCustomIdBase) {
+            continue; // 我们自己追加到原生菜单里的项，不要重复枚举
+        }
         if ((info.fType & MFT_SEPARATOR) != 0) {
             MenuEntry separator;
             separator.separator = true;
@@ -482,7 +520,7 @@ void enumerateMenu(HMENU hmenu, int depth, std::vector<MenuEntry> &out)
         entry.checked = (info.fState & MFS_CHECKED) != 0;
 
         if (info.hSubMenu != nullptr) {
-            if (depth >= 3) {
+            if (depth >= kMenuMaxSubmenuDepth) {
                 continue; // 子菜单层级过深，直接舍弃
             }
             enumerateMenu(info.hSubMenu, depth + 1, entry.children);
@@ -495,9 +533,6 @@ void enumerateMenu(HMENU hmenu, int depth, std::vector<MenuEntry> &out)
             continue;
         }
 
-        if (info.wID >= kCustomIdBase) {
-            continue; // 我们自己追加到原生菜单里的项，不要重复枚举
-        }
         if (entry.text.empty() || info.wID == 0) {
             // id 0 是 Shell 的"默认命令"占位，没法 InvokeCommand（打开在菜单里通常有独立 id）。
             continue;
@@ -555,7 +590,6 @@ bool matchesExactLabel(const std::wstring &text, const wchar_t *chinese, const w
     return normalized == zh || normalized == en;
 }
 
-
 /// 在行里找最像"剪切/复制/删除"的那个（文字匹配，避免 GetCommandString 在第三方扩展上崩溃）。
 int promoteRow(const std::vector<MenuEntry> &rows, const wchar_t *chinese, const wchar_t *english)
 {
@@ -580,7 +614,6 @@ MenuModel buildModel(HMENU nativeMenu, bool folderBackground, bool includeTermin
     MenuModel model;
     std::vector<MenuEntry> rows;
     enumerateMenu(nativeMenu, 0, rows);
-
 
     auto promote = [&rows, &model](const wchar_t *zh, const wchar_t *en, const wchar_t *label,
                                    QChar glyph) {
@@ -662,7 +695,6 @@ MenuModel buildModel(HMENU nativeMenu, bool folderBackground, bool includeTermin
     rows.push_back(std::move(showMore));
 
     normalizeSeparators(rows);
-
     model.rows = std::move(rows);
     return model;
 }
@@ -698,9 +730,9 @@ QFont glyphFont(int dpi)
     return {};
 }
 
+/// 单个弹窗的布局/绘制状态（不含交互：悬停、子菜单由 MenuSession 统一管）。
 struct PopupState
 {
-    HWND hwnd = nullptr;
     const std::vector<MenuEntry> *rows = nullptr;
     const std::vector<MenuAction> *actions = nullptr;
     MenuTheme theme;
@@ -713,27 +745,54 @@ struct PopupState
     int contentHeight = 0;
     int scroll = 0;
     int maxScroll = 0;
-    int selected = -1;
-    int selectedAction = -1;
-    int pendingSubmenu = -1;
     std::vector<int> rowTops;
     std::vector<int> rowHeights;
-    bool isRoot = true;
-    bool done = false;
-    bool canceled = true;
-    bool closeAll = true;
-    bool submenuOpen = false;
-    bool ignoreDeactivate = false;
-    UINT command = 0;
     QImage canvas;
-    bool dirty = true;
 };
 
-struct PopupResult
+struct PopupWindow;
+
+/// 一次菜单会话：根菜单 + 最多一条子菜单链，统一在一段消息循环里跑。
+///
+/// 为什么改成单循环：以前每个子菜单各跑一段模态循环，父菜单的消息被阻塞，
+/// 子菜单只能在"自己收到消息"时才知道该关，鼠标移开后就成了幽灵窗口；
+/// 现在所有窗口共用一段循环 + 一个低层鼠标钩子，任意时刻每个父项最多一个子菜单，
+/// 鼠标离开「父项矩形 ∪ 子菜单矩形」立即关掉。
+struct MenuSession
 {
-    UINT command = 0;
+    std::vector<std::unique_ptr<PopupWindow>> windows; // [0] 根菜单，后面是子菜单
+    HHOOK mouseHook = nullptr;
+    HHOOK keyboardHook = nullptr;
+    HWND timerWindow = nullptr;
+    bool done = false;
     bool canceled = true;
-    bool closeAll = true;
+    UINT command = 0;
+    PopupWindow *pendingWindow = nullptr; // 260ms 展开计时中的父窗口
+    int pendingRow = -1;
+    ULONGLONG pendingSince = 0;
+    POINT lastCursor{};
+    bool hasCursor = false;
+};
+
+struct PopupWindow
+{
+    PopupState state;
+    HWND hwnd = nullptr;
+    PopupWindow *parent = nullptr;
+    int parentRow = -1;
+    int hoverRow = -1;
+    int hoverAction = -1;
+};
+
+MenuSession *g_session = nullptr;
+const wchar_t kPopupClass[] = L"BosunMenuPopup";
+
+struct PopupGeometry
+{
+    int x = 0;
+    int y = 0;
+    int width = 0;
+    int height = 0;
 };
 
 int rowAt(const PopupState &state, int x, int y)
@@ -791,7 +850,7 @@ void drawArrow(QPainter &painter, const QRectF &rect, const QColor &color)
     painter.drawPath(path);
 }
 
-QImage renderPopup(PopupState &state)
+QImage renderPopup(const PopupState &state, int hoverRow, int hoverAction)
 {
     const int dpi = state.dpi;
     QImage image(state.width, state.height, QImage::Format_ARGB32_Premultiplied);
@@ -807,42 +866,53 @@ QImage renderPopup(PopupState &state)
     painter.setPen(QPen(state.theme.border, 1.0));
     painter.drawPath(frame);
 
-    // ---- 顶部动作条 ----
+    // ---- 顶部动作条：单元格等宽，图标在上、文字在下，整组在单元格里水平垂直居中 ----
     const int actionCount = state.actions != nullptr ? static_cast<int>(state.actions->size()) : 0;
     if (actionCount > 0 && state.actionBarHeight > 0) {
-        const int cellWidth = state.width / actionCount;
+        const int glyphSize = dip(kActionGlyphDip, dpi);
+        const QFont labelFont = actionFont(dpi);
+        const QFontMetrics labelMetrics(labelFont);
+        const int labelHeight = labelMetrics.height();
+        const int gap = dip(4, dpi);
+        const int groupHeight = glyphSize + gap + labelHeight;
+        const int groupTop = (state.actionBarHeight - groupHeight) / 2;
         for (int index = 0; index < actionCount; ++index) {
             const MenuAction &action = state.actions->at(index);
-            const QRectF cell(index * cellWidth, 0, cellWidth, state.actionBarHeight);
+            // 整数等分：left/right 各自算，避免 cellWidth 除不尽时整体左偏。
+            const int cellLeft = static_cast<int>(static_cast<int64_t>(state.width) * index / actionCount);
+            const int cellRight =
+                static_cast<int>(static_cast<int64_t>(state.width) * (index + 1) / actionCount);
+            const int cellWidth = cellRight - cellLeft;
             const QColor color = action.enabled ? state.theme.text : state.theme.textDisabled;
-            if (index == state.selectedAction && action.enabled) {
-                const QRectF highlight =
-                    cell.adjusted(dip(4, dpi), dip(6, dpi), -dip(4, dpi), -dip(6, dpi));
+            if (index == hoverAction && action.enabled) {
+                const QRectF highlight(cellLeft + dip(4, dpi), dip(6, dpi),
+                                       cellWidth - dip(8, dpi),
+                                       state.actionBarHeight - dip(12, dpi));
                 painter.setPen(Qt::NoPen);
                 painter.setBrush(state.theme.hover);
                 painter.drawRoundedRect(highlight, dip(6, dpi), dip(6, dpi));
             }
-            const int glyphSize = dip(kActionGlyphDip, dpi);
-            const QRectF glyphRect(cell.left(), cell.top() + dip(10, dpi), cell.width(),
-                                   glyphSize + dip(2, dpi));
+            const qreal centerX = cellLeft + cellWidth / 2.0;
             if (!action.icon.isNull()) {
-                const QRectF iconRect(cell.center().x() - glyphSize / 2.0, glyphRect.top(),
-                                      glyphSize, glyphSize);
+                const QRectF iconRect(centerX - glyphSize / 2.0, groupTop, glyphSize, glyphSize);
                 painter.drawImage(iconRect, action.icon);
             } else if (!action.glyph.isNull()) {
                 const QFont glyphs = glyphFont(dpi);
                 if (!glyphs.family().isEmpty()) {
                     painter.setFont(glyphs);
                     painter.setPen(color);
-                    painter.drawText(glyphRect, Qt::AlignCenter, QString(action.glyph));
+                    const QRectF glyphRect(cellLeft, groupTop, cellWidth, glyphSize);
+                    painter.drawText(glyphRect, Qt::AlignHCenter | Qt::AlignVCenter,
+                                     QString(action.glyph));
                 }
             }
-            painter.setFont(actionFont(dpi));
+            painter.setFont(labelFont);
             painter.setPen(color);
-            const QRectF labelRect(cell.left(), glyphRect.bottom() + dip(4, dpi), cell.width(),
-                                   dip(16, dpi));
-            painter.drawText(labelRect, Qt::AlignHCenter | Qt::AlignTop,
-                             QString::fromStdWString(action.text));
+            const QString label = labelMetrics.elidedText(
+                QString::fromStdWString(action.text), Qt::ElideRight,
+                std::max(1, cellWidth - dip(8, dpi)));
+            const QRectF labelRect(cellLeft, groupTop + glyphSize + gap, cellWidth, labelHeight);
+            painter.drawText(labelRect, Qt::AlignHCenter | Qt::AlignVCenter, label);
         }
         const qreal lineY = state.actionBarHeight - 0.5;
         painter.setPen(QPen(state.theme.separator, 1.0));
@@ -874,7 +944,7 @@ QImage renderPopup(PopupState &state)
             continue;
         }
         const QRectF rect(0, top, state.width, state.rowHeights[index]);
-        if (static_cast<int>(index) == state.selected && row.enabled) {
+        if (static_cast<int>(index) == hoverRow && row.enabled) {
             const QRectF highlight = rect.adjusted(dip(4, dpi), dip(1, dpi), -dip(4, dpi), 0);
             painter.setPen(Qt::NoPen);
             painter.setBrush(state.theme.hover);
@@ -934,9 +1004,11 @@ QImage renderPopup(PopupState &state)
     return image;
 }
 
-void blitImage(HDC dc, const QImage &image)
+/// 把画布贴到分层窗口上：WS_EX_LAYERED 窗口用 UpdateLayeredWindow 才能保留逐像素 alpha，
+/// 这也是系统材质（DWM transient/acrylic）能从半透明底色里透出来的前提。
+void updateLayeredWindow(HWND hwnd, const QImage &image)
 {
-    const QImage source = image.convertToFormat(QImage::Format_ARGB32);
+    const QImage source = image.convertToFormat(QImage::Format_ARGB32_Premultiplied);
     BITMAPINFO header{};
     header.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     header.bmiHeader.biWidth = source.width();
@@ -944,311 +1016,46 @@ void blitImage(HDC dc, const QImage &image)
     header.bmiHeader.biPlanes = 1;
     header.bmiHeader.biBitCount = 32;
     header.bmiHeader.biCompression = BI_RGB;
-    StretchDIBits(dc, 0, 0, source.width(), source.height(), 0, 0, source.width(), source.height(),
-                  source.constBits(), &header, DIB_RGB_COLORS, SRCCOPY);
+
+    const HDC screen = GetDC(nullptr);
+    const HDC memory = CreateCompatibleDC(screen);
+    void *bits = nullptr;
+    HBITMAP bitmap = CreateDIBSection(screen, &header, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (bitmap != nullptr && bits != nullptr) {
+        std::memcpy(bits, source.constBits(), static_cast<size_t>(source.sizeInBytes()));
+        const HGDIOBJ previous = SelectObject(memory, bitmap);
+        SIZE size{source.width(), source.height()};
+        POINT sourcePoint{0, 0};
+        BLENDFUNCTION blend{};
+        blend.BlendOp = AC_SRC_OVER;
+        blend.SourceConstantAlpha = 255;
+        blend.AlphaFormat = AC_SRC_ALPHA;
+        UpdateLayeredWindow(hwnd, screen, nullptr, &size, memory, &sourcePoint, 0, &blend,
+                            ULW_ALPHA);
+        SelectObject(memory, previous);
+        DeleteObject(bitmap);
+    }
+    DeleteDC(memory);
+    ReleaseDC(nullptr, screen);
 }
 
-PopupResult runPopup(const std::vector<MenuEntry> &rows, const std::vector<MenuAction> &actions,
-                     POINT anchor, const MenuTheme &theme, UINT dpi, HWND owner, bool isRoot);
-
-void openSubmenu(PopupState &state, int rowIndex)
+void repaintPopup(PopupWindow *window)
 {
-    if (rowIndex < 0 || rowIndex >= static_cast<int>(state.rows->size())) {
+    if (window == nullptr || window->hwnd == nullptr) {
         return;
     }
-    const MenuEntry &entry = state.rows->at(rowIndex);
-    if (entry.children.empty()) {
-        return;
-    }
-    RECT windowRect{};
-    GetWindowRect(state.hwnd, &windowRect);
-    POINT anchor{windowRect.left + state.width - dip(4, state.dpi),
-                 windowRect.top + state.listTop + state.rowTops[rowIndex] - state.scroll};
-    state.submenuOpen = true;
-    state.ignoreDeactivate = true;
-    const PopupResult result = runPopup(entry.children, std::vector<MenuAction>{}, anchor, state.theme,
-                                        static_cast<UINT>(state.dpi), state.hwnd, false);
-    state.submenuOpen = false;
-    SetFocus(state.hwnd);
-    if (result.command != 0) {
-        state.command = result.command;
-        state.done = true;
-        state.canceled = false;
-        return;
-    }
-    if (result.canceled && result.closeAll) {
-        state.done = true;
-        state.canceled = true;
-        state.closeAll = true;
-    }
+    window->state.canvas = renderPopup(window->state, window->hoverRow, window->hoverAction);
+    updateLayeredWindow(window->hwnd, window->state.canvas);
 }
 
-void chooseRow(PopupState &state, int rowIndex)
+PopupGeometry layoutPopup(PopupState &state, POINT anchor)
 {
-    if (rowIndex < 0 || rowIndex >= static_cast<int>(state.rows->size())) {
-        return;
-    }
-    const MenuEntry &entry = state.rows->at(rowIndex);
-    if (entry.separator || !entry.enabled) {
-        return;
-    }
-    if (!entry.children.empty()) {
-        openSubmenu(state, rowIndex);
-        return;
-    }
-    state.command = entry.command;
-    state.done = true;
-    state.canceled = false;
-}
-
-void chooseAction(PopupState &state, int index)
-{
-    if (state.actions == nullptr || index < 0 || index >= static_cast<int>(state.actions->size())) {
-        return;
-    }
-    const MenuAction &action = state.actions->at(index);
-    if (!action.enabled) {
-        return;
-    }
-    state.command = action.command;
-    state.done = true;
-    state.canceled = false;
-}
-
-void moveSelection(PopupState &state, int step)
-{
-    if (state.rows == nullptr || state.rows->empty()) {
-        return;
-    }
-    int index = state.selected;
-    const int count = static_cast<int>(state.rows->size());
-    for (int attempts = 0; attempts < count; ++attempts) {
-        index += step;
-        if (index < 0) {
-            index = count - 1;
-        } else if (index >= count) {
-            index = 0;
-        }
-        if (!state.rows->at(index).separator) {
-            state.selected = index;
-            state.selectedAction = -1;
-            ensureVisible(state, index);
-            state.dirty = true;
-            return;
-        }
-    }
-}
-
-LRESULT CALLBACK popupProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
-{
-    auto *state = reinterpret_cast<PopupState *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-    if (message == WM_CREATE) {
-        auto *create = reinterpret_cast<CREATESTRUCTW *>(lParam);
-        state = static_cast<PopupState *>(create->lpCreateParams);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
-        state->hwnd = hwnd;
-        return 0;
-    }
-    if (state == nullptr) {
-        return DefWindowProcW(hwnd, message, wParam, lParam);
-    }
-
-    switch (message) {
-    case WM_ERASEBKGND:
-        return 1;
-
-    case WM_PAINT: {
-        PAINTSTRUCT paint{};
-        const HDC dc = BeginPaint(hwnd, &paint);
-        if (state->dirty || state->canvas.isNull()) {
-            state->canvas = renderPopup(*state);
-            state->dirty = false;
-        }
-        blitImage(dc, state->canvas);
-        EndPaint(hwnd, &paint);
-        return 0;
-    }
-
-    case WM_MOUSEMOVE: {
-        const int x = GET_X_LPARAM(lParam);
-        const int y = GET_Y_LPARAM(lParam);
-        if (state->actionBarHeight > 0 && y < state->actionBarHeight) {
-            const int action = actionAt(*state, x);
-            if (action != state->selectedAction) {
-                state->selectedAction = action;
-                state->selected = -1;
-                state->dirty = true;
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
-            return 0;
-        }
-        const int row = rowAt(*state, x, y);
-        if (row != state->selected) {
-            state->selected = row;
-            state->selectedAction = -1;
-            state->dirty = true;
-            InvalidateRect(hwnd, nullptr, FALSE);
-            KillTimer(hwnd, kSubmenuTimerId);
-            const bool hasChildren = row >= 0 && !state->rows->at(row).children.empty();
-            if (hasChildren) {
-                state->pendingSubmenu = row;
-                SetTimer(hwnd, kSubmenuTimerId, kSubmenuDelayMs, nullptr);
-            } else {
-                state->pendingSubmenu = -1;
-            }
-        }
-        return 0;
-    }
-
-    case WM_TIMER:
-        if (wParam == kSubmenuTimerId && state->pendingSubmenu >= 0 && !state->submenuOpen) {
-            KillTimer(hwnd, kSubmenuTimerId);
-            const int row = state->pendingSubmenu;
-            state->pendingSubmenu = -1;
-            openSubmenu(*state, row);
-            InvalidateRect(hwnd, nullptr, FALSE);
-        }
-        return 0;
-
-    case WM_LBUTTONDOWN: {
-        const int x = GET_X_LPARAM(lParam);
-        const int y = GET_Y_LPARAM(lParam);
-        if (x < 0 || x >= state->width || y < 0 || y >= state->height) {
-            state->done = true;
-            state->canceled = true;
-            state->closeAll = true;
-            return 0;
-        }
-        if (state->actionBarHeight > 0 && y < state->actionBarHeight) {
-            const int action = actionAt(*state, x);
-            state->selectedAction = action;
-            state->dirty = true;
-            chooseAction(*state, action);
-            if (!state->done) {
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
-            return 0;
-        }
-        const int row = rowAt(*state, x, y);
-        if (row >= 0) {
-            state->selected = row;
-            state->dirty = true;
-            chooseRow(*state, row);
-            InvalidateRect(hwnd, nullptr, FALSE);
-        }
-        return 0;
-    }
-
-    case WM_RBUTTONDOWN:
-    case WM_MBUTTONDOWN:
-        state->done = true;
-        state->canceled = true;
-        state->closeAll = true;
-        return 0;
-
-    case WM_MOUSEWHEEL: {
-        const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-        const int step = dip(kRowHeightDip, state->dpi) * 3;
-        state->scroll -= (delta / WHEEL_DELTA) * step;
-        state->scroll = std::clamp(state->scroll, 0, state->maxScroll);
-        state->dirty = true;
-        InvalidateRect(hwnd, nullptr, FALSE);
-        return 0;
-    }
-
-    case WM_KEYDOWN: {
-        switch (wParam) {
-        case VK_UP:
-            moveSelection(*state, -1);
-            break;
-        case VK_DOWN:
-            moveSelection(*state, 1);
-            break;
-        case VK_HOME:
-            state->selected = -1;
-            moveSelection(*state, 1);
-            break;
-        case VK_END:
-            state->selected = static_cast<int>(state->rows->size());
-            moveSelection(*state, -1);
-            break;
-        case VK_PRIOR:
-            state->scroll = std::clamp(state->scroll - state->listHeight, 0, state->maxScroll);
-            state->dirty = true;
-            break;
-        case VK_NEXT:
-            state->scroll = std::clamp(state->scroll + state->listHeight, 0, state->maxScroll);
-            state->dirty = true;
-            break;
-        case VK_RETURN:
-        case VK_SPACE:
-            if (state->selectedAction >= 0) {
-                chooseAction(*state, state->selectedAction);
-            } else {
-                chooseRow(*state, state->selected);
-            }
-            break;
-        case VK_RIGHT:
-            if (state->selected >= 0) {
-                openSubmenu(*state, state->selected);
-            }
-            break;
-        case VK_LEFT:
-            state->done = true;
-            state->canceled = true;
-            state->closeAll = !state->isRoot;
-            break;
-        case VK_ESCAPE:
-            state->done = true;
-            state->canceled = true;
-            state->closeAll = true;
-            break;
-        default:
-            break;
-        }
-        if (state->dirty) {
-            InvalidateRect(hwnd, nullptr, FALSE);
-        }
-        return 0;
-    }
-
-    case WM_ACTIVATE:
-        if (LOWORD(wParam) == WA_INACTIVE) {
-            if (state->ignoreDeactivate) {
-                state->ignoreDeactivate = false;
-                return 0;
-            }
-            if (state->submenuOpen) {
-                return 0;
-            }
-            state->done = true;
-            state->canceled = true;
-            state->closeAll = true;
-        }
-        return 0;
-
-    default:
-        break;
-    }
-    return DefWindowProcW(hwnd, message, wParam, lParam);
-}
-
-PopupResult runPopup(const std::vector<MenuEntry> &rows, const std::vector<MenuAction> &actions,
-                     POINT anchor, const MenuTheme &theme, UINT dpi, HWND owner, bool isRoot)
-{
-    PopupResult result;
-    PopupState state;
-    state.rows = &rows;
-    state.actions = &actions;
-    state.theme = theme;
-    state.dpi = static_cast<int>(dpi);
-    state.isRoot = isRoot;
-
-    // 布局：动作条 + 可滚动列表（54 项也能在屏幕内走完）
-    state.actionBarHeight = actions.empty() ? 0 : dip(kActionBarHeightDip, state.dpi);
+    state.actionBarHeight = (state.actions != nullptr && !state.actions->empty())
+                                ? dip(kActionBarHeightDip, state.dpi)
+                                : 0;
     const QFontMetrics metrics(rowFont(state.dpi));
     int textWidth = 0;
-    for (const MenuEntry &row : rows) {
+    for (const MenuEntry &row : *state.rows) {
         if (!row.separator) {
             textWidth =
                 std::max(textWidth, metrics.horizontalAdvance(QString::fromStdWString(row.text)));
@@ -1262,7 +1069,7 @@ PopupResult runPopup(const std::vector<MenuEntry> &rows, const std::vector<MenuA
     int totalHeight = 0;
     state.rowTops.clear();
     state.rowHeights.clear();
-    for (const MenuEntry &row : rows) {
+    for (const MenuEntry &row : *state.rows) {
         state.rowTops.push_back(totalHeight);
         const int height =
             row.separator ? dip(kSeparatorHeightDip, state.dpi) : dip(kRowHeightDip, state.dpi);
@@ -1276,70 +1083,608 @@ PopupResult runPopup(const std::vector<MenuEntry> &rows, const std::vector<MenuA
     GetMonitorInfoW(MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST), &monitor);
     const int availableHeight =
         monitor.rcWork.bottom - monitor.rcWork.top - dip(kEdgeMarginDip * 2, state.dpi);
-    const int listMax = std::max(dip(kRowHeightDip, state.dpi),
-                                 availableHeight - state.actionBarHeight - dip(kListPaddingDip * 2, state.dpi));
+    const int listMax =
+        std::max(dip(kRowHeightDip, state.dpi),
+                 availableHeight - state.actionBarHeight - dip(kListPaddingDip * 2, state.dpi));
     state.listHeight = std::min(state.contentHeight, listMax);
     state.maxScroll = std::max(0, state.contentHeight - state.listHeight);
     state.listTop = state.actionBarHeight + dip(kListPaddingDip, state.dpi);
     state.height = state.actionBarHeight + state.listHeight + dip(kListPaddingDip * 2, state.dpi);
 
-    int x = anchor.x;
-    int y = anchor.y;
-    if (x + state.width > monitor.rcWork.right) {
-        x = monitor.rcWork.right - state.width;
+    PopupGeometry geometry;
+    geometry.width = state.width;
+    geometry.height = state.height;
+    geometry.x = anchor.x;
+    geometry.y = anchor.y;
+    if (geometry.x + state.width > monitor.rcWork.right) {
+        geometry.x = monitor.rcWork.right - state.width;
     }
-    if (x < monitor.rcWork.left) {
-        x = monitor.rcWork.left;
+    if (geometry.x < monitor.rcWork.left) {
+        geometry.x = monitor.rcWork.left;
     }
-    if (y + state.height > monitor.rcWork.bottom) {
-        y = monitor.rcWork.bottom - state.height;
+    if (geometry.y + state.height > monitor.rcWork.bottom) {
+        geometry.y = monitor.rcWork.bottom - state.height;
     }
-    if (y < monitor.rcWork.top) {
-        y = monitor.rcWork.top;
+    if (geometry.y < monitor.rcWork.top) {
+        geometry.y = monitor.rcWork.top;
+    }
+    return geometry;
+}
+
+bool pointInWindow(HWND hwnd, POINT point)
+{
+    RECT rect{};
+    if (hwnd == nullptr || !GetWindowRect(hwnd, &rect)) {
+        return false;
+    }
+    return PtInRect(&rect, point) != 0;
+}
+
+RECT rowScreenRect(const PopupWindow &window, int row)
+{
+    RECT windowRect{};
+    GetWindowRect(window.hwnd, &windowRect);
+    RECT rect{};
+    rect.left = windowRect.left;
+    rect.right = windowRect.right;
+    rect.top = windowRect.top + window.state.listTop + window.state.rowTops[row]
+               - window.state.scroll;
+    rect.bottom = rect.top + window.state.rowHeights[row];
+    return rect;
+}
+
+/// 子菜单的"热区"= 子菜单矩形 ∪ 父项那一行的矩形。鼠标离开这个并集就关掉它。
+bool inHotZone(const PopupWindow *child, POINT point)
+{
+    if (pointInWindow(child->hwnd, point)) {
+        return true;
+    }
+    if (child->parent == nullptr || child->parent->hwnd == nullptr || child->parentRow < 0
+        || child->parentRow >= static_cast<int>(child->parent->state.rowTops.size())) {
+        return false;
+    }
+    const RECT parentRow = rowScreenRect(*child->parent, child->parentRow);
+    return PtInRect(&parentRow, point) != 0;
+}
+
+void closeWindow(MenuSession &session, PopupWindow *window);
+
+void closeAll(MenuSession &session)
+{
+    while (!session.windows.empty()) {
+        closeWindow(session, session.windows.back().get());
+    }
+}
+
+void closeWindow(MenuSession &session, PopupWindow *window)
+{
+    if (window == nullptr) {
+        return;
+    }
+    // 先级联销毁它的下级，父菜单关掉时不能留孤儿窗口。
+    for (;;) {
+        PopupWindow *child = nullptr;
+        for (auto &candidate : session.windows) {
+            if (candidate->parent == window) {
+                child = candidate.get();
+                break;
+            }
+        }
+        if (child == nullptr) {
+            break;
+        }
+        closeWindow(session, child);
+    }
+    if (window->hwnd != nullptr) {
+        DestroyWindow(window->hwnd);
+        window->hwnd = nullptr;
+    }
+    session.windows.erase(
+        std::remove_if(session.windows.begin(), session.windows.end(),
+                       [window](const std::unique_ptr<PopupWindow> &candidate) {
+                           return candidate.get() == window;
+                       }),
+        session.windows.end());
+    if (session.pendingWindow == window) {
+        session.pendingWindow = nullptr;
+        session.pendingRow = -1;
+    }
+}
+
+void cancelSession(MenuSession &session)
+{
+    session.done = true;
+    session.canceled = true;
+}
+
+void chooseCommand(MenuSession &session, UINT command)
+{
+    session.command = command;
+    session.done = true;
+    session.canceled = false;
+}
+
+const std::vector<MenuAction> &emptyActions()
+{
+    static const std::vector<MenuAction> empty;
+    return empty;
+}
+
+PopupWindow *addPopupWindow(MenuSession &session, const std::vector<MenuEntry> &rows,
+                            const std::vector<MenuAction> &actions, POINT anchor,
+                            const MenuTheme &theme, int dpi, HWND owner, PopupWindow *parent,
+                            int parentRow)
+{
+    auto window = std::make_unique<PopupWindow>();
+    window->state.rows = &rows;
+    window->state.actions = &actions;
+    window->state.theme = theme;
+    window->state.dpi = dpi;
+    window->parent = parent;
+    window->parentRow = parentRow;
+
+    const PopupGeometry geometry = layoutPopup(window->state, anchor);
+    window->hwnd = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, kPopupClass, L"",
+        WS_POPUP, geometry.x, geometry.y, geometry.width, geometry.height, owner, nullptr,
+        GetModuleHandleW(nullptr), window.get());
+    if (window->hwnd == nullptr) {
+        return nullptr;
     }
 
+    // 系统材质：框架扩到整个客户区 + Transient(Acrylic) 背景 + 圆角。底色由半透明画布负责，
+    // 两者叠起来才是"能透出背后内容的菜单"；这里不动主窗口的任何 DWM 属性。
+    extendFrameIntoClientArea(window->hwnd);
+    const int backdrop = kDwmsbtTransient;
+    setDwmAttribute(window->hwnd, kDwmwaSystemBackdropType, &backdrop, sizeof(backdrop));
+    const int corner = kDwmWcpRound;
+    setDwmAttribute(window->hwnd, kDwmwaWindowCornerPreference, &corner, sizeof(corner));
+
+    window->state.canvas = renderPopup(window->state, -1, -1);
+    updateLayeredWindow(window->hwnd, window->state.canvas);
+    SetWindowPos(window->hwnd, HWND_TOPMOST, geometry.x, geometry.y, geometry.width,
+                 geometry.height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+
+    // 关键：不调用 SetForegroundWindow / SetFocus。菜单窗口是 WS_EX_NOACTIVATE，
+    // 弹出时不抢激活，主窗口保持激活态 —— Win11 的 Mica 只在窗口"激活"时才是活的，
+    // 一旦主窗口失活，DWM 会把 backdrop 画成平的失活色，看起来就是"Mica 消失了"。
+    PopupWindow *raw = window.get();
+    session.windows.push_back(std::move(window));
+    return raw;
+}
+
+void openSubmenu(MenuSession &session, PopupWindow *parent, int rowIndex)
+{
+    if (parent == nullptr || rowIndex < 0
+        || rowIndex >= static_cast<int>(parent->state.rows->size())) {
+        return;
+    }
+    const MenuEntry &entry = parent->state.rows->at(static_cast<size_t>(rowIndex));
+    if (entry.children.empty()) {
+        return;
+    }
+    // 任意时刻最多一个子菜单：先关掉同一父项的旧子菜单（连同它的下级）。
+    for (;;) {
+        PopupWindow *child = nullptr;
+        for (auto &candidate : session.windows) {
+            if (candidate->parent == parent) {
+                child = candidate.get();
+                break;
+            }
+        }
+        if (child == nullptr) {
+            break;
+        }
+        closeWindow(session, child);
+    }
+    RECT parentRect{};
+    GetWindowRect(parent->hwnd, &parentRect);
+    const POINT anchor{parentRect.left + parent->state.width - dip(6, parent->state.dpi),
+                       parentRect.top + parent->state.listTop + parent->state.rowTops[rowIndex]
+                           - parent->state.scroll};
+    addPopupWindow(session, entry.children, emptyActions(), anchor, parent->state.theme,
+                   parent->state.dpi, parent->hwnd, parent, rowIndex);
+}
+
+void updateHover(MenuSession &session, PopupWindow *window)
+{
+    POINT point{};
+    GetCursorPos(&point);
+    POINT local = point;
+    ScreenToClient(window->hwnd, &local);
+    int row = -1;
+    int action = -1;
+    if (window->state.actionBarHeight > 0 && local.y < window->state.actionBarHeight) {
+        action = actionAt(window->state, local.x);
+    } else {
+        row = rowAt(window->state, local.x, local.y);
+    }
+    const bool changed = row != window->hoverRow || action != window->hoverAction;
+    window->hoverRow = row;
+    window->hoverAction = action;
+    if (changed) {
+        repaintPopup(window);
+    }
+    if (row >= 0 && !window->state.rows->at(static_cast<size_t>(row)).children.empty()) {
+        if (session.pendingWindow != window || session.pendingRow != row) {
+            session.pendingWindow = window;
+            session.pendingRow = row;
+            session.pendingSince = GetTickCount64();
+        }
+    } else if (session.pendingWindow == window) {
+        session.pendingWindow = nullptr;
+        session.pendingRow = -1;
+    }
+}
+
+void sessionMouseMove(MenuSession &session, POINT point)
+{
+    session.lastCursor = point;
+    session.hasCursor = true;
+    // 1) 由深到浅：不在「父项矩形 ∪ 子菜单矩形」里的子菜单立即关掉。
+    for (;;) {
+        PopupWindow *victim = nullptr;
+        for (auto &window : session.windows) {
+            if (window->parent != nullptr && !inHotZone(window.get(), point)) {
+                victim = window.get();
+                break;
+            }
+        }
+        if (victim == nullptr) {
+            break;
+        }
+        closeWindow(session, victim);
+    }
+    // 2) 命中最上层的弹窗（windows 里越靠后越新）。
+    PopupWindow *hit = nullptr;
+    for (auto &window : session.windows) {
+        if (pointInWindow(window->hwnd, point)) {
+            hit = window.get();
+        }
+    }
+    // 3) 其它窗口清掉 hover。
+    for (auto &window : session.windows) {
+        if (window.get() == hit) {
+            continue;
+        }
+        if (window->hoverRow != -1 || window->hoverAction != -1) {
+            window->hoverRow = -1;
+            window->hoverAction = -1;
+            repaintPopup(window.get());
+        }
+    }
+    if (hit != nullptr) {
+        updateHover(session, hit);
+        return;
+    }
+    session.pendingWindow = nullptr;
+    session.pendingRow = -1;
+}
+
+/// 返回 true 表示这次点击落在菜单外面、已被吞掉（只关菜单，不激活其它窗口）。
+bool sessionMouseDown(MenuSession &session, POINT point)
+{
+    for (auto &window : session.windows) {
+        if (pointInWindow(window->hwnd, point)) {
+            return false;
+        }
+    }
+    cancelSession(session);
+    return true;
+}
+
+void sessionTick(MenuSession &session)
+{
+    POINT point{};
+    GetCursorPos(&point);
+    // 只有指针真的动了才刷新 hover：否则定时器会把键盘选中的高亮当成"鼠标不在菜单上"清掉。
+    if (!session.hasCursor || point.x != session.lastCursor.x || point.y != session.lastCursor.y) {
+        sessionMouseMove(session, point);
+    }
+    if (session.pendingWindow != nullptr && session.pendingRow >= 0
+        && GetTickCount64() - session.pendingSince >= kSubmenuDelayMs) {
+        PopupWindow *window = session.pendingWindow;
+        const int row = session.pendingRow;
+        session.pendingWindow = nullptr;
+        session.pendingRow = -1;
+        openSubmenu(session, window, row);
+    }
+}
+
+void moveHover(MenuSession &session, PopupWindow *window, int step)
+{
+    if (window == nullptr || window->state.rows == nullptr || window->state.rows->empty()) {
+        return;
+    }
+    const int count = static_cast<int>(window->state.rows->size());
+    int index = window->hoverRow;
+    for (int attempt = 0; attempt < count; ++attempt) {
+        index += step;
+        if (index < 0) {
+            index = count - 1;
+        } else if (index >= count) {
+            index = 0;
+        }
+        if (!window->state.rows->at(static_cast<size_t>(index)).separator) {
+            window->hoverRow = index;
+            window->hoverAction = -1;
+            ensureVisible(window->state, index);
+            repaintPopup(window);
+            session.pendingWindow = nullptr;
+            session.pendingRow = -1;
+            return;
+        }
+    }
+}
+
+void sessionKeyDown(MenuSession &session, PopupWindow *window, WPARAM key)
+{
+    if (window == nullptr) {
+        return;
+    }
+    switch (key) {
+    case VK_UP:
+        moveHover(session, window, -1);
+        break;
+    case VK_DOWN:
+        moveHover(session, window, 1);
+        break;
+    case VK_HOME:
+        window->hoverRow = -1;
+        moveHover(session, window, 1);
+        break;
+    case VK_END:
+        window->hoverRow = static_cast<int>(window->state.rows->size());
+        moveHover(session, window, -1);
+        break;
+    case VK_PRIOR:
+        window->state.scroll =
+            std::clamp(window->state.scroll - window->state.listHeight, 0, window->state.maxScroll);
+        repaintPopup(window);
+        break;
+    case VK_NEXT:
+        window->state.scroll =
+            std::clamp(window->state.scroll + window->state.listHeight, 0, window->state.maxScroll);
+        repaintPopup(window);
+        break;
+    case VK_RIGHT:
+        if (window->hoverRow >= 0) {
+            openSubmenu(session, window, window->hoverRow);
+        }
+        break;
+    case VK_LEFT:
+        if (window->parent != nullptr) {
+            closeWindow(session, window);
+        }
+        break;
+    case VK_RETURN:
+    case VK_SPACE:
+        if (window->hoverAction >= 0 && window->state.actions != nullptr) {
+            const MenuAction &action =
+                window->state.actions->at(static_cast<size_t>(window->hoverAction));
+            if (action.enabled) {
+                chooseCommand(session, action.command);
+            }
+        } else if (window->hoverRow >= 0) {
+            const MenuEntry &entry =
+                window->state.rows->at(static_cast<size_t>(window->hoverRow));
+            if (!entry.enabled) {
+                break;
+            }
+            if (!entry.children.empty()) {
+                openSubmenu(session, window, window->hoverRow);
+            } else {
+                chooseCommand(session, entry.command);
+            }
+        }
+        break;
+    case VK_ESCAPE:
+        cancelSession(session);
+        break;
+    default:
+        break;
+    }
+}
+
+
+/// 低层键盘钩子：菜单窗口不激活（不抢焦点，主窗口保持激活 → Mica 不变成失活色），
+/// 键盘输入只能靠全局钩子截获；菜单关心的键直接吞掉，不落到主窗口。
+LRESULT CALLBACK menuKeyboardHookProc(int code, WPARAM wParam, LPARAM lParam)
+{
+    if (code == HC_ACTION && g_session != nullptr) {
+        const auto *info = reinterpret_cast<const KBDLLHOOKSTRUCT *>(lParam);
+        const bool pressed = wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN;
+        if (pressed) {
+            PopupWindow *window = g_session->windows.empty()
+                                      ? nullptr
+                                      : g_session->windows.back().get();
+            switch (info->vkCode) {
+            case VK_UP:
+            case VK_DOWN:
+            case VK_LEFT:
+            case VK_RIGHT:
+            case VK_HOME:
+            case VK_END:
+            case VK_PRIOR:
+            case VK_NEXT:
+            case VK_RETURN:
+            case VK_ESCAPE:
+            case VK_SPACE:
+                sessionKeyDown(*g_session, window, info->vkCode);
+                return 1; // 吞掉，避免按键落到主窗口
+            default:
+                break;
+            }
+        }
+    }
+    return CallNextHookEx(g_session != nullptr ? g_session->keyboardHook : nullptr, code, wParam,
+                          lParam);
+}
+
+/// 低层鼠标钩子：菜单窗口不激活（主窗口保持前台，Mica 不会切成失活色），
+/// 所以"鼠标移开 / 点到外面"只能靠全局钩子观察，顺带实现热区判定。
+LRESULT CALLBACK menuMouseHookProc(int code, WPARAM wParam, LPARAM lParam)
+{
+    if (code == HC_ACTION && g_session != nullptr) {
+        const auto *info = reinterpret_cast<const MSLLHOOKSTRUCT *>(lParam);
+        if (wParam == WM_MOUSEMOVE) {
+            sessionMouseMove(*g_session, info->pt);
+        } else if (wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN
+                   || wParam == WM_MBUTTONDOWN) {
+            if (sessionMouseDown(*g_session, info->pt)) {
+                return 1; // 点菜单外面：吞掉这次点击，只关菜单
+            }
+        }
+    }
+    return CallNextHookEx(g_session != nullptr ? g_session->mouseHook : nullptr, code, wParam,
+                          lParam);
+}
+
+LRESULT CALLBACK popupProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    auto *window = reinterpret_cast<PopupWindow *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (message == WM_CREATE) {
+        auto *create = reinterpret_cast<CREATESTRUCTW *>(lParam);
+        window = static_cast<PopupWindow *>(create->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(window));
+        window->hwnd = hwnd;
+        return 0;
+    }
+    if (window == nullptr || g_session == nullptr) {
+        return DefWindowProcW(hwnd, message, wParam, lParam);
+    }
+
+    switch (message) {
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE; // 绝不抢激活
+    case WM_ACTIVATE:
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT:
+        ValidateRect(hwnd, nullptr);
+        return 0;
+    case WM_LBUTTONDOWN: {
+        const int x = GET_X_LPARAM(lParam);
+        const int y = GET_Y_LPARAM(lParam);
+        POINT screen{x, y};
+        ClientToScreen(hwnd, &screen);
+        sessionMouseMove(*g_session, screen);
+        if (window->state.actionBarHeight > 0 && y < window->state.actionBarHeight) {
+            const int action = actionAt(window->state, x);
+            if (action >= 0 && window->state.actions != nullptr) {
+                const MenuAction &item =
+                    window->state.actions->at(static_cast<size_t>(action));
+                if (item.enabled) {
+                    chooseCommand(*g_session, item.command);
+                }
+            }
+            return 0;
+        }
+        const int row = rowAt(window->state, x, y);
+        if (row >= 0) {
+            const MenuEntry &entry = window->state.rows->at(static_cast<size_t>(row));
+            if (!entry.enabled) {
+                return 0;
+            }
+            if (!entry.children.empty()) {
+                openSubmenu(*g_session, window, row);
+            } else {
+                chooseCommand(*g_session, entry.command);
+            }
+        }
+        return 0;
+    }
+    case WM_RBUTTONDOWN:
+    case WM_MBUTTONDOWN:
+        cancelSession(*g_session);
+        return 0;
+    case WM_MOUSEWHEEL: {
+        const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+        const int step = dip(kRowHeightDip, window->state.dpi) * 3;
+        window->state.scroll = std::clamp(
+            window->state.scroll - (delta / WHEEL_DELTA) * step, 0, window->state.maxScroll);
+        repaintPopup(window);
+        return 0;
+    }
+    case WM_KEYDOWN:
+        sessionKeyDown(*g_session, window, wParam);
+        return 0;
+    case WM_TIMER:
+        if (wParam == kMenuTimerId) {
+            sessionTick(*g_session);
+            return 0;
+        }
+        break;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
+
+struct PopupResult
+{
+    UINT command = 0;
+    bool canceled = true;
+};
+
+PopupResult runPopup(const std::vector<MenuEntry> &rows, const std::vector<MenuAction> &actions,
+                     POINT anchor, const MenuTheme &theme, UINT dpi, HWND owner)
+{
+    PopupResult result;
     static const bool registered = []() {
         WNDCLASSEXW windowClass{};
         windowClass.cbSize = sizeof(windowClass);
-        windowClass.style = CS_DROPSHADOW;
         windowClass.lpfnWndProc = &popupProc;
         windowClass.hInstance = GetModuleHandleW(nullptr);
-        windowClass.lpszClassName = L"BosunMenuPopup";
+        windowClass.lpszClassName = kPopupClass;
         RegisterClassExW(&windowClass);
         return true;
     }();
     (void)registered;
 
-    HWND hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"BosunMenuPopup", L"", WS_POPUP, x, y,
-                                state.width, state.height, owner, nullptr, GetModuleHandleW(nullptr),
-                                &state);
-    if (hwnd == nullptr) {
+    MenuSession session;
+    g_session = &session;
+    PopupWindow *rootWindow =
+        addPopupWindow(session, rows, actions, anchor, theme, static_cast<int>(dpi), owner, nullptr,
+                       -1);
+    if (rootWindow == nullptr) {
+        g_session = nullptr;
         return result;
     }
-    state.hwnd = hwnd;
-    const int radius = dip(kCornerDip, state.dpi);
-    HRGN region = CreateRoundRectRgn(0, 0, state.width + 1, state.height + 1, radius * 2, radius * 2);
-    SetWindowRgn(hwnd, region, TRUE);
-    SetWindowPos(hwnd, HWND_TOPMOST, x, y, state.width, state.height, SWP_SHOWWINDOW);
-    SetForegroundWindow(hwnd);
-    SetFocus(hwnd);
+    session.timerWindow = rootWindow->hwnd;
+    SetTimer(rootWindow->hwnd, kMenuTimerId, kMenuTimerTickMs, nullptr);
+    session.mouseHook =
+        SetWindowsHookExW(WH_MOUSE_LL, &menuMouseHookProc, GetModuleHandleW(nullptr), 0);
+    session.keyboardHook =
+        SetWindowsHookExW(WH_KEYBOARD_LL, &menuKeyboardHookProc, GetModuleHandleW(nullptr), 0);
 
-    while (!state.done) {
-        MSG message{};
-        if (!GetMessageW(&message, nullptr, 0, 0)) {
+    MSG message{};
+    while (!session.done) {
+        const BOOL got = GetMessageW(&message, nullptr, 0, 0);
+        if (got <= 0) {
             break;
         }
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
 
-    if (state.hwnd != nullptr) {
-        DestroyWindow(state.hwnd);
-        state.hwnd = nullptr;
+    if (session.mouseHook != nullptr) {
+        UnhookWindowsHookEx(session.mouseHook);
+        session.mouseHook = nullptr;
     }
-    result.command = state.command;
-    result.canceled = state.canceled;
-    result.closeAll = state.closeAll;
+    if (session.keyboardHook != nullptr) {
+        UnhookWindowsHookEx(session.keyboardHook);
+        session.keyboardHook = nullptr;
+    }
+    if (session.timerWindow != nullptr) {
+        KillTimer(session.timerWindow, kMenuTimerId);
+        session.timerWindow = nullptr;
+    }
+    closeAll(session);
+    g_session = nullptr;
+    result.command = session.command;
+    result.canceled = session.canceled;
     return result;
 }
 
@@ -1434,12 +1779,11 @@ MenuOutcome runMenu(IContextMenu *menu, HWND qtWindow, const QPoint &physical, b
         appendCustomNativeItems(nativeMenu);
         command = trackNativeMenu(host, nativeMenu, physical);
     } else {
-        // 先枚举（此时原生菜单还是 Shell 原始内容），再追加我们的自定义项当兜底菜单。
+        // 先枚举（此时原生菜单还是 Shell 原始内容），再追加自定义项给兜底菜单用。
         const MenuModel model = buildModel(nativeMenu, folderBackground, includeTerminal);
         appendCustomNativeItems(nativeMenu);
         const POINT anchor{physical.x(), physical.y()};
-        const PopupResult result =
-            runPopup(model.rows, model.actions, anchor, theme, dpi, host, true);
+        const PopupResult result = runPopup(model.rows, model.actions, anchor, theme, dpi, qtWindow);
         command = result.command;
         if (command == kCustomShowMore) {
             command = trackNativeMenu(host, nativeMenu, physical);
@@ -1471,7 +1815,6 @@ MenuOutcome runMenu(IContextMenu *menu, HWND qtWindow, const QPoint &physical, b
     }
 
     DestroyMenu(nativeMenu);
-    SetForegroundWindow(qtWindow);
     return outcome;
 }
 
@@ -1591,7 +1934,6 @@ bool ShellContextMenu::show(QQuickItem *source, const QStringList &paths, int sc
 
     bool includeTerminal = false;
     for (const QString &path : paths) {
-
         if (isDirectory(path)) {
             includeTerminal = true;
             break;

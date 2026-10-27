@@ -634,6 +634,40 @@ Explorer 的新式菜单是它进程内的 XAML 宿主，第三方没有入口�
 现代命令（共享/收藏夹/压缩到——Explorer 内部合成，注册表里也没有 `ExplorerCommandHandler`），
 以及 Win11 那套圆角动效与彩色动作图标。**「显示更多选项」/Shift 继续兜底原生菜单。**
 
+### 21.2 菜单把主窗口的 Mica 弄没了：根因是"抢激活"
+
+现象：右键菜单弹出时，主窗口的 Mica 看起来消失了（变成一片平的颜色）。
+
+**根因不是 DWM 属性被改，而是菜单窗口抢了激活**：旧实现弹菜单时调了 `SetForegroundWindow(popup)`（后来还加了
+`SetFocus`），主窗口因此失去激活。Win11 的 Mica 只在窗口**激活**时是"活"的——窗口一失活，DWM 把 backdrop
+画成平的失活色，视觉上就是"Mica 关了"。证据：进程内弹窗收到 `WM_ACTIVATE(WA_ACTIVE)`、`GetActiveWindow()`
+变成弹窗；进程外 `GetForegroundWindow()` 在弹出瞬间切到别的进程。
+
+修法：菜单窗口 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`，**不调 `SetForegroundWindow`/`SetFocus`**，
+鼠标/键盘改由 `WH_MOUSE_LL` / `WH_KEYBOARD_LL` 钩子接管（菜单关心的键直接吞掉，不落到主窗口）。
+修复后菜单打开期间 `fgPid` 一直等于本进程、主窗口 `DWMWA_SYSTEMBACKDROP_TYPE` 恒为 2(Mica)。
+**没有改动主窗口任何 DWM 属性**——对照实验：只把弹窗改成 NOACTIVATE 就恢复了。
+
+**教训**：在 Win11 上，"弹出浮层"和"保住主窗口的 Mica"是同一件事的两面。任何 `SetForegroundWindow`/`SetFocus`
+都会让主窗口失活，从而让 Mica 变平。浮层要用 `WS_EX_NOACTIVATE` + 低层输入钩子，而不是抢焦点。
+
+### 21.3 菜单材质：用 Transient(Acrylic) 不用 Mica
+
+菜单窗口 `WS_EX_LAYERED` + `UpdateLayeredWindow`（逐像素 alpha，圆角靠画布透明像素）
++ `DwmExtendFrameIntoClientArea(-1,-1,-1,-1)` + `DWMWA_SYSTEMBACKDROP_TYPE = 3`（Transient/Acrylic）
++ `DWMWA_WINDOW_CORNER_PREFERENCE = 2`；自绘底色 alpha≈0.8。
+
+为什么不是 Mica(2)：Mica 是为"长期驻留的主窗口"设计的壁纸采样，套在 24 DIP 行高的小菜单上几乎看不出材质，
+还会跟主窗口的采样混在一起；瞬态浮层系统推荐的就是 Transient。
+
+### 21.4 子菜单只能有一个，而且必须在热区外消失
+
+第一版每个子菜单各跑一段模态消息循环，结果鼠标移开不关闭，屏幕上能同时挂出三个子菜单。
+现在所有弹窗（根 + 子菜单）由一个 `MenuSession` 统一管理：每个父项最多一个子菜单，开新的先关旧的；
+`WH_MOUSE_LL` 钩子做"父项矩形 ∪ 子菜单矩形"的热区判定，离开即关（另有 90ms 定时器兜底，
+指针不动时不打扰键盘高亮）；关父菜单/根菜单时递归销毁所有子窗口。
+
+
 
 
 
