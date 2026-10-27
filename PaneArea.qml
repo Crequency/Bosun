@@ -335,14 +335,23 @@ Item {
             }
             const pane = area.paneRectOf(id)
             const base = area.bandBases[id]
-            // 源窗格用内容锚点矩形，其它窗格用屏幕矩形；两者都再与各自窗格求交（即夹到窗格内）。
-            const clipped = area.intersect(id === area.bandPaneId ? sourceRect : screenRect, pane)
-            if (clipped.width <= 0 || clipped.height <= 0) {
+            const isSource = id === area.bandPaneId
+            const raw = isSource ? sourceRect : screenRect
+            // 选择用的矩形：**源窗格不裁垂直方向**。起点可能已经滚出视口（甚至在视口上方很远），
+            // 一旦按视口夹取，矩形顶部就被拉回可见区，之前框过、现在看不见的行会整片落选——
+            // "滚一圈回来选择全没了"就是这么来的。水平方向仍夹到窗格内，避免把左侧留白/滚动条算进列范围。
+            // 其它窗格（Alt 跨 split）仍按屏幕空间求交：它们没有"起点"，语义就是屏幕上的那块矩形。
+            const left = Math.max(raw.x, pane.x)
+            const right = Math.min(raw.x + raw.width, pane.x + pane.width)
+            const selectRect = isSource
+                               ? Qt.rect(left, raw.y, Math.max(0, right - left), raw.height)
+                               : area.intersect(raw, pane)
+            if (selectRect.width <= 0 || selectRect.height <= 0) {
                 paneHost.applySelection(base)
                 continue
             }
-            paneHost.selectRowsInPaneRect(clipped.x - pane.x, clipped.y - pane.y,
-                                          clipped.width, clipped.height, base)
+            paneHost.selectRowsInPaneRect(selectRect.x - pane.x, selectRect.y - pane.y,
+                                          selectRect.width, selectRect.height, base)
         }
     }
 
