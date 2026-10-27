@@ -2,6 +2,9 @@
 build/
 out/
 
+# 打包产物（scripts/package.ps1 生成：便携目录、便携 ZIP、安装器）
+dist/
+
 # toolchain (downloaded, not versioned)
 .toolchain/
 

@@ -95,7 +95,18 @@ full-disk search that speaks the same query syntax you already know.
 
 ## Install
 
-Bosun targets **Windows 11** (x64) and is currently **built from source** — there is no installer yet.
+Bosun targets **Windows 11** (x64). Every tagged release ships two artifacts on the
+[Releases](https://github.com/Crequency/Bosun/releases) page:
+
+| Artifact | What it is |
+|---|---|
+| `Bosun-<version>-win64-setup.exe` | Installer (Inno Setup). Per-user install into `%LOCALAPPDATA%\Bosun`, no admin rights needed; you can switch to an all-users install in the wizard. |
+| `Bosun-<version>-win64-portable.zip` | Portable build — unzip anywhere and run `Bosun.exe`. |
+
+Everything and `ffmpeg` are **not** bundled: the installer's last page links to both (full-disk search needs Everything,
+video frame previews need `ffmpeg` on `PATH`). Neither is required to start Bosun.
+
+### Build from source
 
 ### Requirements
 

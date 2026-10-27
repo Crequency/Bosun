@@ -1,0 +1,125 @@
+# Bosun 日常 CI：main 分支的提交与 PR 只做 configure + build + --self-test，
+# 不打包、不发 Release（发布走 release.yml，由 v*.*.* tag 触发）。
+#
+# 工具链安装方式与 release.yml 一致（aqt 装到 .toolchain/qt，复用仓库里的 CMakePresets.json
+# 和 scripts/env.ps1），两份 workflow 因此能共用同一份 Qt 缓存。
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  QT_VERSION: '6.8.3'
+  QT_ARCH: 'win64_mingw'
+  MINGW_TOOL: 'tools_mingw1310'
+  MINGW_DIR: 'mingw1310_64'
+
+jobs:
+  windows-build:
+    name: Configure, build & self-test (Windows x64)
+    runs-on: windows-2022
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 安装 aqtinstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install --disable-pip-version-check --upgrade aqtinstall
+          if ($LASTEXITCODE -ne 0) { throw "pip 安装 aqtinstall 失败 ($LASTEXITCODE)" }
+          python -m aqt version
+
+      - name: 缓存 Qt + MinGW 工具链（与 release.yml 同一把 key，互相复用）
+        id: qt-cache
+        uses: actions/cache@v4
+        with:
+          path: .toolchain/qt
+          key: qt-${{ env.QT_VERSION }}-${{ env.MINGW_TOOL }}-windows2022-v1
+
+      - name: 安装 Qt 6.8.3（win64_mingw）与 MinGW 13.1
+        if: steps.qt-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path .toolchain/qt | Out-Null
+          python -m aqt install-qt windows desktop $env:QT_VERSION $env:QT_ARCH --outputdir .toolchain/qt
+          if ($LASTEXITCODE -ne 0) { throw "aqt install-qt 失败 ($LASTEXITCODE)" }
+          python -m aqt install-tool windows desktop $env:MINGW_TOOL --outputdir .toolchain/qt
+          if ($LASTEXITCODE -ne 0) { throw "aqt install-tool 失败 ($LASTEXITCODE)" }
+
+      - name: 校验工具链布局（CMakePresets.json 的 base preset 依赖它）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $qtCore = ".toolchain/qt/$env:QT_VERSION/mingw_64/bin/Qt6Core.dll"
+          $gxx = ".toolchain/qt/Tools/$env:MINGW_DIR/bin/g++.exe"
+          if (-not (Test-Path $qtCore)) { throw "Qt 不在预期位置：$qtCore" }
+          if (-not (Test-Path $gxx)) { throw "MinGW 不在预期位置：$gxx" }
+          Write-Host "Qt    : $((Resolve-Path $qtCore).Path)"
+          Write-Host "MinGW : $((Resolve-Path $gxx).Path)"
+
+      - name: 确保 CMake 与 Ninja 可用
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($tool in @('cmake', 'ninja')) {
+              if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
+                  Write-Host "$tool 不在 PATH，用 choco 安装"
+                  choco install $tool -y --no-progress
+                  if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "$tool 仍不可用" }
+              }
+              Write-Host "$tool -> $((Get-Command $tool).Source)"
+          }
+          cmake --version | Select-Object -First 1
+          ninja --version
+
+      - name: 缓存构建目录
+        uses: actions/cache@v4
+        with:
+          path: build/release
+          key: build-release-win64-qt${{ env.QT_VERSION }}-${{ hashFiles('CMakeLists.txt') }}-${{ hashFiles('src/**/*.cpp', 'src/**/*.h', 'qml/**/*.qml') }}
+          restore-keys: |
+            build-release-win64-qt${{ env.QT_VERSION }}-${{ hashFiles('CMakeLists.txt') }}-
+            build-release-win64-qt${{ env.QT_VERSION }}-
+
+      - name: 配置并构建（Release / Ninja）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . .\scripts\env.ps1
+          cmake --preset release
+          if ($LASTEXITCODE -ne 0) { throw "configure 失败 ($LASTEXITCODE)" }
+          cmake --build --preset release
+          if ($LASTEXITCODE -ne 0) { throw "build 失败 ($LASTEXITCODE)" }
+
+      - name: 自检（--self-test 必须 exit 0）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . .\scripts\env.ps1
+          # WIN32 子系统程序的日志默认只进 OutputDebugString，CI 里要显式要求写 stderr。
+          $env:QT_ASSUME_STDERR_HAS_CONSOLE = '1'
+          $exe = (Resolve-Path '.\build\release\bin\Bosun.exe').Path
+          & $exe --self-test
+          if ($LASTEXITCODE -ne 0) { throw "--self-test 失败 ($LASTEXITCODE)" }
+          Write-Host "self-test OK"
