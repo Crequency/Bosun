@@ -615,6 +615,24 @@ v0.2.0 把它的点击语义定死：
 - **查询必须异步**：网络盘离线时 `GetDiskFreeSpaceExW` 会卡到 SMB 超时（几十秒），同步查会把窗口冻住。
   现在走单线程 `QThreadPool`，并发请求合并；代价是退出时可能等线程池收尾。
 
+
+### 22.6 网格视图为什么要"整组固定高"
+
+图标 + 文件名在格子里居中，最直觉的写法是 `Column { anchors.centerIn: parent }`，但文件名有 1 行和 2 行两种，
+整组高度会变 → 同一行的图标上下跳。现在的做法是：**文本块固定 30 DIP（两行 11px 的行高）并垂直居中，
+文件名 1 行时只是内容少一行，块高不变**。于是格子几何恒定：48 图标 + 4 间距 + 30 文本 = 82，104 高的格子上下各余 11。
+
+### 22.7 滚动条自己画，滚轮只走一个入口
+
+`ScrollBar.vertical: ScrollBar {}` 在本项目的 Fluent 样式 + `interactive: false` 的视图上等于不存在，而原来的 `WheelHandler`
+是直接改 `contentY`（硬跳、无动画）。现在的分工是：
+
+- `components/SmoothScrollBar.qml` 负责**所有**滚动入口（拖滑块、点轨道翻页、滚轮 `stepBy`），内部统一走一个
+  180ms OutCubic 的 `NumberAnimation`，作用在 `contentY` 上；
+- `FilePane` 的 WheelHandler 不再自己算 `contentY`，只把事件转给滚动条——**两处都写 `contentY` 必然打架**；
+- 滑块几何 = 轨道长 × 视口/内容，下限 24 DIP；内容不超出时整个滚动条隐藏；静置 0.35 透明度、
+  滚动/悬停升到 1.0、静置 1.2s 回落（刻意不归零，避免"找不到滚动条"）。
+
 ### 22.5 Qt 6.8 的 `String.arg()` 只接受一个参数
 
 启动时那 4 条 `Error: String.arg(): Invalid arguments` 不是"参数数量对不上"，而是
