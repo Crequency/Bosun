@@ -971,7 +971,8 @@ Pane {
                     pane.bandActive = true
                     if (pane.bandController) {
                         const point = pane.bandPoint(detailsEmpty, mouse.x, mouse.y)
-                        pane.bandController.bandPress(pane.bandPaneId, point.x, point.y, pane.ctrlAtPress)
+                        pane.bandController.bandPress(pane.bandPaneId, point.x, point.y,
+                                                      pane.ctrlAtPress, false)
                     }
                 }
                 onPositionChanged: function (mouse) {
@@ -1120,9 +1121,45 @@ Pane {
                         pressX = mouse.x
                         pressY = mouse.y
                         dragStarted = false
+                        // 行上也能起手框选：按下先挂上框选状态（此时还不显示框），
+                        // 位移过阈值才算框选，否则松手就是普通单击。
+                        pane.ctrlAtPress = (mouse.modifiers & Qt.ControlModifier) !== 0
+                        pane.bandActive = true
+                        if (pane.bandController) {
+                            const point = rowMouse.mapToItem(pane.bandController, mouse.x, mouse.y)
+                            pane.bandController.bandPress(pane.bandPaneId, point.x, point.y,
+                                                          pane.ctrlAtPress, true)
+                        }
                     }
                     onPositionChanged: function (mouse) {
-                        if (!pressed || dragStarted) {
+                        if (!pressed) {
+                            return
+                        }
+                        if (pane.bandController && pane.bandActive) {
+                            const world = rowMouse.mapToItem(pane.bandController, mouse.x, mouse.y)
+                            pane.bandController.bandMove(world.x, world.y)
+                            if (pane.bandController.bandMoved && !dragStarted) {
+                                // 拖出窗格边界 = 这不是框选，是要把文件拖走：
+                                // 撤掉框选（选择回基线）再起拖放。
+                                const local = rowMouse.mapToItem(pane, mouse.x, mouse.y)
+                                const inside = local.x >= 0 && local.y >= 0
+                                               && local.x <= pane.width && local.y <= pane.height
+                                if (!inside) {
+                                    pane.bandController.bandCancel()
+                                    pane.bandActive = false
+                                    dragStarted = true
+                                    if (!pane.isRowSelected(row.index)) {
+                                        pane.selectOnly(row.index)
+                                    }
+                                    pane.setCurrentIndex(row.index)
+                                    pane.activated()
+                                    dragHelper.startFileDrag(row, pane.selectedPaths(), false)
+                                }
+                            }
+                            return
+                        }
+                        // 没有框选控制器时的退化路径：老行为，超过阈值直接拖文件。
+                        if (dragStarted) {
                             return
                         }
                         if (Math.abs(mouse.x - pressX) < 5 && Math.abs(mouse.y - pressY) < 5) {
@@ -1135,6 +1172,13 @@ Pane {
                         pane.setCurrentIndex(row.index)
                         pane.activated()
                         dragHelper.startFileDrag(row, pane.selectedPaths(), false)
+                    }
+                    onReleased: function (mouse) {
+                        if (pane.bandController && pane.bandActive) {
+                            const world = rowMouse.mapToItem(pane.bandController, mouse.x, mouse.y)
+                            pane.bandController.bandRelease(world.x, world.y, pane.ctrlAtPress)
+                            pane.bandActive = false
+                        }
                     }
                     onDoubleClicked: {
                         pane.activated()
@@ -1172,7 +1216,8 @@ Pane {
                     pane.bandActive = true
                     if (pane.bandController) {
                         const point = pane.bandPoint(iconsEmpty, mouse.x, mouse.y)
-                        pane.bandController.bandPress(pane.bandPaneId, point.x, point.y, pane.ctrlAtPress)
+                        pane.bandController.bandPress(pane.bandPaneId, point.x, point.y,
+                                                      pane.ctrlAtPress, false)
                     }
                 }
                 onPositionChanged: function (mouse) {

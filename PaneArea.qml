@@ -52,6 +52,8 @@ Item {
     property real bandLastY: 0
     /// 按下时是否按着 Ctrl：框选是叠加还是替换。
     property bool bandExtend: false
+    /// 这次框选是不是从行上起手的（行上单击不能清空选择）。
+    property bool bandFromRow: false
     /// 每个窗格在框选开始时的选择，作为每帧重算的基线。
     property var bandBases: ({})
     property var bandRect: Qt.rect(0, 0, 0, 0)
@@ -143,19 +145,44 @@ Item {
     }
 
     /// 从某个窗格开始框选。坐标是工作区坐标，起手的窗格由 paneId 给出。
-    function bandPress(paneId, x, y, extend) {
+    /// fromRow：从列表行上起手——行会被先选中，但那一笔红利在转成框选时要能被框结果覆盖掉，
+    /// 所以基线一律按"非 Ctrl 就清空"处理。
+    function bandPress(paneId, x, y, extend, fromRow) {
         area.bandPaneId = paneId
         area.bandOriginX = x
         area.bandOriginY = y
         area.bandLastX = x
         area.bandLastY = y
         area.bandExtend = extend
+        area.bandFromRow = fromRow === true
         area.bandActive = true
         area.bandMoved = false
         area.bandCross = keyboard.altPressed()
-        area.bandBases = area.bandSnapshots()
+        const snapshot = area.bandSnapshots()
+        const bases = ({})
+        for (const id in snapshot) {
+            bases[id] = extend ? snapshot[id] : ({})
+        }
+        area.bandBases = bases
         area.bandRect = Qt.rect(x, y, 0, 0)
         bandPoll.running = true
+    }
+
+    /// 放弃当前框选并把选择还回基线（从行上拖出窗格、改判为拖文件时用）。
+    function bandCancel() {
+        bandPoll.running = false
+        if (area.bandActive) {
+            const ids = area.leafIds
+            for (let i = 0; i < ids.length; ++i) {
+                const paneHost = area.host.paneHosts[ids[i]]
+                if (paneHost) {
+                    paneHost.applySelection(area.bandBases[ids[i]])
+                }
+            }
+        }
+        area.bandActive = false
+        area.bandMoved = false
+        area.bandFromRow = false
     }
 
     function bandMove(x, y) {
@@ -223,7 +250,13 @@ Item {
         area.bandLastY = y
         const ids = area.leafIds
         if (!area.bandMoved) {
-            // 没拖动 = 单击空白：非 Ctrl 时清空；其它窗格一律回到基线。
+            // 没拖动 = 单击。空白处：非 Ctrl 时清空；行上起手：选择已经由按下那一笔设好，不要动。
+            if (area.bandFromRow) {
+                area.bandActive = false
+                area.bandMoved = false
+                area.bandFromRow = false
+                return
+            }
             for (let i = 0; i < ids.length; ++i) {
                 const paneHost = area.host.paneHosts[ids[i]]
                 if (!paneHost) {
@@ -249,6 +282,7 @@ Item {
         }
         area.bandActive = false
         area.bandMoved = false
+        area.bandFromRow = false
     }
 
     /// Alt 是"随时可以松"的：拖动中手不动时 QML 拿不到修饰键，只能轮询。
