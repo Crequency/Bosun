@@ -608,6 +608,33 @@ Win11 的"新式右键菜单"是 Shell 自己合成的 UI，**没有公开接口
 
 遗留：菜单项暂无图标/快捷键列；系统浅色模式未实测（本机深色）；跨屏负坐标只做了公式推导。
 
+### 21.1 升级：从 verb 白名单到全量枚举（用户要求"就要那个菜单"）
+
+探针实测（`IContextMenu` 直接查接口）：
+
+| 探测 | 结果 |
+| --- | --- |
+| `IContextMenu → QI(IExplorerCommandProvider)` | `E_NOINTERFACE` |
+| `IContextMenu → QI(IExplorerCommand)` | `E_NOINTERFACE` |
+| `IShellFolder::CreateViewObject(IID_IExplorerCommandProvider)` | `E_NOINTERFACE` |
+| SDK 里的 `IExplorerCommandProvider` | 只有 IID，没有 CLSID、没有导出函数 |
+
+Explorer 的新式菜单是它进程内的 XAML 宿主，第三方没有入口——**结论：那个菜单弹不出来，只能自绘近似**。
+
+但"自绘近似"的原料比预想的足：`CMF_NORMAL` 下 `IContextMenu` 能枚举到
+**文件 54 项 / 文件夹 36 项 / 目录背景 14 项**，其中 **24 项带 16×16 `hbmpItem` 图标**、**9 个子菜单**。
+用户截图里的 WinRAR / Bandizip / OneDrive / PowerRename / Sublime / ToDesk 一直都在里面，
+之前只是被 verb 白名单挡掉了。经验：**别再用白名单猜"用户会用到哪些命令"**。
+
+所以菜单改成自绘 `WS_POPUP`：全量递归枚举（文本 / 禁用 / 勾选 / 分隔线 / 子菜单 ≤3 层）、
+`hbmpItem` 经 `GetDIBits` 转 `QImage`、顶部动作条（剪切/复制/删除 + 重命名走信号）、子菜单独立弹窗、
+键盘导航、列表内滚动。`	` 快捷键在经典菜单里是 0 项，所以快捷键列只能按 verb 自映射。
+
+**拿不到的**：重命名（DefView 提供，走应用自己的对话框）、Zip 压缩项（本机未暴露）、
+现代命令（共享/收藏夹/压缩到——Explorer 内部合成，注册表里也没有 `ExplorerCommandHandler`），
+以及 Win11 那套圆角动效与彩色动作图标。**「显示更多选项」/Shift 继续兜底原生菜单。**
+
+
 
 
 

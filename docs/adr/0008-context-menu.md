@@ -38,3 +38,12 @@ ADR 0003 直接 QueryContextMenu + TrackPopupMenu 弹系统原生菜单。问题
 - 菜单项暂无图标与快捷键列；系统浅色模式未实测（本机深色）；跨屏负坐标只做了公式推导。
 - 观察到 QML 的 row.mapToGlobal 比真实点击点偏左约 29 DIP（菜单严格落在传入坐标上，
   window.position() 与原生 rect 一致说明偏移来自 Qt 的 mapToGlobal 本身），后续可改用事件的 screenX/screenY。
+## 追加（同日）：为什么从"verb 白名单"改成"全量枚举"
+
+第一版自绘菜单只列了 open/openas/copy/cut/paste/delete/properties。用户要求"就要 Win11 那个菜单"之后做了探针，
+结论是：新式菜单弹不出来（`IExplorerCommandProvider` 只有 IID、无 CLSID/导出函数，`QI` 一律 `E_NOINTERFACE`），
+但 `IContextMenu` 里能枚举到 **54 项 / 24 个图标 / 9 个子菜单**，第三方扩展项全在里面。
+于是把菜单改成"自绘 WS_POPUP + 全量递归枚举 + hbmpItem 转 QImage 画图标 + 顶部动作条 + 子菜单独立弹窗 +
+键盘导航"。拿不到的是重命名（DefView 提供，走应用自己的对话框）、Zip 压缩项、Explorer 内部合成的现代命令
+（共享/收藏夹/压缩到），以及 Win11 的圆角动效与彩色动作图标——这些差异在菜单层面无法消除。
+
