@@ -567,6 +567,60 @@ qt.qml.typeresolution.cycle: Cyclic dependency detected between
    所以在 GUI 线程上会卡出各种诡异重入。现在的做法：自带隐藏回复窗口 + 独立 IPC 线程 +
    `MsgWaitForMultipleObjectsEx` 消息泵，GUI 线程只在条件变量上等（800 ms 收尾 / 1.2 s 放弃）。
 
+
+## 22. v0.2.0 的五件事（2026-10-28）
+
+### 22.1 左侧那条空白区有名字了：gutter
+
+代码里一直叫 `gutter`（石版印刷里指两栏之间的空白），中文语境下我们叫它「行号区」——
+位置和作用都跟文本编辑器的行号栏一样：**永远是面板底色、不抢点击、可以从这里起手拖框**。
+v0.2.0 把它的点击语义定死：
+
+- **单击** gutter 空白 → 只清空**当前**窗格的选择；
+- **双击** gutter 空白 → 清空**所有**窗格的选择；
+- 双击必然先触发一次单击，所以单击动作延迟 250ms 执行，双击到达就取消（`blankClickConsumed` 防止再补一刀）。
+
+根因值得记：以前单击会把**所有**窗格清空，不是"设计如此"，而是 `PaneArea.bandRelease` 的单击分支
+对每个窗格都 `applySelection(基线)`，而非 Ctrl 时基线是空集合。为什么基线是空：框选要能替换选择，
+所以非叠加模式把基线设成空——这个决定本身没错，错在把它套用到了"单击"上。
+
+### 22.2 地址栏 = 面包屑 + 编辑态
+
+- 面包屑放不下时折叠成「首段 › … › 末段」，**溢出判定用独立的隐形行去量完整宽度**，
+  否则会出现"折叠→变窄→判定放得下→展开→又放不下"的自相矛盾；
+- 点空白进编辑、点某一段直接跳转——注意"点空白进编辑"的 `MouseArea` 必须排在面包屑**之前**（z 序更低），
+  否则它会盖住每一段，点哪都变成进编辑；
+- 失焦 / Esc 恢复成当前路径（旧行为会把半截输入留在框里），回车用 `FileInspector` 校验存在且是目录，
+  无效就静默回退，不弹窗。
+
+### 22.3 按路径取图标：链接角标与 exe 大图标
+
+按扩展名取图标（`image://shell-icon/<ext>`）认不出"快捷方式/符号链接"，而 Qt 这边有个坑：
+**`QFileInfo::isSymLink()` 对 `.lnk` 也返回 true**，必须先问 `isShortcut()`。
+
+所以新增按路径取的 provider：`image://shell-icon-path/<encodeURIComponent 路径>[?badge=1]`，
+走 `IShellItemImageFactory(SIIGBF_ICONONLY)`，LRU 128（键含 mtime/size，失败也缓存）。
+角标用 Fluent 字形画（快捷方式 `arrow_up_right`、链接 `link`）在左下近白底板，**不用系统 shell overlay**——
+那是注册表里的 `IShellIconOverlayIdentifier`，会被网盘/版本控制之类的第三方改掉甚至关掉。
+
+`DirectoryModel` 因此多了一个 `isLink` role（`isSymlink || 扩展名 lnk`）。预览面板对 exe/dll/ico/lnk/msi
+显示 256 大图标，`.ico` 从图片查看器里排除，统一走图标预览。
+
+### 22.4 侧栏磁盘容量
+
+- `GetDiskFreeSpaceExW` 取 total/available，**已用 = total − 当前用户可用**（配额口径，和资源管理器一致）；
+- `formatBytes` 用**截断**而不是四舍五入：1861.9 GiB 显示 1.81 TB（资源管理器也这么显示）；
+- 进度条颜色：<85% 用系统强调色（读 `DWM\AccentColor`，按 HSL 抬到亮度 0.58，否则深色面板上 3px 细线太暗），
+  ≥85% `#e9a23b`、≥95% `#e5484d`；阈值放在 C++ 的 `usageLevel()` 里才能被探针逐档验证；
+- **查询必须异步**：网络盘离线时 `GetDiskFreeSpaceExW` 会卡到 SMB 超时（几十秒），同步查会把窗口冻住。
+  现在走单线程 `QThreadPool`，并发请求合并；代价是退出时可能等线程池收尾。
+
+### 22.5 Qt 6.8 的 `String.arg()` 只接受一个参数
+
+启动时那 4 条 `Error: String.arg(): Invalid arguments` 不是"参数数量对不上"，而是
+**Qt 6.8 的 `String.arg()` 只有一个重载**，`"%1 %2".arg("a", "b")` 直接抛错。多占位符必须链式写：
+`.arg(a).arg(b)`。
+
 另外：只在本地按 roots 前缀过滤是不够的——Everything 按名字升序回前 N 条，根内命中会被别的目录挤出窗口，
 GUI 里搜 `note` 只出 1 条（实际 13 条）。现在把 roots 拼成 Everything 的 `path:"..."` 过滤子句（多根用 `|`），
 再在本地按前缀精筛兜底。
