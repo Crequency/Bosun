@@ -386,11 +386,19 @@ Pane {
     }
 
     /// 把落在 rect 里的行并进 base 集合（拖动过程中用基线集合，避免反复叠加旧结果）。
+    ///
+    /// 这里按几何算索引区间，**不再遍历 view.itemAtIndex()**：委托只为可视区域实例化，
+    /// 屏幕外拿到的是 null。框选配合自动滚动滚出视口再滚回来时，那些行永远选不上——
+    /// 选择结果会取决于"当时哪几行恰好可见"，而不是框住了什么。
+    ///
+    /// rect 是视口坐标，而行/格子的位置存在内容坐标里，所以先加 contentY 换算成内容区间；
+    /// 用 floor 取边界，让"恰好贴边"的行也算命中（与原实现的重叠判定一致）。
     function selectRowsInRect(rect, base) {
-        const view = pane.viewMode === "icons" ? iconGrid : list
         if (!tabbed.current) {
             return
         }
+        const count = tabbed.current.count
+        const view = pane.viewMode === "icons" ? iconGrid : list
         const map = ({})
         if (base) {
             for (const key in base) {
@@ -399,20 +407,45 @@ Pane {
                 }
             }
         }
-        for (let i = 0; i < tabbed.current.count; ++i) {
-            const item = view.itemAtIndex(i)
-            if (!item) {
-                continue
+        // 空目录：没有可选的行，结果就是基线本身（与改造前一致）。
+        if (count <= 0) {
+            privateState.selection = map
+            syncSelectionCount()
+            return
+        }
+
+        const top = rect.y + view.contentY
+        const bottom = top + rect.height
+
+        if (pane.viewMode === "icons") {
+            // 网格：每行 cols 个格子，先把矩形换算成行列区间，再逐行逐列落索引。
+            const cols = Math.max(1, Math.floor(view.width / view.cellWidth))
+            const rowHeight = view.cellHeight
+            const lastRow = Math.floor((count - 1) / cols)
+            const firstRow = Math.max(0, Math.floor(top / rowHeight))
+            const lastRowInRect = Math.min(lastRow, Math.floor(bottom / rowHeight))
+            const firstCol = Math.max(0, Math.floor(rect.x / view.cellWidth))
+            const lastCol = Math.min(cols - 1, Math.floor((rect.x + rect.width) / view.cellWidth))
+            for (let row = firstRow; row <= lastRowInRect; ++row) {
+                for (let col = firstCol; col <= lastCol; ++col) {
+                    const index = row * cols + col
+                    if (index >= 0 && index < count) {
+                        map[tabbed.current.pathAt(index)] = true
+                    }
+                }
             }
-            const topLeft = item.mapToItem(view, 0, 0)
-            const separated = topLeft.x > rect.x + rect.width
-                              || topLeft.x + item.width < rect.x
-                              || topLeft.y > rect.y + rect.height
-                              || topLeft.y + item.height < rect.y
-            if (!separated) {
-                map[tabbed.current.pathAt(i)] = true
+        } else {
+            // 列表：行高按"内容总高 / 行数"反推，行高将来变了这里不用跟着改。
+            const rowHeight = view.contentHeight / count
+            if (rowHeight > 0) {
+                const first = Math.max(0, Math.floor(top / rowHeight))
+                const last = Math.min(count - 1, Math.floor(bottom / rowHeight))
+                for (let index = first; index <= last; ++index) {
+                    map[tabbed.current.pathAt(index)] = true
+                }
             }
         }
+
         privateState.selection = map
         syncSelectionCount()
     }
