@@ -529,4 +529,85 @@ qt.qml.typeresolution.cycle: Cyclic dependency detected between
 
 所以同窗格内拖文件要"先单击选中、再按住拖动"，这也是 OneCommander 那类管理器的习惯。
 
+## 20. 预览选择集 / 视频帧 / Everything 搜索（2026-10-27，并行开发）
+
+### 20.1 预览面板改成"按选择集工作"
+
+原来预览只认 `filePath` 一个路径。多选时它只会显示"第一个"，也说不清一共选了多少。
+现在输入是 `previewPaths` + `previewIndex`：
+
+- **多选且不全是图片**：显示「已选 N 项 / 合计大小（前 200 项采样）/ 类型分布 / 前 8 项名称」，
+  并且不挂原生预览处理器（没有"那一个文件"可以挂）。
+- **全是图片**（≤64 项）：聚合成一个查看器，大图 + `1 / N` + 按钮/键盘 ←→ 翻页。
+  翻页只改 `previewIndex`，**不动选中集**——这点必须守住，否则翻页会变成改选择。
+- **眼睛标记**：`PreviewPanel.activePath` → `RightSidebar.activePreviewPath` → `Main.previewingPath`
+  → `PaneHost` → `FilePane.previewingPath`，行委托在 gutter 里画 Fluent 的 `visible` 字形。
+  取的是"预览项"而不是"选中项"，所以查看器翻到第 3 张时眼睛会跟着走到第 3 行。
+
+顺带把 `gutter` 从 14 加宽到 28（眼睛有地方放）。列头与行内容本来就锚在 `pane.gutter` 上，
+跟着自动对齐；行的命中区/高亮仍从 gutter 起，所以左侧整条空白依然可以起手框选。
+
+### 20.2 视频预览：ffmpeg 抽帧 + `image://videoframe` provider
+
+不用 QtMultimedia：它在本项目里只提供播放器，抽一帧静止画面反而更重（解复用 + 解码 + 音视频同步），
+而"预览"要的只是一张代表帧。
+
+- URL：`image://videoframe/` + `encodeURIComponent(绝对路径)`，与既有 `image://thumbnail/` 同构；
+- `requestImage` 里同步跑 `QProcess` **不阻塞界面**：Qt 的 `QQuickPixmapReader` 有自己的线程；
+- ffmpeg 参数 `-ss 1` 取第 1 秒（不足 1 秒的片段回退 `-ss 0`），`scale` 限宽 1280 且不放大，png 走 stdout；
+- 等待时**同时**排空 stdout 与 stderr，只读一路会让另一路写满、ffmpeg 卡在 write 上；15 s 超时 kill；
+- 缓存键 = 路径 + mtime + size，上限 24 帧（1280 宽约 3.5 MB/帧），失败也缓存，ffmpeg 缺失只探测一次。
+
+### 20.3 Everything 接入的两个坑（都是实测出来的）
+
+1. **窗口类名不是 `EVERYTHING_TASKBAR_NOTFOUND`**，Everything 1.4.1 实际是
+   `EVERYTHING_TASKBAR_NOTIFICATION`（EnumWindows 与 SDK 头文件一致）。
+2. **Everything 不用 `SendMessage` 同步回包**，而是 `PostMessage` 到 `reply_hwnd`——
+   "发完就等返回值"什么都拿不到。又不能在自己的调用栈上泵消息（会重入 Qt 事件循环），
+   所以在 GUI 线程上会卡出各种诡异重入。现在的做法：自带隐藏回复窗口 + 独立 IPC 线程 +
+   `MsgWaitForMultipleObjectsEx` 消息泵，GUI 线程只在条件变量上等（800 ms 收尾 / 1.2 s 放弃）。
+
+另外：只在本地按 roots 前缀过滤是不够的——Everything 按名字升序回前 N 条，根内命中会被别的目录挤出窗口，
+GUI 里搜 `note` 只出 1 条（实际 13 条）。现在把 roots 拼成 Everything 的 `path:"..."` 过滤子句（多根用 `|`），
+再在本地按前缀精筛兜底。
+
+### 20.4 split 把手统一成"分界线中心的小把手"
+
+原来外层 `SplitView` 用默认手柄（1~2 DIP，几乎抓不住），`PaneArea` 的窗格分隔条是整条 6 DIP 的色块。
+现在统一成"透明轨道 + 中心长条圆角矩形"：竖分界线 4×28、横分界线 28×4、半径 2，
+常态 `#3A3A3A` / hover `#5A5A5A` / 拖动 `#4C9AFF`；可拖轨道仍是 6 DIP。
+
+两个实现细节：
+- 外层 `SplitView` 的把手用 `handle` 组件，状态色必须在**handle 根项**上读
+  `SplitHandle.pressed / SplitHandle.hovered`——放在子项里可能拿不到追踪对象。
+- `PaneArea` 的拖动逻辑（press/move/relayout/双击均分）一行没动，只换了画法。
+
+代价：分界线占位从 2 DIP 变成 6 DIP，工作区左边界 192→196 DIP。
+
+### 20.5 右侧边栏宽度上限
+
+内容宽上限从 420 改成 `min(720, 窗口宽 × 60%)`：窗口变小按比例回收，会话里仍只存内容宽。
+放宽后要注意：窗口 1440 且边栏拉满 720 时，开两格后单格只剩 200 多 DIP——
+外层 `SplitView` 不会替你夹窗格的最小宽度（`PaneArea.minimumPaneWidth` 只管拖分隔条），这是放宽上限的固有结果。
+
+## 21. 右键菜单：Win11 风格自绘 + Shift 原生（2026-10-27）
+
+Win11 的"新式右键菜单"是 Shell 自己合成的 UI，**没有公开接口**把 `IExplorerCommand` 列表渲染成
+可交互菜单——自己解析等于重写 Shell 菜单宿主。所以走折中：
+
+- **默认**：Win32 owner-draw 弹一个 Win11 风格的菜单，命令仍来自系统 `IContextMenu`
+  （QueryContextMenu 后按 verb 枚举 open/openas/copy/cut/paste/delete/properties），第三方扩展不会漏；
+  菜单项自绘（Segoe UI 9pt、34 DIP 行高、圆角 hover、分隔线也自绘——系统画的浅色分隔线在深色里会变白线）。
+- **「显示更多选项」与 Shift+右键**：把系统原始 `IContextMenu` 整份弹出来，子菜单与第三方项都在那里。
+- **深色**：读 `AppsUseLightTheme`，并在**静态初始化**（main 建窗之前）调 uxtheme 的
+  `SetPreferredAppMode` + `FlushMenuThemes`——只在弹菜单前调的话，Shift 弹的原生菜单仍是浅色；
+  系统外框用 `WH_CBT` 钩子补 DWM 深色边框/圆角。
+- **位置**：QML 的 `mapToGlobal` 给的是逻辑坐标，`TrackPopupMenu` 要物理像素，按点击所在屏的 DPR 换算。
+- **右键按下就调进来**：QML 在 press 时调用，直接弹会被紧随的 ButtonUp 取消（菜单一闪就没）。
+  现在 `show()` 同步返回 true，真正弹出用 `QTimer::singleShot(80ms)` 延迟，上下文用 `shared_ptr` 活到弹出之后。
+
+遗留：菜单项暂无图标/快捷键列；系统浅色模式未实测（本机深色）；跨屏负坐标只做了公式推导。
+
+
+
 

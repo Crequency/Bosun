@@ -8,5 +8,7 @@
 | [0004](0004-native-preview-host.md) | 预览面板用 IPreviewHandler 承载原生预览 | 已接受 |
 | [0005](0005-mica-backdrop.md) | 系统 Mica backdrop + frameless 自绘标题栏 | 已接受 |
 | [0006](0006-workspace-layout.md) | 工作区布局：分栏树 + 自算矩形 + 右侧工具边栏 | 已接受 |
+| [0007](0007-search-backends.md) | 全盘搜索优先对接 Everything，缺失时回退本地索引 | 已接受 |
+| [0008](0008-context-menu.md) | 右键菜单：Win11 风格自绘 + Shift 走系统原生 | 已接受 |
 
 记录格式：背景 / 备选方案 / 决策 / 后果。
