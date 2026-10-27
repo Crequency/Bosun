@@ -174,7 +174,11 @@ Bosun/
 
 <div align="center">
   <a href="https://star-history.com/#Crequency/Bosun&Date">
-    <img src="https://api.star-history.com/svg?repos=Crequency/Bosun&type=Date" width="700" alt="Star history" />
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=Crequency/Bosun&type=Date&theme=dark" />
+      <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=Crequency/Bosun&type=Date&theme=light" />
+      <img src="https://api.star-history.com/svg?repos=Crequency/Bosun&type=Date&theme=dark" width="700" alt="Star history" />
+    </picture>
   </a>
 </div>
 
