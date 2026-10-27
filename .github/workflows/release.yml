@@ -182,9 +182,11 @@ jobs:
           # WIN32 子系统程序的日志默认只进 OutputDebugString，CI 里要显式要求写 stderr 才看得到。
           $env:QT_ASSUME_STDERR_HAS_CONSOLE = '1'
           $exe = (Resolve-Path '.\build\release\bin\Bosun.exe').Path
-          & $exe --self-test
-          if ($LASTEXITCODE -ne 0) { throw "--self-test 失败 ($LASTEXITCODE)" }
-          Write-Host "self-test OK"
+          # Bosun 是 WIN32 子系统程序：用 & 调用时 PowerShell 既不捕获输出、也不刷新 $LASTEXITCODE
+          # （上一次命令的 0 会一直留着，于是"自检失败"被当成通过）。必须用 Start-Process 拿 ExitCode。
+          $proc = Start-Process -FilePath $exe -ArgumentList '--self-test' -Wait -PassThru -NoNewWindow
+          if ($proc.ExitCode -ne 0) { throw "--self-test 失败 (exit $($proc.ExitCode))" }
+          Write-Host "self-test OK (exit 0)"
 
       - name: 安装 Inno Setup（scripts/package.ps1 用 ISCC 打安装包）
         shell: pwsh
