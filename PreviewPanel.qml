@@ -27,6 +27,11 @@ Pane {
     property bool videoFile: false
     /// 视频帧抽不出来（provider 未注册 / 编码不支持）时置位，退回属性视图而不是留一块空白。
     property bool videoFrameFailed: false
+    /// 自带图标资源的文件（可执行文件 / DLL / 图标 / 快捷方式 / 安装包）。它们既不是图片
+    /// 也不是文本，属性视图里给一张按路径问 Shell 要回来的大图标，比通用文档图标有信息量。
+    property bool iconFile: false
+    /// 大图标取不到（shell 不认这个文件、provider 没注册）时置位，退回纯文字属性。
+    property bool iconFailed: false
 
     /// refresh() 解析出的集合快照。其余派生状态都从它算，避免每个绑定各扫一遍选择集。
     property var collection: []
@@ -55,6 +60,11 @@ Pane {
     /// 视频帧预览：交给 image://videoframe/<路径> 抽一帧。与原生处理器不冲突——
     /// 原生宿主接管时本层整体隐藏，只有原生不可用时这帧才露出来。
     readonly property var videoExtensions: ["mp4", "m4v", "mkv", "avi", "wmv", "mov", "webm"]
+
+    /// 图标资源后缀：这些文件的"本体"就是它的图标，按路径取 256px 大图最直观。
+    /// .ico 也列在这里：它的确是图片，但按图片打开只能看到某个内嵌尺寸，
+    /// 走图标路径拿到的是系统挑出的最佳尺寸（通常 256），对小图标文件更友好。
+    readonly property var iconExtensions: ["exe", "dll", "ico", "lnk", "msi"]
 
     /// --demo-preview 只服务于开发期"启动即预览"：给了它就以它为准，
     /// 否则永远被文件窗格自动选中的第一行顶掉，命令行验证就失去意义。
@@ -153,9 +163,12 @@ Pane {
         return filePath.length > 0 ? [filePath] : []
     }
 
+    /// 图标资源虽然也算图片（.ico），但不进查看器：查看器会把内嵌的小尺寸直接放大，
+    /// 而图标预览块拿到的是系统给的 256 大图，两者并存只会让同一批文件有两种观感。
     function everyImage(paths) {
         for (let i = 0; i < paths.length; ++i) {
-            if (!inspector.isImage(paths[i])) {
+            const path = paths[i]
+            if (!inspector.isImage(path) || iconExtensions.indexOf(extensionOf(path)) >= 0) {
                 return false
             }
         }
@@ -233,6 +246,7 @@ Pane {
     function applyTarget(target) {
         activePath = target
         videoFrameFailed = false
+        iconFailed = false
 
         if (target.length === 0) {
             fileInfo = ({})
@@ -240,6 +254,7 @@ Pane {
             imageFile = false
             textFile = false
             videoFile = false
+            iconFile = false
             nativeHost.detach()
             nativePath = ""
             return
@@ -250,6 +265,8 @@ Pane {
         // 多选聚合时"第一项的文本内容"没有意义，别让文本视图抢掉汇总的位置。
         textFile = !imageFile && !aggregateMode && inspector.isText(target)
         videoFile = videoExtensions.indexOf(extensionOf(target)) >= 0
+        iconFile = !aggregateMode && fileInfo.isDir !== true
+                   && iconExtensions.indexOf(extensionOf(target)) >= 0
         textContent = textFile ? inspector.readTextPreview(target) : ""
         tryNative()
     }
@@ -513,6 +530,37 @@ Pane {
                             Layout.fillWidth: true
                             visible: preview.videoFile && preview.videoFrameFailed
                             text: qsTr("视频帧不可用（编码可能不受支持）")
+                            font.pixelSize: 10
+                            color: "#7f868c"
+                            wrapMode: Text.Wrap
+                        }
+
+                        /// —— 图标资源（.exe/.dll/.ico/.lnk/.msi）：按路径问 Shell 要 256 的大图标 ——
+                        /// 与视频帧同一套降级约定：provider 未注册或这个文件取不到图标就置位，
+                        /// 退回文字属性，绝不留一块黑底。
+                        Image {
+                            id: iconPreview
+                            readonly property real side: Math.min(256, details.width)
+                            Layout.alignment: Qt.AlignHCenter
+                            Layout.preferredWidth: side
+                            Layout.preferredHeight: side
+                            visible: preview.iconFile && !preview.iconFailed
+                            source: visible
+                                    ? "image://shell-icon-path/" + encodeURIComponent(preview.activePath)
+                                      + "?badge=1"
+                                    : ""
+                            sourceSize.width: 256
+                            sourceSize.height: 256
+                            fillMode: Image.PreserveAspectFit
+                            asynchronous: true
+                            cache: false
+                            onStatusChanged: if (status === Image.Error) preview.iconFailed = true
+                        }
+
+                        Label {
+                            Layout.fillWidth: true
+                            visible: preview.iconFile && preview.iconFailed
+                            text: qsTr("图标不可用")
                             font.pixelSize: 10
                             color: "#7f868c"
                             wrapMode: Text.Wrap

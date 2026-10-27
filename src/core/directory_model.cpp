@@ -80,6 +80,9 @@ QVariant DirectoryModel::data(const QModelIndex &index, int role) const
         return typeTextFor(entry.extension, entry.isDir);
     case IsImageRole:
         return !entry.isDir && isImageExtension(entry.extension);
+    case IsLinkRole:
+        // 快捷方式在文件系统层面不是重解析点，但列表里要和符号链接一样戴角标。
+        return entry.isSymlink || entry.extension == QLatin1String("lnk");
     default:
         return {};
     }
@@ -99,6 +102,7 @@ QHash<int, QByteArray> DirectoryModel::roleNames() const
         {HiddenRole, QByteArrayLiteral("hidden")},
         {TypeTextRole, QByteArrayLiteral("typeText")},
         {IsImageRole, QByteArrayLiteral("isImage")},
+        {IsLinkRole, QByteArrayLiteral("isLink")},
     };
 }
 

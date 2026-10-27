@@ -21,6 +21,7 @@
 #include "core/search_index.h"
 #include "platform/mica_effect.h"
 #include "platform/wallpaper_tone.h"
+#include "platform/shell_icon_path_provider.h"
 #include "platform/shell_icons.h"
 #include "platform/window_chrome.h"
 #include "platform/thumbnail_provider.h"
@@ -276,6 +277,8 @@ int main(int argc, char *argv[])
     }
 
     engine.addImageProvider(QStringLiteral("shell-icon"), new ShellIconProvider);
+    // 按路径取真实图标（.exe/.dll/.ico/.lnk 自带图标资源），见 shell_icon_path_provider.h。
+    engine.addImageProvider(QStringLiteral("shell-icon-path"), new ShellIconPathProvider(256));
     engine.addImageProvider(QStringLiteral("thumbnail"), new ThumbnailProvider(128));
     // 视频静帧：image://videoframe/<encodeURIComponent(绝对路径)>，由 ffmpeg 抽帧（见 video_frame_provider.h）。
     engine.addImageProvider(QStringLiteral("videoframe"), new VideoFrameProvider(1280));

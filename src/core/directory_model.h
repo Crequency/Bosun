@@ -44,6 +44,7 @@ public:
         HiddenRole,
         TypeTextRole,
         IsImageRole,
+        IsLinkRole,
     };
 
     explicit DirectoryModel(QObject *parent = nullptr);
