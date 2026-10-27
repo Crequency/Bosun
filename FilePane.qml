@@ -30,6 +30,12 @@ Pane {
     property bool canSplitColumn: false
     /// 窗格变窄时先丢掉"修改时间/类型"两列，名称与大小优先。
     readonly property bool narrow: width < 720
+    /// 当前视图的竖向滚动偏移。框选要把起点锚在内容里，就必须能读到它；
+    /// 这是个绑定，会跟着 contentY 走，所以 PaneArea 每帧读到的都是最新值。
+    readonly property real scrollOffset: {
+        const view = pane.viewMode === "icons" ? iconGrid : list
+        return view.contentY
+    }
 
     /// 框选交给工作区（PaneArea）统一做：矩形要能跨出窗格（按住 Alt）、视觉层也在那一层。
     /// bandController 为 null 时框选关闭（正常运行时 PaneHost 一定会传）。

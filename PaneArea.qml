@@ -57,6 +57,9 @@ Item {
     /// 每个窗格在框选开始时的选择，作为每帧重算的基线。
     property var bandBases: ({})
     property var bandRect: Qt.rect(0, 0, 0, 0)
+    /// 按下那一刻起始窗格的滚动偏移（contentY）。起点锚在内容里靠它换算，
+    /// 结束后复位，避免下一次框选拿上一轮的值当基准。
+    property real bandOriginScroll: 0
 
     // ---- 框选自动滚动 ------------------------------------------------------
     //
@@ -197,6 +200,8 @@ Item {
         }
         area.bandBases = bases
         area.bandRect = Qt.rect(x, y, 0, 0)
+        const originHost = area.host && area.host.paneHosts ? area.host.paneHosts[paneId] : null
+        area.bandOriginScroll = originHost ? originHost.scrollOffset : 0
         // 上一轮可能还挂着自动滚动；新的一轮从零开始，抑制标记也复位。
         area.stopAutoScroll()
         area.autoScrollSuppressed = false
@@ -219,6 +224,7 @@ Item {
         area.bandActive = false
         area.bandMoved = false
         area.bandFromRow = false
+        area.bandOriginScroll = 0
     }
 
     /// 空白单击：只清起始窗格。推迟到双击窗口之后再执行，真双击会把它作废。
@@ -286,22 +292,34 @@ Item {
         area.applyBand()
     }
 
+    /// 起点在"当前视口"里的 y。
+    ///
+    /// 起点必须锚在内容坐标里：内容滚了 Δ，起点那一行在屏幕上就上移 Δ。
+    /// 以前直接拿按下那一刻的屏幕 y 当起点，自动滚动每推一帧，同一个屏幕 y 覆盖的行就换一批，
+    /// 于是起点行一路往上漂。
+    function bandOriginViewY() {
+        const paneHost = area.host && area.host.paneHosts ? area.host.paneHosts[area.bandPaneId] : null
+        const scrolled = paneHost ? (paneHost.scrollOffset - area.bandOriginScroll) : 0
+        return area.bandOriginY - scrolled
+    }
+
+    /// 两个角点归一化成一个矩形（起点可能已经滚出视口，所以不能先夹再算）。
+    function bandRectBetween(ax, ay, bx, by) {
+        return Qt.rect(Math.min(ax, bx), Math.min(ay, by), Math.abs(bx - ax), Math.abs(by - ay))
+    }
+
     /// 按当前起点/终点/是否跨 split 重算矩形并分发选择。
     /// 每帧都从基线重算（而不是累加），所以松开 Alt 会立刻退回"只作用于起始窗格"。
     function applyBand() {
-        const source = area.paneRectOf(area.bandPaneId)
-        let x0 = Math.min(area.bandOriginX, area.bandLastX)
-        let x1 = Math.max(area.bandOriginX, area.bandLastX)
-        let y0 = Math.min(area.bandOriginY, area.bandLastY)
-        let y1 = Math.max(area.bandOriginY, area.bandLastY)
-        if (!area.bandCross) {
-            x0 = Math.max(x0, source.x)
-            y0 = Math.max(y0, source.y)
-            x1 = Math.min(x1, source.x + source.width)
-            y1 = Math.min(y1, source.y + source.height)
-        }
-        const rect = Qt.rect(x0, y0, Math.max(0, x1 - x0), Math.max(0, y1 - y0))
-        area.bandRect = rect
+        const sourceRect = area.bandRectBetween(area.bandOriginX, area.bandOriginViewY(),
+                                                area.bandLastX, area.bandLastY)
+        // 其它窗格没有"起点"这个概念，跨 split 时仍按屏幕空间求交集，语义不变。
+        const screenRect = area.bandRectBetween(area.bandOriginX, area.bandOriginY,
+                                                area.bandLastX, area.bandLastY)
+        // 画出来的框用源窗格的矩形；不跨 split 时裁到窗格内（跨 split 时保持跨窗格的样子）。
+        area.bandRect = area.bandCross
+                       ? sourceRect
+                       : area.intersect(sourceRect, area.paneRectOf(area.bandPaneId))
 
         const ids = area.leafIds
         for (let i = 0; i < ids.length; ++i) {
@@ -310,19 +328,21 @@ Item {
             if (!paneHost) {
                 continue
             }
+            if (id !== area.bandPaneId && !area.bandCross) {
+                // 不跨 split：别的窗格维持基线（与改造前一致）。
+                paneHost.applySelection(area.bandBases[id])
+                continue
+            }
             const pane = area.paneRectOf(id)
             const base = area.bandBases[id]
-            const clipped = area.intersect(rect, pane)
+            // 源窗格用内容锚点矩形，其它窗格用屏幕矩形；两者都再与各自窗格求交（即夹到窗格内）。
+            const clipped = area.intersect(id === area.bandPaneId ? sourceRect : screenRect, pane)
             if (clipped.width <= 0 || clipped.height <= 0) {
                 paneHost.applySelection(base)
                 continue
             }
-            if (id === area.bandPaneId || area.bandCross) {
-                paneHost.selectRowsInPaneRect(clipped.x - pane.x, clipped.y - pane.y,
-                                              clipped.width, clipped.height, base)
-            } else {
-                paneHost.applySelection(base)
-            }
+            paneHost.selectRowsInPaneRect(clipped.x - pane.x, clipped.y - pane.y,
+                                          clipped.width, clipped.height, base)
         }
     }
 
@@ -438,6 +458,7 @@ Item {
         area.bandActive = false
         area.bandMoved = false
         area.bandFromRow = false
+        area.bandOriginScroll = 0
     }
 
     /// 空白单击的延迟执行器。双击到达时由 cancelPendingBlankClick() 停掉。

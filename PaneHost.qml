@@ -117,6 +117,8 @@ Item {
     function selectRowsInPaneRect(x, y, w, h, base) { pane.selectRowsInPaneRect(x, y, w, h, base) }
     /// 框选自动滚动：按增量直接挪 contentY，返回是否挪动了（到顶/到底时为 false）。
     function scrollBy(delta) { return pane.scrollBy(delta) }
+    /// 当前视图的滚动偏移：框选锚点要从屏幕坐标折算回内容坐标。
+    readonly property real scrollOffset: pane.scrollOffset
 
     Component.onCompleted: {
         if (!owner) {
