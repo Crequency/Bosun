@@ -42,6 +42,7 @@ qt_add_qml_module(Bosun
         components/IconButton.qml
         components/CaptionButton.qml
         components/AboutDialog.qml
+        components/SmoothScrollBar.qml
     RESOURCES
         assets/fonts/FluentSystemIcons-Resizable.ttf
         assets/logo/bosun-64.png

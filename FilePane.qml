@@ -1098,15 +1098,23 @@ Pane {
                 }
             }
 
+            /// 滚轮只负责"转成位移"，真怎么滚交给滚动条：它带 180ms OutCubic 动画。
+            /// 两边各自改 contentY 会互相覆盖，滚动就变成一顿一顿的。
             WheelHandler {
                 acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
                 onWheel: function (event) {
-                    const span = list.contentHeight - list.height
-                    if (span <= 0) {
+                    if (!listScroll.scrollable) {
                         return
                     }
-                    list.contentY = Math.max(0, Math.min(span, list.contentY - event.angleDelta.y * 0.7))
+                    listScroll.stepBy(-event.angleDelta.y * listScroll.wheelStep)
                     event.accepted = true
+                }
+            }
+
+            /// 指针在视图里移动就点亮滚动条；静置由组件自己淡回半透明。
+            HoverHandler {
+                onPointChanged: if (listScroll.scrollable) {
+                    listScroll.poke()
                 }
             }
 
@@ -1117,7 +1125,6 @@ Pane {
                 model: tabbed.current
                 currentIndex: -1
                 interactive: false
-                ScrollBar.vertical: ScrollBar {}
 
             delegate: Rectangle {
                 id: row
@@ -1317,6 +1324,15 @@ Pane {
             }
             }
 
+            /// 自绘滚动条：透明轨道 8 DIP 压在视图右缘，6 DIP 滑块居中；内容不超出时自己隐藏。
+            SmoothScrollBar {
+                id: listScroll
+                target: list
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                anchors.right: parent.right
+            }
+
         }
 
         Item {
@@ -1378,12 +1394,17 @@ Pane {
             WheelHandler {
                 acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
                 onWheel: function (event) {
-                    const span = iconGrid.contentHeight - iconGrid.height
-                    if (span <= 0) {
+                    if (!iconScroll.scrollable) {
                         return
                     }
-                    iconGrid.contentY = Math.max(0, Math.min(span, iconGrid.contentY - event.angleDelta.y * 0.7))
+                    iconScroll.stepBy(-event.angleDelta.y * iconScroll.wheelStep)
                     event.accepted = true
+                }
+            }
+
+            HoverHandler {
+                onPointChanged: if (iconScroll.scrollable) {
+                    iconScroll.poke()
                 }
             }
 
@@ -1396,7 +1417,6 @@ Pane {
                 interactive: false
                 cellWidth: 116
                 cellHeight: 104
-                ScrollBar.vertical: ScrollBar {}
 
             delegate: Item {
                 id: cell
@@ -1413,6 +1433,10 @@ Pane {
                 width: iconGrid.cellWidth
                 height: iconGrid.cellHeight
 
+                /// 文件名文本块的高度（两行 11px 文字）。固定成两行而不是让它随内容伸缩，
+                /// 是为了让 1 行名与 2 行名的格子几何完全一致——否则整组居中会随行数上下跳。
+                readonly property int nameBlockHeight: 30
+
                 Rectangle {
                     anchors.fill: parent
                     anchors.margins: 3
@@ -1422,9 +1446,14 @@ Pane {
                            : (cellMouse.containsMouse ? "#242424" : "transparent")
                 }
 
+                /// 图标 + 文件名作为一个整体在格子里居中。
+                /// 原来直接 anchors.fill 让 Column 从格子左上角开始排，所以图标贴着上沿、文字跟着偏：
+                /// 现在宽度固定成"格子宽 - 左右边距"（长名字好折行），高度由内容决定，整体居中。
+                /// 数值：48(图标) + 4(间距) + 30(文本块) = 82，格子 104 → 上下各余 11；水平居中于 116 宽。
                 Column {
-                    anchors.fill: parent
-                    anchors.margins: 8
+                    id: cellContent
+                    anchors.centerIn: parent
+                    width: parent.width - 16
                     spacing: 4
 
                     Image {
@@ -1453,9 +1482,12 @@ Pane {
                         }
                     }
                     Label {
-                        width: parent.width
+                        width: cellContent.width
+                        height: cell.nameBlockHeight
                         text: cell.name
                         horizontalAlignment: Text.AlignHCenter
+                        /// 单行在固定块里垂直居中：视觉重心和两行名一致，不会显得"飘在上面"。
+                        verticalAlignment: Text.AlignVCenter
                         elide: Text.ElideRight
                         maximumLineCount: 2
                         wrapMode: Text.Wrap
@@ -1512,6 +1544,14 @@ Pane {
                     }
                 }
             }
+            }
+
+            SmoothScrollBar {
+                id: iconScroll
+                target: iconGrid
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                anchors.right: parent.right
             }
 
         }
