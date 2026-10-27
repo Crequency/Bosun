@@ -114,6 +114,9 @@ ApplicationWindow {
 
     Component.onCompleted: {
         root.startDebugBridge()
+        // 搜索完全依赖 Everything：启动时探一次，弹窗状态（版本 + 条目数 / 不可用提示）
+        // 在第一帧就是准的，用户敲第一个字之前就知道能不能用。
+        fileIndex.build()
         // --path 用于自动化测试：固定到临时目录，且不读也不写用户会话。
         if (bootPath.length > 0) {
             // --path 只用于自动化：单窗格，初始目录直接由 PaneHost 取 defaultPath()。
@@ -646,13 +649,6 @@ ApplicationWindow {
         onTriggered: root.refreshSearchResults()
     }
 
-    Timer {
-        interval: 700
-        running: searchPopup.visible && fileIndex.state === SearchIndex.Building
-        repeat: true
-        onTriggered: root.refreshSearchResults()
-    }
-
     function beginNewFolder() {
         if (!root.activePane) {
             return
@@ -793,7 +789,7 @@ ApplicationWindow {
                 TextField {
                     id: searchField
                     Layout.preferredWidth: 260
-                    placeholderText: qsTr("全盘搜索…  Ctrl+F")
+                    placeholderText: qsTr("全盘搜索（Everything）…  Ctrl+F")
                     font.pixelSize: 12
                     onTextChanged: root.runSearch()
                     onAccepted: {
@@ -990,8 +986,24 @@ ApplicationWindow {
                 font.pixelSize: 11
                 color: "#9aa0a6"
                 elide: Text.ElideRight
-                text: (fileIndex.statusText.length > 0 ? fileIndex.statusText : qsTr("索引未建立"))
-                      + (root.searchResults.length > 0 ? qsTr(" · %1 条结果").arg(root.searchResults.length) : "")
+                text: (fileIndex.statusText.length > 0
+                       ? fileIndex.statusText
+                       : qsTr("全盘搜索依赖 Everything 服务：未检测到"))
+                      + (root.searchResults.length > 0
+                         ? qsTr(" · %1 条结果").arg(root.searchResults.length)
+                         : "")
+            }
+
+            // 搜索语法完全由 Everything 决定，这里只提示最常用的几种，别让它看起来像子串搜索。
+            Label {
+                Layout.fillWidth: true
+                Layout.leftMargin: 8
+                Layout.rightMargin: 8
+                Layout.bottomMargin: 6
+                font.pixelSize: 10
+                color: "#6b7075"
+                elide: Text.ElideRight
+                text: qsTr("支持 Everything 语法：*.pdf、ext:pdf、path:\"D:\\目录\"、! 排除、空格表示 AND")
             }
 
             ListView {

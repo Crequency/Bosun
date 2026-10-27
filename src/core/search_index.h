@@ -6,32 +6,27 @@
 #include <QVariantList>
 #include <QtQml/qqmlregistration.h>
 
-#include <atomic>
 #include <memory>
-#include <thread>
 
-namespace bosun {
-class SearchStorage;
-namespace platform {
+namespace bosun::platform {
 class EverythingIndex;
 }
-}
 
-/// 全盘文件索引与搜索。
+/// 全盘文件搜索：Everything 的薄客户端。
 ///
-/// 索引只保留「路径 + 名字 + 大小 + 是否目录」这类轻量字段，用来支撑键入即搜的秒级检索：
-///   0. 本机开着 Everything 就直接问它（platform/everything_index.h）：它已经在后台维护好
-///      整盘索引，一次 IPC 查询几毫秒出结果，比自己扫一遍快几个数量级；问不到（没装、
-///      没运行、版本太旧）就静默回落到下面两条路线，行为与从前一致；
-///   1. 否则用 NTFS USN 日志（FSCTL_ENUM_USN_DATA）：只读卷句柄、一次内核调用拿几万条，
-///      整卷百万条目几秒内拉完，但需要管理员权限，而且 USN 记录里没有文件大小；
-///   2. 权限不足 / 非 NTFS 时回退到多线程 FindFirstFileExW 遍历：慢，但条目带准确大小。
-/// 所有路线产出的条目结构一致（SearchStorage），query() 对上层也只暴露同一个 QVariantList。
+/// 产品决策：不再自建索引。Everything 已经在后台维护整盘索引，而且它的查询语法
+/// （通配符 *.pdf、ext:pdf、path:、content:、! 排除、空格 AND、正则……）远比自己实现的
+/// 子串匹配强。于是这里的职责只剩三件事：
+///   1. build() 探测一次 Everything：可用即 Ready（界面显示版本与索引规模），
+///      不可用即 Failed（界面显示「请确认 Everything 已安装并运行」这类能行动的话）；
+///   2. query() 把用户输入**原样**交给 Everything —— 不转义、不加引号、不做本地二次过滤，
+///      输入语义完全由 Everything 决定；只有 roots 非空时才拼 path:"..." 收窄范围；
+///   3. 结果按 Everything 返回的顺序原样映射成 {path, name, isDir, size, sizeText}，
+///      不重排，只做 limit 截断。
 ///
-/// 条目规模是百万级，所以：
-///   - query() 只在内存里扫小写名字池，不碰文件系统；
-///   - 建索引在后台线程，build() 立刻返回，建的过程中旧索引仍然可查；
-///   - buildFinished(bool) 只在结束时发一次，进度走 progressChanged。
+/// 代价是强依赖：没有 Everything 就没有全盘搜索。这是明确的产品取舍——比「两套后端两套排序、
+/// 结果还不一致」诚实得多。build()/query() 都是同步的：探测 30 ms 量级，查询 25~35 ms
+/// （Everything 自身就有约 15~30 ms 的延迟），失败有硬超时，不会把界面拖死。
 class SearchIndex : public QObject
 {
     Q_OBJECT
@@ -44,82 +39,45 @@ class SearchIndex : public QObject
     Q_PROPERTY(QString routeText READ routeText NOTIFY statusChanged)
 
 public:
-    enum State { Idle, Building, Ready, Failed };
+    enum State { Idle, Ready, Failed };
     Q_ENUM(State)
-
-    /// 条目的 C++ 视图，字段与 query() 返回的 QVariantMap 一一对应（sizeText 由展示层格式化）。
-    /// 索引内部不按这个结构存——百万条 QString 路径太贵，见 SearchStorage 的说明。
-    struct Entry
-    {
-        QString path;
-        QString name;
-        bool isDir = false;
-        qint64 size = 0;
-    };
 
     explicit SearchIndex(QObject *parent = nullptr);
     ~SearchIndex() override;
 
     State state() const { return m_state; }
+    /// 可直接显示在搜索框下方的一句话：能连上时是「Everything 版本 · N 项」，
+    /// 连不上时是「未检测到 Everything 服务：全盘搜索不可用（请确认…）」。
     QString statusText() const { return m_statusText; }
-    /// 当前后端（"Everything 1.4.1.1032 IPC" / "USN 日志" / "目录遍历"），可直接显示在状态栏。
+    /// 后端标识（"Everything 1.4.1.1032 IPC"）；不可用时为空。
     QString routeText() const { return m_routeText; }
-    /// 当前可查条目数；建索引过程中返回已扫描条目数（用于进度）。
+    /// Everything 索引里的条目总数；未连上时为 0。
     int entryCount() const;
     QStringList roots() const { return m_roots; }
 
-    /// 默认是所有固定卷的根（C:\、D:\ ...）。传空列表等于全部。
+    /// 只保留这些目录下的结果（拼成 Everything 的 path:"..."）。传空列表等于全盘搜索。
     Q_INVOKABLE void setRoots(const QStringList &roots);
+    /// 探测 Everything：可用 → Ready，否则 → Failed。同步完成，可反复调用
+    /// （Everything 后来启动了就能恢复，内部有 5 s 冷却避免打断键入）。
     Q_INVOKABLE void build();
-    Q_INVOKABLE void cancel();
 
-    /// 子串匹配，大小写不敏感；排序：完全相等 > 前缀命中 > 位置靠前 > 路径短。
+    /// 把查询串原样转交 Everything，最多 limit 条。
     /// 每个元素是 {path, name, isDir, size, sizeText} 的 QVariantMap，供 QML 直接绑定。
-    ///
-    /// 不是 const：Everything 后端在运行期掉线时要就地切回本地索引（改状态、排一次重建），
-    /// 这比用 mutable/const_cast 把状态偷改在常量成员函数里干净。QML 侧看不出区别。
     Q_INVOKABLE QVariantList query(const QString &text, int limit = 200);
 
 signals:
     void stateChanged();
-    void statusChanged();
-    void progressChanged();
+    void statusChanged();      ///< statusText / routeText 变了
+    void progressChanged();    ///< entryCount 变了（保留给状态栏绑定）
     void rootsChanged();
     void buildFinished(bool ok);
 
 private:
-    /// 当前查询结果来自哪里。切换只在主线程发生（build()/query() 都在主线程）。
-    enum class Backend
-    {
-        Local,     ///< USN 日志 / 目录遍历，结果在 SearchStorage 里
-        Everything ///< Everything IPC，结果来自它的全盘索引
-    };
-
     void setState(State state, const QString &status);
-    void runBuild(const std::shared_ptr<std::atomic_bool> &cancel, const QStringList &roots,
-                  quint64 generation);
-    void postProgress(quint64 count, quint64 generation);
-    void publishBuild(std::shared_ptr<bosun::SearchStorage> storage, State finalState,
-                      const QString &status, const QString &route, bool ok, quint64 generation);
-
-    /// 探测 Everything 并切到该后端；探测失败返回 false，由 build() 继续走本地路线。
-    bool attachEverything();
-    /// Everything 在运行期失效：切回本地索引，并把重建排到事件循环里（QML 只在 Idle/Failed
-    /// 时才会自己调 build()，不主动排的话用户得关掉搜索框重开才有结果）。
-    void dropEverything(const QString &reason);
 
     State m_state = Idle;
     QString m_statusText;
     QString m_routeText;
     QStringList m_roots;
-    std::shared_ptr<bosun::SearchStorage> m_storage;
-    std::shared_ptr<std::atomic_bool> m_cancel;
-    std::thread m_worker;
-    std::atomic<int> m_liveCount{0};
-    std::atomic<qint64> m_lastProgressMs{0};
-    quint64 m_generation = 0;
-
     std::unique_ptr<bosun::platform::EverythingIndex> m_everything;
-    Backend m_backend = Backend::Local;
-    quint64 m_everythingItems = 0;
 };

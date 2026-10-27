@@ -1,6 +1,7 @@
 #include "platform/everything_index.h"
 
 #include <QByteArray>
+#include <QDateTime>
 
 #include <windows.h>
 
@@ -16,7 +17,7 @@ namespace {
 
 // ---- Everything IPC 协议常量 -----------------------------------------------------------
 // 照抄 Everything SDK 的 include/everything_ipc.h，只取用得到的部分。刻意不把 SDK 的头文件
-// 或 DLL 放进仓库：这里用的是它稳定的窗口消息协议，而不是 C API，少一份第三方二进制、
+// 或 DLL 放进仓库：这里用的是它稳定的窗口消息协议，而不是 C API，少一份第三方二进制，
 // 也就少一份「随程序分发 lib」的麻烦。
 constexpr wchar_t kEverythingIpcWindowClass[] = L"EVERYTHING_TASKBAR_NOTIFICATION";
 constexpr wchar_t kReplyWindowClass[] = L"BosunEverythingIpcReply";
@@ -39,9 +40,12 @@ constexpr DWORD kRequestSize = 0x00000010;            // QUERY2_REQUEST_SIZE
 constexpr DWORD kSortNameAscending = 1;               // EVERYTHING_IPC_SORT_NAME_ASCENDING
 
 // 超时预算：IPC 线程等回包 800 ms，调用方多给 400 ms 余量（含发送查询本身的 200 ms）。
+// 探测要读四段版本号再跑一次空查询，所以给它更长的等待；失败后 5 s 内不再重探。
 constexpr DWORD kSendTimeoutMs = 200;
 constexpr int kReplyTimeoutMs = 800;
 constexpr int kQueryWaitMs = 1200;
+constexpr int kProbeWaitMs = 2000;
+constexpr int kProbeCooldownMs = 5000;
 constexpr int kSlotWaitMs = 300;
 constexpr int kStartupWaitMs = 3000;
 
@@ -51,6 +55,13 @@ enum class Protocol
     Query2, ///< Everything 1.4.1+：完整路径 + 文件大小
     Query1, ///< 更老的版本：名字 + 父路径，没有大小
 };
+
+void setError(QString *error, const QString &message)
+{
+    if (error != nullptr) {
+        *error = message;
+    }
+}
 
 void appendU32(QByteArray &out, quint32 value)
 {
@@ -265,7 +276,7 @@ bool parseQuery1Reply(const QByteArray &blob, QVector<EverythingIndex::Hit> *hit
         hit.path = joinDirectory(directory, name);
         hit.name = name;
         hit.isDir = (flags & kItemFolder) != 0;
-        hit.sizeKnown = false; // 老协议不回报大小，和本地 USN 路线一样用「—」占位
+        hit.sizeKnown = false; // 老协议不回报大小，展示层用「—」占位
         hits->append(hit);
     }
     return true;
@@ -292,12 +303,20 @@ struct EverythingIndex::Impl
     Impl(const Impl &) = delete;
     Impl &operator=(const Impl &) = delete;
 
-    /// 起 IPC 线程并等启动结论；线程只起一次（失败也不重启，见头文件的缓存约定）。
-    bool start();
-    bool runQuery(const QString &text, int limit, QVector<Hit> *hits, QString *error);
+    /// 交给 IPC 线程的两类作业。探测和查询必须串行：Everything 每个回复窗口同时只处理
+    /// 一个查询，排队发只会让两边互相取消。
+    enum class Job
+    {
+        Probe,
+        Query
+    };
+
+    bool submit(Job job, const QString &text, int limit, QVector<Hit> *hits, QString *error);
 
     void run();
-    bool prepareIpc();
+    bool probeEverything(QString *versionText, quint64 *total, QString &error);
+    bool performQuery(const QString &text, int limit, QVector<Hit> *hits, quint64 *total,
+                      QString &error);
     bool transact(const QString &text, int limit, QByteArray *reply, QString &error);
     HWND createReplyWindow();
 
@@ -307,30 +326,32 @@ struct EverythingIndex::Impl
     std::mutex mutex;
     std::condition_variable wakeup;
 
-    bool started = false;
-    bool startFinished = false;
-    bool usable = false;
     bool stop = false;
+    bool workerRunning = false;
+    bool workerFailed = false; ///< 连回复窗口都建不出来：这个客户端报废了
 
-    // 请求槽：GUI 线程投一次查询，IPC 线程执行完回填。深度刻意只有 1 ——
-    // 界面在等结果，多排队只会把延迟叠给用户。
-    bool requestPending = false;
-    QString requestText;
-    int requestLimit = 0;
-    bool responseReady = false;
-    bool responseOk = false;
-    QString responseError;
-    QVector<Hit> responseHits;
+    // 作业槽：深度刻意只有 1 —— 调用方在等结果，多排队只会把延迟叠给用户。
+    bool jobPending = false;
+    bool jobDone = false;
+    Job jobKind = Job::Probe;
+    QString jobText;
+    int jobLimit = 0;
 
-    bool probed = false;
+    bool jobOk = false;
+    QString jobError;
+    QVector<Hit> jobHits;
+    quint64 jobTotal = 0;
+
+    // 探测结论。写的是 IPC 线程，读的是 GUI 线程，靠 jobDone 的先后关系同步。
+    bool available = false;
     QString version;
     quint64 totalItems = 0;
+    qint64 lastProbeMs = 0;
+
+    // 以下只在 IPC 线程上使用。
     Protocol protocol = Protocol::None;
-
-    HWND replyWindow = nullptr;
     HWND everythingWindow = nullptr;
-
-    // 下面两个只在 IPC 线程上读写：当前查询的回包标识，以及收到的原始回包。
+    HWND replyWindow = nullptr;
     quint32 replyCode = 0;
     quint32 expectedReplyCode = 0;
     QByteArray pendingReply;
@@ -367,8 +388,8 @@ HWND EverythingIndex::Impl::createReplyWindow()
         return nullptr;
     }
 
-    // 隐藏的顶层窗口：Everything 要把结果 PostMessage 到它，所以必须是真的窗口（
-    // message-only 窗口 FindWindow 看不见，也不能当回包目标）。
+    // 隐藏的顶层窗口：Everything 要把结果 PostMessage 到它，所以必须是真的窗口
+    // （message-only 窗口既不能被 FindWindow 找到，也不适合当回包目标）。
     HWND window = CreateWindowExW(0, kReplyWindowClass, L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr,
                                   windowClass.hInstance, nullptr);
     if (window != nullptr) {
@@ -392,7 +413,7 @@ bool EverythingIndex::Impl::transact(const QString &text, int limit, QByteArray 
     // reply_hwnd 只有 32 位：Win32 用户句柄本身就是 32 位的（x64 上符号扩展），直接截断。
     appendU32(payload, quint32(reinterpret_cast<quintptr>(replyWindow)));
     appendU32(payload, expectedReplyCode);
-    appendU32(payload, 0); // search_flags：不区分大小写、只匹配名字，和本地索引的语义一致
+    appendU32(payload, 0); // search_flags：不加任何限制，语法完全交给 Everything 自己解释
     appendU32(payload, 0); // offset：每次查询都从第一条开始
     appendU32(payload, quint32(std::max(limit, 0)));
     if (protocol == Protocol::Query2) {
@@ -451,11 +472,12 @@ bool EverythingIndex::Impl::transact(const QString &text, int limit, QByteArray 
     return true;
 }
 
-bool EverythingIndex::Impl::prepareIpc()
+bool EverythingIndex::Impl::probeEverything(QString *versionText, quint64 *total, QString &error)
 {
     everythingWindow = FindWindowW(kEverythingIpcWindowClass, nullptr);
     if (everythingWindow == nullptr) {
-        return false; // 没装 / 没在后台运行
+        error = QStringLiteral("未找到 Everything 的 IPC 窗口");
+        return false;
     }
 
     int major = 0;
@@ -470,90 +492,111 @@ bool EverythingIndex::Impl::prepareIpc()
         if (SendMessageTimeoutW(everythingWindow, kEverythingIpcMessage, requests[index], 0,
                                 SMTO_ABORTIFHUNG | SMTO_BLOCK, kSendTimeoutMs, &value)
             == 0) {
-            return false; // 卡死的老版本：当作没有可用的 Everything
+            error = QStringLiteral("Everything 没有响应版本查询");
+            return false;
         }
         *targets[index] = int(value);
     }
     if (major <= 0) {
+        error = QStringLiteral("Everything 版本未知");
         return false;
     }
 
-    version = QStringLiteral("%1.%2.%3.%4").arg(major).arg(minor).arg(revision).arg(build);
+    *versionText = QStringLiteral("%1.%2.%3.%4").arg(major).arg(minor).arg(revision).arg(build);
     const bool supportsQuery2
         = major > 1 || (major == 1 && (minor > 4 || (minor == 4 && revision >= 1)));
     protocol = supportsQuery2 ? Protocol::Query2 : Protocol::Query1;
 
-    replyWindow = createReplyWindow();
+    // 空查询 + 0 条结果：Everything 只回报 totitems。用它当索引规模显示，代价是一次查询。
+    // 拿不到也不影响搜索，所以这里不判失败。
+    *total = 0;
     if (replyWindow == nullptr) {
-        return false;
+        return true;
     }
-
-    // 空查询 + 0 条结果：Everything 只回报 totitems。用它当索引规模显示，代价是一次查询，
-    // 省掉「先返回 0 项再补一次」的闪烁。拿不到也不影响搜索，所以这里不判失败。
     QByteArray reply;
-    QString error;
-    if (transact(QString(), 0, &reply, error)) {
-        QVector<Hit> ignored;
-        quint64 total = 0;
+    QString ignored;
+    if (transact(QString(), 0, &reply, ignored)) {
+        QVector<Hit> noHits;
+        quint64 detected = 0;
         QString parseError;
         const bool parsed = protocol == Protocol::Query2
-            ? parseQuery2Reply(reply, &ignored, &total, parseError)
-            : parseQuery1Reply(reply, &ignored, &total, parseError);
+            ? parseQuery2Reply(reply, &noHits, &detected, parseError)
+            : parseQuery1Reply(reply, &noHits, &detected, parseError);
         if (parsed) {
-            totalItems = total;
+            *total = detected;
         }
     }
     return true;
 }
 
+bool EverythingIndex::Impl::performQuery(const QString &text, int limit, QVector<Hit> *hits,
+                                         quint64 *total, QString &error)
+{
+    QByteArray reply;
+    if (!transact(text, limit, &reply, error)) {
+        return false;
+    }
+    return protocol == Protocol::Query2 ? parseQuery2Reply(reply, hits, total, error)
+                                        : parseQuery1Reply(reply, hits, total, error);
+}
+
 void EverythingIndex::Impl::run()
 {
-    const bool ready = prepareIpc();
+    replyWindow = createReplyWindow();
+    if (replyWindow == nullptr) {
+        std::lock_guard lock(mutex);
+        workerFailed = true;
+        wakeup.notify_all();
+        return;
+    }
     {
         std::lock_guard lock(mutex);
-        startFinished = true;
-        usable = ready;
-        if (!ready) {
-            stop = true;
-        }
+        workerRunning = true;
         wakeup.notify_all();
     }
 
     while (true) {
+        Job kind = Job::Probe;
         QString text;
         int limit = 0;
         {
             std::unique_lock lock(mutex);
-            wakeup.wait(lock, [this] { return stop || requestPending; });
+            wakeup.wait(lock, [this] { return stop || jobPending; });
             if (stop) {
                 break;
             }
-            text = requestText;
-            limit = requestLimit;
+            kind = jobKind;
+            text = jobText;
+            limit = jobLimit;
         }
 
-        QByteArray reply;
-        QString error;
-        const bool sent = transact(text, limit, &reply, error);
-
-        QVector<Hit> hits;
         bool ok = false;
-        if (sent) {
-            quint64 total = 0;
-            ok = protocol == Protocol::Query2
-                ? parseQuery2Reply(reply, &hits, &total, error)
-                : parseQuery1Reply(reply, &hits, &total, error);
-            if (ok && total != 0) {
-                totalItems = total;
-            }
+        QString error;
+        QString detectedVersion;
+        QVector<Hit> hits;
+        quint64 total = 0;
+        if (kind == Job::Probe) {
+            ok = probeEverything(&detectedVersion, &total, error);
+        } else {
+            ok = performQuery(text, limit, &hits, &total, error);
         }
 
         std::lock_guard lock(mutex);
-        responseHits = std::move(hits);
-        responseOk = ok;
-        responseError = ok ? QString() : error;
-        requestPending = false;
-        responseReady = true;
+        jobOk = ok;
+        jobError = error;
+        jobHits = std::move(hits);
+        jobTotal = total;
+        if (kind == Job::Probe) {
+            available = ok;
+            if (ok) {
+                version = detectedVersion;
+                totalItems = total;
+            }
+        } else if (ok && total != 0) {
+            totalItems = total;
+        }
+        jobPending = false;
+        jobDone = true;
         wakeup.notify_all();
     }
 
@@ -561,72 +604,64 @@ void EverythingIndex::Impl::run()
         DestroyWindow(replyWindow);
         replyWindow = nullptr;
     }
+    std::lock_guard lock(mutex);
+    workerRunning = false;
 }
 
-bool EverythingIndex::Impl::start()
+bool EverythingIndex::Impl::submit(Job job, const QString &text, int limit, QVector<Hit> *hits,
+                                   QString *error)
 {
     std::unique_lock lock(mutex);
-    if (!started) {
-        started = true;
-        lock.unlock();
-        worker = std::thread([this] { run(); });
-        lock.lock();
-    }
-    wakeup.wait_for(lock, std::chrono::milliseconds(kStartupWaitMs),
-                    [this] { return startFinished; });
-    if (!startFinished) {
-        // 启动超时：别再等它，直接把结论定成不可用并通知线程收工。
-        stop = true;
-        wakeup.notify_all();
-    }
-    return usable;
-}
-
-bool EverythingIndex::Impl::runQuery(const QString &text, int limit, QVector<Hit> *hits,
-                                     QString *error)
-{
-    std::unique_lock lock(mutex);
-    if (!started || !usable) {
-        if (error != nullptr) {
-            *error = QStringLiteral("Everything 未连接");
-        }
+    if (workerFailed) {
+        setError(error, QStringLiteral("Everything IPC 回复窗口创建失败"));
         return false;
     }
-    if (requestPending) {
-        // 上一次查询被调用方放弃了（超时），IPC 线程还在收尾：给它一点时间腾位置。
-        // 界面线程不能为一次搜索无限期等待，等不到就报错让上层回退。
-        wakeup.wait_for(lock, std::chrono::milliseconds(kSlotWaitMs),
-                        [this] { return !requestPending; });
-        if (requestPending) {
-            if (error != nullptr) {
-                *error = QStringLiteral("Everything 正忙");
-            }
+
+    if (!workerRunning) {
+        // 第一次用，或者上次的线程已经退出：重新拉起（窗口句柄随线程创建，必须成对）。
+        if (worker.joinable()) {
+            lock.unlock();
+            worker.join();
+            lock.lock();
+        }
+        worker = std::thread([this] { run(); });
+        wakeup.wait_for(lock, std::chrono::milliseconds(kStartupWaitMs),
+                        [this] { return workerRunning || workerFailed; });
+        if (!workerRunning) {
+            setError(error, QStringLiteral("Everything IPC 线程没有启动"));
             return false;
         }
     }
 
-    requestText = text;
-    requestLimit = limit;
-    requestPending = true;
-    responseReady = false;
+    if (jobPending) {
+        // 上一次作业被调用方放弃了（超时），IPC 线程还在收尾：给它一点时间腾位置。
+        // 界面线程不能为一次搜索无限期等待，等不到就报错让上层显示不可用。
+        wakeup.wait_for(lock, std::chrono::milliseconds(kSlotWaitMs),
+                        [this] { return !jobPending; });
+        if (jobPending) {
+            setError(error, QStringLiteral("Everything 正忙"));
+            return false;
+        }
+    }
+
+    jobKind = job;
+    jobText = text;
+    jobLimit = limit;
+    jobPending = true;
+    jobDone = false;
     wakeup.notify_all();
 
-    const bool finished = wakeup.wait_for(lock, std::chrono::milliseconds(kQueryWaitMs),
-                                          [this] { return responseReady; });
-    if (!finished) {
-        if (error != nullptr) {
-            *error = QStringLiteral("Everything 未在时限内回复");
-        }
+    const int waitMs = (job == Job::Probe) ? kProbeWaitMs : kQueryWaitMs;
+    if (!wakeup.wait_for(lock, std::chrono::milliseconds(waitMs), [this] { return jobDone; })) {
+        setError(error, QStringLiteral("Everything 未在时限内回复"));
         return false;
     }
-    if (!responseOk) {
-        if (error != nullptr) {
-            *error = responseError;
-        }
+    if (!jobOk) {
+        setError(error, jobError);
         return false;
     }
     if (hits != nullptr) {
-        *hits = responseHits;
+        *hits = jobHits;
     }
     return true;
 }
@@ -646,19 +681,30 @@ bool EverythingIndex::probe()
     Impl &impl = *m_impl;
     {
         std::lock_guard lock(impl.mutex);
-        if (impl.probed) {
-            return impl.usable;
+        if (impl.available) {
+            return true;
         }
-        impl.probed = true; // 失败也不重试：卡死的后台进程不该让每次搜索都等一轮
+        // 失败冷却：Everything 没运行时 FindWindow 很快，但版本查询会等 200 ms×4；
+        // 冷却一下，免得用户每敲一个键就在界面上白等一轮。
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        if (impl.lastProbeMs != 0 && now - impl.lastProbeMs < kProbeCooldownMs) {
+            return false;
+        }
+        impl.lastProbeMs = now;
     }
-    impl.start();
-    std::lock_guard lock(impl.mutex);
-    return impl.usable;
+    return impl.submit(Impl::Job::Probe, QString(), 0, nullptr, nullptr);
+}
+
+void EverythingIndex::invalidate()
+{
+    std::lock_guard lock(m_impl->mutex);
+    m_impl->available = false;
+    m_impl->lastProbeMs = QDateTime::currentMSecsSinceEpoch();
 }
 
 bool EverythingIndex::available() const
 {
-    return m_impl->usable;
+    return m_impl->available;
 }
 
 QString EverythingIndex::version() const
@@ -668,7 +714,7 @@ QString EverythingIndex::version() const
 
 QString EverythingIndex::backendText() const
 {
-    if (!m_impl->usable) {
+    if (!m_impl->available) {
         return QString();
     }
     return QStringLiteral("Everything %1 IPC").arg(m_impl->version);
@@ -681,16 +727,15 @@ quint64 EverythingIndex::totalItems() const
 
 bool EverythingIndex::query(const QString &text, int limit, QVector<Hit> *hits, QString *error)
 {
-    return m_impl->runQuery(text, limit, hits, error);
-}
-
-void EverythingIndex::disable()
-{
-    std::lock_guard lock(m_impl->mutex);
-    m_impl->usable = false;
-    m_impl->probed = true;
-    m_impl->stop = true;
-    m_impl->wakeup.notify_all();
+    Impl &impl = *m_impl;
+    {
+        std::lock_guard lock(impl.mutex);
+        if (!impl.available) {
+            setError(error, QStringLiteral("Everything 不可用"));
+            return false;
+        }
+    }
+    return impl.submit(Impl::Job::Query, text, limit, hits, error);
 }
 
 } // namespace bosun::platform

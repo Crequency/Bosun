@@ -102,7 +102,8 @@ int runSelfTest()
     return g_failures == 0 ? 0 : 1;
 }
 
-/// 索引 + 搜索的命令行验证入口：不依赖窗口，用于开发期和 CI 里确认索引后端可用。
+/// 全盘搜索的命令行验证入口：不依赖窗口，把查询串原样交给 Everything 并打印命中，
+/// 用于开发期和 CI 里确认 IPC 链路与查询语法都通。
 int runSearch(const QStringList &roots, const QString &query, int limit)
 {
     SearchIndex index;
@@ -110,20 +111,18 @@ int runSearch(const QStringList &roots, const QString &query, int limit)
         index.setRoots(roots);
     }
 
-    QEventLoop loop;
-    QObject::connect(&index, &SearchIndex::buildFinished, &loop, &QEventLoop::quit);
-
     QElapsedTimer timer;
     timer.start();
     index.build();
-    if (index.state() == SearchIndex::Building) {
-        loop.exec();
+    const qint64 probeMs = timer.elapsed();
+    if (index.state() != SearchIndex::Ready) {
+        qWarning().noquote() << QStringLiteral("[search] %1").arg(index.statusText());
+        return 1;
     }
-    const qint64 buildMs = timer.elapsed();
 
-    qInfo().noquote() << QStringLiteral("[search] entries=%1 buildMs=%2 source=%3")
+    qInfo().noquote() << QStringLiteral("[search] total=%1 probeMs=%2 status=%3")
                              .arg(index.entryCount())
-                             .arg(buildMs)
+                             .arg(probeMs)
                              .arg(index.statusText());
 
     timer.restart();
@@ -138,7 +137,9 @@ int runSearch(const QStringList &roots, const QString &query, int limit)
                                           ? QStringLiteral("dir")
                                           : QStringLiteral("file"));
     }
-    qInfo().noquote() << QStringLiteral("[search] hits=%1 queryMs=%2").arg(hits.size()).arg(queryMs);
+    qInfo().noquote() << QStringLiteral("[search] hits=%1 queryMs=%2")
+                             .arg(hits.size())
+                             .arg(queryMs);
 
     return (index.state() == SearchIndex::Ready && !hits.isEmpty()) ? 0 : 1;
 }
@@ -172,11 +173,11 @@ int main(int argc, char *argv[])
         QStringLiteral("Pop up the native Shell context menu at (400,300) for verification."));
     QCommandLineOption searchOption(
         QStringLiteral("search"),
-        QStringLiteral("Build the file index, run this query, print hits and exit."),
+        QStringLiteral("Run this query through Everything, print hits and exit."),
         QStringLiteral("query"));
     QCommandLineOption searchRootOption(
         QStringLiteral("search-root"),
-        QStringLiteral("Restrict indexing to this directory (repeatable)."),
+        QStringLiteral("Restrict the search to this directory (repeatable)."),
         QStringLiteral("dir"));
     QCommandLineOption demoPreviewOption(
         QStringLiteral("demo-preview"),
