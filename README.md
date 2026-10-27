@@ -1,137 +1,185 @@
+<div align="center">
+
+<img src="assets/logo/bosun-256.png" width="120" alt="Bosun logo" />
+
 # Bosun
 
-高性能 Windows 文件资源管理器，对标 OneCommander：多工作区、多视图、文件预览，
-以及更深的 Windows 原生集成（拖拽 / Ctrl C-V / Shell 菜单 / 预览处理器）。
+**A fast, native-feeling file manager for Windows 11 — built with Qt 6 and C++20.**
 
-技术栈：**Qt 6.8 LTS + C++20 + MinGW-w64 13.1**（决策见 [docs/adr/](docs/adr/)）。
+[![Qt](https://img.shields.io/badge/Qt-6.8.3-41CD52?logo=qt&logoColor=white)](https://www.qt.io/)
+[![C++](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)](https://en.cppreference.com/w/cpp/20)
+[![Platform](https://img.shields.io/badge/Windows-11-0078D4?logo=windows11&logoColor=white)](#install)
+[![Version](https://img.shields.io/badge/version-0.2.1-blue)](https://github.com/Crequency/Bosun/releases)
+[![Docs](https://img.shields.io/badge/docs-dev--notes-informational)](docs/dev-notes.md)
 
-![UI snapshot](docs/images/ui-snapshot.png)
+</div>
 
-## 目录结构
+Bosun is a Windows file manager that tries to feel like part of the operating system:
+custom window chrome with Mica backdrop and native caption animations, split panes,
+native shell context menus, `IPreviewHandler` document previews, and a Everything-powered
+full-disk search that speaks the same query syntax you already know.
 
-```
-Bosun/
-├─ .toolchain/          # 项目内工具链（Qt 6.8.3 + MinGW，约 1.76 GB，不入版本库）
-├─ build/               # 构建产物（不入版本库）
-├─ docs/
-│  ├─ adr/              # 架构决策记录
-│  ├─ images/           # UI 快照
-│  └─ dev-notes.md      # 开发笔记：构建/验证/测试隔离/踩坑（接手必读）
-├─ scripts/
-│  ├─ bootstrap.ps1     # 首次引导：建 venv + 下载 Qt / MinGW（多镜像回退）
-│  ├─ env.ps1           # 进入开发环境（仅当前进程）
-│  ├─ build.ps1         # 一键配置 + 构建
-│  ├─ run.ps1           # 一键运行
-│  └─ capture.ps1       # 启动并截取窗口（开发期验证）
-├─ src/
-│  ├─ main.cpp          # 入口（含 --screenshot 快照参数）
-│  ├─ core/             # 纯 C++ 逻辑（索引 / 排序 / 操作队列）
-│  └─ platform/         # Windows 集成层（OLE 拖放 / 剪贴板 / Shell COM）
-├─ Main.qml             # 主窗口
-├─ FilePane.qml         # 文件窗格
-└─ tests/
-```
+<!-- Screenshots -->
 
-## 环境
+<div align="center">
+  <img src="docs/images/main.png" width="800" alt="Bosun main window" />
+  <br />
+  <sub>Workspace with navigation sidebar, drive capacity, split panes and the preview sidebar</sub>
+</div>
 
-工具链**完全落在项目目录内**，不修改系统 PATH、注册表或用户环境变量。
-删除 `.toolchain/` 即可完全回滚。
+<div align="center">
+  <table>
+    <tr>
+      <td align="center" width="50%">
+        <img src="docs/images/split.png" width="100%" alt="Split panes" />
+        <br /><sub>Split panes with resizable dividers</sub>
+      </td>
+      <td align="center" width="50%">
+        <img src="docs/images/preview.png" width="100%" alt="Preview sidebar" />
+        <br /><sub>Selection-aware preview: aggregate summary for mixed selections</sub>
+      </td>
+    </tr>
+    <tr>
+      <td align="center" colspan="2">
+        <img src="docs/images/context-menu.png" width="300" alt="Context menu" />
+        <br /><sub>Windows 11 style context menu (Shift for the classic shell menu)</sub>
+      </td>
+    </tr>
+  </table>
+</div>
 
-当前机器已就绪：
+## Features
 
-| 组件 | 版本 | 位置 |
-|---|---|---|
-| Qt | 6.8.3 (win64_mingw) | `.toolchain/qt/6.8.3/mingw_64` |
-| MinGW-w64 | 13.1.0 | `.toolchain/qt/Tools/mingw1310_64` |
-| CMake | 4.4.4（系统） | — |
-| Ninja | 1.13.2（系统） | — |
+### Windows-native by design
 
-### 重新引导（换机器 / 换版本）
+- **Mica backdrop** with wallpaper-adaptive panel opacity, native caption animations,
+  Snap Layouts support and DWM rounded corners.
+- **Windows 11 style context menu** drawn natively (owner-draw) with per-item icons, submenus and a
+  top action bar; `Shift` + right click falls back to the classic shell menu.
+- **`IPreviewHandler` integration** — PDFs and Office documents render inside the preview panel.
+- **Shell drag & drop** (in and out), `CF_HDROP` clipboard with cut/copy semantics.
+- **Shell icon overlays** for shortcuts and symlinks/junctions.
+
+### Workspace
+
+- **Split panes** — up to four, horizontal or vertical, nestable, with draggable dividers.
+- **Tabs** with their own history, restored across sessions.
+- **Right tool sidebar** with a persistent icon rail: preview now, more tools later.
+- **Breadcrumb address bar** that collapses long paths and switches to an editable field on click.
+- **Drive capacity** in the sidebar: used/total, percentage and a themed usage bar
+  (accent color, amber above 85%, red above 95%).
+
+### Preview
+
+- **Multi-selection aware**: a single file shows details, a mixed selection shows a summary
+  (count, total size, type breakdown), and an all-image selection becomes an image viewer
+  you can flip through with the arrow keys.
+- **Video frame previews** via `ffmpeg` (first frame, cached per path + mtime).
+- **Big icons** for `.exe` / `.dll` / `.ico` / `.lnk` files.
+- An eye marker in the list gutter shows which item is currently being previewed.
+
+### Search
+
+- **Everything-powered full-disk search** — Bosun is a thin client over the Everything IPC, so
+  queries return in milliseconds and **the full Everything syntax works**:
+  `*.pdf`, `ext:pdf`, `path:"D:\Projects" ext:exe`, `!temporary`, space-separated AND, regex.
+- Results jump straight to the containing folder with the file selected.
+
+### Everyday file management
+
+- Details and icon views, column sorting, live name filtering.
+- Copy / move / trash / rename / new folder / new file, with conflict-safe naming.
+- Rubber-band selection that keeps working while the view auto-scrolls,
+  with `Alt` to extend the selection across split panes.
+- Smooth, self-drawn scrollbars in both views.
+
+## Install
+
+Bosun targets **Windows 11** (x64) and is currently **built from source** — there is no installer yet.
+
+### Requirements
+
+- Windows 11 (x64)
+- [Qt 6.8 LTS](https://www.qt.io/download) for MinGW 64-bit and MinGW-w64 13.1
+- CMake 3.24+ and Ninja
+- [Everything](https://www.voidtools.com/) (optional but recommended: full-disk search requires it)
+- `ffmpeg` on `PATH` (optional: video frame previews)
+
+### Build and run
 
 ```powershell
-.\scripts\bootstrap.ps1          # 首次，约 1.2 GB 下载
-.\scripts\bootstrap.ps1 -Force   # 强制重装
-```
+git clone https://github.com/Crequency/Bosun.git
+cd Bosun
 
-## 构建与运行
-
-```powershell
-.\scripts\build.ps1              # 配置 + 构建（debug）
-.\scripts\run.ps1                # 运行
-
-# 或者手动：
-. .\scripts\env.ps1
+. .\scripts\env.ps1          # point this shell at the local Qt + MinGW
 cmake --preset debug
 cmake --build --preset debug
 .\build\debug\bin\Bosun.exe
 ```
 
-### UI 快照（无干扰验证）
+If you do not have Qt installed, `scripts\bootstrap.ps1` downloads a project-local toolchain
+(Qt + MinGW, ~1.2 GB) and never touches your system PATH.
 
-程序内置 `--screenshot` 参数，直接把窗口内容渲染成 PNG 后退出，
-不依赖桌面置顶，可用于 develop 期对比和将来的 UI 回归测试：
+### Verify
 
 ```powershell
-.\build\debug\bin\Bosun.exe --screenshot build\ui.png
+.\build\debug\bin\Bosun.exe --self-test   # file operations smoke test, must exit 0
 ```
 
-## 当前状态
+## How to Dev
 
-### 已完成
+```powershell
+. .\scripts\env.ps1                  # required: Qt DLLs live in the project toolchain
+cmake --preset debug                  # configure
+cmake --build --preset debug          # build
+.\build\debug\bin\Bosun.exe --self-test
+```
 
-- [x] 项目内自包含工具链（Qt 6.8.3 LTS + MinGW 13.1）
-- [x] 三栏布局：导航侧栏 / 双窗格 / 预览面板，FluentWinUI3 样式
-- [x] 目录枚举（`FindFirstFileExW` + `FIND_FIRST_EX_LARGE_FETCH`，工作线程 + 分批插入）
-- [x] 多标签（每标签独立模型与历史）、多窗格、会话持久化
-- [x] 详细信息视图（名称/大小/修改时间/类型 + 列头排序）与图标网格视图（`--view icons`）
-- [x] 面包屑导航、地址栏跳转、前进/后退/上一级历史
-- [x] 快速访问（主目录/桌面/文档/下载/图片/音乐/视频）与驱动器列表（带卷标）
-- [x] Shell 类型图标（`SHGetFileInfoW` + `QQuickImageProvider`，按扩展名缓存）
-- [x] 图片缩略图（`IShellItemImageFactory::GetImage`，异步 + 磁盘缓存 + 失败回退图标）
-- [x] 实时名称过滤
-- [x] 文件操作：复制 / 移动 / 回收站删除 / 重命名 / 新建文件夹 / 新建文件（冲突自动改名）
-- [x] 剪贴板：`CF_HDROP` + `Preferred DropEffect`
-- [x] OLE 拖放：拖入（`DropArea`）与拖出（`QDrag`）
-- [x] 预览面板：文本（含 dotfile）/ 图片 / 文件属性
-- [x] `IPreviewHandler` 原生预览宿主：PDF（Edge 处理器）/ DOCX（Office 预览器）在面板内真实渲染，
-      几何跟随窗口缩放；没有处理器的格式（如 mp4）或初始化失败时自动降级为面板自带预览，不留空子窗口
-- [x] 右键菜单：条目上弹 **Windows 原生 Shell 菜单**（`IContextMenu`，带出 7-Zip / Git 等扩展项），
-      空白区域弹自绘菜单（打开 / 复制 / 剪切 / 粘贴 / 重命名 / 删除 / 新建 / 刷新 / 资源管理器定位）
-- [x] 多选：Ctrl 点击切换、Shift 点击范围、Ctrl+A 全选、Esc 取消、空白区域拖拽框选
-      （拖动过程中实时高亮被框住的项）；复制 / 剪切 / 删除 / 拖出全部走多选路径（重命名限单选）
-- [x] 全盘索引与搜索：NTFS USN 日志优先（需管理员），无权限时 16 线程 `FindFirstFileExW` 回退；
-      工具栏搜索框 + 结果浮层（Ctrl+F），百万级条目内存过滤 ≈27 ns/条；
-      回车/点击结果直接跳到所在目录并选中该文件（滚动到可见）
-- [x] 界面：Tab 内全宽地址栏（前进/后退/上级/刷新 + 面包屑↔输入态），
-      Fluent System Icons（MIT）图标按钮（`components/Icons.qml`、`components/IconButton.qml`）
-- [x] **应用内调试接口**：`--debug-pipe <名字>` + `scripts/ui.ps1`，用命名管道投递
-      state / click / press / release / move / drag / key / type / resize / shot / quit，
-      事件直接注入窗口事件链，自动化验证不抢系统鼠标、也不需要窗口在前台
-- [x] 自测入口 `--self-test`、快照入口 `--screenshot`、视图参数 `--view`、
-      测试隔离参数 `--path <dir>`、搜索验证入口 `--search <q> --search-root <dir>`、
-      UI 验证钩子 `--demo-menu` / `--demo-search <text>` / `--demo-preview <file>`
+**Automated UI testing** goes through an in-app debug pipe instead of synthetic system input —
+no cursor hijacking, no need to keep the window focused:
 
-### 待办
+```powershell
+Start-Process .\build\debug\bin\Bosun.exe -ArgumentList @('--path','D:\Temp\Bosun-Test','--debug-pipe','bosun-dev')
+.\scripts\ui.ps1 -Pipe bosun-dev -Command @('{"cmd":"state"}','{"cmd":"shot","path":"D:/Temp/shot.png"}')
+```
 
-- [ ] USN 路线在管理员环境复验（当前机器是普通令牌，只验证了「判定 → 回退」）
-- [ ] USN 增量重放（JournalID + NextUsn）与索引持久化（现在冷启动要重建全盘，
-      冷缓存 ~70 s / 热缓存 12.5 s，索引池 1.1 GB @6.5M 条目）
-- [ ] 视频预览：`IPreviewHandler` 走不通（本机没有视频预览处理器），改用 QML `Video` + Media Foundation
-- [ ] `IPreviewHandlerFrame`：PDF 的键盘翻页快捷键目前不转发（鼠标/滚轮正常）
-- [ ] 键盘上下键与多选联动（当前方向键只移动 currentIndex，不改变选择）
-- [ ] 多显示器 DPI 切换（100% ↔ 150%）下原生预览宿主未实机验证
+New `src/**/*.cpp|h` files are picked up automatically (`CONFIGURE_DEPENDS`); new QML components must be
+added to `QML_FILES` in `CMakeLists.txt`.
 
-## 开发文档
+Read more:
 
-- [docs/dev-notes.md](docs/dev-notes.md)：构建/运行/三种验证手段、**测试隔离硬规则**、
-  已踩过的坑、并行开发约定、上下文纪律、里程碑验收清单。
-- [docs/notes-search.md](docs/notes-search.md)：索引与搜索的路线取舍、实测数字、已知缺口。
-- [docs/notes-preview.md](docs/notes-preview.md)：原生预览宿主的 COM / DPI / z-order 细节与降级策略。
-- [docs/notes-iconfont.md](docs/notes-iconfont.md)：图标字体来源与许可、码位表、加图标流程。
-- [docs/adr/](docs/adr/)：架构决策记录（技术栈 / 开发环境 / 原生右键菜单 / 原生预览宿主）。
+- [docs/dev-setup.md](docs/dev-setup.md) — toolchain, presets, verification entry points
+- [docs/dev-notes.md](docs/dev-notes.md) — hard rules, pitfalls, debugging recipes
+- [docs/adr/](docs/adr/) — architecture decision records
 
-## 已知事项
+## Structure
 
-- Qt 官方 MinGW 包使用 **msvcrt** 运行时，不能混用 UCRT 版 MinGW。
-- Qt 6.10+ 的在线仓库目录结构变更，aqtinstall 3.3.0 尚不支持；当前锁定 6.8 LTS。
-- Windows 原生集成（拖放、菜单、预览）只能在宿主验证，容器内不可测（见 ADR 0002）。
+```
+Bosun/
+├─ src/
+│  ├─ core/          # directory model, tabs, file operations, clipboard, session, search client
+│  ├─ platform/      # Windows integration: chrome, Mica, shell menu, preview host, icons, drag & drop
+│  └─ dev/           # in-app debug bridge
+├─ components/       # reusable QML controls (icons, buttons, scrollbar, about dialog)
+├─ Main.qml          # application window and workspace wiring
+├─ PaneArea.qml      # split tree rendering, dividers, rubber-band selection
+├─ FilePane.qml      # one pane: tabs, views, address bar, selection
+├─ PreviewPanel.qml  # preview tool content
+├─ NavigationSidebar.qml
+├─ RightSidebar.qml  # tool rail + tool content
+└─ docs/             # ADRs, dev notes, screenshots
+```
+
+## Star History
+
+<div align="center">
+  <a href="https://star-history.com/#Crequency/Bosun&Date">
+    <img src="https://api.star-history.com/svg?repos=Crequency/Bosun&type=Date" width="700" alt="Star history" />
+  </a>
+</div>
+
+---
+
+<div align="center">
+  <sub>Built with Qt 6 / QML and C++20 · <a href="docs/adr/README.md">Architecture decisions</a> · <a href="docs/dev-notes.md">Dev notes</a></sub>
+</div>
