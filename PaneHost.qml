@@ -115,6 +115,8 @@ Item {
     function selectionSnapshot() { return pane.selectionSnapshot() }
     function applySelection(snapshot) { pane.applySelection(snapshot) }
     function selectRowsInPaneRect(x, y, w, h, base) { pane.selectRowsInPaneRect(x, y, w, h, base) }
+    /// 框选自动滚动：按增量直接挪 contentY，返回是否挪动了（到顶/到底时为 false）。
+    function scrollBy(delta) { return pane.scrollBy(delta) }
 
     Component.onCompleted: {
         if (!owner) {

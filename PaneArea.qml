@@ -58,6 +58,21 @@ Item {
     property var bandBases: ({})
     property var bandRect: Qt.rect(0, 0, 0, 0)
 
+    // ---- 框选自动滚动 ------------------------------------------------------
+    //
+    // 框选拖到窗格边缘之外时，指针停在那儿不动也应该继续滚，否则没法选到看不见的行。
+    // 这里不用动画：动画是"目标值驱动"的，逐帧再叠加只会被每次重启抹平，看起来一跳一跳；
+    // 按速度直接累加 contentY 才是匀速的。
+
+    /// 累加步长（毫秒）。16ms ≈ 60fps，与显示器刷新同量级。
+    readonly property int autoScrollInterval: 16
+    /// 速度系数：每移出窗格 1 DIP，每秒多滚这么多 DIP。
+    readonly property real autoScrollGain: 12
+    /// 速度上限（DIP/s）：移出很远时也不至于瞬间飞到底。
+    readonly property real autoScrollMaxSpeed: 1200
+    /// Esc / 清空选择把本轮框选的自动滚动叫停后置位，直到下一次按下才复位。
+    property bool autoScrollSuppressed: false
+
     // ---- 空白区单击 / 双击 ------------------------------------------------
     //
     // 空白处单击只该清"当前窗格"。双击的第一下必然先触发一次单击，所以单击要推迟到
@@ -182,12 +197,16 @@ Item {
         }
         area.bandBases = bases
         area.bandRect = Qt.rect(x, y, 0, 0)
+        // 上一轮可能还挂着自动滚动；新的一轮从零开始，抑制标记也复位。
+        area.stopAutoScroll()
+        area.autoScrollSuppressed = false
         bandPoll.running = true
     }
 
     /// 放弃当前框选并把选择还回基线（从行上拖出窗格、改判为拖文件时用）。
     function bandCancel() {
         bandPoll.running = false
+        area.stopAutoScroll()
         if (area.bandActive) {
             const ids = area.leafIds
             for (let i = 0; i < ids.length; ++i) {
@@ -259,6 +278,11 @@ Item {
             }
             area.bandMoved = true
         }
+        // 一进入拖动就启动节拍器：指针移出窗格后可能就不再产生 move 事件（用户手停在那儿），
+        // 只能靠它继续滚；tick 自己判断该不该滚、什么时候停。
+        if (!area.autoScrollSuppressed) {
+            area.startAutoScroll()
+        }
         area.applyBand()
     }
 
@@ -302,8 +326,86 @@ Item {
         }
     }
 
+    /// 当前该滚哪个窗格：跨 split 时跟指针走（指针在哪个窗格里就滚哪个），
+    /// 指针落在所有窗格外（比如分隔条缝隙里）时退回起始窗格，否则会"卡住不滚"。
+    function autoScrollPaneId() {
+        if (area.bandCross) {
+            const ids = area.leafIds
+            for (let i = 0; i < ids.length; ++i) {
+                const rect = area.paneRectOf(ids[i])
+                if (area.bandLastX >= rect.x && area.bandLastX <= rect.x + rect.width
+                        && area.bandLastY >= rect.y && area.bandLastY <= rect.y + rect.height) {
+                    return ids[i]
+                }
+            }
+        }
+        return area.bandPaneId
+    }
+
+    /// 每 16ms 推进一次：移出量 → 速度 → 位移 → 重算框选。
+    function autoScrollTick() {
+        if (!area.bandActive || !area.bandMoved) {
+            area.stopAutoScroll()
+            return
+        }
+        const paneId = area.autoScrollPaneId()
+        const rect = area.paneRectOf(paneId)
+        if (!rect || rect.width <= 0 || rect.height <= 0) {
+            // 窗格被销毁/还没布局：别对着空气滚。
+            area.stopAutoScroll()
+            return
+        }
+        // 只取垂直移出量：列表与网格都只有竖向滚动，水平移出暂不参与。
+        // 但方向和位移是分开算的，将来要加横向滚动时这里就是唯一改动点。
+        let overflowY = 0
+        if (area.bandLastY < rect.y) {
+            overflowY = area.bandLastY - rect.y
+        } else if (area.bandLastY > rect.y + rect.height) {
+            overflowY = area.bandLastY - (rect.y + rect.height)
+        }
+        if (overflowY === 0) {
+            // 指针回到窗格内（或只是水平移出）：立刻停，别空转。
+            // 下一次移出时 bandMove 会重新启动它。
+            area.stopAutoScroll()
+            return
+        }
+        const speed = Math.max(-area.autoScrollMaxSpeed,
+                               Math.min(area.autoScrollMaxSpeed, overflowY * area.autoScrollGain))
+        const delta = speed * area.autoScrollInterval / 1000
+        const paneHost = area.host && area.host.paneHosts ? area.host.paneHosts[paneId] : null
+        if (!paneHost) {
+            area.stopAutoScroll()
+            return
+        }
+        if (!paneHost.scrollBy(delta)) {
+            // 已经到顶/到底：保持定时器（内容长度或指针状态可能马上变化），但不再重算。
+            return
+        }
+        // 新露出来的行要按当前矩形重新参与选择。基线不能重取，否则会把框外的既有选择抹掉。
+        area.applyBand()
+    }
+
+    function startAutoScroll() {
+        if (!autoScrollTimer.running) {
+            autoScrollTimer.start()
+        }
+    }
+
+    function stopAutoScroll() {
+        if (autoScrollTimer.running) {
+            autoScrollTimer.stop()
+        }
+    }
+
+    /// Esc / 清空选择：叫停本轮框选的自动滚动，直到下一次按下才恢复。
+    function suppressAutoScroll() {
+        area.stopAutoScroll()
+        area.autoScrollSuppressed = true
+    }
+
     function bandRelease(x, y, extend) {
         bandPoll.running = false
+        area.stopAutoScroll()
         if (!area.bandActive) {
             return
         }
@@ -346,6 +448,15 @@ Item {
         onTriggered: area.applyPendingBlankClick()
     }
 
+    /// 框选自动滚动的节拍器。指针移出窗格后用户可能手停在那儿不再产生 move 事件，
+    /// 只有它能让内容继续滚；tick 里判断是否还在窗外，移回窗格内就自己停掉。
+    Timer {
+        id: autoScrollTimer
+        interval: area.autoScrollInterval
+        repeat: true
+        onTriggered: area.autoScrollTick()
+    }
+
     /// Alt 是"随时可以松"的：拖动中手不动时 QML 拿不到修饰键，只能轮询。
     Timer {
         id: bandPoll
@@ -366,6 +477,8 @@ Item {
     onHeightChanged: relayout()
     onModelChanged: Qt.callLater(area.relayout)
     Component.onCompleted: relayout()
+    /// 窗格被销毁时（拆分/关闭/窗口关闭）不能留一个还在滚的定时器。
+    Component.onDestruction: area.stopAutoScroll()
 
     Repeater {
         id: paneRepeater

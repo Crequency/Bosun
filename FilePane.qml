@@ -261,10 +261,33 @@ Pane {
     /// 清空选择必须连"当前项"一起退掉：预览绑定的是 selectionPath，而 selectionPath
     /// 跟着 currentIndex 走——只清选中表，右侧预览会继续停在刚才那个文件上。
     function clearSelection() {
+        // Esc 会在拖动途中走到这里：框选虽然还没松手，但内容已经不该继续自动滚了。
+        if (pane.bandActive && pane.bandController) {
+            pane.bandController.suppressAutoScroll()
+        }
         privateState.selection = ({})
         privateState.anchorIndex = -1
         privateState.selectedCount = 0
         setCurrentIndex(-1)
+    }
+
+    /// 框选自动滚动用：按增量直接挪 contentY，返回是否真的挪动了。
+    ///
+    /// 这里刻意不走 SmoothScrollBar 的动画入口——那边是"目标值 + 动画"，
+    /// 逐个 16ms 帧反复重启动画只会被抹平成一跳一跳；框选要的是稳定匀速的累加。
+    /// 内容不超出时直接返回 false，调用方据此自然停手。
+    function scrollBy(delta) {
+        const view = pane.viewMode === "icons" ? iconGrid : list
+        const span = view.contentHeight - view.height
+        if (span <= 0 || delta === 0) {
+            return false
+        }
+        const next = Math.max(0, Math.min(span, view.contentY + delta))
+        if (Math.abs(next - view.contentY) < 0.01) {
+            return false
+        }
+        view.contentY = next
+        return true
     }
 
     function selectOnly(index) {
