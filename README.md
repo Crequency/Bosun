@@ -9,7 +9,7 @@
 [![Qt](https://img.shields.io/badge/Qt-6.8.3-41CD52?logo=qt&logoColor=white)](https://www.qt.io/)
 [![C++](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)](https://en.cppreference.com/w/cpp/20)
 [![Platform](https://img.shields.io/badge/Windows-11-0078D4?logo=windows11&logoColor=white)](#install)
-[![Version](https://img.shields.io/badge/version-0.2.1-blue)](https://github.com/Crequency/Bosun/releases)
+[![Version](https://img.shields.io/badge/version-0.2.2-blue)](https://github.com/Crequency/Bosun/releases)
 [![Docs](https://img.shields.io/badge/docs-dev--notes-informational)](docs/dev-notes.md)
 
 </div>
