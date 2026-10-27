@@ -336,6 +336,8 @@ Item {
 
             readonly property var rect: area.splitterRects[index]
             readonly property bool active: rect !== undefined && rect !== null
+            /// 边界线是竖的还是横的：row 分栏（左右并排）的分界线是竖线，把手也是竖的。
+            readonly property bool verticalBoundary: active && rect.horizontal
 
             visible: active
             x: active ? rect.x : 0
@@ -343,11 +345,15 @@ Item {
             width: active ? rect.width : 0
             height: active ? rect.height : 0
 
+            // 透明轨道 + 中心把手：整条 6 DIP 仍是命中区，但视觉只在分界线上留一小条。
+            // 以前整条高亮会把窗格之间切出一道色带，看着像内容被裁掉一块。
             Rectangle {
-                anchors.fill: parent
+                anchors.centerIn: parent
+                width: parent.verticalBoundary ? 4 : 28
+                height: parent.verticalBoundary ? 28 : 4
                 radius: 2
                 color: splitMouse.pressed ? "#4c9aff"
-                                          : (splitMouse.containsMouse ? "#3a3a3a" : "transparent")
+                                          : (splitMouse.containsMouse ? "#5a5a5a" : "#3a3a3a")
             }
 
             MouseArea {

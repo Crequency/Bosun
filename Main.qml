@@ -845,6 +845,31 @@ ApplicationWindow {
         id: mainSplit
         anchors.fill: parent
 
+        /// 分界线把手：轨道完全透明，视觉只有压在分界线中心的一小条。
+        /// 以前用默认样式的整条色带，两栏之间像被切开一道缝；把视觉收成中心长条后，
+        /// 两侧内容看起来是"一条线"隔开的。
+        ///
+        /// implicitWidth/implicitHeight 决定这条分界线占多少位——SplitView 会给 handle
+        /// 分配固定宽度，不写它就是 0，两侧内容会直接贴死、也没地方放把手。
+        handle: Item {
+            id: splitHandleItem
+            implicitWidth: mainSplit.orientation === Qt.Horizontal ? 6 : mainSplit.width
+            implicitHeight: mainSplit.orientation === Qt.Horizontal ? mainSplit.height : 6
+
+            // 附带属性在 handle 根项上求值：SplitHandle 的追踪对象挂的就是这个 handle 根项。
+            readonly property bool handlePressed: SplitHandle.pressed
+            readonly property bool handleHovered: SplitHandle.hovered
+
+            Rectangle {
+                anchors.centerIn: parent
+                width: mainSplit.orientation === Qt.Horizontal ? 4 : 28
+                height: mainSplit.orientation === Qt.Horizontal ? 28 : 4
+                radius: 2
+                color: splitHandleItem.handlePressed ? "#4c9aff"
+                       : (splitHandleItem.handleHovered ? "#5a5a5a" : "#3a3a3a")
+            }
+        }
+
         NavigationSidebar {
             SplitView.preferredWidth: 190
             SplitView.minimumWidth: 150
@@ -878,7 +903,9 @@ ApplicationWindow {
             }
             SplitView.preferredWidth: sidebar.stripWidth + (root.sidebarVisible ? root.sidebarWidth : 0)
             SplitView.minimumWidth: sidebar.stripWidth
-            SplitView.maximumWidth: sidebar.stripWidth + 420
+            /// 内容宽上限 720，同时不超过窗口宽度的 60%：再宽就把工作区挤没了，
+            /// 而窗口本身变窄时 720 的绝对值也没有意义。
+            SplitView.maximumWidth: sidebar.stripWidth + Math.round(Math.min(720, root.width * 0.6))
             activeTool: root.sidebarTool
             previewPath: root.activePane ? root.activePane.selectionPath : ""
             previewPaths: root.activePane ? root.activePane.selectedPaths() : []
