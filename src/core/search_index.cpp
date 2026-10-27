@@ -2,6 +2,7 @@
 
 #include "core/file_utils.h"
 #include "core/search_storage.h"
+#include "platform/everything_index.h"
 #include "platform/fs_walker.h"
 #include "platform/usn_journal.h"
 
@@ -329,10 +330,115 @@ bool buildFromUsnVolume(const QString &volumeRoot, bosun::SearchStorage &storage
     return true;
 }
 
+/// 把用户输入和索引根拼成 Everything 的查询串。
+///
+/// 为什么必须拼：Everything 按名字升序回前 N 条，如果只在本地按根过滤，根内的命中很可能
+/// 全被别的目录挤出前 N 条（本机实测「在 D:\Temp\Bosun-Test 里搜 note」只活下来 1 条，
+/// 而实际有 13 条）。它的 path: 过滤器是「路径包含」语义，正好能把回包压回根附近；
+/// 精确的前缀过滤仍在本地做一遍，语义不打折。多个根用 | 连（实测 1.4.1 支持）。
+/// 路径里不可能出现双引号（NTFS 文件名禁止），所以这里的引号不会被内容破坏。
+QString composeEverythingQuery(const QString &text, const QStringList &roots)
+{
+    if (roots.isEmpty()) {
+        return text;
+    }
+    QStringList filters;
+    filters.reserve(roots.size());
+    for (const QString &root : roots) {
+        filters.append(QStringLiteral("path:\"%1\"").arg(root));
+    }
+    return text + QLatin1Char(' ') + filters.join(QLatin1Char('|'));
+}
+
+/// Everything 的命中转成 QML 用的 QVariantList。
+///
+/// 这里补上两件 Everything 不做的事：
+///   - 根目录的精确过滤：查询串里的 path: 只是「路径包含」，边界会越过去
+///     （Bosun-Test 与 Bosun-Test2、C:\Program Files 与 C:\Program Files (x86)），
+///     所以再按前缀筛一遍；
+///   - 排序：后端换了，用户看到的顺序不该跟着跳，所以沿用本地索引那套
+///     「完全相等 > 前缀命中 > 位置靠前 > 路径短」。
+QVariantList buildEverythingHits(const QVector<bosun::platform::EverythingIndex::Hit> &raw,
+                                 const QStringList &roots, const QString &needle, int limit)
+{
+    struct Candidate
+    {
+        const bosun::platform::EverythingIndex::Hit *hit = nullptr;
+        quint32 rank = 0;     ///< 0 完全相等 / 1 前缀命中 / 2 子串命中
+        quint32 position = 0; ///< 命中的码元偏移，只在同 rank 时比较
+    };
+
+    const QString lowered = needle.toLower();
+    std::vector<Candidate> candidates;
+    candidates.reserve(size_t(raw.size()));
+    for (const bosun::platform::EverythingIndex::Hit &hit : raw) {
+        if (!roots.isEmpty()) {
+            bool insideRoot = false;
+            for (const QString &root : roots) {
+                if (hit.path.startsWith(root, Qt::CaseInsensitive)) {
+                    insideRoot = true;
+                    break;
+                }
+            }
+            if (!insideRoot) {
+                continue;
+            }
+        }
+
+        const QString nameKey = hit.name.toLower();
+        const qsizetype position = nameKey.indexOf(lowered);
+        if (position < 0) {
+            continue;
+        }
+
+        Candidate candidate;
+        candidate.hit = &hit;
+        candidate.rank = nameKey.size() == lowered.size() ? 0u : (position == 0 ? 1u : 2u);
+        candidate.position = quint32(position);
+        candidates.push_back(candidate);
+    }
+
+    std::sort(candidates.begin(), candidates.end(),
+              [](const Candidate &lhs, const Candidate &rhs) {
+                  if (lhs.rank != rhs.rank) {
+                      return lhs.rank < rhs.rank;
+                  }
+                  if (lhs.position != rhs.position) {
+                      return lhs.position < rhs.position;
+                  }
+                  const qsizetype leftLength = lhs.hit->path.size();
+                  const qsizetype rightLength = rhs.hit->path.size();
+                  if (leftLength != rightLength) {
+                      return leftLength < rightLength;
+                  }
+                  return lhs.hit->path < rhs.hit->path;
+              });
+
+    const size_t emitCount = std::min(candidates.size(), size_t(std::max(limit, 0)));
+    QVariantList hits;
+    hits.reserve(int(emitCount));
+    for (size_t index = 0; index < emitCount; ++index) {
+        const bosun::platform::EverythingIndex::Hit &hit = *candidates[index].hit;
+        const qint64 size = hit.isDir ? 0 : qint64(hit.size);
+
+        QVariantMap entry;
+        entry.insert(QStringLiteral("path"), hit.path);
+        entry.insert(QStringLiteral("name"), hit.name);
+        entry.insert(QStringLiteral("isDir"), hit.isDir);
+        entry.insert(QStringLiteral("size"), size);
+        entry.insert(QStringLiteral("sizeText"),
+                     hit.isDir ? QString()
+                               : (hit.sizeKnown ? bosun::formatSize(size) : QStringLiteral("—")));
+        hits.append(entry);
+    }
+    return hits;
+}
+
 } // namespace
 
 SearchIndex::SearchIndex(QObject *parent)
     : QObject(parent)
+    , m_everything(std::make_unique<bosun::platform::EverythingIndex>())
 {
 }
 
@@ -367,6 +473,10 @@ int SearchIndex::entryCount() const
     if (m_state == Building) {
         return m_liveCount.load(std::memory_order_relaxed);
     }
+    if (m_backend == Backend::Everything) {
+        // Everything 的条目数动辄几百万，int 装不下就先夹住——它只用于状态栏展示。
+        return int(std::min<quint64>(m_everythingItems, quint64(std::numeric_limits<int>::max())));
+    }
     return m_storage ? int(m_storage->itemCount()) : 0;
 }
 
@@ -383,6 +493,11 @@ void SearchIndex::build()
     m_cancel = std::make_shared<std::atomic_bool>(false);
     m_liveCount.store(0, std::memory_order_relaxed);
     m_lastProgressMs.store(0, std::memory_order_relaxed);
+
+    // Everything 已经维护好整盘索引：能连上就立刻可用，省掉自己扫一遍的几分钟。
+    if (attachEverything()) {
+        return;
+    }
 
     setState(Building, QStringLiteral("正在建立索引…"));
     emit progressChanged();
@@ -401,21 +516,35 @@ void SearchIndex::cancel()
     }
 }
 
-QVariantList SearchIndex::query(const QString &text, int limit) const
+QVariantList SearchIndex::query(const QString &text, int limit)
 {
     QVariantList hits;
-    if (!m_storage || m_state != Ready) {
-        return hits;
-    }
-
-    QString needle = text.trimmed().toLower();
-    if (needle.isEmpty()) {
+    const QString trimmed = text.trimmed();
+    if (trimmed.isEmpty()) {
         return hits;
     }
     if (limit <= 0) {
         limit = 200;
     }
     limit = std::min(limit, 1000);
+
+    if (m_backend == Backend::Everything) {
+        QVector<bosun::platform::EverythingIndex::Hit> raw;
+        QString error;
+        // 多要一些：根目录过滤之后还要够 limit 条。
+        const int wanted = std::min(limit * 3, 1000);
+        if (m_everything->query(composeEverythingQuery(trimmed, m_roots), wanted, &raw, &error)) {
+            return buildEverythingHits(raw, m_roots, trimmed, limit);
+        }
+        dropEverything(error);
+        return hits;
+    }
+
+    if (!m_storage || m_state != Ready) {
+        return hits;
+    }
+
+    QString needle = trimmed.toLower();
 
     const bosun::SearchStorage &storage = *m_storage;
     const std::vector<bosun::SearchStorage::Item> &items = storage.items();
@@ -481,6 +610,43 @@ QVariantList SearchIndex::query(const QString &text, int limit) const
         hits.append(hit);
     }
     return hits;
+}
+
+bool SearchIndex::attachEverything()
+{
+    if (!m_everything || !m_everything->probe()) {
+        return false;
+    }
+
+    // 切到 Everything 就把本地索引整个放掉：百万条路径几百 MB，留着也再不会有人查。
+    m_storage.reset();
+    m_backend = Backend::Everything;
+    m_everythingItems = m_everything->totalItems();
+    m_liveCount.store(int(std::min<quint64>(m_everythingItems, quint64(std::numeric_limits<int>::max()))),
+                      std::memory_order_relaxed);
+
+    m_routeText = m_everything->backendText();
+    setState(Ready, QStringLiteral("%1 · %2 项 · 不建本地索引")
+                        .arg(m_routeText, formatCount(m_everythingItems)));
+    emit progressChanged();
+    emit buildFinished(true);
+    return true;
+}
+
+void SearchIndex::dropEverything(const QString &reason)
+{
+    if (m_everything) {
+        m_everything->disable();
+    }
+    m_backend = Backend::Local;
+    m_everythingItems = 0;
+    m_routeText.clear();
+    setState(Idle, QStringLiteral("Everything 不可用（%1），回退本地索引…").arg(reason));
+
+    // 现在还在 query() 里（QML 的搜索刷新调进来的），直接 build() 等于在同一个调用栈上
+    // 重入索引状态机；交给事件循环更稳。QML 只在 Idle/Failed 时才会自己 build()，
+    // 所以不主动排这一下的话，用户得关掉搜索框重开才有结果。
+    QMetaObject::invokeMethod(this, [this] { build(); }, Qt::QueuedConnection);
 }
 
 void SearchIndex::setState(State state, const QString &status)
