@@ -28,6 +28,14 @@ Pane {
     /// 窗格变窄时先丢掉"修改时间/类型"两列，名称与大小优先。
     readonly property bool narrow: width < 720
 
+    /// 框选交给工作区（PaneArea）统一做：矩形要能跨出窗格（按住 Alt）、视觉层也在那一层。
+    /// bandController 为 null 时框选关闭（正常运行时 PaneHost 一定会传）。
+    property var bandController: null
+    property string bandPaneId: ""
+    property bool bandActive: false
+    /// 按下时是否按着 Ctrl：决定"点空白"是清空还是保留。
+    property bool ctrlAtPress: false
+
     /// 列表左侧的固定空白：行的命中区与高亮都从这里开始，于是贴着左边缘也能起手拖框，
     /// 而不会先落到某一行上。列头与行内容的缩进在此基础上叠加。
     readonly property int gutter: 14
@@ -298,6 +306,33 @@ Pane {
         }
         privateState.selection = map
         privateState.anchorIndex = 0
+        syncSelectionCount()
+    }
+
+    /// 把一个 item 内的点换算到工作区坐标，交给 PaneArea 画框。
+    function bandPoint(item, x, y) {
+        return pane.bandController ? item.mapToItem(pane.bandController, x, y) : Qt.point(x, y)
+    }
+
+    /// 跨 split 框选：PaneArea 传进来的矩形是窗格坐标，这里换算到列表/图标视图坐标再选。
+    function selectRowsInPaneRect(x, y, w, h, base) {
+        const view = pane.viewMode === "icons" ? iconGrid : list
+        const origin = view.mapFromItem(pane, x, y)
+        selectRowsInRect(Qt.rect(origin.x, origin.y, w, h), base)
+    }
+
+    /// 恢复成某个选择快照：跨 split 框选时松开 Alt，其它窗格要退回基线。
+    function applySelection(snapshot) {
+        const map = ({})
+        if (snapshot) {
+            for (const key in snapshot) {
+                if (snapshot[key] === true) {
+                    map[key] = true
+                }
+            }
+        }
+        privateState.selection = map
+        privateState.anchorIndex = -1
         syncSelectionCount()
     }
 
@@ -918,13 +953,6 @@ Pane {
                 anchors.fill: parent
                 acceptedButtons: Qt.LeftButton | Qt.RightButton
 
-                property real originX: 0
-                property real originY: 0
-                property bool banding: false
-                property var bandBase: ({})
-                /// 按下时是否按着 Ctrl：松开时要据此决定"点空白"是否保留原有选择。
-                property bool ctrlAtPress: false
-
                 onPressed: function (mouse) {
                     if (mouse.button === Qt.RightButton) {
                         pane.clearSelection()
@@ -936,45 +964,32 @@ Pane {
                         }
                         return
                     }
+                    // 按下只记状态：这一下到底是"单击空白"还是"拖拽框选"，等移动超过阈值才知道。
+                    // 以前按下就 clearSelection，轻点与拖框混在一起，还会先把选择闪一下清掉。
                     pane.activated()
-                    ctrlAtPress = (mouse.modifiers & Qt.ControlModifier) !== 0
-                    if (!ctrlAtPress) {
-                        pane.clearSelection()
+                    pane.ctrlAtPress = (mouse.modifiers & Qt.ControlModifier) !== 0
+                    pane.bandActive = true
+                    if (pane.bandController) {
+                        const point = pane.bandPoint(detailsEmpty, mouse.x, mouse.y)
+                        pane.bandController.bandPress(pane.bandPaneId, point.x, point.y, pane.ctrlAtPress)
                     }
-                    bandBase = pane.selectionSnapshot()
-                    originX = mouse.x
-                    originY = mouse.y
-                    banding = true
-                    band.x = mouse.x
-                    band.y = mouse.y
-                    band.width = 0
-                    band.height = 0
-                    band.visible = true
                 }
                 onPositionChanged: function (mouse) {
-                    if (!banding) {
+                    if (!pane.bandActive || !pane.bandController) {
                         return
                     }
-                    band.x = Math.min(originX, mouse.x)
-                    band.y = Math.min(originY, mouse.y)
-                    band.width = Math.abs(mouse.x - originX)
-                    band.height = Math.abs(mouse.y - originY)
-                    // 拖动过程中实时高亮：框住哪些就选哪些（以起始选择为基线，避免反复叠加）
-                    pane.selectRowsInRect(Qt.rect(band.x, band.y, band.width, band.height), bandBase)
+                    const point = pane.bandPoint(detailsEmpty, mouse.x, mouse.y)
+                    pane.bandController.bandMove(point.x, point.y)
                 }
                 onReleased: function (mouse) {
-                    if (!banding) {
+                    if (!pane.bandActive) {
                         return
                     }
-                    banding = false
-                    band.visible = false
-                    if (band.width >= 3 || band.height >= 3) {
-                        pane.selectRowsInRect(Qt.rect(band.x, band.y, band.width, band.height), bandBase)
-                        // 框了一圈却一个都没框到：等同于点了空白，连当前项一起清掉。
-                        if (pane.selectedCount === 0) {
-                            pane.clearSelection()
-                        }
-                    } else if (!ctrlAtPress) {
+                    pane.bandActive = false
+                    if (pane.bandController) {
+                        const point = pane.bandPoint(detailsEmpty, mouse.x, mouse.y)
+                        pane.bandController.bandRelease(point.x, point.y, pane.ctrlAtPress)
+                    } else if (!pane.ctrlAtPress) {
                         pane.clearSelection()
                     }
                 }
@@ -1129,13 +1144,6 @@ Pane {
             }
             }
 
-            Rectangle {
-                id: band
-                visible: false
-                color: "#3a4c9aff"
-                border.color: "#4c9aff"
-                border.width: 1
-            }
         }
 
         Item {
@@ -1147,12 +1155,6 @@ Pane {
                 id: iconsEmpty
                 anchors.fill: parent
                 acceptedButtons: Qt.LeftButton | Qt.RightButton
-
-                property real originX: 0
-                property real originY: 0
-                property bool banding: false
-                property var bandBase: ({})
-                property bool ctrlAtPress: false
 
                 onPressed: function (mouse) {
                     if (mouse.button === Qt.RightButton) {
@@ -1166,42 +1168,29 @@ Pane {
                         return
                     }
                     pane.activated()
-                    ctrlAtPress = (mouse.modifiers & Qt.ControlModifier) !== 0
-                    if (!ctrlAtPress) {
-                        pane.clearSelection()
+                    pane.ctrlAtPress = (mouse.modifiers & Qt.ControlModifier) !== 0
+                    pane.bandActive = true
+                    if (pane.bandController) {
+                        const point = pane.bandPoint(iconsEmpty, mouse.x, mouse.y)
+                        pane.bandController.bandPress(pane.bandPaneId, point.x, point.y, pane.ctrlAtPress)
                     }
-                    bandBase = pane.selectionSnapshot()
-                    originX = mouse.x
-                    originY = mouse.y
-                    banding = true
-                    iconBand.x = mouse.x
-                    iconBand.y = mouse.y
-                    iconBand.width = 0
-                    iconBand.height = 0
-                    iconBand.visible = true
                 }
                 onPositionChanged: function (mouse) {
-                    if (!banding) {
+                    if (!pane.bandActive || !pane.bandController) {
                         return
                     }
-                    iconBand.x = Math.min(originX, mouse.x)
-                    iconBand.y = Math.min(originY, mouse.y)
-                    iconBand.width = Math.abs(mouse.x - originX)
-                    iconBand.height = Math.abs(mouse.y - originY)
-                    pane.selectRowsInRect(Qt.rect(iconBand.x, iconBand.y, iconBand.width, iconBand.height), bandBase)
+                    const point = pane.bandPoint(iconsEmpty, mouse.x, mouse.y)
+                    pane.bandController.bandMove(point.x, point.y)
                 }
                 onReleased: function (mouse) {
-                    if (!banding) {
+                    if (!pane.bandActive) {
                         return
                     }
-                    banding = false
-                    iconBand.visible = false
-                    if (iconBand.width >= 3 || iconBand.height >= 3) {
-                        pane.selectRowsInRect(Qt.rect(iconBand.x, iconBand.y, iconBand.width, iconBand.height), bandBase)
-                        if (pane.selectedCount === 0) {
-                            pane.clearSelection()
-                        }
-                    } else if (!ctrlAtPress) {
+                    pane.bandActive = false
+                    if (pane.bandController) {
+                        const point = pane.bandPoint(iconsEmpty, mouse.x, mouse.y)
+                        pane.bandController.bandRelease(point.x, point.y, pane.ctrlAtPress)
+                    } else if (!pane.ctrlAtPress) {
                         pane.clearSelection()
                     }
                 }
@@ -1343,13 +1332,6 @@ Pane {
             }
             }
 
-            Rectangle {
-                id: iconBand
-                visible: false
-                color: "#3a4c9aff"
-                border.color: "#4c9aff"
-                border.width: 1
-            }
         }
 
         Rectangle {

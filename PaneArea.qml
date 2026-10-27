@@ -1,12 +1,15 @@
 import QtQuick
 
-/// 工作区：把分栏树摆成一群绝对定位的窗格 + 分隔条。
+/// 工作区：把分栏树摆成一群绝对定位的窗格 + 分隔条，并统一处理框选。
 ///
 /// 为什么不用嵌套 SplitView：QML 不允许组件直接或间接实例化自己（拆成
 /// SplitNode / SplitBranch 两个文件照样会被判成 cyclic dependency），而分栏树天然是递归的。
 /// 这里把递归收进 JS：一次遍历算出所有矩形，再用 Repeater + 绝对定位摆放。
 /// 换来的两个好处是默认 SplitView 给不了的——分隔条宽度可控（6 DIP 才抓得住）、
 /// 分隔条双击均分。
+///
+/// 框选也放在这一层而不是各个 FilePane 里：按住 Alt 时矩形要能跨出起始窗格，
+/// 视觉层得盖在所有窗格之上，选择要按各窗格实际覆盖的矩形分发下去。
 Item {
     id: area
 
@@ -24,6 +27,8 @@ Item {
     readonly property int minimumPaneHeight: 180
     /// 4 格上限 → 最多 3 条分隔条。delegate 数量写死，拖动时才不会重建。
     readonly property int maxSplitters: 3
+    /// 超过这个位移才算"拖拽"：不到它就是单击。
+    readonly property int bandThreshold: 4
 
     /// 叶子窗格 id 列表，直接作为窗格 Repeater 的 model。
     readonly property var leafIds: {
@@ -33,6 +38,23 @@ Item {
 
     /// 分隔条矩形，由 relayout() 产出。
     property var splitterRects: []
+
+    // ---- 框选状态 ----------------------------------------------------------
+
+    property bool bandActive: false
+    property bool bandMoved: false
+    /// 是否扩展到其它窗格（按住 Alt）。
+    property bool bandCross: false
+    property string bandPaneId: ""
+    property real bandOriginX: 0
+    property real bandOriginY: 0
+    property real bandLastX: 0
+    property real bandLastY: 0
+    /// 按下时是否按着 Ctrl：框选是叠加还是替换。
+    property bool bandExtend: false
+    /// 每个窗格在框选开始时的选择，作为每帧重算的基线。
+    property var bandBases: ({})
+    property var bandRect: Qt.rect(0, 0, 0, 0)
 
     function leavesOf(node) {
         if (!node) {
@@ -92,6 +114,159 @@ Item {
         area.splitterRects = out.splitters
     }
 
+    /// 某个窗格在工作区坐标里的矩形。
+    function paneRectOf(id) {
+        const paneHost = area.host && area.host.paneHosts ? area.host.paneHosts[id] : null
+        if (!paneHost) {
+            return Qt.rect(0, 0, 0, 0)
+        }
+        const origin = paneHost.mapToItem(area, 0, 0)
+        return Qt.rect(origin.x, origin.y, paneHost.width, paneHost.height)
+    }
+
+    function intersect(a, b) {
+        const x0 = Math.max(a.x, b.x)
+        const y0 = Math.max(a.y, b.y)
+        const x1 = Math.min(a.x + a.width, b.x + b.width)
+        const y1 = Math.min(a.y + a.height, b.y + b.height)
+        return Qt.rect(x0, y0, Math.max(0, x1 - x0), Math.max(0, y1 - y0))
+    }
+
+    function bandSnapshots() {
+        const out = ({})
+        const ids = area.leafIds
+        for (let i = 0; i < ids.length; ++i) {
+            const paneHost = area.host.paneHosts[ids[i]]
+            out[ids[i]] = paneHost ? paneHost.selectionSnapshot() : ({})
+        }
+        return out
+    }
+
+    /// 从某个窗格开始框选。坐标是工作区坐标，起手的窗格由 paneId 给出。
+    function bandPress(paneId, x, y, extend) {
+        area.bandPaneId = paneId
+        area.bandOriginX = x
+        area.bandOriginY = y
+        area.bandLastX = x
+        area.bandLastY = y
+        area.bandExtend = extend
+        area.bandActive = true
+        area.bandMoved = false
+        area.bandCross = keyboard.altPressed()
+        area.bandBases = area.bandSnapshots()
+        area.bandRect = Qt.rect(x, y, 0, 0)
+        bandPoll.running = true
+    }
+
+    function bandMove(x, y) {
+        if (!area.bandActive) {
+            return
+        }
+        area.bandLastX = x
+        area.bandLastY = y
+        if (!area.bandMoved) {
+            if (Math.abs(x - area.bandOriginX) < area.bandThreshold
+                    && Math.abs(y - area.bandOriginY) < area.bandThreshold) {
+                return
+            }
+            area.bandMoved = true
+        }
+        area.applyBand()
+    }
+
+    /// 按当前起点/终点/是否跨 split 重算矩形并分发选择。
+    /// 每帧都从基线重算（而不是累加），所以松开 Alt 会立刻退回"只作用于起始窗格"。
+    function applyBand() {
+        const source = area.paneRectOf(area.bandPaneId)
+        let x0 = Math.min(area.bandOriginX, area.bandLastX)
+        let x1 = Math.max(area.bandOriginX, area.bandLastX)
+        let y0 = Math.min(area.bandOriginY, area.bandLastY)
+        let y1 = Math.max(area.bandOriginY, area.bandLastY)
+        if (!area.bandCross) {
+            x0 = Math.max(x0, source.x)
+            y0 = Math.max(y0, source.y)
+            x1 = Math.min(x1, source.x + source.width)
+            y1 = Math.min(y1, source.y + source.height)
+        }
+        const rect = Qt.rect(x0, y0, Math.max(0, x1 - x0), Math.max(0, y1 - y0))
+        area.bandRect = rect
+
+        const ids = area.leafIds
+        for (let i = 0; i < ids.length; ++i) {
+            const id = ids[i]
+            const paneHost = area.host.paneHosts[id]
+            if (!paneHost) {
+                continue
+            }
+            const pane = area.paneRectOf(id)
+            const base = area.bandBases[id]
+            const clipped = area.intersect(rect, pane)
+            if (clipped.width <= 0 || clipped.height <= 0) {
+                paneHost.applySelection(base)
+                continue
+            }
+            if (id === area.bandPaneId || area.bandCross) {
+                paneHost.selectRowsInPaneRect(clipped.x - pane.x, clipped.y - pane.y,
+                                              clipped.width, clipped.height, base)
+            } else {
+                paneHost.applySelection(base)
+            }
+        }
+    }
+
+    function bandRelease(x, y, extend) {
+        bandPoll.running = false
+        if (!area.bandActive) {
+            return
+        }
+        area.bandLastX = x
+        area.bandLastY = y
+        const ids = area.leafIds
+        if (!area.bandMoved) {
+            // 没拖动 = 单击空白：非 Ctrl 时清空；其它窗格一律回到基线。
+            for (let i = 0; i < ids.length; ++i) {
+                const paneHost = area.host.paneHosts[ids[i]]
+                if (!paneHost) {
+                    continue
+                }
+                if (ids[i] === area.bandPaneId) {
+                    if (!extend) {
+                        paneHost.clearSelection()
+                    }
+                } else {
+                    paneHost.applySelection(area.bandBases[ids[i]])
+                }
+            }
+        } else {
+            area.applyBand()
+            // 框空了（且不是叠加模式）：连"当前项"一起退掉，否则预览会留在上一个文件上。
+            if (!extend) {
+                const paneHost = area.host.paneHosts[area.bandPaneId]
+                if (paneHost && paneHost.selectedCount === 0) {
+                    paneHost.clearSelection()
+                }
+            }
+        }
+        area.bandActive = false
+        area.bandMoved = false
+    }
+
+    /// Alt 是"随时可以松"的：拖动中手不动时 QML 拿不到修饰键，只能轮询。
+    Timer {
+        id: bandPoll
+        interval: 40
+        repeat: true
+        onTriggered: {
+            const alt = keyboard.altPressed()
+            if (alt !== area.bandCross) {
+                area.bandCross = alt
+                if (area.bandActive && area.bandMoved) {
+                    area.applyBand()
+                }
+            }
+        }
+    }
+
     onWidthChanged: relayout()
     onHeightChanged: relayout()
     onModelChanged: Qt.callLater(area.relayout)
@@ -146,16 +321,18 @@ Item {
                 anchors.fill: parent
                 hoverEnabled: true
                 acceptedButtons: Qt.LeftButton
-                cursorShape: splitMouse.pressed || splitMouse.containsMouse
-                             ? Qt.SplitHCursor  // 占位，真实值下面按方向覆盖
-                             : Qt.ArrowCursor
+                cursorShape: Qt.ArrowCursor
 
                 property real pressPos: 0
                 property real pressFirst: 0
 
                 /// 光标方向按分隔条方向走：水平分隔条（上下分栏）用上下箭头。
-                onContainsMouseChanged: if (containsMouse && active) {
-                    cursorShape = rect.horizontal ? Qt.SplitHCursor : Qt.SplitVCursor
+                onContainsMouseChanged: {
+                    if (containsMouse && active) {
+                        cursorShape = rect.horizontal ? Qt.SplitHCursor : Qt.SplitVCursor
+                    } else if (!pressed) {
+                        cursorShape = Qt.ArrowCursor
+                    }
                 }
 
                 onPressed: function (mouse) {
@@ -196,5 +373,18 @@ Item {
                 }
             }
         }
+    }
+
+    /// 框选矩形：盖在所有窗格之上（声明在窗格 Repeater 之后）。
+    Rectangle {
+        x: area.bandRect.x
+        y: area.bandRect.y
+        width: area.bandRect.width
+        height: area.bandRect.height
+        visible: area.bandActive && area.bandMoved
+        color: "#3a4c9aff"
+        border.width: 1
+        /// 跨 split 时描边换成亮一档，提示"这一框会选到别的窗格"。
+        border.color: area.bandCross ? "#8ec0ff" : "#4c9aff"
     }
 }

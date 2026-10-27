@@ -11,6 +11,7 @@
 #include <QQuickWindow>
 
 #include "platform/gpu_info.h"
+#include "platform/keyboard_state.h"
 #include <QTimer>
 
 #include <QElapsedTimer>
@@ -311,6 +312,10 @@ int main(int argc, char *argv[])
     // 关于面板要不要做实时背景模糊，取决于渲染后端是不是真 GPU（见 gpu_info.h）。
     auto *graphicsInfo = new bosun::platform::GpuInfo(&app);
     engine.rootContext()->setContextProperty(QStringLiteral("graphicsInfo"), graphicsInfo);
+
+    // 框选期间要能随时读到 Alt（拖动中手不动时 QML 拿不到修饰键）。
+    auto *keyboard = new bosun::platform::KeyboardState(&app);
+    engine.rootContext()->setContextProperty(QStringLiteral("keyboard"), keyboard);
 
     // 窗口创建后再下发 backdrop：先要原生 HWND，也要等 QML 把窗口色和 frameless flag 设好。
     QObject::connect(

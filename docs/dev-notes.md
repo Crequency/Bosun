@@ -492,4 +492,22 @@ qt.qml.typeresolution.cycle: Cyclic dependency detected between
 `sidebarGeometry` 里的 x/y 是 SplitView 坐标系（SplitView 从窗口 y=48 开始）。
 想点边栏图标栏里的按钮，窗口坐标要 `48 + 8 + 15`，直接拿 23 去点是点在标题栏上。
 
+### 19.5 框选要跨 split，就不能留在 FilePane 里
+
+原来每个 `FilePane` 自己在 `detailsEmpty` 里画框、自己算选中。要支持"按住 Alt 跨 split 框选"之后
+这条路走不通了：矩形要能盖出窗格之外，选中要按各窗格被覆盖的比例分发。
+
+现在：手势识别留在 `FilePane`（它知道自己点在哪），**状态与视觉搬到 `PaneArea`**——
+
+- `bandPress / bandMove / bandRelease` 传到工作区，坐标统一用工作区坐标；
+- 每帧从"框选开始时的基线"重算：矩形裁剪到起始窗格，或者（按住 Alt）裁剪到整个工作区；
+  逐窗格求交集，交给该窗格 `selectRowsInPaneRect()`（内部再换算到列表坐标）；
+- 所以**松开 Alt 立刻回退**：下一帧重算时没跨出去的窗格恢复成基线，
+  只留起始窗格还带着框选结果。
+- Alt 状态用 40ms 定时器轮询 `keyboard.altPressed()`（C++ `QGuiApplication::queryKeyboardModifiers()`）：
+  QML 只在鼠标事件里拿得到修饰键，拖动中手不动、只松 Alt 的情况必须靠轮询。
+
+**单击与拖拽的分界**：按下只记状态，位移超过 4 DIP 才进入框选；没超过就按单击处理
+（空白处清空选择，Ctrl 按下时保留）。以前按下就 `clearSelection()`，轻点与拖框混在一起。
+
 

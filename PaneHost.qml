@@ -46,6 +46,9 @@ Item {
         showSplitButtons: host.active
         canSplitRow: host.splitAllowedRow
         canSplitColumn: host.splitAllowedColumn
+        // 框选统一交给工作区处理：矩形要能跨出窗格（Alt），视觉层也在那一层。
+        bandController: host.owner ? host.owner.paneAreaRef : null
+        bandPaneId: host.paneId
 
         onActivated: if (host.owner) {
             host.owner.activatePane(host.paneId)
@@ -105,6 +108,9 @@ Item {
     function initDefaultPath() { pane.initDefaultPath() }
     function revealPath(target) { pane.revealPath(target) }
     function currentIndex() { return pane.currentIndex() }
+    function selectionSnapshot() { return pane.selectionSnapshot() }
+    function applySelection(snapshot) { pane.applySelection(snapshot) }
+    function selectRowsInPaneRect(x, y, w, h, base) { pane.selectRowsInPaneRect(x, y, w, h, base) }
 
     Component.onCompleted: {
         if (!owner) {

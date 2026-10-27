@@ -45,6 +45,8 @@ ApplicationWindow {
     property var activePane: null
     /// paneId → PaneHost 的登记表，窗格销毁时自己摘除。
     property var paneHosts: ({})
+    /// 工作区对象（PaneArea）：框选、分栏手指令都转给它。
+    property var paneAreaRef: null
     /// 窗口是否真的处于激活态：由 titleChrome 从 WM_ACTIVATE/WM_NCACTIVATE 跟踪，
     /// 比 QWindow::active 可靠（子类化 WndProc 后 Qt 的 active 会滞后）。
     readonly property bool windowActive: titleChrome.windowActive
@@ -852,6 +854,7 @@ ApplicationWindow {
         /// 工作区：分栏树在这里被摆成一群绝对定位的窗格 + 可拖分隔条。
         PaneArea {
             id: paneArea
+            Component.onCompleted: root.paneAreaRef = paneArea
             SplitView.fillWidth: true
             SplitView.fillHeight: true
             model: root.layoutTree

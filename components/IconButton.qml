@@ -115,7 +115,9 @@ AbstractButton {
 
         Label {
             visible: control.iconName.length > 0
-            Layout.alignment: Qt.AlignVCenter
+            // 纯图标按钮经常被 anchors.fill 拉宽（边栏那 30×30 的图标栏就是），
+            // RowLayout 会把多余宽度留在右侧，图标就偏左了 —— 无文字时水平居中。
+            Layout.alignment: control.text.length > 0 ? Qt.AlignVCenter : Qt.AlignCenter
             text: icons.glyph(control.iconName, control.iconFilled)
             font.family: icons.fontFamily
             font.pixelSize: control.iconSize
