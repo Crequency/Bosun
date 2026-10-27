@@ -1466,6 +1466,8 @@ Pane {
 
     ShellContextMenu {
         id: shellMenu
+        // 重命名走应用自己的流程：FilePane → PaneHost → Main.beginRename()
+        onRenameRequested: pane.renameRequested()
         onCommandTriggered: function (action, paths) {
             if (action === "copy-path") {
                 shellMenu.setClipboardText(paths.join("\n"))
