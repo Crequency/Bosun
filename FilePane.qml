@@ -35,6 +35,10 @@ Pane {
     property bool bandActive: false
     /// 按下时是否按着 Ctrl：决定"点空白"是清空还是保留。
     property bool ctrlAtPress: false
+    /// 这次按下是不是落在"已选中"的行上：是则拖动＝拖放，否则拖动＝框选。
+    property bool rowDragMode: false
+    /// 已选中行上按下时暂存的行号，松开（未拖动）时才执行收缩/取消选中。
+    property int pendingRowPress: -1
 
     /// 列表左侧的固定空白：行的命中区与高亮都从这里开始，于是贴着左边缘也能起手拖框，
     /// 而不会先落到某一行上。列头与行内容的缩进在此基础上叠加。
@@ -448,10 +452,27 @@ Pane {
         return index >= 0 && tabbed.current.isDirAt(index)
     }
 
+    /// 双击 / 回车：目录进去，文件交给系统默认程序打开。
+    /// 用 Qt.openUrlExternally（底层是 QDesktopServices），不必为"打开"另加一层 C++。
     function openRow(row) {
-        if (tabbed.current && tabbed.current.isDirAt(row)) {
-            navigate(tabbed.current.pathAt(row))
+        if (!tabbed.current || row < 0 || row >= tabbed.current.count) {
+            return
         }
+        const target = tabbed.current.pathAt(row)
+        if (tabbed.current.isDirAt(row)) {
+            navigate(target)
+            return
+        }
+        openExternally(target)
+    }
+
+    function openExternally(target) {
+        if (!target || target.length === 0) {
+            return
+        }
+        // 逐段编码：文件名里可能有空格、中文、# 之类，整串 encodeURI 会把 # 当锚点。
+        const encoded = target.split("\\").join("/").split("/").map(encodeURIComponent).join("/")
+        Qt.openUrlExternally("file:///" + encoded)
     }
 
     function updateSelection() {
@@ -1116,16 +1137,27 @@ Pane {
                             shellMenu.show(pane, pane.selectedPaths(), globalPoint.x, globalPoint.y)
                             return
                         }
-                        pane.handleRowPress(row.index, mouse.modifiers)
+                        // 按下点这一行原本是否已选中，决定这次拖动是"拖文件"还是"框选"：
+                        //   已选中 → 老规矩，拖动即拖放（多选时拖的是整组）；
+                        //   未选中 → 这一下先选中它，随后拖动就是框选（框外的行会落选）。
+                        const wasSelected = pane.isRowSelected(row.index)
+                        pane.ctrlAtPress = (mouse.modifiers & Qt.ControlModifier) !== 0
+                        pane.rowDragMode = wasSelected
+                        if (wasSelected) {
+                            // 已选中时按下不改选择：多选状态下要能把整组一起拖走，
+                            // 单击的收缩/取消选中留到松开（没拖动）时再判。
+                            pane.pendingRowPress = row.index
+                        } else {
+                            pane.handleRowPress(row.index, mouse.modifiers)
+                            pane.pendingRowPress = -1
+                        }
                         pane.activated()
                         pressX = mouse.x
                         pressY = mouse.y
                         dragStarted = false
-                        // 行上也能起手框选：按下先挂上框选状态（此时还不显示框），
-                        // 位移过阈值才算框选，否则松手就是普通单击。
-                        pane.ctrlAtPress = (mouse.modifiers & Qt.ControlModifier) !== 0
-                        pane.bandActive = true
-                        if (pane.bandController) {
+                        pane.bandActive = false
+                        if (!pane.rowDragMode && pane.bandController) {
+                            pane.bandActive = true
                             const point = rowMouse.mapToItem(pane.bandController, mouse.x, mouse.y)
                             pane.bandController.bandPress(pane.bandPaneId, point.x, point.y,
                                                           pane.ctrlAtPress, true)
@@ -1135,50 +1167,47 @@ Pane {
                         if (!pressed) {
                             return
                         }
-                        if (pane.bandController && pane.bandActive) {
-                            const world = rowMouse.mapToItem(pane.bandController, mouse.x, mouse.y)
-                            pane.bandController.bandMove(world.x, world.y)
-                            if (pane.bandController.bandMoved && !dragStarted) {
-                                // 拖出窗格边界 = 这不是框选，是要把文件拖走：
-                                // 撤掉框选（选择回基线）再起拖放。
-                                const local = rowMouse.mapToItem(pane, mouse.x, mouse.y)
-                                const inside = local.x >= 0 && local.y >= 0
-                                               && local.x <= pane.width && local.y <= pane.height
-                                if (!inside) {
-                                    pane.bandController.bandCancel()
-                                    pane.bandActive = false
-                                    dragStarted = true
-                                    if (!pane.isRowSelected(row.index)) {
-                                        pane.selectOnly(row.index)
-                                    }
-                                    pane.setCurrentIndex(row.index)
-                                    pane.activated()
-                                    dragHelper.startFileDrag(row, pane.selectedPaths(), false)
-                                }
-                            }
-                            return
-                        }
-                        // 没有框选控制器时的退化路径：老行为，超过阈值直接拖文件。
                         if (dragStarted) {
                             return
                         }
-                        if (Math.abs(mouse.x - pressX) < 5 && Math.abs(mouse.y - pressY) < 5) {
+                        if (pane.rowDragMode) {
+                            // 按下时这一行已选中：拖动就是拖放（多选时拖整组）。
+                            if (Math.abs(mouse.x - pressX) < 5 && Math.abs(mouse.y - pressY) < 5) {
+                                return
+                            }
+                            dragStarted = true
+                            pane.setCurrentIndex(row.index)
+                            pane.activated()
+                            dragHelper.startFileDrag(row, pane.selectedPaths(), false)
                             return
                         }
-                        dragStarted = true
-                        if (!pane.isRowSelected(row.index)) {
-                            pane.selectOnly(row.index)
+                        if (pane.bandController && pane.bandActive) {
+                            const world = rowMouse.mapToItem(pane.bandController, mouse.x, mouse.y)
+                            pane.bandController.bandMove(world.x, world.y)
                         }
-                        pane.setCurrentIndex(row.index)
-                        pane.activated()
-                        dragHelper.startFileDrag(row, pane.selectedPaths(), false)
                     }
                     onReleased: function (mouse) {
+                        if (pane.rowDragMode) {
+                            // 拖着走：选择已经是对的，什么都不用做。
+                            if (!dragStarted && pane.pendingRowPress === row.index) {
+                                // 没拖动 = 单击已经选中的行：收缩成单选，Ctrl 则取消选中。
+                                if (pane.ctrlAtPress) {
+                                    pane.toggleRow(row.index)
+                                } else {
+                                    pane.selectOnly(row.index)
+                                    pane.setCurrentIndex(row.index)
+                                }
+                            }
+                            pane.pendingRowPress = -1
+                            pane.rowDragMode = false
+                            return
+                        }
                         if (pane.bandController && pane.bandActive) {
                             const world = rowMouse.mapToItem(pane.bandController, mouse.x, mouse.y)
                             pane.bandController.bandRelease(world.x, world.y, pane.ctrlAtPress)
-                            pane.bandActive = false
                         }
+                        pane.bandActive = false
+                        pane.pendingRowPress = -1
                     }
                     onDoubleClicked: {
                         pane.activated()
