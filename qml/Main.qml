@@ -290,6 +290,11 @@ ApplicationWindow {
 
                 "aboutVisible": aboutDialog.visible,
                 // 设置窗口：是否打开 + 关键项当前值（验收断言用）。
+                // 标题栏三段布局的几何：验收要断言"齿轮不与搜索框/窗口按钮相交且间隔 ≥8"。
+                "windowSize": [root.width, root.height],
+                "searchFieldRect": root.rectOf(searchField),
+                "settingsButtonRect": root.rectOf(settingsButton),
+                "captionButtonsRect": root.rectOf(captionRow),
                 "settingsOpen": settingsWindow.visible,
                 "settingsPage": settingsWindow.pageId,
                 // 设置值直接取存储快照：和设置窗口里显示的是同一份数据。
@@ -904,6 +909,19 @@ ApplicationWindow {
         settingsWindow.open()
     }
 
+    /// 控件在窗口客户区里的矩形，用 [x, y, w, h] 数组表示。
+    /// 为什么要数组：Qt.rect 塞进 QVariantMap 再转 JSON 会变成 null，断言不了。
+    function rectOf(item) {
+        if (!item) {
+            return [0, 0, 0, 0]
+        }
+        // mapToItem(null) = 场景（窗口客户区）坐标：header 不在 contentItem 里，
+        // 用 contentItem 当参考系会把标题栏算到负 y 上。
+        const origin = item.mapToItem(null, 0, 0)
+        return [Math.round(origin.x), Math.round(origin.y),
+                Math.round(item.width), Math.round(item.height)]
+    }
+
     /// 设置 → 窗口层的实时同步：工具栏开关写 SettingsStore.showHidden、设置窗口改
     /// sidebar.width 时，都要回灌到 root（PaneHost 再从 root.showHidden 分发给各窗格）。
     Connections {
@@ -1236,10 +1254,16 @@ ApplicationWindow {
                 onDoubleClicked: titleChrome.toggleMaximize(root)
             }
 
+            /// 标题栏分三段、各自独立：左（品牌）/ 右（搜索框 + 齿轮）/ 窗口按钮。
+            /// 以前搜索框和齿轮都靠 rightMargin 猜位置，齿轮直接被压到搜索框边框上；
+            /// 现在右段整体锚在 captionRow 左侧，搜索框与齿轮是同一 RowLayout 里的两个槽位，
+            /// 由 spacing 保证间距，宽度变化时只有搜索框被压缩，齿轮固定 32×32。
             RowLayout {
-                anchors.fill: parent
+                id: titleLeft
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
                 anchors.leftMargin: 12
-                anchors.rightMargin: 150   // 3 x 46 的原生 caption 按钮 + 余量
+                // 宽度就取内容（品牌区），不要横向撑开：右侧那段要靠它确定起点。
                 spacing: 8
 
                 // Logo + 标题合成一个可点击的圆角区域，点击弹出关于面板。
@@ -1286,11 +1310,35 @@ ApplicationWindow {
                     }
                 }
 
+            }
+
+            /// 右段：搜索框（可压缩）+ 12 DIP 间距 + 设置齿轮（固定 32×32）。
+            /// 左右都锚住：窗口变窄时只有搜索框被压到 minimumWidth，齿轮始终 32×32 完整可见。
+            /// 与窗口按钮之间留 8 DIP，且整段都在原生 NC 命中区（右侧 3×46 DIP）之外。
+            RowLayout {
+                id: titleRight
+                anchors.verticalCenter: parent.verticalCenter
+                anchors.left: titleLeft.right
+                anchors.leftMargin: 12
+                anchors.right: captionRow.left
+                anchors.rightMargin: 8
+                height: 32
+                spacing: 12
+
+                /// 松弛量吸收项：让搜索框与齿轮始终**贴着右侧**排（齿轮离窗口按钮恒定 8 DIP），
+                /// 窗口变窄时先吃掉这段空白，再压缩搜索框；齿轮位置永远由右侧锚点决定。
                 Item { Layout.fillWidth: true }
 
                 TextField {
                     id: searchField
+                    Layout.fillWidth: true
                     Layout.preferredWidth: 260
+                    Layout.minimumWidth: 96
+                    Layout.maximumWidth: 320
+                    Layout.alignment: Qt.AlignVCenter
+                    // 行高显式给 32：搜索框与齿轮必须是同一条水平中线，不能靠字体隐式高度凑。
+                    implicitHeight: 32
+                    verticalAlignment: TextInput.AlignVCenter
                     placeholderText: qsTr("全盘搜索（Everything）…  Ctrl+F")
                     font.pixelSize: 12
                     onTextChanged: root.runSearch()
@@ -1306,18 +1354,19 @@ ApplicationWindow {
                     }
                 }
 
-            }
-
-            /// 设置入口：齿轮放在三个窗口按钮**左侧**——右边 3×46 DIP 是原生 NC 命中区，
-            /// 落在里面的点击会被系统当成最小化/最大化/关闭，QML 收不到。
-            CaptionButton {
-                anchors.top: parent.top
-                anchors.right: captionRow.left
-                anchors.topMargin: -8
-                width: 40
-                height: 48
-                glyph: "\uE713"
-                onClicked: root.openSettings()
+                /// 设置入口：独立槽位，不再用 anchors 贴到 captionRow 上——
+                /// 那样它的左边缘会压进搜索框的右边框。
+                IconButton {
+                    id: settingsButton
+                    Layout.preferredWidth: 32
+                    Layout.preferredHeight: 32
+                    Layout.alignment: Qt.AlignVCenter
+                    iconName: "settings"
+                    iconSize: 17
+                    size: 32
+                    toolTip: qsTr("设置  Ctrl+,")
+                    onClicked: root.openSettings()
+                }
             }
 
             // 三个窗口按钮：贴窗口右上角 46x32 无缝隙，与原生 NC 命中区重合。
