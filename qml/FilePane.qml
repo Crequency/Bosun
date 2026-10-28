@@ -12,6 +12,16 @@ Pane {
     property string viewMode: startupView
 
     readonly property string currentPath: tabbed.currentPath
+    /// 当前位置的 Location URI（"fs:D:/Temp" / "thispc:"）。会话恢复与调试断言都用它：
+    /// 虚拟位置的 currentPath 是显示名（"此电脑"），把它回灌 navigate() 会被当成目录名。
+    readonly property string locationUri: tabbed.currentLocationUri
+    /// 是不是「此电脑」页面。
+    readonly property bool thisPcActive: pane.locationUri === "thispc:"
+    /// 此电脑页面的非空分组数（没有网络的机器只有 2 组），调试断言用。
+    readonly property int thisPcGroupCount: thisPcActive && thisPcPage ? thisPcPage.groupCount : 0
+    /// 进此电脑页面前用户的排序列。分组页必须用 sortKey "none" 保持源的行顺序，
+    /// 否则组边界与行号对不上；退出时把用户的排序还原。
+    property string fsSortKey: "name"
     readonly property bool canGoBack: tabbed.canGoBack
     readonly property bool canGoForward: tabbed.canGoForward
     readonly property var fileModel: tabbed.current
@@ -64,8 +74,45 @@ Pane {
     signal copyRequested(bool cut)
     signal pasteRequested()
     signal renameRequested()
+    /// 移到回收站（可撤销）。
     signal deleteRequested()
+    /// 永久删除：窗格只负责上报，确认框与真正的删除都在 Main.qml。
+    /// 这样"是否需要确认"这个安全判断只有一处，不会因为多一个入口就漏掉。
+    signal permanentDeleteRequested()
     signal newFolderRequested()
+    /// 「在新分栏打开」：窗格只上报目标与方向，拆分布局是 Main 的职责。
+    signal openInNewPaneRequested(string target, string orientation)
+
+    /// 删除后要落到的行号（等模型重新加载完再选中，见 applyPendingDeleteSelection）。
+    /// 由 Main.qml 在发起删除前通过 rememberDeleteAnchor() 记下。
+    property int pendingDeleteIndex: -1
+
+    /// 视图区里的键盘删除入口。
+    ///
+    /// 为什么还要在窗口级 Shortcut 之外再写一遍：Shortcut 是窗口级的，只要焦点在窗口里
+    /// 就会响应，所以那里必须靠 fileViewFocused() 兜着；而 Key 事件只会沿着焦点链传到
+    /// 本窗格，天然就是"焦点在视图里"的语义。两条路径都做，任何一条被其它 Shortcut
+    /// 抢掉时删除都还能用。
+    Keys.onPressed: function (event) {
+        if (event.key !== Qt.Key_Delete || pane.selectedCount === 0) {
+            return
+        }
+        // 地址栏/筛选框都在本窗格内部：它们自己会消费 Delete，这里再兜一道，
+        // 免得"编辑路径时按 Delete"被当成删文件。
+        if (pane.addressEditing) {
+            return
+        }
+        const focused = pane.activeFocusItem
+        if (focused && focused.text !== undefined) {
+            return
+        }
+        if ((event.modifiers & Qt.ShiftModifier) !== 0) {
+            pane.permanentDeleteRequested()
+        } else {
+            pane.deleteRequested()
+        }
+        event.accepted = true
+    }
 
     padding: 0
     /// frameless 之后窗口底色不再兜底，面板必须自己给底色：Mica 开启时留 20% 让系统背景透出，
@@ -87,6 +134,11 @@ Pane {
         id: tabbed
     }
 
+    /// 地址栏里 shell:<KnownFolder> 要翻译成真实目录，借常用位置表（与侧栏同一份数据）。
+    SystemPlaces {
+        id: placesModel
+    }
+
     QtObject {
         id: privateState
         property string selectionPath: ""
@@ -103,12 +155,38 @@ Pane {
 
     onViewModeChanged: updateSelection()
 
+    /// 进入/离开此电脑页面时切换排序列。
+    /// 分组页必须保持数据源的行顺序（sortKey "none"）：一旦按名称重排，
+    /// ThisPcSource 的 [文件夹][设备][网络] 行区间就和模型行号对不上，分组标题会串位置。
+    function applyLocationSortKey() {
+        if (!tabbed.current) {
+            return
+        }
+        // 直接看 URI，不看 pane.thisPcActive：那是派生绑定，在 locationUri 的变更处理里
+        // 可能还没重新求值（QML 的依赖刷新是延后的），会导致"进入此电脑却仍按名称排序"。
+        if (tabbed.currentLocationUri === "thispc:") {
+            if (tabbed.current.sortKey !== "none") {
+                pane.fsSortKey = tabbed.current.sortKey
+                tabbed.current.sortKey = "none"
+            }
+        } else if (tabbed.current.sortKey === "none") {
+            tabbed.current.sortKey = pane.fsSortKey
+        }
+    }
+
+    onLocationUriChanged: {
+        pane.applyLocationSortKey()
+        pane.clearSelection()
+    }
+
     Connections {
         target: tabbed
         function onCurrentChanged() {
             if (tabbed.current) {
                 tabbed.current.showHidden = pane.showHidden
             }
+            // 切页签等于换位置：此电脑页要保持源顺序，普通目录要还原用户排序。
+            pane.applyLocationSortKey()
             pane.clearSelection()
             pane.updateSelection()
         }
@@ -124,11 +202,59 @@ Pane {
         ignoreUnknownSignals: true
         function onCountChanged() { pane.autoSelect() }
         function onModelReset() { pane.pruneSelection(); pane.updateSelection() }
-        function onLoadingChanged() { pane.realignCurrentToSelection() }
+        function onLoadingChanged() {
+            pane.realignCurrentToSelection()
+            // finishLoad 末尾还会 applySort() 再 reset 一次模型（modelReset 会清掉当前行），
+            // 所以删除落点必须延后到这一轮信号处理完之后再选，否则会被随后的 reset 抹掉。
+            if (pane.pendingDeleteIndex >= 0 && tabbed.current && !tabbed.current.loading) {
+                Qt.callLater(pane.applyPendingDeleteSelection)
+            }
+        }
     }
 
+    /// 地址栏 / 侧栏 / 会话恢复共用的导航入口。
+    /// fs 路径、UNC、Location URI（thispc:）与 shell:<KnownFolder> 都从这里进，
+    /// 归一化交给 normalizeTarget()。
     function navigate(target) {
-        tabbed.navigate(target)
+        const normalized = pane.normalizeTarget(target)
+        if (normalized.length === 0) {
+            return
+        }
+        tabbed.navigate(normalized)
+    }
+
+    /// 把用户输入归一成 TabbedDirectory 认的形式（fs 路径或 Location URI）。
+    ///
+    /// 只有 `shell:<KnownFolder>` 需要在这里翻译：Location::fromUri() 只认 scheme 前缀，
+    /// 不认 Shell 的 KnownFolder 名，直接丢进去会被当成一个叫 "shell:Downloads" 的目录。
+    /// 映射按 SystemPlaces.places 的顺序（主目录 → 桌面 → 文档 → 下载 → 图片 → 音乐 → 视频），
+    /// 两边同源于 platform/system_places.cpp；那边增删条目时这里要跟着改。
+    function normalizeTarget(target) {
+        let text = (target || "").trim()
+        // 资源管理器"复制路径"会带引号，粘进地址栏时先摘掉。
+        if (text.length >= 2 && text.charAt(0) === '"' && text.charAt(text.length - 1) === '"') {
+            text = text.substring(1, text.length - 1).trim()
+        }
+        const lower = text.toLowerCase()
+        if (lower === "thispc:" || lower === "此电脑" || lower === "this pc") {
+            return "thispc:"
+        }
+        if (lower.startsWith("shell:")) {
+            const knownFolders = {
+                "favorites": 0, "profile": 0, "desktop": 1,
+                "documents": 2, "personal": 2, "downloads": 3,
+                "pictures": 4, "mypictures": 4, "music": 5, "mymusic": 5,
+                "videos": 6, "myvideo": 6
+            }
+            const key = lower.substring(6)
+            const places = placesModel.places
+            if (knownFolders.hasOwnProperty(key) && knownFolders[key] < places.length) {
+                return places[knownFolders[key]].path
+            }
+            // 不认识的 shell: 名字不跳转，地址栏退回当前路径（比跑到不存在的目录干净）。
+            return ""
+        }
+        return text
     }
 
     /// 地址栏在"面包屑态"和"输入态"之间切换；输入态退出时恢复面包屑。
@@ -152,9 +278,19 @@ Pane {
     /// 回车提交。校验走 FileInspector.info()：它内部是 QFileInfo，路径不存在时返回空表。
     /// 无效路径不弹窗、不发错误——面包屑已经显示着真实位置，退回它本身就是最清楚的反馈。
     function commitAddressEdit() {
-        const target = addressEdit.text.trim()
-        const info = target.length > 0 ? inspector.info(target) : ({})
-        const valid = info && info.name !== undefined && info.isDir === true
+        const target = pane.normalizeTarget(addressEdit.text)
+        let valid = false
+        if (target.length > 0) {
+            // Location URI 的有效性交给数据层判断，别拿 QFileInfo 去判。
+            const isUri = target === "thispc:" || target.startsWith("fs:")
+                          || target.startsWith("recycle:") || target.startsWith("search:")
+            if (isUri) {
+                valid = true
+            } else {
+                const info = inspector.info(target)
+                valid = info && info.name !== undefined && info.isDir === true
+            }
+        }
         addressEditing = false
         addressEdit.text = currentPath
         if (valid) {
@@ -163,7 +299,17 @@ Pane {
     }
     function goBack() { tabbed.goBack() }
     function goForward() { tabbed.goForward() }
-    function goUp() { tabbed.goUp() }
+    /// 上一级。驱动器根（"D:/"）的上一级是「此电脑」，与资源管理器一致。
+    function goUp() {
+        if (pane.thisPcActive) {
+            return
+        }
+        if (/^[A-Za-z]:[\/]?$/.test(tabbed.currentPath)) {
+            navigate("thispc:")
+            return
+        }
+        tabbed.goUp()
+    }
     function reload() { tabbed.reload() }
     function addTab(target) { tabbed.addTab(target === undefined ? tabbed.currentPath : target) }
     /// 关页签的统一入口。窗格里最后一个页签不能直接关：交给布局层决定是
@@ -562,7 +708,47 @@ Pane {
         }
     }
 
+    /// 记下被删块的第一行，作为删除后要落到的位置（Explorer 语义）。
+    function rememberDeleteAnchor() {
+        if (!tabbed.current) {
+            pendingDeleteIndex = -1
+            return
+        }
+        for (let i = 0; i < tabbed.current.count; ++i) {
+            if (privateState.selection[tabbed.current.pathAt(i)] === true) {
+                pendingDeleteIndex = i
+                return
+            }
+        }
+        pendingDeleteIndex = -1
+    }
+
+    /// 模型重新加载完成后，在原位选中"顶上来的那一项"；删的是末尾几项就退到末行。
+    /// 返回 true 表示这次自动选中已经由删除落点决定，调用方不要再选第 0 行。
+    function applyPendingDeleteSelection() {
+        if (pendingDeleteIndex < 0 || !tabbed.current || tabbed.current.loading) {
+            return false
+        }
+        const total = tabbed.current.count
+        const target = total > 0 ? Math.min(pendingDeleteIndex, total - 1) : -1
+        pendingDeleteIndex = -1
+        if (target < 0) {
+            clearSelection()
+            return true
+        }
+        setCurrentIndex(target)
+        selectOnly(target)
+        const view = pane.viewMode === "icons" ? iconGrid : list
+        view.positionViewAtIndex(target, pane.viewMode === "icons" ? GridView.Contain : ListView.Contain)
+        return true
+    }
+
     function autoSelect() {
+        // 刚删完要落到指定行：这里先别急着补选第 0 行，等模型安定下来由
+        // onLoadingChanged 里的延后调用统一定位。
+        if (pendingDeleteIndex >= 0) {
+            return
+        }
         if (!tabbed.current || tabbed.current.count <= 0) {
             return
         }
@@ -1004,6 +1190,16 @@ Pane {
                 focusPolicy: Qt.NoFocus
                 onClicked: pane.newFolderRequested()
             }
+            IconButton {
+                // 永久删除不放进工具栏：工具栏一眼就会被点，不可撤销的操作不该在那里。
+                iconName: "delete"
+                size: 24
+                iconSize: 13
+                enabled: pane.selectedCount > 0
+                toolTip: qsTr("删除到回收站  Delete")
+                focusPolicy: Qt.NoFocus
+                onClicked: pane.deleteRequested()
+            }
 
             // 分栏按钮只出现在活动窗格的工具栏：四个窗格各摆一排同样的按钮没有意义。
             IconButton {
@@ -1030,10 +1226,12 @@ Pane {
             }
         }
 
+        /// 文件列表的列头。此电脑页面自带专属列（类型/总大小/可用空间），所以这里要让位——
+        /// 两套列头叠在一起会出现"名称/大小/修改时间"和"名称/类型/总大小"互相打架。
         Rectangle {
             Layout.fillWidth: true
-            Layout.preferredHeight: pane.viewMode === "details" ? 26 : 0
-            visible: pane.viewMode === "details"
+            Layout.preferredHeight: pane.viewMode === "details" && !pane.thisPcActive ? 26 : 0
+            visible: pane.viewMode === "details" && !pane.thisPcActive
             color: pane.headerColor
 
             RowLayout {
@@ -1101,7 +1299,7 @@ Pane {
         }
 
         Item {
-            visible: pane.viewMode === "details"
+            visible: pane.viewMode === "details" && !pane.thisPcActive
             Layout.fillWidth: true
             Layout.fillHeight: true
 
@@ -1398,7 +1596,7 @@ Pane {
         }
 
         Item {
-            visible: pane.viewMode === "icons"
+            visible: pane.viewMode === "icons" && !pane.thisPcActive
             Layout.fillWidth: true
             Layout.fillHeight: true
 
@@ -1618,6 +1816,16 @@ Pane {
 
         }
 
+        /// 「此电脑」页面：thispc: 位置时替代上面的列表/网格。
+        ThisPcView {
+            id: thisPcPage
+            visible: pane.thisPcActive
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            pane: pane
+            model: pane.fileModel
+        }
+
         Rectangle {
             Layout.fillWidth: true
             Layout.preferredHeight: 24
@@ -1732,9 +1940,14 @@ Pane {
             onTriggered: pane.renameRequested()
         }
         MenuItem {
-            text: qsTr("删除到回收站")
+            text: qsTr("删除到回收站  Delete")
             enabled: !contextMenu.onEmpty
             onTriggered: pane.deleteRequested()
+        }
+        MenuItem {
+            text: qsTr("永久删除  Shift+Delete")
+            enabled: !contextMenu.onEmpty
+            onTriggered: pane.permanentDeleteRequested()
         }
         MenuSeparator {}
         MenuItem {

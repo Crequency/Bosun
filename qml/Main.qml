@@ -88,6 +88,9 @@ ApplicationWindow {
             const pane = root.activePane
             return {
                 "path": pane ? pane.currentPath : "",
+                "location": pane ? pane.locationUri : "",
+                "entryCount": pane ? pane.entryCount : 0,
+                "groupCount": pane ? pane.thisPcGroupCount : 0,
                 "viewMode": pane ? pane.viewMode : "",
                 "selectedCount": pane ? pane.selectedCount : 0,
                 "selected": pane ? pane.selectedPaths() : [],
@@ -100,27 +103,75 @@ ApplicationWindow {
                 "sidebarVisible": root.sidebarVisible,
                 "sidebarWidth": root.sidebarWidth,
                 "sidebarGeometry": [sidebar.x, sidebar.width],
+                // 导航树：静默验证用行文本判断「此电脑是否展开到磁盘级」，不模拟点击。
+                "navTree": navSidebar.navTreeSnapshot(),
                 "activePaneIsLeft": root.activePaneId === "p1",
                 "activePaneId": root.activePaneId,
                 "paneCount": root.paneCount(),
                 "paneIds": root.paneIds(),
                 "tree": root.layoutTree,
                 "paneRects": root.paneRects(),
-                "aboutVisible": aboutDialog.visible
+                // 静态验收用：窗口里是否有任何 ToolTip 浮层正显示着。要求恒为 false。
+                "tooltipVisible": root.anyTooltipVisible(),
+
+                "aboutVisible": aboutDialog.visible,
+                // 删除确认框的可见状态与待删项数：静默验证时用它断言"确认框真的弹了"，
+                // 不用模拟点击。
+                "deleteConfirmVisible": deleteConfirm.visible,
+                "deleteConfirmCount": deleteConfirm.itemCount,
+                "deleteConfirmNames": deleteConfirm.sampleNames(),
+                // 默认焦点必须在「取消」上：安全要求，用 state 断言而不是靠肉眼。
+                "deleteConfirmFocus": deleteConfirm.focusedButton,
+                "deleteConfirmFocusReady": deleteConfirm.focusReady,
+                // 删除结果（成功/失败汇总）落在 toast 上，state 里带一份才能静默断言。
+                "toast": root.toastText,
+                "toastOk": root.toastOk
             }
         })
         debugBridge.start(debugPipe)
     }
 
+    /// --demo-delete-confirm：启动时把永久删除确认框打开（只展示示例条目，不删任何东西），
+    /// 配合 --debug-pipe 的 state/shot 做版式断言——本轮不允许模拟输入，这是唯一能静默
+    /// 看到这个对话框的办法。
+    function openDemoDeleteConfirm() {
+        const names = ["报表-2026-Q3.xlsx", "设计稿-v12.fig", "旧备份.zip", "客户资料",
+                       "临时.log", "截图-1.png", "笔记.md"]
+        const paths = []
+        for (let i = 0; i < names.length; ++i) {
+            paths.push("D:\\Temp\\Bosun-Test\\" + names[i])
+        }
+        deleteConfirm.targetPaths = paths
+        deleteConfirm.open()
+    }
+
+    Connections {
+        target: root
+        function onSessionReadyChanged() {
+            if (root.sessionReady && typeof demoDeleteConfirm !== "undefined" && demoDeleteConfirm) {
+                Qt.callLater(root.openDemoDeleteConfirm)
+            }
+        }
+    }
+
     Component.onCompleted: {
         root.startDebugBridge()
+        // 启动时清一遍浮层：ToolTip 是窗口级单例，首帧指针位置容易被误判成 hover，
+        // 于是"鼠标没过去却浮着一张提示"会一直挂着。等首帧布局稳定后再扫一次。
+        Qt.callLater(root.dismissTooltips)
+        startupTooltipGuard.start()
         // 搜索完全依赖 Everything：启动时探一次，弹窗状态（版本 + 条目数 / 不可用提示）
         // 在第一帧就是准的，用户敲第一个字之前就知道能不能用。
         fileIndex.build()
         // --path 用于自动化测试：固定到临时目录，且不读也不写用户会话。
         if (bootPath.length > 0) {
             // --path 只用于自动化：单窗格，初始目录直接由 PaneHost 取 defaultPath()。
-            fileIndex.setRoots([bootPath])
+            // 虚拟位置（thispc: 等）没有文件系统根，不要把 URI 塞给搜索根。
+            if (bootPath.indexOf(":") === 4 || bootPath.indexOf("fs:") === 0) {
+                // "thispc" / "recycle" / "search" 这类 scheme 不是根目录
+            } else {
+                fileIndex.setRoots([bootPath])
+            }
             root.sessionReady = true
             root.applyDemoSearch()
             return
@@ -292,6 +343,14 @@ ApplicationWindow {
 
     function registerPaneHost(id, host) {
         root.paneHosts[id] = host
+        // FilePane 的"删除"信号由 PaneHost 转发；永久删除是多了一步确认的新入口，
+        // 直接挂在窗格的信号上：一个窗格只注册一次，不会重复连接，也不用改动 PaneHost。
+        if (host.paneItem) {
+            host.paneItem.permanentDeleteRequested.connect(function () {
+                root.focusPane(host)
+                root.permanentDeleteSelection()
+            })
+        }
         root.syncActivePane()
     }
 
@@ -333,8 +392,10 @@ ApplicationWindow {
             const id = ids[i]
             const host = root.paneHosts[id]
             const old = root.paneStates[id] || ({})
+            // path 存 Location URI（"fs:D:/Temp" / "thispc:"）：虚拟位置没有文件系统路径，
+            // 存显示名（"此电脑"）会在恢复时被当成一个叫"此电脑"的目录。
             next[id] = host
-                ? ({ "tabs": host.serializeTabs(), "path": host.currentPath, "viewMode": host.viewMode })
+                ? ({ "tabs": host.serializeTabs(), "path": host.locationUri, "viewMode": host.viewMode })
                 : old
         }
         root.paneStates = next
@@ -431,13 +492,24 @@ ApplicationWindow {
     }
 
     /// 把活动窗格一分为二：新窗格继承当前路径，并接走焦点。
+    /// 「在新分栏打开」：先按当前窗格分一栏（新窗格继承当前位置并接走焦点），
+    /// 再把它导到目标位置。分栏本身复用 splitPane，不另开一套布局逻辑。
+    function openInNewPane(paneId, target, orientation) {
+        if (!root.splitPane(paneId, orientation)) {
+            return
+        }
+        if (root.activePane && target && target.length > 0) {
+            root.activePane.navigate(target)
+        }
+    }
+
     function splitPane(id, orientation) {
         if (!root.canAddPane()) {
             return false
         }
         root.captureLayout()
         const host = root.paneHosts[id]
-        const path = host && host.currentPath.length > 0 ? host.currentPath : root.defaultPath()
+        const path = host && host.locationUri.length > 0 ? host.locationUri : root.defaultPath()
         const newId = "p" + root.nextPaneSerial
         const states = ({})
         for (const key in root.paneStates) {
@@ -533,6 +605,60 @@ ApplicationWindow {
         toastTimer.restart()
     }
 
+    /// 首帧之后再补扫一次：布局/指针状态在第一帧里还会抖动一次。
+    Timer {
+        id: startupTooltipGuard
+        interval: 600
+        repeat: false
+        onTriggered: root.dismissTooltips()
+    }
+
+    /// 窗口失去激活时关掉浮层：ToolTip 不该跨窗口状态活着。
+    onActiveChanged: root.dismissTooltips()
+
+    /// 窗口里是否还有 ToolTip 浮层在显示。
+    ///
+    /// Qt 的 ToolTip 是 Overlay 里的窗口级单例：控件被销毁/隐藏时不一定收到 hover-exit，
+    /// 于是会出现"鼠标没过去却浮着一张卡片"的幽灵提示。这里把 overlay 的子项扫一遍：
+    /// ToolTip 有 text + delay 两个特征属性，据此识别，不需要逐个组件去问。
+    function anyTooltipVisible() {
+        const overlay = root.overlay
+        if (!overlay) {
+            return false
+        }
+        const children = overlay.children
+        for (let i = 0; i < children.length; ++i) {
+            const child = children[i]
+            if (child && child.visible === true
+                    && typeof child.text === "string"
+                    && child.hasOwnProperty("delay")) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 主动关掉所有正在显示的 ToolTip。
+    ///
+    /// 什么时候调：启动完成后一次、切换位置后一次、窗口失去激活时一次。
+    /// 目的不是"替用户关提示"，而是保证没有真实 hover 时绝不残留浮层——
+    /// 静态验收图里不允许出现任何浮层。
+    function dismissTooltips() {
+        const overlay = root.overlay
+        if (!overlay) {
+            return
+        }
+        const children = overlay.children
+        for (let i = 0; i < children.length; ++i) {
+            const child = children[i]
+            if (child && child.visible === true
+                    && typeof child.text === "string"
+                    && child.hasOwnProperty("delay")) {
+                child.visible = false
+            }
+        }
+    }
+
     /// 关于弹窗要把身后界面虚化，所以先抓一张当前界面当底图再打开：
     /// 弹窗自己还在 overlay 里没显示，抓图不会把弹窗拍进去。
     function openAbout() {
@@ -575,13 +701,74 @@ ApplicationWindow {
         fileOps.copyTo(paths, pane.currentPath)
     }
 
-    function deleteSelection() {
-        const paths = root.activePane ? root.activePane.selectedPaths() : []
+    /// 焦点是否在文件视图里（含它的子项）。
+    ///
+    /// 窗口级 Shortcut 不看焦点，只要窗口有焦点就会被激活；而删除是破坏性操作，
+    /// 焦点在搜索框、地址栏、侧栏时按 Delete 绝对不能动文件。这里用"活动焦点项是不是
+    /// 活动窗格或它的后代"来判定，比逐个列举"哪些控件可以删"可靠。
+    /// Item 没有导出 isAncestorOf 给 QML，只能自己沿 parent 链往上走。
+    function isDescendantOf(item, ancestor) {
+        let node = item
+        while (node) {
+            if (node === ancestor) {
+                return true
+            }
+            node = node.parent
+        }
+        return false
+    }
+
+    function fileViewFocused() {
+        const pane = root.activePane
+        const item = root.activeFocusItem
+        if (!pane || !item) {
+            return false
+        }
+        const paneItem = pane.paneItem
+        if (!paneItem) {
+            return false
+        }
+        return isDescendantOf(item, paneItem)
+    }
+
+    /// 键盘/菜单删除的共同前置：拿到要删的路径，并记下删除后的落点。
+    function pendingDeletePaths() {
+        const pane = root.activePane
+        const paths = pane ? pane.selectedPaths() : []
         if (paths.length === 0) {
             root.toast(qsTr("未选中任何项目"), false)
+            return []
+        }
+        // 落点必须在删除动作之前记：删完选中集就没了，那时再问"第一行是哪个"已经太晚。
+        pane.rememberDeleteAnchor()
+        return paths
+    }
+
+    /// Delete：移到回收站（可撤销），不弹确认。
+    function deleteSelection() {
+        const paths = root.pendingDeletePaths()
+        if (paths.length === 0) {
             return
         }
         fileOps.trash(paths)
+    }
+
+    /// Shift+Delete：先弹自绘确认框；真正的删除在确认之后执行。
+    function permanentDeleteSelection() {
+        const paths = root.pendingDeletePaths()
+        if (paths.length === 0) {
+            return
+        }
+        deleteConfirm.targetPaths = paths
+        deleteConfirm.open()
+    }
+
+    function executePermanentDelete() {
+        const paths = deleteConfirm.targetPaths
+        if (!paths || paths.length === 0) {
+            return
+        }
+        fileOps.removePermanently(paths)
     }
 
     function beginRename() {
@@ -686,7 +873,18 @@ ApplicationWindow {
     Shortcut { sequences: [StandardKey.Copy]; onActivated: root.copySelection(false) }
     Shortcut { sequences: [StandardKey.Cut]; onActivated: root.copySelection(true) }
     Shortcut { sequences: [StandardKey.Paste]; onActivated: root.pasteSelection() }
-    Shortcut { sequences: [StandardKey.Delete]; onActivated: root.deleteSelection() }
+    // 删除：窗口级 Shortcut 只在"焦点在文件视图里且没有对话框"时才启用。
+    // 侧栏/搜索框/地址栏里按 Delete 不删任何东西，这是硬约束。
+    Shortcut {
+        sequences: [StandardKey.Delete]
+        enabled: !root.textInputFocused() && root.fileViewFocused() && !deleteConfirm.visible
+        onActivated: root.deleteSelection()
+    }
+    Shortcut {
+        sequences: ["Shift+Delete"]
+        enabled: !root.textInputFocused() && root.fileViewFocused() && !deleteConfirm.visible
+        onActivated: root.permanentDeleteSelection()
+    }
     Shortcut { sequences: [StandardKey.Refresh]; onActivated: if (root.activePane) root.activePane.reload() }
     Shortcut { sequences: ["F2"]; onActivated: root.beginRename() }
     Shortcut { sequences: [StandardKey.AddTab]; onActivated: if (root.activePane) root.activePane.addTab(root.activePane.currentPath) }
@@ -867,13 +1065,27 @@ ApplicationWindow {
         }
 
         NavigationSidebar {
+            id: navSidebar
             SplitView.preferredWidth: 190
             SplitView.minimumWidth: 150
             SplitView.maximumWidth: 320
+            /// 当前位置：fs 路径用于盘符高亮，Location URI 用于树自动展开与「此电脑」高亮。
+            currentPath: root.activePane ? root.activePane.currentPath : ""
+            currentLocationUri: root.activePane ? root.activePane.locationUri : ""
             onNavigateRequested: function (path) {
                 if (root.activePane) {
                     root.activePane.navigate(path)
                 }
+            }
+            /// 树上双击：在当前活动窗格里新开一个页签再导航到该节点。
+            onOpenInNewTabRequested: function (target) {
+                if (root.activePane) {
+                    root.activePane.addTab(target)
+                }
+            }
+            /// 树上右键「在新分栏打开」：复用分栏逻辑，新窗格接走焦点后导航到该节点。
+            onOpenInNewPaneRequested: function (target) {
+                root.openInNewPane(root.activePaneId, target, Qt.Horizontal)
             }
         }
 
@@ -935,6 +1147,9 @@ ApplicationWindow {
                 visible: root.toastText.length > 0
                 color: root.toastOk ? "#6fcf97" : "#e06c75"
                 font.pixelSize: 11
+                // 删除失败的汇总可能带几个文件名，状态栏放不下：截断而不是把右侧信息挤走。
+                elide: Text.ElideRight
+                Layout.maximumWidth: root.width * 0.6
             }
 
             Label {
@@ -956,6 +1171,13 @@ ApplicationWindow {
         id: aboutDialog
         backdropSource: mainSplit
         gpuBlur: graphicsInfo.accelerated
+    }
+
+    ConfirmDeleteDialog {
+        id: deleteConfirm
+        backdropSource: mainSplit
+        gpuBlur: graphicsInfo.accelerated
+        onConfirmed: root.executePermanentDelete()
     }
 
     Popup {

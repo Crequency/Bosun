@@ -1,5 +1,7 @@
 #include "dev/debug_bridge.h"
 
+#include "core/tabbed_directory.h"
+
 #include <QCoreApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -9,6 +11,7 @@
 #include <QLocalSocket>
 #include <QMetaEnum>
 #include <QMouseEvent>
+#include <QQuickItem>
 #include <QQuickWindow>
 #include <QVariantMap>
 
@@ -60,6 +63,31 @@ int keyFromString(const QString &name)
         }
     }
     return Qt::Key_unknown;
+}
+
+/// 找「正在看这个 path」的 TabbedDirectory。
+///
+/// 状态由 QML 的 provider 提供，但 location 只有 C++ 侧知道（它挂在 TabbedDirectory 上，
+/// 虚拟位置又根本没有文件系统路径可以反推）。所以 state 里的 location 在这里补：
+/// 用 provider 报的 path 去匹配各窗格的 currentPath，找不到就退化成第一个窗格——
+/// 调试接口是给自动化断言用的，宁可给一个可能不准的值，也不要让字段缺失。
+///
+/// 用 TabbedDirectory::instances() 而不是 window->findChildren：QML 里用 setParentItem
+/// 挂上去的项不一定改变 QObject parent，实测 window 树下 639 个对象里一个都不是它。
+TabbedDirectory *tabbedShowingPath(const QString &path)
+{
+    const QList<TabbedDirectory *> &candidates = TabbedDirectory::instances();
+    if (candidates.isEmpty()) {
+        return nullptr;
+    }
+    if (!path.isEmpty()) {
+        for (TabbedDirectory *candidate : candidates) {
+            if (candidate->currentPath() == path) {
+                return candidate;
+            }
+        }
+    }
+    return candidates.first();
 }
 
 } // namespace
@@ -114,9 +142,14 @@ QByteArray DebugBridge::Impl::dispatch(const QByteArray &line, DebugBridge *self
         if (!stateProvider.isCallable()) {
             return fail(u"no state provider"_s);
         }
-        const QVariant value = stateProvider.call().toVariant();
+        QVariantMap state = stateProvider.call().toVariant().toMap();
+        if (!state.contains(u"location"_s)) {
+            if (TabbedDirectory *tabs = tabbedShowingPath(state.value(u"path"_s).toString())) {
+                state.insert(u"location"_s, tabs->currentLocationUri());
+            }
+        }
         reply.insert(u"ok"_s, true);
-        reply.insert(u"state"_s, QJsonValue::fromVariant(value));
+        reply.insert(u"state"_s, QJsonValue::fromVariant(state));
         return QJsonDocument(reply).toJson(QJsonDocument::Compact);
     }
 

@@ -1,44 +1,28 @@
 #include "core/directory_model.h"
 
 #include "core/file_utils.h"
-#include "platform/win_fs.h"
+#include "core/fs_source.h"
+#include "core/this_pc_source.h"
 
 #include <QDir>
-#include <QThreadPool>
 
 #include <algorithm>
 
 using namespace bosun;
 
-struct DirectoryModel::LoadState
-{
-    QMutex mutex;
-    std::vector<FileEntry> buffer;
-    bool done = false;
-    QString error;
-    std::atomic_bool cancel{false};
-};
-
 DirectoryModel::DirectoryModel(QObject *parent)
     : QAbstractListModel(parent)
 {
-    m_flushTimer.setInterval(30);
-    m_flushTimer.setSingleShot(false);
-    connect(&m_flushTimer, &QTimer::timeout, this, &DirectoryModel::flushPending);
 }
 
 DirectoryModel::~DirectoryModel()
 {
-    cancelCurrent();
-}
-
-void DirectoryModel::cancelCurrent()
-{
-    if (m_state) {
-        m_state->cancel.store(true, std::memory_order_relaxed);
-        m_state.reset();
+    // 源是 this 的子对象，析构顺序由 QObject 决定；这里先让后台枚举停下来，
+    // 否则工作线程可能在 QObject 析构之后还往缓冲里写（虽然缓冲是 shared_ptr，不会崩，
+    // 但继续扫目录纯属浪费 IO）。
+    if (m_source != nullptr) {
+        m_source->cancel();
     }
-    m_flushTimer.stop();
 }
 
 int DirectoryModel::rowCount(const QModelIndex &parent) const
@@ -46,43 +30,67 @@ int DirectoryModel::rowCount(const QModelIndex &parent) const
     if (parent.isValid()) {
         return 0;
     }
-    return int(m_entries.size());
+    return int(m_visible.size());
+}
+
+const Entry *DirectoryModel::entryAt(int row) const
+{
+    if (m_source == nullptr || row < 0 || row >= int(m_visible.size())) {
+        return nullptr;
+    }
+    const std::vector<Entry> &entries = m_source->entries();
+    const int index = m_visible[static_cast<size_t>(row)];
+    if (index < 0 || index >= int(entries.size())) {
+        return nullptr;
+    }
+    return &entries[static_cast<size_t>(index)];
 }
 
 QVariant DirectoryModel::data(const QModelIndex &index, int role) const
 {
-    if (!index.isValid() || index.row() < 0 || index.row() >= int(m_entries.size())) {
+    if (!index.isValid()) {
+        return {};
+    }
+    const Entry *entry = entryAt(index.row());
+    if (entry == nullptr) {
         return {};
     }
 
-    const FileEntry &entry = m_entries[static_cast<size_t>(index.row())];
     switch (role) {
     case Qt::DisplayRole:
     case NameRole:
-        return entry.name;
+        return entry->name;
     case PathRole:
-        return entry.path;
+        return entry->path;
     case SizeRole:
-        return entry.size;
+        return entry->size;
     case SizeTextRole:
-        return entry.isDir ? QString() : formatSize(entry.size);
+        return entry->isDir ? QString() : formatSize(entry->size);
     case ModifiedRole:
-        return entry.modified;
+        return entry->modified;
     case ModifiedTextRole:
-        return formatDateTime(entry.modified);
+        return formatDateTime(entry->modified);
     case IsDirRole:
-        return entry.isDir;
+        return entry->isDir;
     case ExtensionRole:
-        return entry.extension;
+        return entry->extension;
     case HiddenRole:
-        return entry.isHidden;
+        return entry->isHidden;
     case TypeTextRole:
-        return typeTextFor(entry.extension, entry.isDir);
+        return entry->typeText;
     case IsImageRole:
-        return !entry.isDir && isImageExtension(entry.extension);
+        return !entry->isDir && isImageExtension(entry->extension);
     case IsLinkRole:
         // 快捷方式在文件系统层面不是重解析点，但列表里要和符号链接一样戴角标。
-        return entry.isSymlink || entry.extension == QLatin1String("lnk");
+        return entry->isSymlink || entry->extension == QLatin1String("lnk");
+    case NavigableRole:
+        return entry->isNavigable;
+    case NavigateTargetRole:
+        return entry->navigateTarget;
+    case TotalSizeRole:
+        return entry->totalSize;
+    case FreeSizeRole:
+        return entry->freeSize;
     default:
         return {};
     }
@@ -103,18 +111,154 @@ QHash<int, QByteArray> DirectoryModel::roleNames() const
         {TypeTextRole, QByteArrayLiteral("typeText")},
         {IsImageRole, QByteArrayLiteral("isImage")},
         {IsLinkRole, QByteArrayLiteral("isLink")},
+        {NavigableRole, QByteArrayLiteral("navigable")},
+        {NavigateTargetRole, QByteArrayLiteral("navigateTarget")},
+        {TotalSizeRole, QByteArrayLiteral("totalSize")},
+        {FreeSizeRole, QByteArrayLiteral("freeSize")},
     };
 }
 
 void DirectoryModel::setPath(const QString &path)
 {
-    const QString cleaned = QDir::cleanPath(path);
-    if (cleaned == m_path) {
+    setLocation(Location::fs(path));
+}
+
+void DirectoryModel::setLocation(const Location &location)
+{
+    if (location == m_location) {
         return;
     }
-    m_path = cleaned;
-    emit pathChanged();
-    reload();
+
+    m_location = location;
+    const QString newPath =
+        location.scheme == LocationScheme::Fs ? location.path : location.displayName;
+    if (newPath != m_path) {
+        m_path = newPath;
+        emit pathChanged();
+    }
+    emit locationChanged();
+
+    if (!location.isValid()) {
+        if (m_source != nullptr) {
+            m_source->cancel();
+        }
+        beginResetModel();
+        m_visible.clear();
+        endResetModel();
+        emit countChanged();
+        return;
+    }
+
+    ensureSource(location.scheme);
+    m_source->open(location);
+}
+
+void DirectoryModel::ensureSource(LocationScheme scheme)
+{
+    if (m_source != nullptr && m_source->location().scheme == scheme) {
+        return;
+    }
+    if (m_source != nullptr) {
+        m_source->cancel();
+        m_source->deleteLater();
+        m_source = nullptr;
+    }
+    attachSource(createSource(scheme));
+}
+
+EntrySource *DirectoryModel::createSource(LocationScheme scheme)
+{
+    switch (scheme) {
+    case LocationScheme::Fs:
+        return new FsSource(this);
+    case LocationScheme::ThisPc:
+        return new ThisPcSource(this);
+    case LocationScheme::Recycle:
+    case LocationScheme::Search:
+        // W3.7 / 搜索面板落地前先用占位源：打开后进入 Failed 并给出「暂不支持」。
+        return new UnimplementedSource(this);
+    }
+    return new UnimplementedSource(this);
+}
+
+void DirectoryModel::attachSource(EntrySource *source)
+{
+    m_source = source;
+    emit sourceChanged();
+    source->setShowHidden(m_showHidden);
+    connect(source, &EntrySource::reset, this, &DirectoryModel::handleSourceReset);
+    connect(source, &EntrySource::rowsInserted, this,
+            &DirectoryModel::handleSourceRowsInserted);
+    connect(source, &EntrySource::stateChanged, this,
+            &DirectoryModel::handleSourceStateChanged);
+}
+
+void DirectoryModel::handleSourceReset()
+{
+    beginResetModel();
+    m_visible.clear();
+    endResetModel();
+    emit countChanged();
+}
+
+void DirectoryModel::handleSourceRowsInserted(int first, int last)
+{
+    if (m_source == nullptr || last < first) {
+        return;
+    }
+    if (!m_filter.isEmpty()) {
+        // 有名称过滤时无法「尾部追加」：过滤命中的新条目会插在中间，只能整体重建。
+        rebuildVisible();
+        return;
+    }
+
+    const int added = last - first + 1;
+    const int offset = int(m_visible.size());
+    beginInsertRows(QModelIndex(), offset, offset + added - 1);
+    for (int index = first; index <= last; ++index) {
+        m_visible.push_back(index);
+    }
+    endInsertRows();
+    emit countChanged();
+}
+
+void DirectoryModel::handleSourceStateChanged()
+{
+    const EntrySource::State state =
+        m_source != nullptr ? m_source->state() : EntrySource::State::Idle;
+
+    const bool loading = state == EntrySource::State::Loading;
+    if (loading != m_loading) {
+        m_loading = loading;
+        emit loadingChanged();
+    }
+
+    const QString error = m_source != nullptr ? m_source->errorString() : QString();
+    if (error != m_errorString) {
+        m_errorString = error;
+        emit errorStringChanged();
+    }
+
+    if (state == EntrySource::State::Ready || state == EntrySource::State::Failed) {
+        // 加载期间行是「到达顺序」，不保证排序；收尾时统一排一次（与 v0.3.0 一致）。
+        applySort();
+    }
+}
+
+bool DirectoryModel::isNavigableAt(int row) const
+{
+    const Entry *entry = entryAt(row);
+    return entry != nullptr && entry->isNavigable;
+}
+
+QString DirectoryModel::navigateTargetAt(int row) const
+{
+    const Entry *entry = entryAt(row);
+    if (entry == nullptr) {
+        return {};
+    }
+    return entry->navigateTarget.isEmpty() ? Location::fs(entry->path).toUri()
+                                           : entry->navigateTarget;
 }
 
 void DirectoryModel::setShowHidden(bool enabled)
@@ -124,7 +268,9 @@ void DirectoryModel::setShowHidden(bool enabled)
     }
     m_showHidden = enabled;
     emit showHiddenChanged();
-    reload();
+    if (m_source != nullptr) {
+        m_source->setShowHidden(enabled);
+    }
 }
 
 void DirectoryModel::setSortKey(const QString &key)
@@ -174,25 +320,29 @@ void DirectoryModel::sortBy(const QString &key, bool descending)
 
 QString DirectoryModel::pathAt(int row) const
 {
-    if (row < 0 || row >= int(m_entries.size())) {
-        return {};
-    }
-    return m_entries[static_cast<size_t>(row)].path;
+    const Entry *entry = entryAt(row);
+    return entry != nullptr ? entry->path : QString();
 }
 
 QString DirectoryModel::nameAt(int row) const
 {
-    if (row < 0 || row >= int(m_entries.size())) {
-        return {};
-    }
-    return m_entries[static_cast<size_t>(row)].name;
+    const Entry *entry = entryAt(row);
+    return entry != nullptr ? entry->name : QString();
 }
 
 int DirectoryModel::indexOfPath(const QString &path) const
 {
-    for (size_t i = 0; i < m_entries.size(); ++i) {
-        if (m_entries[i].path.compare(path, Qt::CaseInsensitive) == 0) {
-            return int(i);
+    if (m_source == nullptr) {
+        return -1;
+    }
+    const std::vector<Entry> &entries = m_source->entries();
+    for (size_t row = 0; row < m_visible.size(); ++row) {
+        const int index = m_visible[row];
+        if (index < 0 || index >= int(entries.size())) {
+            continue;
+        }
+        if (entries[static_cast<size_t>(index)].path.compare(path, Qt::CaseInsensitive) == 0) {
+            return int(row);
         }
     }
     return -1;
@@ -200,182 +350,82 @@ int DirectoryModel::indexOfPath(const QString &path) const
 
 bool DirectoryModel::isDirAt(int row) const
 {
-    if (row < 0 || row >= int(m_entries.size())) {
-        return false;
-    }
-    return m_entries[static_cast<size_t>(row)].isDir;
+    const Entry *entry = entryAt(row);
+    return entry != nullptr && entry->isDir;
 }
 
 QString DirectoryModel::parentPath() const
 {
-    return bosun::parentPath(m_path);
+    if (m_location.scheme != LocationScheme::Fs) {
+        return {};
+    }
+    return bosun::parentPath(m_location.path);
 }
 
 void DirectoryModel::reload()
 {
-    cancelCurrent();
-
-    beginResetModel();
-    m_allEntries.clear();
-    m_entries.clear();
-    endResetModel();
-
-    m_errorString.clear();
-    emit errorStringChanged();
-    emit countChanged();
-
-    if (m_path.isEmpty()) {
+    if (m_source == nullptr || !m_location.isValid()) {
         return;
     }
-
-    startLoad();
+    m_source->open(m_location);
 }
 
-void DirectoryModel::startLoad()
+void DirectoryModel::applySort()
 {
-    auto state = std::make_shared<LoadState>();
-    m_state = state;
-
-    const QString path = m_path;
-    const bool showHidden = m_showHidden;
-
-    m_loading = true;
-    emit loadingChanged();
-
-    m_flushTimer.start();
-
-    QThreadPool::globalInstance()->start([state, path, showHidden]() {
-        QString error;
-        const std::atomic_bool *cancel = &state->cancel;
-
-        bosun::platform::enumerateDirectory(
-            path,
-            [state, showHidden](FileEntry &&entry) {
-                if (!showHidden && entry.isHidden) {
-                    return;
-                }
-                QMutexLocker locker(&state->mutex);
-                state->buffer.push_back(std::move(entry));
-            },
-            cancel,
-            &error);
-
-        QMutexLocker locker(&state->mutex);
-        if (!error.isEmpty()) {
-            state->error = error;
-        }
-        state->done = true;
-    });
-}
-
-void DirectoryModel::flushPending()
-{
-    auto state = m_state;
-    if (!state) {
-        m_flushTimer.stop();
-        return;
-    }
-
-    std::vector<FileEntry> batch;
-    bool done = false;
-    QString error;
-    {
-        QMutexLocker locker(&state->mutex);
-        batch.swap(state->buffer);
-        done = state->done;
-        error = state->error;
-    }
-
-    if (!batch.empty()) {
-        const size_t before = m_allEntries.size();
-        m_allEntries.insert(m_allEntries.end(), batch.begin(), batch.end());
-
-        if (m_filter.isEmpty()) {
-            // 无过滤时直接追加，避免整体重建
-            const int first = int(m_entries.size());
-            const int last = first + int(batch.size()) - 1;
-            beginInsertRows(QModelIndex(), first, last);
-            m_entries.insert(m_entries.end(), batch.begin(), batch.end());
-            endInsertRows();
-            emit countChanged();
-        } else {
-            rebuildVisible();
-        }
-        Q_UNUSED(before);
-    }
-
-    if (done) {
-        finishLoad(state);
-    }
-}
-
-void DirectoryModel::finishLoad(const std::shared_ptr<LoadState> &state)
-{
-    m_flushTimer.stop();
-
-    if (!state->error.isEmpty()) {
-        m_errorString = state->error;
-        emit errorStringChanged();
-    }
-
-    if (m_state == state) {
-        m_state.reset();
-    }
-
-    m_loading = false;
-    emit loadingChanged();
-
-    applySort();
+    rebuildVisible();
 }
 
 void DirectoryModel::rebuildVisible()
 {
     beginResetModel();
-    m_entries.clear();
+    m_visible.clear();
 
-    if (m_filter.isEmpty()) {
-        m_entries = m_allEntries;
-    } else {
+    if (m_source != nullptr) {
+        const std::vector<Entry> &entries = m_source->entries();
         const QString needle = m_filter.toLower();
-        m_entries.reserve(m_allEntries.size());
-        for (const FileEntry &entry : m_allEntries) {
-            if (entry.name.toLower().contains(needle)) {
-                m_entries.push_back(entry);
+        m_visible.reserve(entries.size());
+        for (int index = 0; index < int(entries.size()); ++index) {
+            if (!needle.isEmpty()
+                && !entries[static_cast<size_t>(index)].name.toLower().contains(needle)) {
+                continue;
             }
+            m_visible.push_back(index);
         }
+        sortVisible(entries);
     }
 
     endResetModel();
     emit countChanged();
 }
 
-void DirectoryModel::applySort()
+void DirectoryModel::sortVisible(const std::vector<Entry> &entries)
 {
-    if (m_allEntries.empty()) {
+    const QString key = m_sortKey;
+    if (key.isEmpty() || key == QLatin1String("none")) {
         return;
     }
-
-    const QString key = m_sortKey;
     const bool descending = m_sortDescending;
 
-    std::stable_sort(m_allEntries.begin(), m_allEntries.end(),
-                     [key, descending](const FileEntry &lhs, const FileEntry &rhs) {
-                         if (lhs.isDir != rhs.isDir) {
-                             return lhs.isDir;
+    std::stable_sort(m_visible.begin(), m_visible.end(),
+                     [&entries, key, descending](int lhs, int rhs) {
+                         const Entry &left = entries[static_cast<size_t>(lhs)];
+                         const Entry &right = entries[static_cast<size_t>(rhs)];
+                         if (left.isDir != right.isDir) {
+                             return left.isDir;
                          }
                          int result = 0;
                          if (key == QLatin1String("size")) {
-                             result = lhs.size < rhs.size ? -1 : (lhs.size > rhs.size ? 1 : 0);
+                             result = left.size < right.size ? -1 : (left.size > right.size ? 1 : 0);
                          } else if (key == QLatin1String("modified")) {
-                             result = lhs.modified < rhs.modified ? -1 : (lhs.modified > rhs.modified ? 1 : 0);
+                             result = left.modified < right.modified
+                                          ? -1
+                                          : (left.modified > right.modified ? 1 : 0);
                          } else if (key == QLatin1String("type")) {
-                             result = lhs.extension.compare(rhs.extension, Qt::CaseInsensitive);
+                             result = left.extension.compare(right.extension, Qt::CaseInsensitive);
                          }
                          if (result == 0) {
-                             result = QString::localeAwareCompare(lhs.name, rhs.name);
+                             result = QString::localeAwareCompare(left.name, right.name);
                          }
                          return descending ? result > 0 : result < 0;
                      });
-
-    rebuildVisible();
 }

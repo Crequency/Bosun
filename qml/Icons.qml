@@ -72,6 +72,8 @@ QtObject {
         "close":         [0xE6D3, 0xE6D2],
         // 布局与分栏：上游 ic_fluent_panel_right / split_horizontal / split_vertical 的 _20_ 版本。
         // 注意 split_horizontal 是「被一条水平线切开」= 上下两半，split_vertical 才是左右两半。
+        // 删除：上游 ic_fluent_delete_20_regular / _filled，工具栏的"删除到回收站"按钮用。
+        "delete":           [0xE76D, 0xE76C],
         "panel-right":      [0xED3F, 0xED3E],
         "split-horizontal": [0xF11F, 0xF11E],
         "split-vertical":   [0xF121, 0xF120],

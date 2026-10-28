@@ -51,6 +51,9 @@ qt_add_qml_module(Bosun
         qml/IconButton.qml
         qml/CaptionButton.qml
         qml/AboutDialog.qml
+        qml/ConfirmDeleteDialog.qml
+        qml/ThisPcView.qml
+        qml/NavTreeRow.qml
         qml/SmoothScrollBar.qml
     RESOURCES
         assets/fonts/FluentSystemIcons-Resizable.ttf

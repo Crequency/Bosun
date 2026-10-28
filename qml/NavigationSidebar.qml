@@ -2,270 +2,285 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-/// 左侧导航：常用位置 + 带容量条的「此电脑」磁盘列表。
+/// 左侧导航：资源管理器风格的文件树。
 ///
 /// 结构上的取舍：
-///  - 「此电脑」做成可收起分组。容量行比普通条目高一倍（两行文本 + 进度条），
-///    而多数时间用户只点那几个固定位置，应该能一键收掉。
-///  - 收起时不渲染容量细节，也不再刷新：磁盘容量是"要看才查"的数据，不是每帧状态。
-///  - 宽度由 Main.qml 的 SplitView 约束在 150–320 DIP（默认 190）。这里所有文本一律
-///    ElideRight + NoWrap，宁可截断也不换行——盘名一长，换行会让整列高度抖动。
+///  - 树默认展开到「此电脑」这一层，磁盘全部可见（不展开磁盘里的目录）；
+///  - 系统文件夹是叶子，「快速访问」只在有固定项时出现在最上方（未做落盘，见 navTree）；
+///  - 「网络」默认折叠，展开只显示 ThisPcSource 枚举到的网络位置；
+///  - 行高固定 28 DIP、文本一律 ElideRight：盘名/目录名一长就换行会让整列高度抖动。
+///
+/// 交互全部走 NavigationTreeModel，本文件只负责把节点语义翻译成信号：
+/// 单击 → 活动窗格导航；双击 → 新页签；右键 → 菜单；箭头 → 展开/折叠。
+/// 键盘 ↑↓ 移行、←→ 折叠/展开、Enter 导航，焦点在点击侧栏后才进入（不抢文件列表焦点）。
 Pane {
     id: sidebar
 
     property string currentPath: ""
+    /// 当前活动窗格的 Location URI（"fs:C:/Windows" / "thispc:"）。
+    /// 树靠它自动展开祖先链并高亮，fs 路径与虚拟位置走同一个入口。
+    property string currentLocationUri: ""
 
     signal navigateRequested(string path)
+    signal openInNewTabRequested(string target)
+    signal openInNewPaneRequested(string target)
 
-    /// 「此电脑」分组是否展开。展开才拉取容量。
-    property bool drivesExpanded: true
-
-    /// 档位（0 正常 / 1 偏高 / 2 告急）→ 进度条与百分比颜色。
-    /// 阈值本身在 C++（platform/drive_info.h 的 usageLevel），这里只管配色。
-    function usageColor(level) {
-        if (level >= 2) {
-            return "#e5484d"
-        }
-        if (level >= 1) {
-            return "#e9a23b"
-        }
-        return places.accentColor
-    }
+    /// 键盘焦点行的节点 id：rows 重建（展开/折叠）后用它把 currentIndex 放回原行。
+    property int focusedRowId: 0
+    /// 上一次自动滚动到的当前路径行 id：只在"当前路径换了一行"时滚，用户展开别的
+    /// 目录时不会把视图拽回去。
+    property int scrolledCurrentRowId: 0
 
     padding: 0
     /// 窗口 frameless 后没有兜底底色，面板自己给；Mica 开启时带 20% alpha 让系统背景透出。
     background: Rectangle { color: micaEnabled ? Qt.rgba(0.10588, 0.10588, 0.10588, surfaceAlpha) : "#1b1b1b" }
 
-    Icons {
-        id: icons
+    NavigationTreeModel {
+        id: navTree
     }
 
-    SystemPlaces {
-        id: places
+    onCurrentLocationUriChanged: syncCurrentLocation()
+    Component.onCompleted: syncCurrentLocation()
+
+    function syncCurrentLocation() {
+        navTree.setCurrentLocation(sidebar.currentLocationUri)
     }
 
-    /// 展开那一下就该看到新数据，不必等 30 s 的兜底定时器。
-    /// refreshDrives() 在查询进行中会合并请求，所以这里和定时器同时触发也不会重复查。
-    onDrivesExpandedChanged: if (drivesExpanded) places.refreshDrives()
-
-    /// 展开期间的兜底刷新：拷贝大文件时用户能看着进度条动，但一分钟也就两次查询。
-    Timer {
-        interval: 30000
-        repeat: true
-        running: sidebar.drivesExpanded
-        onTriggered: places.refreshDrives()
+    /// 供 Main.qml 的 debug state 断言：行文本、行数、当前高亮行。
+    function navTreeSnapshot() {
+        const rows = navTree.rows
+        const names = []
+        let current = ""
+        for (let i = 0; i < rows.length; ++i) {
+            names.push(rows[i].name)
+            if (rows[i].current === true && current.length === 0) {
+                current = rows[i].name
+            }
+        }
+        return {
+            "count": rows.length,
+            "rows": names,
+            "current": current,
+            "currentUri": navTree.currentUri
+        }
     }
 
-    ScrollView {
+    /// 行点击：uri 非空的节点导航（或开新页签），分组节点只切换展开。
+    function activateRow(data, newTab) {
+        if (!data) {
+            return
+        }
+        focusedRowId = data.id
+        if (newTab && data.uri && data.uri.length > 0) {
+            sidebar.openInNewTabRequested(data.uri)
+            return
+        }
+        if (data.uri && data.uri.length > 0) {
+            sidebar.navigateRequested(data.uri)
+            return
+        }
+        if (data.expandable === true) {
+            navTree.toggle(data.id)
+        }
+    }
+
+    function toggleRow(rowId) {
+        navTree.toggle(rowId)
+    }
+
+    function showContextMenu(data, localPoint) {
+        if (!data) {
+            return
+        }
+        contextMenu.target = data
+        contextMenu.x = localPoint ? localPoint.x : 0
+        contextMenu.y = localPoint ? localPoint.y : 0
+        contextMenu.open()
+    }
+
+    // ---- 键盘导航 ----
+
+    function rowAt(index) {
+        const rows = navTree.rows
+        return index >= 0 && index < rows.length ? rows[index] : null
+    }
+
+    function focusRowAt(index) {
+        const rows = navTree.rows
+        if (index < 0 || index >= rows.length) {
+            return
+        }
+        treeView.currentIndex = index
+        focusedRowId = rows[index].id
+        treeView.forceActiveFocus()
+    }
+
+    function moveCurrent(delta) {
+        const rows = navTree.rows
+        if (rows.length === 0) {
+            return
+        }
+        const base = treeView.currentIndex >= 0 ? treeView.currentIndex : (delta > 0 ? -1 : rows.length)
+        focusRowAt(Math.max(0, Math.min(rows.length - 1, base + delta)))
+    }
+
+    function collapseOrParent() {
+        const rows = navTree.rows
+        const index = treeView.currentIndex
+        const current = rowAt(index)
+        if (!current) {
+            return
+        }
+        if (current.expanded === true) {
+            navTree.collapse(current.id)
+            restoreKeyboardRow()
+            return
+        }
+        for (let i = index - 1; i >= 0; --i) {
+            if (rows[i].depth < current.depth) {
+                focusRowAt(i)
+                return
+            }
+        }
+    }
+
+    function expandOrChild() {
+        const rows = navTree.rows
+        const index = treeView.currentIndex
+        const current = rowAt(index)
+        if (!current) {
+            return
+        }
+        if (current.expandable === true && current.expanded !== true) {
+            navTree.expand(current.id)
+            restoreKeyboardRow()
+            return
+        }
+        if (current.expanded === true && index + 1 < rows.length && rows[index + 1].depth > current.depth) {
+            focusRowAt(index + 1)
+        }
+    }
+
+    function activateCurrent() {
+        const current = rowAt(treeView.currentIndex)
+        if (current) {
+            activateRow(current, false)
+        }
+    }
+
+    /// 当前路径行变了就把它滚进可视区：自动展开的祖先链可能有好几屏，
+    /// 不滚的话高亮行会停在看不见的地方（与资源管理器一致）。
+    function scrollToCurrentRow() {
+        const rows = navTree.rows
+        for (let i = 0; i < rows.length; ++i) {
+            if (rows[i].current !== true) {
+                continue
+            }
+            if (rows[i].id !== scrolledCurrentRowId) {
+                scrolledCurrentRowId = rows[i].id
+                treeView.positionViewAtIndex(i, ListView.Contain)
+            }
+            return
+        }
+        scrolledCurrentRowId = 0
+    }
+
+    function restoreKeyboardRow() {
+        if (focusedRowId <= 0) {
+            return
+        }
+        const index = navTree.rowIndexOf(focusedRowId)
+        if (index >= 0) {
+            treeView.currentIndex = index
+        }
+    }
+
+    Connections {
+        target: navTree
+        function onRowsChanged() {
+            sidebar.restoreKeyboardRow()
+            sidebar.scrollToCurrentRow()
+        }
+    }
+
+    ColumnLayout {
         anchors.fill: parent
-        clip: true
+        spacing: 0
 
-        ColumnLayout {
-            width: sidebar.width
-            spacing: 1
+        Item { Layout.fillWidth: true; Layout.preferredHeight: 6 }
 
-            Label {
-                Layout.leftMargin: 12
-                Layout.topMargin: 10
-                Layout.bottomMargin: 4
-                text: qsTr("快速访问")
-                font.pixelSize: 11
-                color: "#7f868c"
+        ListView {
+            id: treeView
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            clip: true
+            model: navTree.rows
+            delegate: NavTreeRow {}
+            focus: false
+            keyNavigationEnabled: false
+            reuseItems: true
+            /// NavTreeRow 通过它拿侧栏入口（行组件不能直接引用本文件里的 id）。
+            property var navSidebar: sidebar
+            ScrollBar.vertical: ScrollBar {}
+
+            Keys.onUpPressed: function (event) {
+                sidebar.moveCurrent(-1)
+                event.accepted = true
             }
+            Keys.onDownPressed: function (event) {
+                sidebar.moveCurrent(1)
+                event.accepted = true
+            }
+            Keys.onLeftPressed: function (event) {
+                sidebar.collapseOrParent()
+                event.accepted = true
+            }
+            Keys.onRightPressed: function (event) {
+                sidebar.expandOrChild()
+                event.accepted = true
+            }
+            Keys.onReturnPressed: function (event) {
+                sidebar.activateCurrent()
+                event.accepted = true
+            }
+            Keys.onEnterPressed: function (event) {
+                sidebar.activateCurrent()
+                event.accepted = true
+            }
+        }
+    }
 
-            Repeater {
-                model: places.places
+    Menu {
+        id: contextMenu
 
-                ItemDelegate {
-                    Layout.fillWidth: true
-                    height: 30
-                    onClicked: sidebar.navigateRequested(modelData.path)
+        property var target: null
 
-                    RowLayout {
-                        anchors.fill: parent
-                        anchors.leftMargin: 12
-                        anchors.rightMargin: 8
-                        spacing: 8
-
-                        Image {
-                            source: "image://shell-icon/folder"
-                            sourceSize.width: 16
-                            sourceSize.height: 16
-                            Layout.preferredWidth: 16
-                            Layout.preferredHeight: 16
-                            fillMode: Image.PreserveAspectFit
-                        }
-                        Label {
-                            text: modelData.name
-                            elide: Text.ElideRight
-                            Layout.fillWidth: true
-                            font.pixelSize: 12
-                        }
-                    }
+        MenuItem {
+            text: qsTr("在新分栏打开")
+            enabled: contextMenu.target !== null && contextMenu.target.uri.length > 0
+            onTriggered: sidebar.openInNewPaneRequested(contextMenu.target.uri)
+        }
+        MenuItem {
+            text: qsTr("在新标签打开")
+            enabled: contextMenu.target !== null && contextMenu.target.uri.length > 0
+            onTriggered: sidebar.openInNewTabRequested(contextMenu.target.uri)
+        }
+        MenuSeparator {}
+        MenuItem {
+            text: contextMenu.target !== null && contextMenu.target.pinned === true
+                  ? qsTr("从快速访问取消固定")
+                  : qsTr("固定到快速访问")
+            enabled: contextMenu.target !== null && contextMenu.target.uri.length > 0
+            onTriggered: {
+                if (contextMenu.target === null) {
+                    return
+                }
+                if (contextMenu.target.pinned === true) {
+                    navTree.unpinFromQuickAccess(contextMenu.target.id)
+                } else {
+                    navTree.pinToQuickAccess(contextMenu.target.id)
                 }
             }
-
-            Rectangle {
-                Layout.fillWidth: true
-                Layout.topMargin: 8
-                Layout.bottomMargin: 4
-                Layout.leftMargin: 12
-                Layout.rightMargin: 12
-                Layout.preferredHeight: 1
-                color: "#2b2b2b"
-            }
-
-            /// 「此电脑」分组标题：整行可点，箭头随展开状态切换（Fluent 的
-            /// ChevronRight=收起 / ChevronDown=展开）。
-            ItemDelegate {
-                id: groupHeader
-
-                Layout.fillWidth: true
-                implicitHeight: 26
-                leftPadding: 10
-                rightPadding: 10
-                topPadding: 0
-                bottomPadding: 0
-                hoverEnabled: true
-                onClicked: sidebar.drivesExpanded = !sidebar.drivesExpanded
-
-                ToolTip.visible: groupHeader.hovered
-                ToolTip.text: sidebar.drivesExpanded ? qsTr("收起磁盘列表") : qsTr("展开磁盘列表")
-                ToolTip.delay: 600
-
-                contentItem: RowLayout {
-                    spacing: 4
-
-                    Label {
-                        text: icons.glyph(sidebar.drivesExpanded ? "chevron-down" : "chevron-right")
-                        font.family: icons.fontFamily
-                        font.pixelSize: 10
-                        color: groupHeader.hovered ? "#b8bdc2" : "#7f868c"
-                    }
-                    Label {
-                        Layout.fillWidth: true
-                        text: qsTr("此电脑")
-                        elide: Text.ElideRight
-                        font.pixelSize: 11
-                        color: groupHeader.hovered ? "#b8bdc2" : "#7f868c"
-                    }
-                }
-            }
-
-            /// 磁盘列表：收起时整块不渲染（也就不占布局高度）。
-            ColumnLayout {
-                id: driveList
-
-                Layout.fillWidth: true
-                spacing: 1
-                visible: sidebar.drivesExpanded
-
-                Repeater {
-                    model: places.drives
-
-                    ItemDelegate {
-                        id: driveRow
-
-                        Layout.fillWidth: true
-                        /// 没有容量的盘（空光驱、离线网络盘）只占一行，不留空白条。
-                        implicitHeight: modelData.capacityKnown ? 48 : 30
-                        leftPadding: 12
-                        rightPadding: 10
-                        topPadding: 3
-                        bottomPadding: 5
-                        hoverEnabled: true
-                        onClicked: sidebar.navigateRequested(modelData.path)
-
-                        ToolTip.visible: driveRow.hovered
-                        /// 链式 arg：QML 的 String.arg 只接受最多三个参数的多参形式，
-                        /// 一次传四个会报 "Invalid arguments"。
-                        ToolTip.text: modelData.capacityKnown
-                                      ? qsTr("%1：已用 %2 / 共 %3（%4）")
-                                            .arg(modelData.name)
-                                            .arg(modelData.usedText)
-                                            .arg(modelData.totalText)
-                                            .arg(modelData.percentText)
-                                      : modelData.name
-                        ToolTip.delay: 600
-
-                        contentItem: RowLayout {
-                            spacing: 8
-
-                            Image {
-                                source: "image://shell-icon/" + modelData.icon
-                                sourceSize.width: 16
-                                sourceSize.height: 16
-                                Layout.preferredWidth: 16
-                                Layout.preferredHeight: 16
-                                Layout.alignment: Qt.AlignVCenter
-                                fillMode: Image.PreserveAspectFit
-                            }
-
-                            ColumnLayout {
-                                Layout.fillWidth: true
-                                spacing: 2
-
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    spacing: 6
-
-                                    Label {
-                                        text: modelData.letter
-                                        font.pixelSize: 11
-                                        color: "#9aa0a6"
-                                    }
-                                    Label {
-                                        Layout.fillWidth: true
-                                        text: modelData.label
-                                        elide: Text.ElideRight
-                                        wrapMode: Text.NoWrap
-                                        font.pixelSize: 12
-                                        color: "#e6e6e6"
-                                    }
-                                }
-
-                                RowLayout {
-                                    Layout.fillWidth: true
-                                    spacing: 6
-                                    visible: modelData.capacityKnown
-
-                                    Label {
-                                        Layout.fillWidth: true
-                                        text: modelData.usedText + " / " + modelData.totalText
-                                        elide: Text.ElideRight
-                                        wrapMode: Text.NoWrap
-                                        font.pixelSize: 10
-                                        color: "#9aa0a6"
-                                    }
-                                    Label {
-                                        text: modelData.percentText
-                                        font.pixelSize: 10
-                                        color: sidebar.usageColor(modelData.usageLevel)
-                                    }
-                                }
-
-                                Rectangle {
-                                    Layout.fillWidth: true
-                                    Layout.preferredHeight: 3
-                                    radius: 1.5
-                                    visible: modelData.capacityKnown
-                                    color: Qt.rgba(1, 1, 1, 0.12)
-
-                                    Rectangle {
-                                        width: Math.round(parent.width
-                                                          * Math.min(1, Math.max(0, modelData.usedRatio)))
-                                        height: parent.height
-                                        radius: parent.radius
-                                        color: sidebar.usageColor(modelData.usageLevel)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            Item { Layout.fillHeight: true; Layout.minimumHeight: 12 }
         }
     }
 }

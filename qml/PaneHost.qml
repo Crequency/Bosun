@@ -16,12 +16,17 @@ Item {
 
     readonly property var paneItem: pane
     readonly property string currentPath: pane.currentPath
+    /// 当前位置的 Location URI：会话恢复要存它（虚拟位置的 currentPath 是显示名）。
+    readonly property string locationUri: pane.locationUri
     readonly property string selectionPath: pane.selectionPath
     readonly property int selectedCount: pane.selectedCount
     /// 正在预览的那一项，来自窗口根对象：预览面板决定、由 Main 反向下发，
     /// 这里只做搬运——预览项的真相在预览面板，布局层不参与计算。
     readonly property string previewingPath: owner ? owner.previewingPath : ""
     readonly property string viewMode: pane.viewMode
+    /// 当前位置有多少行 /（此电脑页）有多少个非空分组，调试断言用。
+    readonly property int entryCount: pane.fileModel ? pane.fileModel.count : 0
+    readonly property int thisPcGroupCount: pane.thisPcGroupCount
 
     /// 能否在当前窗格里再分一栏：两半都不能小于窗格最小尺寸。
     /// 依赖 owner.layoutVersion 是为了让窗格数量变化后这两个绑定重新求值。
@@ -56,6 +61,12 @@ Item {
 
         onActivated: if (host.owner) {
             host.owner.activatePane(host.paneId)
+        }
+        /// 「在新分栏打开」：拆分布局归 Main，这里只把目标与方向转上去。
+        onOpenInNewPaneRequested: function (target, orientation) {
+            if (host.owner) {
+                host.owner.openInNewPane(host.paneId, target, orientation)
+            }
         }
         onSplitRequested: function (orientation) {
             if (host.owner) {

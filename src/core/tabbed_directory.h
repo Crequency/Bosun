@@ -1,5 +1,8 @@
 #pragma once
 
+#include "core/directory_model.h"
+#include "core/location.h"
+
 #include <QObject>
 #include <QStringList>
 #include <QVariantList>
@@ -8,9 +11,15 @@
 
 #include <vector>
 
-#include "core/directory_model.h"
-
-/// 一个窗格里的多个标签页。每个标签持有独立的目录模型与前进后退历史。
+/// 一个窗格里的多个标签页。每个标签持有独立的目录模型、位置（Location）与前进后退历史。
+///
+/// v0.4.0 起标签记录的是 Location 而不是裸路径，于是「此电脑」「回收站」也能是一个标签页：
+/// 历史、会话恢复、面包屑都只搬 location.toUri()，不需要再判断「这条路径是不是虚拟的」。
+///
+/// 对外仍保留 v0.3.0 的 path 形状接口（currentPath / navigate(path) / addTab(path)）：
+///   - fs 位置：currentPath 是绝对路径（正斜杠），与 v0.3.0 完全一致；
+///   - 虚拟位置：currentPath 是 displayName（"此电脑"），因为虚拟位置没有文件系统路径。
+///   因此调用方若要用 path 去做 Shell 操作，必须先判断 locationScheme（QML 侧待 W1.4 接入）。
 class TabbedDirectory : public QObject
 {
     Q_OBJECT
@@ -20,6 +29,7 @@ class TabbedDirectory : public QObject
     Q_PROPERTY(int currentIndex READ currentIndex WRITE setCurrentIndex NOTIFY currentIndexChanged)
     Q_PROPERTY(int count READ count NOTIFY countChanged)
     Q_PROPERTY(QString currentPath READ currentPath NOTIFY currentPathChanged)
+    Q_PROPERTY(QString currentLocationUri READ currentLocationUri NOTIFY currentLocationChanged)
     Q_PROPERTY(bool canGoBack READ canGoBack NOTIFY historyChanged)
     Q_PROPERTY(bool canGoForward READ canGoForward NOTIFY historyChanged)
     Q_PROPERTY(QStringList titles READ titles NOTIFY tabsChanged)
@@ -27,22 +37,32 @@ class TabbedDirectory : public QObject
 
 public:
     explicit TabbedDirectory(QObject *parent = nullptr);
+    ~TabbedDirectory() override;
+
+    /// 进程内所有存活实例（调试接口的 state.location 靠它定位窗格）。
+    /// 为什么不用 window->findChildren：QML 用 setParentItem 挂上去的项不保证同步 QObject
+    /// parent，实测窗口树下根本找不到这些对象；实例自己登记最可靠。
+    static const QList<TabbedDirectory *> &instances();
 
     DirectoryModel *current() const;
     int currentIndex() const { return m_currentIndex; }
     void setCurrentIndex(int index);
     int count() const { return int(m_tabs.size()); }
     QString currentPath() const;
+    QString currentLocationUri() const;
     bool canGoBack() const;
     bool canGoForward() const;
     QStringList titles() const;
     QVariantList breadcrumbs() const;
 
-    Q_INVOKABLE int addTab(const QString &path);
+    /// target 既可以是文件系统路径（"D:/Temp"），也可以是 Location URI（"thispc:"）：
+    /// 地址栏和会话恢复走同一个入口，由 Location::fromUri 的宽容解析决定。
+    Q_INVOKABLE int addTab(const QString &target);
     Q_INVOKABLE void closeTab(int index);
     Q_INVOKABLE QString titleAt(int index) const;
     Q_INVOKABLE QString pathAt(int index) const;
-    Q_INVOKABLE void navigate(const QString &path);
+    Q_INVOKABLE QString locationAt(int index) const;
+    Q_INVOKABLE void navigate(const QString &target);
     Q_INVOKABLE void goBack();
     Q_INVOKABLE void goForward();
     Q_INVOKABLE void goUp();
@@ -55,6 +75,7 @@ signals:
     void currentIndexChanged();
     void countChanged();
     void currentPathChanged();
+    void currentLocationChanged();
     void historyChanged();
     void tabsChanged();
 
@@ -62,14 +83,15 @@ private:
     struct Tab
     {
         DirectoryModel *model = nullptr;
-        QStringList history;
+        bosun::Location location;
+        QStringList history; ///< Location URI 序列（v0.3.0 的会话里是裸路径，fromUri 也认）
         int historyIndex = -1;
     };
 
     Tab &tabAt(int index);
     void connectModel(const Tab &tab);
-    void pushHistory(Tab &tab, const QString &path);
-    void emitCurrentState();
+    void applyLocation(Tab &tab, const bosun::Location &location, bool recordHistory);
+    void pushHistory(Tab &tab, const bosun::Location &location);
     void ensureNonEmpty();
 
     std::vector<Tab> m_tabs;

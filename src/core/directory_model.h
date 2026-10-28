@@ -1,28 +1,33 @@
 #pragma once
 
-#include "core/file_entry.h"
+#include "core/entry_source.h"
+#include "core/location.h"
 
 #include <QAbstractListModel>
-#include <QMutex>
-#include <QTimer>
+#include <QString>
 #include <QtQml/qqmlregistration.h>
 
-#include <atomic>
-#include <memory>
 #include <vector>
 
-using bosun::FileEntry;
-
-/// 目录内容模型：异步枚举 + 分批插入 + 排序 + 隐藏过滤 + 名称过滤。
+/// 目录内容模型：把 EntrySource 交来的条目做成 QML 能直接绑定的行。
 ///
-/// 工作线程只做 FindFirstFileExW 枚举，把结果写入共享缓冲区；
-/// 主线程通过定时器批量取出并 beginInsertRows，避免每项一次信号。
+/// v0.4.0 起模型**不再自己枚举**：枚举、来源、隐藏过滤都在 EntrySource（fs 位置是 FsSource），
+/// 模型只负责「过滤 → 排序 → 分批插入信号」这三件纯内存的事。这样「此电脑」「回收站」
+/// 只需要换一个 Source，QML 的 role 与绑定一行都不用改。
+///
+/// 行与源条目之间用**下标**而不是拷贝（m_visible 存源 entries() 的下标）：
+/// 10 万项时复制一遍 Entry（5 个 QString）要多花几十 MB，还让每次排序比较都变成 cache miss。
+///
+/// 位置的切换由 setLocation() 负责：scheme 变了就换 Source（createSource 是唯一接入点），
+/// 同一个 scheme 内换目录只是 source->open()。TabbedDirectory 只记录 Location 与历史。
 class DirectoryModel : public QAbstractListModel
 {
     Q_OBJECT
     QML_ELEMENT
 
     Q_PROPERTY(QString path READ path WRITE setPath NOTIFY pathChanged)
+    Q_PROPERTY(QString locationUri READ locationUri NOTIFY locationChanged)
+    Q_PROPERTY(QObject *source READ source NOTIFY sourceChanged)
     Q_PROPERTY(QString errorString READ errorString NOTIFY errorStringChanged)
     Q_PROPERTY(bool loading READ loading NOTIFY loadingChanged)
     Q_PROPERTY(int count READ count NOTIFY countChanged)
@@ -32,7 +37,8 @@ class DirectoryModel : public QAbstractListModel
     Q_PROPERTY(QString filter READ filter WRITE setFilter NOTIFY filterChanged)
 
 public:
-    enum Roles {
+    enum Roles
+    {
         NameRole = Qt::UserRole + 1,
         PathRole,
         SizeRole,
@@ -45,6 +51,11 @@ public:
         TypeTextRole,
         IsImageRole,
         IsLinkRole,
+        /// 以下是 W1 位置抽象新增的 role，词义与旧 role 不重叠，旧 role 一个没改：
+        NavigableRole,      ///< 能不能进（文件 false；目录/驱动器/虚拟位置入口 true）
+        NavigateTargetRole, ///< 进哪里：Location URI（"fs:C:/Windows" / "thispc:"）
+        TotalSizeRole,      ///< 驱动器总容量；非驱动器 -1
+        FreeSizeRole,       ///< 驱动器可用空间；非驱动器 -1
     };
 
     explicit DirectoryModel(QObject *parent = nullptr);
@@ -54,16 +65,29 @@ public:
     QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const override;
     QHash<int, QByteArray> roleNames() const override;
 
+    /// fs 位置给绝对路径（正斜杠形式，与 v0.3.0 完全一致），虚拟位置给 displayName。
     QString path() const { return m_path; }
     void setPath(const QString &path);
 
+    bosun::Location location() const { return m_location; }
+    void setLocation(const bosun::Location &location);
+    QString locationUri() const { return m_location.toUri(); }
+
+    /// 当前 Source 本体，给「此电脑」这类需要子类专属列/分组的页面用（QML 侧以 QObject 访问，
+    /// 运行时能找到 ThisPcSource 的 invokable）。
+    /// 普通文件列表不要依赖它：换 scheme 时 Source 会被替换，sourceChanged 之后旧指针就作废了。
+    QObject *source() const { return m_source; }
+
     QString errorString() const { return m_errorString; }
     bool loading() const { return m_loading; }
-    int count() const { return int(m_entries.size()); }
+    int count() const { return int(m_visible.size()); }
 
     bool showHidden() const { return m_showHidden; }
     void setShowHidden(bool enabled);
 
+    /// sortKey 取 "name" / "size" / "modified" / "type" 之外的值（例如 "none"）表示
+    /// **保持 Source 的到达顺序**。给「此电脑」这类带分组标题的页面用：一旦按名称重排，
+    /// Source 的 folderCount()/deviceCount() 分组边界就和模型行号对不上了。
     QString sortKey() const { return m_sortKey; }
     void setSortKey(const QString &key);
 
@@ -80,9 +104,13 @@ public:
     Q_INVOKABLE void reload();
     Q_INVOKABLE QString parentPath() const;
     Q_INVOKABLE void sortBy(const QString &key, bool descending);
+    Q_INVOKABLE bool isNavigableAt(int row) const;
+    Q_INVOKABLE QString navigateTargetAt(int row) const;
 
 signals:
     void pathChanged();
+    void locationChanged();
+    void sourceChanged();
     void errorStringChanged();
     void loadingChanged();
     void countChanged();
@@ -92,15 +120,21 @@ signals:
     void filterChanged();
 
 private:
-    struct LoadState;
+    void ensureSource(bosun::LocationScheme scheme);
+    /// 唯一的 Source 接入点：W1.3 加 ThisPcSource、W3.7 加 RecycleSource 都只动这里。
+    bosun::EntrySource *createSource(bosun::LocationScheme scheme);
+    void attachSource(bosun::EntrySource *source);
 
-    void startLoad();
-    void flushPending();
-    void finishLoad(const std::shared_ptr<LoadState> &state);
-    void applySort();
+    void handleSourceReset();
+    void handleSourceRowsInserted(int first, int last);
+    void handleSourceStateChanged();
+
     void rebuildVisible();
-    void cancelCurrent();
+    void sortVisible(const std::vector<bosun::Entry> &entries);
+    void applySort();
+    const bosun::Entry *entryAt(int row) const;
 
+    bosun::Location m_location;
     QString m_path;
     QString m_errorString;
     bool m_loading = false;
@@ -109,9 +143,6 @@ private:
     bool m_sortDescending = false;
     QString m_filter;
 
-    std::vector<FileEntry> m_allEntries;
-    std::vector<FileEntry> m_entries; ///< 过滤后的可见集合
-
-    std::shared_ptr<LoadState> m_state;
-    QTimer m_flushTimer;
+    bosun::EntrySource *m_source = nullptr;
+    std::vector<int> m_visible; ///< 可见行 → m_source->entries() 下标
 };

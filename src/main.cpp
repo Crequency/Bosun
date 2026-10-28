@@ -28,6 +28,9 @@
 #include "platform/thumbnail_provider.h"
 #include "platform/video_frame_provider.h"
 
+#include <windows.h>
+#include <shellapi.h>
+
 namespace {
 
 int g_failures = 0;
@@ -94,7 +97,70 @@ int runSelfTest()
     const QString unique = ops.uniqueTargetPath(base + QStringLiteral("/src"), QStringLiteral("b.txt"));
     check(unique.endsWith(QStringLiteral("b (2).txt")), QStringLiteral("uniqueTargetPath 冲突处理"));
 
-    // 7. 清理
+    // 7. 删除语义：永久删除必须"真的没了且不进回收站"，移到回收站必须进回收站。
+    //    回收站用 Shell 自己的账本 SHQueryRecycleBinW 读——比翻 $Recycle.Bin 目录可靠，
+    //    也不依赖具体用户的 SID 目录名。
+    {
+        const auto recycleItemCount = []() -> qint64 {
+            SHQUERYRBINFO info{};
+            info.cbSize = sizeof(info);
+            if (SUCCEEDED(SHQueryRecycleBinW(nullptr, &info))) {
+                return static_cast<qint64>(info.i64NumItems);
+            }
+            return -1;
+        };
+
+        QDir().mkpath(base + QStringLiteral("/del/tree/inner"));
+        {
+            QFile plain(base + QStringLiteral("/del/plain.txt"));
+            plain.open(QIODevice::WriteOnly);
+            plain.write("x");
+            plain.close();
+        }
+        {
+            QFile readOnly(base + QStringLiteral("/del/tree/inner/readonly.txt"));
+            readOnly.open(QIODevice::WriteOnly);
+            readOnly.write("x");
+            readOnly.close();
+            // 只读属性：永久删除要自己摘掉再删。用户已经在确认框里点过"永久删除"了，
+            // 因为一个属性而失败等于把责任又推回给用户。
+            readOnly.setPermissions(QFileDevice::ReadOwner);
+        }
+
+        const qint64 before = recycleItemCount();
+        runAndWait([&]() {
+            ops.removePermanently({base + QStringLiteral("/del/plain.txt"),
+                                   base + QStringLiteral("/del/tree")});
+        });
+        check(!QFile::exists(base + QStringLiteral("/del/plain.txt")),
+              QStringLiteral("removePermanently 删掉文件"));
+        check(!QDir(base + QStringLiteral("/del/tree")).exists(),
+              QStringLiteral("removePermanently 递归删掉含只读文件的目录"));
+
+        const qint64 afterPermanent = recycleItemCount();
+        if (before < 0 || afterPermanent < 0) {
+            qInfo().noquote() << "[SKIP] SHQueryRecycleBin 不可用，跳过回收站计数断言";
+        } else {
+            check(afterPermanent == before, QStringLiteral("永久删除不进回收站"));
+        }
+
+        {
+            QFile toTrash(base + QStringLiteral("/del/trash-me.txt"));
+            toTrash.open(QIODevice::WriteOnly);
+            toTrash.write("x");
+            toTrash.close();
+        }
+        runAndWait([&]() { ops.trash({base + QStringLiteral("/del/trash-me.txt")}); });
+        check(!QFile::exists(base + QStringLiteral("/del/trash-me.txt")),
+              QStringLiteral("trash 移走文件"));
+        if (before >= 0) {
+            const qint64 afterTrash = recycleItemCount();
+            check(afterTrash > afterPermanent,
+                  QStringLiteral("trash 的文件进了回收站（该卷若禁用回收站此项会失败）"));
+        }
+    }
+
+    // 8. 清理
     runAndWait([&]() { ops.removePermanently({base}); });
     check(!QDir(base).exists(), QStringLiteral("removePermanently 清理临时目录"));
 
@@ -192,6 +258,10 @@ int main(int argc, char *argv[])
         QStringLiteral("demo-search"),
         QStringLiteral("Pre-fill the search box with this text at startup (verification aid)."),
         QStringLiteral("text"));
+    QCommandLineOption demoDeleteConfirmOption(
+        QStringLiteral("demo-delete-confirm"),
+        QStringLiteral("Open the permanent-delete confirmation dialog at startup with sample "
+                       "entries (layout verification aid; never deletes anything)."));
     QCommandLineOption debugPipeOption(
         QStringLiteral("debug-pipe"),
         QStringLiteral("Listen on this local named pipe for in-process UI automation commands."),
@@ -230,6 +300,7 @@ int main(int argc, char *argv[])
     parser.addOption(demoPreviewOption);
     parser.addOption(pathOption);
     parser.addOption(demoSearchOption);
+    parser.addOption(demoDeleteConfirmOption);
     parser.addOption(debugPipeOption);
     parser.addOption(micaOption);
     parser.addOption(noMicaOption);
@@ -324,11 +395,21 @@ int main(int argc, char *argv[])
                                             parser.value(demoPreviewOption));
     QString bootPath = parser.value(pathOption);
     if (!bootPath.isEmpty()) {
-        bootPath = QDir(bootPath).absolutePath();
+        // --path 也接受 Location URI（thispc: / recycle: / search:xxx / fs:C:/x），这样无鼠标验证
+        // 与 CI 能直接把窗口开到虚拟位置；普通路径仍然正规化成绝对路径。
+        const bool isLocationUri = bootPath.startsWith(QStringLiteral("fs:"))
+                                   || bootPath.startsWith(QStringLiteral("thispc:"))
+                                   || bootPath.startsWith(QStringLiteral("recycle:"))
+                                   || bootPath.startsWith(QStringLiteral("search:"));
+        if (!isLocationUri) {
+            bootPath = QDir(bootPath).absolutePath();
+        }
     }
     engine.rootContext()->setContextProperty(QStringLiteral("bootPath"), bootPath);
     engine.rootContext()->setContextProperty(QStringLiteral("demoSearch"),
                                             parser.value(demoSearchOption));
+    engine.rootContext()->setContextProperty(QStringLiteral("demoDeleteConfirm"),
+                                            parser.isSet(demoDeleteConfirmOption));
     engine.rootContext()->setContextProperty(QStringLiteral("debugPipe"),
                                             parser.value(debugPipeOption));
     engine.rootContext()->setContextProperty(QStringLiteral("framelessWindow"), framelessWindow);

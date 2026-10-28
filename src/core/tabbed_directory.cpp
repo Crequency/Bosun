@@ -1,11 +1,34 @@
 #include "core/tabbed_directory.h"
 
-#include <QDir>
+#include <QList>
+
+using namespace bosun;
+
+namespace {
+
+QList<TabbedDirectory *> &instanceRegistry()
+{
+    static QList<TabbedDirectory *> registry;
+    return registry;
+}
+
+} // namespace
 
 TabbedDirectory::TabbedDirectory(QObject *parent)
     : QObject(parent)
 {
+    instanceRegistry().append(this);
     ensureNonEmpty();
+}
+
+TabbedDirectory::~TabbedDirectory()
+{
+    instanceRegistry().removeAll(this);
+}
+
+const QList<TabbedDirectory *> &TabbedDirectory::instances()
+{
+    return instanceRegistry();
 }
 
 TabbedDirectory::Tab &TabbedDirectory::tabAt(int index)
@@ -16,8 +39,18 @@ TabbedDirectory::Tab &TabbedDirectory::tabAt(int index)
 void TabbedDirectory::connectModel(const Tab &tab)
 {
     connect(tab.model, &DirectoryModel::pathChanged, this, [this, model = tab.model]() {
+        // 模型也可能被 QML 直接改 path（历史记录、会话恢复里就这样用过）：把位置同步回标签，
+        // 否则 Tab 里的 location 会与模型悄悄分叉。
+        for (Tab &candidate : m_tabs) {
+            if (candidate.model != model) {
+                continue;
+            }
+            candidate.location = model->location();
+            break;
+        }
         if (model == current()) {
             emit currentPathChanged();
+            emit currentLocationChanged();
             emit historyChanged();
         }
         emit tabsChanged();
@@ -40,6 +73,7 @@ void TabbedDirectory::ensureNonEmpty()
     emit currentIndexChanged();
     emit currentChanged();
     emit currentPathChanged();
+    emit currentLocationChanged();
     emit historyChanged();
 }
 
@@ -55,6 +89,14 @@ QString TabbedDirectory::currentPath() const
 {
     DirectoryModel *model = current();
     return model ? model->path() : QString();
+}
+
+QString TabbedDirectory::currentLocationUri() const
+{
+    if (m_currentIndex < 0 || m_currentIndex >= int(m_tabs.size())) {
+        return {};
+    }
+    return m_tabs[static_cast<size_t>(m_currentIndex)].location.toUri();
 }
 
 bool TabbedDirectory::canGoBack() const
@@ -84,10 +126,11 @@ void TabbedDirectory::setCurrentIndex(int index)
     emit currentIndexChanged();
     emit currentChanged();
     emit currentPathChanged();
+    emit currentLocationChanged();
     emit historyChanged();
 }
 
-int TabbedDirectory::addTab(const QString &path)
+int TabbedDirectory::addTab(const QString &target)
 {
     Tab tab;
     tab.model = new DirectoryModel(this);
@@ -102,10 +145,11 @@ int TabbedDirectory::addTab(const QString &path)
     emit currentIndexChanged();
     emit currentChanged();
 
-    if (!path.isEmpty()) {
-        navigate(path);
+    if (!target.isEmpty()) {
+        navigate(target);
     } else {
         emit currentPathChanged();
+        emit currentLocationChanged();
     }
     return index;
 }
@@ -138,12 +182,28 @@ void TabbedDirectory::closeTab(int index)
     emit currentIndexChanged();
     emit currentChanged();
     emit currentPathChanged();
+    emit currentLocationChanged();
     emit historyChanged();
 }
 
 QVariantList TabbedDirectory::breadcrumbs() const
 {
-    const QString path = currentPath();
+    if (m_currentIndex < 0 || m_currentIndex >= int(m_tabs.size())) {
+        return {};
+    }
+    const Tab &tab = m_tabs[static_cast<size_t>(m_currentIndex)];
+
+    if (tab.location.isVirtual()) {
+        // 虚拟位置只有一个整块面包屑：点它回到该位置本身。
+        QVariantMap entry;
+        entry.insert(QStringLiteral("label"), tab.location.displayName);
+        entry.insert(QStringLiteral("path"), tab.location.toUri());
+        QVariantList single;
+        single.append(entry);
+        return single;
+    }
+
+    const QString path = tab.location.path;
     if (path.isEmpty()) {
         return {};
     }
@@ -182,15 +242,11 @@ QString TabbedDirectory::titleAt(int index) const
     if (index < 0 || index >= int(m_tabs.size())) {
         return {};
     }
-    const QString path = m_tabs[static_cast<size_t>(index)].model->path();
-    if (path.isEmpty()) {
+    const Tab &tab = m_tabs[static_cast<size_t>(index)];
+    if (!tab.location.isValid()) {
         return QStringLiteral("新标签");
     }
-    const QString name = QDir(path).dirName();
-    if (!name.isEmpty()) {
-        return name;
-    }
-    return QDir::toNativeSeparators(path);
+    return tab.location.displayName;
 }
 
 QString TabbedDirectory::pathAt(int index) const
@@ -198,38 +254,65 @@ QString TabbedDirectory::pathAt(int index) const
     if (index < 0 || index >= int(m_tabs.size())) {
         return {};
     }
-    return m_tabs[static_cast<size_t>(index)].model->path();
+    const Tab &tab = m_tabs[static_cast<size_t>(index)];
+    return tab.model ? tab.model->path() : QString();
 }
 
-void TabbedDirectory::pushHistory(Tab &tab, const QString &path)
+QString TabbedDirectory::locationAt(int index) const
 {
+    if (index < 0 || index >= int(m_tabs.size())) {
+        return {};
+    }
+    return m_tabs[static_cast<size_t>(index)].location.toUri();
+}
+
+void TabbedDirectory::pushHistory(Tab &tab, const Location &location)
+{
+    const QString uri = location.toUri();
     if (tab.historyIndex >= 0 && tab.historyIndex < tab.history.size()
-        && tab.history[tab.historyIndex] == path) {
+        && tab.history[tab.historyIndex] == uri) {
         return;
     }
     while (tab.history.size() > tab.historyIndex + 1) {
         tab.history.removeLast();
     }
-    tab.history.append(path);
+    tab.history.append(uri);
     tab.historyIndex = int(tab.history.size()) - 1;
 }
 
-void TabbedDirectory::navigate(const QString &path)
+void TabbedDirectory::applyLocation(Tab &tab, const Location &location, bool recordHistory)
 {
-    DirectoryModel *model = current();
-    if (!model) {
+    if (tab.model == nullptr || !location.isValid()) {
         return;
     }
-    const QString cleaned = QDir::cleanPath(path);
-    if (cleaned.isEmpty() || cleaned == model->path()) {
+    if (tab.location == location) {
+        // 同一个位置：navigate 不该重新枚举（v0.3.0 的行为），历史前进/后退到同一位置也不动。
         return;
     }
 
-    Tab &tab = m_tabs[static_cast<size_t>(m_currentIndex)];
-    pushHistory(tab, cleaned);
-    model->setPath(cleaned);
+    tab.location = location;
+    if (recordHistory) {
+        pushHistory(tab, location);
+    }
+    tab.model->setLocation(location);
+}
+
+void TabbedDirectory::navigate(const QString &target)
+{
+    if (m_currentIndex < 0 || m_currentIndex >= int(m_tabs.size())) {
+        return;
+    }
+
+    const Location location = Location::fromUri(target);
+    if (!location.isValid()) {
+        return;
+    }
+
+    Tab &tab = tabAt(m_currentIndex);
+    applyLocation(tab, location, true);
 
     emit currentPathChanged();
+    emit currentLocationChanged();
     emit historyChanged();
     emit tabsChanged();
 }
@@ -239,11 +322,12 @@ void TabbedDirectory::goBack()
     if (!canGoBack()) {
         return;
     }
-    Tab &tab = m_tabs[static_cast<size_t>(m_currentIndex)];
+    Tab &tab = tabAt(m_currentIndex);
     tab.historyIndex -= 1;
-    tab.model->setPath(tab.history[tab.historyIndex]);
+    applyLocation(tab, Location::fromUri(tab.history.at(tab.historyIndex)), false);
 
     emit currentPathChanged();
+    emit currentLocationChanged();
     emit historyChanged();
     emit tabsChanged();
 }
@@ -253,24 +337,29 @@ void TabbedDirectory::goForward()
     if (!canGoForward()) {
         return;
     }
-    Tab &tab = m_tabs[static_cast<size_t>(m_currentIndex)];
+    Tab &tab = tabAt(m_currentIndex);
     tab.historyIndex += 1;
-    tab.model->setPath(tab.history[tab.historyIndex]);
+    applyLocation(tab, Location::fromUri(tab.history.at(tab.historyIndex)), false);
 
     emit currentPathChanged();
+    emit currentLocationChanged();
     emit historyChanged();
     emit tabsChanged();
 }
 
 void TabbedDirectory::goUp()
 {
-    DirectoryModel *model = current();
-    if (!model) {
+    if (m_currentIndex < 0 || m_currentIndex >= int(m_tabs.size())) {
         return;
     }
-    const QString up = model->parentPath();
-    if (!up.isEmpty() && up != model->path()) {
-        navigate(up);
+    Tab &tab = tabAt(m_currentIndex);
+    if (tab.location.scheme != LocationScheme::Fs || tab.model == nullptr) {
+        // 虚拟位置没有"上一级"：此电脑就是根。
+        return;
+    }
+    const QString up = tab.model->parentPath();
+    if (!up.isEmpty() && up != tab.location.path) {
+        navigate(Location::fs(up).toUri());
     }
 }
 
@@ -279,6 +368,9 @@ QVariantList TabbedDirectory::serialize() const
     QVariantList result;
     for (const Tab &tab : m_tabs) {
         QVariantMap entry;
+        entry.insert(QStringLiteral("location"), tab.location.isValid() ? tab.location.toUri()
+                                                                       : QString());
+        // path 只是给人读的会话备份；恢复时优先用 location。
         entry.insert(QStringLiteral("path"), tab.model ? tab.model->path() : QString());
         entry.insert(QStringLiteral("history"), tab.history);
         entry.insert(QStringLiteral("index"), tab.historyIndex);
@@ -308,6 +400,10 @@ void TabbedDirectory::restore(const QVariantList &state)
         connectModel(tab);
         tab.history = entry.value(QStringLiteral("history")).toStringList();
         tab.historyIndex = entry.value(QStringLiteral("index")).toInt();
+        // v0.4.0 起写 location；v0.3.0 的会话只有 path。两者都认，保证升级后不丢布局。
+        const QString uri = entry.value(QStringLiteral("location")).toString();
+        tab.location = uri.isEmpty() ? Location::fs(entry.value(QStringLiteral("path")).toString())
+                                     : Location::fromUri(uri);
         m_tabs.push_back(tab);
     }
 
@@ -317,15 +413,14 @@ void TabbedDirectory::restore(const QVariantList &state)
     emit currentIndexChanged();
     emit currentChanged();
 
-    for (int i = 0; i < int(m_tabs.size()); ++i) {
-        const QVariantMap entry = state.at(i).toMap();
-        const QString path = entry.value(QStringLiteral("path")).toString();
-        if (!path.isEmpty()) {
-            m_tabs[static_cast<size_t>(i)].model->setPath(path);
+    for (Tab &tab : m_tabs) {
+        if (tab.location.isValid()) {
+            tab.model->setLocation(tab.location);
         }
     }
 
     emit currentPathChanged();
+    emit currentLocationChanged();
     emit historyChanged();
 }
 
