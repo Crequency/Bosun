@@ -130,6 +130,12 @@ void TabbedDirectory::setCurrentIndex(int index)
     emit historyChanged();
 }
 
+QString TabbedDirectory::normalizeUri(const QString &target) const
+{
+    const Location location = Location::fromUri(target);
+    return location.isValid() ? location.toUri() : QString();
+}
+
 int TabbedDirectory::addTab(const QString &target)
 {
     Tab tab;

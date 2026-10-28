@@ -177,6 +177,9 @@ Pane {
     }
 
     readonly property string currentPath: tabbed.currentPath
+    /// 地址栏（非编辑态）显示的人类可读文本：fs 位置是正斜杠路径，虚拟位置是显示名
+    /// （"此电脑"）。**绝不包含 fs: 前缀**——那是 Location 的内部表示，不是给人看的。
+    readonly property string addressText: tabbed.currentPath
     /// 当前位置的 Location URI（"fs:D:/Temp" / "thispc:"）。会话恢复与调试断言都用它：
     /// 虚拟位置的 currentPath 是显示名（"此电脑"），把它回灌 navigate() 会被当成目录名。
     readonly property string locationUri: tabbed.currentLocationUri
@@ -520,7 +523,12 @@ Pane {
         tabbed.goUp()
     }
     function reload() { tabbed.reload() }
-    function addTab(target) { tabbed.addTab(target === undefined ? tabbed.currentPath : target) }
+    /// 默认在"当前位置的 URI"上新开标签：虚拟位置（thispc:）的 currentPath 是显示名
+    /// "此电脑"，拿它当 target 会被当成一个叫"此电脑"的目录。URI 才是不丢信息的表示。
+    function addTab(target) { tabbed.addTab(target === undefined ? tabbed.currentLocationUri : target) }
+
+    /// 把 fs 路径 / Location URI 归一成 URI（分栏与 paneStates 只存 URI）。
+    function normalizeLocationUri(target) { return tabbed.normalizeUri(target) }
     /// 关页签的统一入口。窗格里最后一个页签不能直接关：交给布局层决定是
     /// "整格消失"（还有别的窗格）还是"什么都不做"（只有这一个窗格）。
     function requestCloseTab(index) {
@@ -1192,7 +1200,7 @@ Pane {
                         iconSize: 14
                         toolTip: qsTr("新建标签")
                         focusPolicy: Qt.NoFocus
-                        onClicked: pane.addTab(tabbed.currentPath)
+                        onClicked: pane.addTab()
                     }
                 }
             }

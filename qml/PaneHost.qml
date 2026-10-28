@@ -24,6 +24,8 @@ Item {
     /// 这里只做搬运——预览项的真相在预览面板，布局层不参与计算。
     readonly property string previewingPath: owner ? owner.previewingPath : ""
     readonly property string viewMode: pane.viewMode
+    /// 地址栏显示文本（人类可读，虚拟位置是显示名）——state/验收断言用。
+    readonly property string addressText: pane.addressText
     /// 当前位置有多少行 /（此电脑页）有多少个非空分组，调试断言用。
     readonly property int entryCount: pane.fileModel ? pane.fileModel.count : 0
     /// 此电脑页的容量条几何与文件夹图标 URL，验收断言用。
@@ -153,8 +155,13 @@ Item {
         }
         owner.registerPaneHost(paneId, host)
         const state = owner.paneStateFor(paneId)
+        // 位置恢复的优先级：tabs（内部带 location）→ locationUri → path（旧会话兼容）。
+        // 注意 path 字段只保证"人类可读"，不能当传递对象使用；navigate() 的宽容解析
+        // 只用于 v0.3 的裸路径会话，新会话一律写 locationUri。
         if (state && state.tabs && state.tabs.length > 0) {
             pane.restoreTabs(state.tabs)
+        } else if (state && state.locationUri && state.locationUri.length > 0) {
+            pane.navigate(state.locationUri)
         } else if (state && state.path && state.path.length > 0) {
             pane.navigate(state.path)
         } else {

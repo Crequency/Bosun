@@ -101,6 +101,8 @@ public:
     QJSValue stateProvider;
     QJSValue probeHandler;
     QJSValue zoomHandler;
+    QJSValue splitHandler;
+    QJSValue navigateHandler;
     QLocalServer *server = nullptr;
     QString pipeName;
     Qt::MouseButtons heldButtons = Qt::NoButton;
@@ -282,6 +284,42 @@ QByteArray DebugBridge::Impl::dispatch(const QByteArray &line, DebugBridge *self
         return QJsonDocument(reply).toJson(QJsonDocument::Compact);
     }
 
+    if (cmd == u"split"_s) {
+        // DEV ONLY：分栏探针。direction = horizontal|vertical，from 缺省为 active。
+        // 交给 QML 注入的 splitHandler —— 与 UI 分栏按钮是同一条 splitPane()。
+        if (!splitHandler.isCallable()) {
+            return fail(u"no split handler"_s);
+        }
+        const QString direction = request.value(u"direction"_s).toString();
+        if (direction != u"horizontal"_s && direction != u"vertical"_s) {
+            return fail(u"direction must be horizontal|vertical"_s);
+        }
+        const QString from = request.value(u"from"_s).toString();
+        QJSValueList args;
+        args << QJSValue(direction) << QJSValue(from.isEmpty() ? QStringLiteral("active") : from);
+        const QVariantMap result = splitHandler.call(args).toVariant().toMap();
+        reply.insert(u"ok"_s, true);
+        reply.insert(u"result"_s, QJsonValue::fromVariant(result));
+        return QJsonDocument(reply).toJson(QJsonDocument::Compact);
+    }
+
+    if (cmd == u"navigate"_s) {
+        // DEV ONLY：导航探针。与地址栏提交同一条 activePane.navigate()。
+        if (!navigateHandler.isCallable()) {
+            return fail(u"no navigate handler"_s);
+        }
+        const QString target = request.value(u"target"_s).toString();
+        if (target.isEmpty()) {
+            return fail(u"target is required"_s);
+        }
+        QJSValueList args;
+        args << QJSValue(target);
+        const QVariantMap result = navigateHandler.call(args).toVariant().toMap();
+        reply.insert(u"ok"_s, true);
+        reply.insert(u"result"_s, QJsonValue::fromVariant(result));
+        return QJsonDocument(reply).toJson(QJsonDocument::Compact);
+    }
+
     if (cmd == u"quit"_s) {
         reply.insert(u"ok"_s, true);
         QMetaObject::invokeMethod(self, []() { QCoreApplication::quit(); }, Qt::QueuedConnection);
@@ -320,6 +358,16 @@ void DebugBridge::setProbeHandler(const QJSValue &handler)
 void DebugBridge::setZoomHandler(const QJSValue &handler)
 {
     m_impl->zoomHandler = handler;
+}
+
+void DebugBridge::setSplitHandler(const QJSValue &handler)
+{
+    m_impl->splitHandler = handler;
+}
+
+void DebugBridge::setNavigateHandler(const QJSValue &handler)
+{
+    m_impl->navigateHandler = handler;
 }
 
 QString DebugBridge::start(const QString &pipeName)

@@ -57,7 +57,16 @@ public:
 
     /// target 既可以是文件系统路径（"D:/Temp"），也可以是 Location URI（"thispc:"）：
     /// 地址栏和会话恢复走同一个入口，由 Location::fromUri 的宽容解析决定。
+    ///
+    /// **位置字符串约定（防再犯）**：从 Location 派生出来的值（locationUri、serialize 的
+    /// history/location、paneStates 里的位置字段）必须保持 URI 形式；只有"用户输入的裸
+    /// fs 路径"才允许不带 fs: 前缀。QML 侧要写 URI 时一律先过 normalizeUri()，
+    /// 不要把 URI 塞进 path 字段、也不要拿 URI 去拼文件系统路径。
     Q_INVOKABLE int addTab(const QString &target);
+
+    /// 把"fs 路径或 Location URI"统一归一成 Location URI（无效返回空串）。
+    /// 分栏/paneStates/历史等需要长期保存的位置都走它，避免两套表示混用。
+    Q_INVOKABLE QString normalizeUri(const QString &target) const;
     Q_INVOKABLE void closeTab(int index);
     Q_INVOKABLE QString titleAt(int index) const;
     Q_INVOKABLE QString pathAt(int index) const;

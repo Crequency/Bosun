@@ -97,6 +97,23 @@ ApplicationWindow {
         })
         // DEV ONLY：debug-pipe 的 zoom 命令 → 与 Ctrl+滚轮 / Ctrl+= / Ctrl+- 同一个
         // 缩放入口（activePane.zoomStep），返回缩放后的三字段供断言。
+        // DEV ONLY：debug-pipe 的 split 命令 → 与 UI 分栏按钮同一条 splitPane()。
+        debugBridge.setSplitHandler(function (direction, from) {
+            const paneId = (from && from !== "active") ? String(from) : root.activePaneId
+            const orientation = direction === "vertical" ? "column" : "row"
+            if (!root.splitPane(paneId, orientation)) {
+                return ({ "ok": false })
+            }
+            return ({ "ok": true, "activePaneId": root.activePaneId, "panes": root.paneDetails() })
+        })
+        // DEV ONLY：debug-pipe 的 navigate 命令 → 与地址栏同一个 activePane.navigate()。
+        debugBridge.setNavigateHandler(function (target) {
+            if (!root.activePane) {
+                return ({ "ok": false })
+            }
+            root.activePane.navigate(String(target))
+            return ({ "ok": true, "activePaneId": root.activePaneId, "panes": root.paneDetails() })
+        })
         debugBridge.setZoomHandler(function (delta) {
             const pane = root.activePane
             // PaneHost.paneItem 是布局层暴露 FilePane 的既有通道；缩放状态与函数都在 FilePane 上。
@@ -179,6 +196,10 @@ ApplicationWindow {
                 "paneIds": root.paneIds(),
                 "tree": root.layoutTree,
                 "paneRects": root.paneRects(),
+                // 每个窗格的位置/条目数/地址栏文本：分栏 bug 的断言依据。
+                "paneDetails": root.paneDetails(),
+                // paneStates 的原始结构（含 tabs/locationUri/path）：会话恢复字段的断言依据。
+                "paneStates": root.paneStates,
                 // 静态验收用：窗口里是否有任何 ToolTip 浮层正显示着。要求恒为 false。
                 "tooltipVisible": root.anyTooltipVisible(),
 
@@ -372,9 +393,29 @@ ApplicationWindow {
 
     // ---- 布局：分栏树的增删改查 -------------------------------------------
 
-    /// 窗格的默认起始目录（--path 测试实例用它；会话恢复不走这里）。
+    /// 窗格的默认起始位置（--path 测试实例用它；会话恢复不走这里）。
+    /// 返回值可能是 fs 路径（"D:\Projects"）也可能是 Location URI（"thispc:"），
+    /// 取决于启动参数——**调用方需要 URI 时必须先过 locationUriOf()**，不要直接写进
+    /// paneStates/tabs 的 location 字段。
     function defaultPath() {
         return bootPath.length > 0 ? bootPath : "D:\\Projects"
+    }
+
+    /// 位置字符串 → Location URI。只做 scheme 归一（路径是否存在由数据层判），
+    /// 分栏新建、paneStates、tabs 等"会被恢复"的位置一律用 URI 形式。
+    function locationUriOf(target) {
+        if (!target || target.length === 0) {
+            return ""
+        }
+        if (/^(fs|thispc|recycle|search):/i.test(target)) {
+            return target
+        }
+        return "fs:" + String(target).replace(/\\/g, "/")
+    }
+
+    /// defaultPath() 的 URI 形式：启动参数可能是 URI，也可能是裸 fs 路径。
+    function defaultLocationUri() {
+        return root.locationUriOf(root.defaultPath())
     }
 
     function paneIdsOf(node) {
@@ -392,6 +433,27 @@ ApplicationWindow {
     function canAddPane() { return root.paneCount() < 4 }
 
     function paneStateFor(id) { return root.paneStates[id] }
+
+    /// 每个窗格的位置/条目数/地址栏文本：静默断言分栏位置是否正确。
+    /// path 人类可读（虚拟位置是 displayName）、locationUri 是权威位置、addressText 是
+    /// 地址栏真正显示的字符串（绝不含 fs: 前缀）。
+    function paneDetails() {
+        const out = ({})
+        const ids = root.paneIds()
+        for (let i = 0; i < ids.length; ++i) {
+            const host = root.paneHosts[ids[i]]
+            if (!host) {
+                continue
+            }
+            out[ids[i]] = ({
+                "path": host.paneItem.currentPath,
+                "locationUri": host.locationUri,
+                "entryCount": host.entryCount,
+                "addressText": host.addressText
+            })
+        }
+        return out
+    }
 
     /// 各窗格在窗口内容区里的矩形，自动化断言分隔条位置用。
     function paneRects() {
@@ -460,11 +522,13 @@ ApplicationWindow {
             const id = ids[i]
             const host = root.paneHosts[id]
             const old = root.paneStates[id] || ({})
-            // path 存 Location URI（"fs:D:/Temp" / "thispc:"）：虚拟位置没有文件系统路径，
-            // 存显示名（"此电脑"）会在恢复时被当成一个叫"此电脑"的目录。
+            // locationUri 是恢复的唯一权威字段（"fs:D:/Temp" / "thispc:"）；
+            // path 只留人类可读值（虚拟位置是显示名）给旧会话兼容与断言，**不能当传递对象**。
             // thisPcRatio：此电脑页上下分栏的比例，跟着窗格状态一起进会话。
             next[id] = host
-                ? ({ "tabs": host.serializeTabs(), "path": host.locationUri,
+                ? ({ "tabs": host.serializeTabs(),
+                     "locationUri": host.locationUri,
+                     "path": host.paneItem.currentPath,
                      "viewMode": host.viewMode, "thisPcRatio": host.thisPcSplitRatio })
                 : old
         }
@@ -579,14 +643,24 @@ ApplicationWindow {
         }
         root.captureLayout()
         const host = root.paneHosts[id]
-        const path = host && host.locationUri.length > 0 ? host.locationUri : root.defaultPath()
+        // 新窗格的位置只以 Location URI 流转：恢复时 TabbedDirectory::restore 会优先读
+        // tabs[].location；把 URI 写进 tabs[].path 会被当成 fs 路径（cleanPath → "fs:D:"），
+        // 于是新分栏地址栏带前缀、枚举失败空白。path 字段只写人类可读值。
+        const locationUri = host && host.locationUri.length > 0
+                            ? host.locationUri
+                            : root.defaultLocationUri()
+        const readablePath = host ? host.paneItem.currentPath : root.defaultPath()
         const newId = "p" + root.nextPaneSerial
         const states = ({})
         for (const key in root.paneStates) {
             states[key] = root.paneStates[key]
         }
-        states[newId] = ({ "tabs": [{ "path": path, "history": [path], "index": 0 }],
-                           "path": path,
+        states[newId] = ({ "tabs": [{ "location": locationUri,
+                                     "path": readablePath,
+                                     "history": [locationUri],
+                                     "index": 0 }],
+                           "locationUri": locationUri,
+                           "path": readablePath,
                            "viewMode": host ? host.viewMode : startupView })
         root.paneStates = states
         root.nextPaneSerial = root.nextPaneSerial + 1
@@ -957,7 +1031,8 @@ ApplicationWindow {
     }
     Shortcut { sequences: [StandardKey.Refresh]; onActivated: if (root.activePane) root.activePane.reload() }
     Shortcut { sequences: ["F2"]; onActivated: root.beginRename() }
-    Shortcut { sequences: [StandardKey.AddTab]; onActivated: if (root.activePane) root.activePane.addTab(root.activePane.currentPath) }
+    // 新页签的默认位置用 URI：虚拟位置（thispc:）的 currentPath 只是显示名。
+    Shortcut { sequences: [StandardKey.AddTab]; onActivated: if (root.activePane) root.activePane.addTab(root.activePane.locationUri) }
     Shortcut { sequences: [StandardKey.Close]; onActivated: if (root.activePane) root.activePane.closeCurrentTab() }
     Shortcut { sequences: ["Ctrl+Shift+N"]; onActivated: root.beginNewFolder() }
     Shortcut { sequences: ["Backspace"]; onActivated: if (root.activePane) root.activePane.goUp() }
