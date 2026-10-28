@@ -68,11 +68,19 @@ qt_add_qml_module(Bosun
 if (WIN32)
     enable_language(RC)
     set(BOSUN_ICON_PATH "${CMAKE_CURRENT_SOURCE_DIR}/assets/logo/bosun.ico")
+    # 供 app.rc.in 的字符串表用（FILEVERSION 走下面带逗号的那份）。
+    set(BOSUN_VERSION "${PROJECT_VERSION}")
     string(REPLACE "." "," BOSUN_VERSION_RC "${PROJECT_VERSION}")
     set(BOSUN_VERSION_RC "${BOSUN_VERSION_RC},0")
     configure_file("${CMAKE_CURRENT_SOURCE_DIR}/packaging/app.rc.in"
                    "${CMAKE_CURRENT_BINARY_DIR}/app.rc" @ONLY)
     target_sources(Bosun PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/app.rc")
+    if (MINGW)
+        # windres 默认按系统 ANSI 码页解析 .rc；app.rc.in 里有中文注释、且 VERSIONINFO 声明的是
+        # Unicode 字符串表（Translation 1200），不显式指定 UTF-8 时版本资源会被解析成空值
+        # （表现：资源管理器属性页「详细信息」里版本号全空白）。
+        set(CMAKE_RC_FLAGS "${CMAKE_RC_FLAGS} --codepage=65001")
+    endif()
 endif()
 
 target_link_libraries(Bosun PRIVATE
