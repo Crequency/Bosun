@@ -20,6 +20,12 @@ Item {
     readonly property string locationUri: pane.locationUri
     readonly property string selectionPath: pane.selectionPath
     readonly property int selectedCount: pane.selectedCount
+    /// 选中态与当前行：state 断言用。竖条只表达选中，currentRowIndex 不参与视觉。
+    readonly property int currentRowIndex: pane.currentRowIndex
+    readonly property var selectedRows: pane.selectedRows()
+    readonly property var accentBarRows: pane.accentBarRows()
+    /// DEV ONLY：框选探针（bandSelect 命令）。
+    function bandSelectProbe(count) { return pane.bandSelectRows(count) }
     /// 正在预览的那一项，来自窗口根对象：预览面板决定、由 Main 反向下发，
     /// 这里只做搬运——预览项的真相在预览面板，布局层不参与计算。
     readonly property string previewingPath: owner ? owner.previewingPath : ""

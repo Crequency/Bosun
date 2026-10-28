@@ -90,6 +90,9 @@ public:
     /// DEV ONLY：选中探针处理器（select 命令）：走与单击同一套 selectOnly()。
     Q_INVOKABLE void setSelectHandler(const QJSValue &handler);
 
+    /// DEV ONLY：框选探针处理器（bandSelect 命令）：按行号选中前 N 行并回报选中态。
+    Q_INVOKABLE void setBandSelectHandler(const QJSValue &handler);
+
     /// 监听命名管道，返回实际使用的名字；失败返回空串。
     Q_INVOKABLE QString start(const QString &pipeName);
     Q_INVOKABLE void stop();

@@ -173,6 +173,15 @@ ApplicationWindow {
             pane.paneItem.selectOnly(Number(index))
             return ({ "selectedCount": pane.selectedCount, "selected": pane.selectedPaths() })
         })
+        // DEV ONLY：框选探针（bandSelect 命令）。按行号选中前 count 行，与鼠标框选
+        // 得到的选中集等价；返回 selectedRows / accentBarRows / currentIndex 供断言。
+        debugBridge.setBandSelectHandler(function (count) {
+            const pane = root.activePane
+            if (!pane || !pane.paneItem) {
+                return ({ "ok": false })
+            }
+            return pane.paneItem.bandSelectRows(Number(count))
+        })
         debugBridge.setDeleteHandler(function (mode) {
             // try/catch 是防御：QJSValue.call 抛异常时 C++ 拿到的结果是 undefined，
             // 探针会静默变成空对象；把异常原文带回给调用方，排查时不用猜。
@@ -261,6 +270,11 @@ ApplicationWindow {
                           : ({}),
                 "selectedCount": pane ? pane.selectedCount : 0,
                 "selected": pane ? pane.selectedPaths() : [],
+                // 选中态断言：当前行（无选中时必须 -1）、选中行号、以及"会画竖条的行号"。
+                // accentBarRows 必须 ⊆ selectedRows——竖条只表达选中，不表达 currentIndex。
+                "currentIndex": pane ? pane.currentRowIndex : -1,
+                "selectedRows": pane ? pane.selectedRows : [],
+                "accentBarRows": pane ? pane.accentBarRows : [],
                 "search": searchField.text,
                 "searchResults": root.searchResults.length,
                 "showHidden": root.showHidden,
@@ -544,7 +558,12 @@ ApplicationWindow {
                 "path": host.paneItem.currentPath,
                 "locationUri": host.locationUri,
                 "entryCount": host.entryCount,
-                "addressText": host.addressText
+                "addressText": host.addressText,
+                // 每个窗格各自的选中态：分栏后两个窗格互不污染。
+                "selectedCount": host.selectedCount,
+                "currentIndex": host.currentRowIndex,
+                "selectedRows": host.selectedRows,
+                "accentBarRows": host.accentBarRows
             })
         }
         return out

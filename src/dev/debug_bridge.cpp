@@ -115,6 +115,7 @@ public:
     QJSValue scrollHandler;
     QJSValue searchHandler;
     QJSValue selectHandler;
+    QJSValue bandSelectHandler;
     QLocalServer *server = nullptr;
     QString pipeName;
     Qt::MouseButtons heldButtons = Qt::NoButton;
@@ -428,6 +429,19 @@ QByteArray DebugBridge::Impl::dispatch(const QByteArray &line, DebugBridge *self
         return QJsonDocument(reply).toJson(QJsonDocument::Compact);
     }
 
+    if (cmd == u"bandSelect"_s) {
+        // DEV ONLY：框选探针。count 为要选中的行数；返回 selectedRows/accentBarRows/currentIndex。
+        if (!bandSelectHandler.isCallable()) {
+            return fail(u"no bandSelect handler"_s);
+        }
+        QJSValueList args;
+        args << QJSValue(request.value(u"count"_s).toInt());
+        const QVariantMap result = bandSelectHandler.call(args).toVariant().toMap();
+        reply.insert(u"ok"_s, true);
+        reply.insert(u"result"_s, QJsonValue::fromVariant(result));
+        return QJsonDocument(reply).toJson(QJsonDocument::Compact);
+    }
+
     if (cmd == u"quit"_s) {
         reply.insert(u"ok"_s, true);
         QMetaObject::invokeMethod(self, []() { QCoreApplication::quit(); }, Qt::QueuedConnection);
@@ -496,6 +510,11 @@ void DebugBridge::setSearchHandler(const QJSValue &handler)
 void DebugBridge::setSelectHandler(const QJSValue &handler)
 {
     m_impl->selectHandler = handler;
+}
+
+void DebugBridge::setBandSelectHandler(const QJSValue &handler)
+{
+    m_impl->bandSelectHandler = handler;
 }
 
 QString DebugBridge::start(const QString &pipeName)

@@ -602,6 +602,58 @@ Pane {
         return pane.activeFileView().currentIndex
     }
 
+    /// 当前视图的"当前行"。选中集为空时它必须为 -1（由 updateSelection 保证）。
+    readonly property int currentRowIndex: {
+        const view = pane.activeFileView()
+        return view ? view.currentIndex : -1
+    }
+
+    /// 当前目录里被选中的行号。选中真相是 privateState.selection（路径集合），
+    /// 这里只是按当前模型行序摊平成行号数组，供 state 断言。
+    function selectedRows() {
+        const rows = []
+        if (!tabbed.current) {
+            return rows
+        }
+        const count = tabbed.current.count
+        for (let i = 0; i < count; ++i) {
+            if (pane.isRowSelected(i)) {
+                rows.push(i)
+            }
+        }
+        return rows
+    }
+
+    /// 会画左侧竖条的行号。竖条只表达选中，且只有详情列表画它（网格/双栏没有这条）；
+    /// state 用它断言 accentBarRows ⊆ selectedRows，框选后两者应完全一致。
+    function accentBarRows() {
+        if (pane.viewMode !== "details" || pane.fileZoomLevel !== -1) {
+            return []
+        }
+        return pane.selectedRows()
+    }
+
+    /// DEV ONLY：框选探针（debug-pipe 的 bandSelect 命令）。按行号选中前 count 行，
+    /// 与鼠标框选得到的选中集等价；返回 state 同款字段供断言。
+    /// 注意：上面 probeBandSelectRows 是"框选 1000 行耗时"的另一条探针，别混用。
+    function bandSelectRows(count) {
+        const total = tabbed.current ? tabbed.current.count : 0
+        const n = Math.max(0, Math.min(Number(count) || 0, total))
+        const map = ({})
+        for (let i = 0; i < n; ++i) {
+            map[tabbed.current.pathAt(i)] = true
+        }
+        privateState.selection = map
+        privateState.anchorIndex = n > 0 ? 0 : -1
+        syncSelectionCount()
+        pane.setCurrentIndex(n > 0 ? n - 1 : -1)
+        return ({ "selectedCount": pane.selectedCount,
+                  "selected": pane.selectedPaths(),
+                  "selectedRows": pane.selectedRows(),
+                  "accentBarRows": pane.accentBarRows(),
+                  "currentIndex": pane.currentRowIndex })
+    }
+
     function setCurrentIndex(index) {
         pane.activeFileView().currentIndex = index
         updateSelection()
@@ -982,6 +1034,17 @@ Pane {
 
     function updateSelection() {
         const index = currentIndex()
+        // 没有选中集时，currentIndex 不该停在任何行上：模型重载/行数变化后视图会把
+        // currentIndex 留成旧值（甚至 clamp 到 0），旧版竖条按它画就出现"条亮着但行
+        // 没选中"，框选也清不掉。这里统一归位；选中真相只有 privateState.selection。
+        if (!pane.thisPcActive && privateState.selectedCount === 0 && index >= 0) {
+            const view = pane.activeFileView()
+            if (view) {
+                view.currentIndex = -1
+            }
+            privateState.selectionPath = ""
+            return
+        }
         if (!tabbed.current || index < 0 || index >= tabbed.current.count) {
             privateState.selectionPath = ""
         } else {
@@ -1042,11 +1105,11 @@ Pane {
                     return
                 }
             }
+            return
         }
-        if (currentIndex() < 0) {
-            setCurrentIndex(0)
-            selectOnly(0)
-        }
+        // Explorer 语义：进目录后不预选任何项。旧实现在这里 selectOnly(0)，于是
+        // "刚进目录第一项就是选中的"；还有一半情况是 currentIndex 残留上一目录的行号，
+        // 竖条按 currentIndex 画，就出现"条亮着但行没选中"（见 updateSelection 的复位）。
     }
 
     QtObject {
@@ -1710,11 +1773,15 @@ Pane {
                            : (rowMouse.containsMouse ? "#242424" : "transparent")
                 }
 
+                // 左侧 3 DIP 竖条只表达"这一行被选中"，不再表达 currentIndex：
+                // 旧条件（list.currentIndex === index）会让"当前行"抢走选中态的视觉，
+                // 出现条亮着但行没选中、框选也不消失。currentIndex 只用于键盘/滚动定位。
                 Rectangle {
                     width: 3
                     height: parent.height
                     x: pane.gutter
-                    color: list.currentIndex === index && pane.activePane ? "#4c9aff" : "transparent"
+                    color: privateState.selection[path] === true && pane.activePane
+                           ? "#4c9aff" : "transparent"
                 }
 
                 // gutter 里的"正在预览"标记。它与选中态是两件事（查看器翻页会移动它却不动
