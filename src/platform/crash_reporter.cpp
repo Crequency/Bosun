@@ -5,7 +5,6 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QStandardPaths>
 #include <QStringList>
 
 #include <windows.h>
@@ -23,7 +22,11 @@ namespace
 
 constexpr int kLogTailLines = 40;
 constexpr int kLogTailLineBytes = 240;
-constexpr int kLogRetentionDays = 7;
+constexpr int kDefaultLogRetentionDays = 7;
+
+/// 日志目录与保留天数在 initializeLogging() 里由调用方（core::AppPaths + 设置）给定。
+QString g_logDirectory;
+int g_logRetentionDays = kDefaultLogRetentionDays;
 
 CRITICAL_SECTION g_logLock;
 bool g_logLockReady = false;
@@ -165,6 +168,9 @@ std::string describeAddress(const void *address)
 void ensureLogDirectory()
 {
     const QString directory = logDirectory();
+    if (directory.isEmpty()) {
+        return;
+    }
     QDir().mkpath(directory);
     const std::wstring wide = QDir::toNativeSeparators(directory).toStdWString();
     if (wide.size() < std::size(g_logDirectoryPath)) {
@@ -173,13 +179,17 @@ void ensureLogDirectory()
 }
 
 /// 启动时清理超过保留期的日志与崩溃报告（文件名里的日期优先，失败退回 mtime）。
+/// 保留天数来自设置（advanced.logRetentionDays），0 表示不清理。
 void pruneOldLogs()
 {
+    if (g_logRetentionDays <= 0) {
+        return;
+    }
     const QDir directory(logDirectory());
     if (!directory.exists()) {
         return;
     }
-    const QDateTime cutoff = QDateTime::currentDateTime().addDays(-kLogRetentionDays);
+    const QDateTime cutoff = QDateTime::currentDateTime().addDays(-g_logRetentionDays);
     const QStringList filters{QStringLiteral("bosun-*.log"), QStringLiteral("crash-*.json")};
     for (const QFileInfo &info : directory.entryInfoList(filters, QDir::Files)) {
         const QDateTime modified = info.lastModified();
@@ -290,7 +300,7 @@ void messageHandler(QtMsgType type, const QMessageLogContext &context, const QSt
     const QString line = QStringLiteral("%1 [%2] %3").arg(stamp).arg(QChar::fromLatin1(level)).arg(message);
     const QByteArray utf8 = line.toUtf8();
 
-    if (g_logLockReady) {
+    if (g_logLockReady && !g_logDirectory.isEmpty()) {
         const QString path =
             QDir(logDirectory())
                 .filePath(QStringLiteral("bosun-%1.log")
@@ -319,23 +329,21 @@ void messageHandler(QtMsgType type, const QMessageLogContext &context, const QSt
 
 QString logDirectory()
 {
-    static const QString directory = []() {
-        QString base = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
-        if (base.isEmpty()) {
-            base = QDir(qEnvironmentVariable("LOCALAPPDATA"))
-                       .filePath(QStringLiteral("Crequency/Bosun"));
-        }
-        return QDir(base).filePath(QStringLiteral("logs"));
-    }();
-    return directory;
+    return g_logDirectory;
 }
 
-void initializeLogging()
+void initializeLogging(const QString &directory, int retentionDays)
 {
+    g_logDirectory = QDir::cleanPath(directory);
+    g_logRetentionDays = retentionDays > 0 ? retentionDays : 0;
     ensureLogLock();
     ensureLogDirectory();
     pruneOldLogs();
     qInstallMessageHandler(&messageHandler);
+    if (!g_logDirectory.isEmpty()) {
+        qInfo().noquote() << "[log] directory:" << g_logDirectory
+                          << "retentionDays:" << g_logRetentionDays;
+    }
 }
 
 void installCrashHandler(const QString &version)

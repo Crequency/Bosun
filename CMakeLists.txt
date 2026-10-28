@@ -53,6 +53,7 @@ qt_add_qml_module(Bosun
         qml/AboutDialog.qml
         qml/ConfirmDeleteDialog.qml
         qml/ThisPcView.qml
+        qml/SettingsWindow.qml
         qml/NavTreeRow.qml
         qml/SmoothScrollBar.qml
     RESOURCES

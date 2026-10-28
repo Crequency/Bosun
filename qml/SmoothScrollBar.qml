@@ -65,13 +65,14 @@ Item {
     /// 轨道上下留白，避免滑块顶到窗格边缘。
     property int trackPadding: 2
 
-    /// 静置 / 活跃时的不透明度。
-    property real idleOpacity: 0.35
+    /// 静置 / 活跃时的不透明度。默认来自设置（settings.scroll.idleOpacity / fadeDelay），
+    /// 使用方仍可在实例上覆盖。
+    property real idleOpacity: SettingsStore.idleOpacity
     property real activeOpacity: 1.0
     /// 静置多久淡回半透明。
-    property int fadeDelay: 1200
+    property int fadeDelay: SettingsStore.fadeDelay
     /// 一个滚轮刻度（angleDelta.y = 120）给多少像素的 contentY 位移（距离乘数的基准）。
-    property real wheelStep: 0.7
+    property real wheelStep: SettingsStore.wheelStep
     /// 触控板 pixelDelta 的像素换算系数：pixelDelta 本身就是像素，默认 1:1。
     property real pixelStep: 1.0
 
@@ -81,22 +82,30 @@ Item {
     /// 超过这个间隔算新手势，速度归零（ms）。
     property int speedResetGap: 200
     /// 速度归一化区间（px/ms）：低于 speedLow 全是慢参数，高于 speedHigh 全是快参数。
-    property real speedLow: 0.5
-    property real speedHigh: 2.5
+    property real speedLow: SettingsStore.speedLow
+    property real speedHigh: SettingsStore.speedHigh
     /// 每格位移的倍数区间。
     property real wheelGainMin: 1.0
     property real wheelGainMax: 3.0
     /// 动画时长区间（ms）。
-    property int durationSlow: 200
-    property int durationFast: 90
+    property int durationSlow: SettingsStore.durationSlow
+    property int durationFast: SettingsStore.durationFast
+    /// 平滑滚动开关（settings.scroll.smooth）。false 时目标位移直接落位，不播动画；
+    /// 速度估计与位移倍率不受影响——"关平滑"只改如何抵达，不改抵达哪里。
+    property bool smooth: SettingsStore.smoothScroll
+    /// 速度自适应开关（settings.scroll.adaptive）。false 时固定 1.0× 位移与 durationSlow。
+    property bool adaptive: SettingsStore.adaptiveScroll
 
     /// 当前速度估计值（px/ms）。
     property real scrollSpeed: 0
     /// 归一化速度 0..1（已 clamp，未 smoothstep）。
     readonly property real speedNorm: Math.max(0, Math.min(1,
         (bar.scrollSpeed - bar.speedLow) / Math.max(0.001, bar.speedHigh - bar.speedLow)))
-    /// smoothstep 后的 0..1，两个参数都按它插值。
-    readonly property real speedEased: bar.speedNorm * bar.speedNorm * (3 - 2 * bar.speedNorm)
+    /// smoothstep 后的 0..1，两个参数都按它插值。关掉自适应时固定 0（= 最慢档参数），
+    /// 与 smooth 无关：平滑关闭不该连带改变位移倍率。
+    readonly property real speedEased: bar.adaptive
+                                              ? bar.speedNorm * bar.speedNorm * (3 - 2 * bar.speedNorm)
+                                              : 0
     /// 这一拍一个滚轮刻度该走的像素倍数。
     readonly property real distancePerTick: bar.wheelGainMin
                                                   + (bar.wheelGainMax - bar.wheelGainMin) * bar.speedEased
@@ -191,9 +200,24 @@ Item {
             return
         }
         const destination = bar.clampY(y)
+        if (!bar.smooth) {
+            // 关平滑＝瞬时定位：目标已经 clamp 过，直接落位（到顶/到底精确停）。
+            // stop() 之后 NumberAnimation 仍留着 from/to，下一次 start() 会先跳到旧值，
+            // 所以这里把 from/to 一起对齐到落位后的 contentY；滚动条仍要点亮（这也是一次滚动）。
+            scrollAnim.stop()
+            if (Math.abs(destination - bar.target.contentY) >= 0.01) {
+                bar.target.contentY = destination
+            }
+            scrollAnim.from = bar.target.contentY
+            scrollAnim.to = bar.target.contentY
+            bar.poke()
+            return
+        }
         if (Math.abs(destination - bar.target.contentY) < 0.5) {
             scrollAnim.stop()
             bar.target.contentY = destination
+            scrollAnim.from = destination
+            scrollAnim.to = destination
             return
         }
         bar.poke()
@@ -268,6 +292,21 @@ Item {
         const pixels = -delta * bar.wheelStep
         bar.feedWheel(pixels, atMs)
         return bar.wheelProfile()
+    }
+
+    /// DEV ONLY：注入一次滚轮（angleDelta 语义），返回前后 contentY 与动画状态。
+    /// 用来断言 smooth=false 时一次滚轮直接到位（animated=false、after 立刻变化）。
+    function devWheelOnce(angleDeltaY) {
+        const before = bar.target ? bar.target.contentY : 0
+        bar.wheelBy(angleDeltaY, 0)
+        return {
+            "before": before,
+            "after": bar.target ? bar.target.contentY : 0,
+            "animated": scrollAnim.running,
+            "smooth": bar.smooth,
+            "adaptive": bar.adaptive,
+            "distancePerTick": bar.distancePerTick
+        }
     }
 
     /// DEV ONLY：当前参数快照。

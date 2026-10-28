@@ -90,7 +90,15 @@ TabbedDirectory *tabbedShowingPath(const QString &path)
     return candidates.first();
 }
 
+/// main.cpp 注入的运行期只读状态；只在 state 缺字段时补齐（QML 的 provider 优先）。
+QVariantMap g_runtimeState;
+
 } // namespace
+
+void DebugBridge::setRuntimeState(const QVariantMap &state)
+{
+    g_runtimeState = state;
+}
 
 class DebugBridge::Impl
 {
@@ -103,6 +111,10 @@ public:
     QJSValue zoomHandler;
     QJSValue splitHandler;
     QJSValue navigateHandler;
+    QJSValue deleteHandler;
+    QJSValue scrollHandler;
+    QJSValue searchHandler;
+    QJSValue selectHandler;
     QLocalServer *server = nullptr;
     QString pipeName;
     Qt::MouseButtons heldButtons = Qt::NoButton;
@@ -150,6 +162,13 @@ QByteArray DebugBridge::Impl::dispatch(const QByteArray &line, DebugBridge *self
         if (!state.contains(u"location"_s)) {
             if (TabbedDirectory *tabs = tabbedShowingPath(state.value(u"path"_s).toString())) {
                 state.insert(u"location"_s, tabs->currentLocationUri());
+            }
+        }
+        // C++ 侧的运行期状态（micaEnabled 生效值 / settings 快照 / dataDir 等）：
+        // 只在 provider 没给同名键时补齐，QML 以后自己给了就以 QML 为准。
+        for (auto it = g_runtimeState.constBegin(); it != g_runtimeState.constEnd(); ++it) {
+            if (!state.contains(it.key())) {
+                state.insert(it.key(), it.value());
             }
         }
         reply.insert(u"ok"_s, true);
@@ -249,6 +268,38 @@ QByteArray DebugBridge::Impl::dispatch(const QByteArray &line, DebugBridge *self
         return QJsonDocument(reply).toJson(QJsonDocument::Compact);
     }
 
+    if (cmd == u"openSettings"_s || cmd == u"setSetting"_s || cmd == u"settingsPage"_s) {
+        // DEV ONLY：设置窗口探针。openSettings 打开窗口；setSetting 走与控件同一条 setValue()
+        // （所以"探针写进去"和"用户点控件"落盘路径完全一致）；settingsPage 只切分类，用于出图。
+        if (!probeHandler.isCallable()) {
+            return fail(u"no probe handler"_s);
+        }
+        QJSValueList args;
+        args << QJSValue(cmd);
+        if (cmd == u"setSetting"_s) {
+            const QString key = request.value(u"key"_s).toString();
+            if (key.isEmpty()) {
+                return fail(u"setSetting needs key"_s);
+            }
+            // 直接传 QVariant：bool/数字/字符串到了 QML 就是原生 JS 值，
+            // 不用再拼一层 JSON 文本（拼过一次，结果 true 变成 {"v":true}，设置写不进去）。
+            const QJsonValue value = request.value(u"value"_s);
+            // 值统一序列化成 JSON 文本再传：QJSValue 没有从 QVariant 直接构造的重载，
+            // 拼 {"v":...} 又会让 true 变成对象（上一版就栽在这）。用数组包一层再削掉方括号，
+            // 得到的就是这个值本身的 JSON（true / 2.5 / "details" / {...}），QML 侧 JSON.parse 还原。
+            const QJsonArray wrapper{value};
+            const QByteArray serialized = QJsonDocument(wrapper).toJson(QJsonDocument::Compact);
+            const QString valueText = QString::fromUtf8(serialized.mid(1, serialized.size() - 2));
+            args << QJSValue(key) << QJSValue(valueText);
+        } else if (cmd == u"settingsPage"_s) {
+            args << QJSValue(request.value(u"page"_s).toString());
+        }
+        const QVariantMap result = probeHandler.call(args).toVariant().toMap();
+        reply.insert(u"ok"_s, true);
+        reply.insert(u"result"_s, QJsonValue::fromVariant(result));
+        return QJsonDocument(reply).toJson(QJsonDocument::Compact);
+    }
+
     if (cmd == u"clearRegion"_s || cmd == u"band"_s) {
         // DEV ONLY：转给 QML 注入的处理器，保证测到的是"空白单击 / 框选"那条真实路径。
         if (!probeHandler.isCallable()) {
@@ -320,6 +371,63 @@ QByteArray DebugBridge::Impl::dispatch(const QByteArray &line, DebugBridge *self
         return QJsonDocument(reply).toJson(QJsonDocument::Compact);
     }
 
+    if (cmd == u"delete"_s) {
+        // DEV ONLY：删除确认探针。mode = trash|permanent；只走到确认框，不执行删除。
+        if (!deleteHandler.isCallable()) {
+            return fail(u"no delete handler"_s);
+        }
+        const QString mode = request.value(u"mode"_s).toString();
+        if (mode != u"trash"_s && mode != u"permanent"_s) {
+            return fail(u"mode must be trash|permanent"_s);
+        }
+        QJSValueList args;
+        args << QJSValue(mode);
+        const QVariantMap result = deleteHandler.call(args).toVariant().toMap();
+        reply.insert(u"ok"_s, true);
+        reply.insert(u"result"_s, QJsonValue::fromVariant(result));
+        return QJsonDocument(reply).toJson(QJsonDocument::Compact);
+    }
+
+    if (cmd == u"scroll"_s) {
+        // DEV ONLY：滚轮探针。angle 为滚轮刻度（向上正、向下负，一格 120）。
+        if (!scrollHandler.isCallable()) {
+            return fail(u"no scroll handler"_s);
+        }
+        const int angle = request.value(u"angle"_s).toInt();
+        QJSValueList args;
+        args << QJSValue(angle);
+        const QVariantMap result = scrollHandler.call(args).toVariant().toMap();
+        reply.insert(u"ok"_s, true);
+        reply.insert(u"result"_s, QJsonValue::fromVariant(result));
+        return QJsonDocument(reply).toJson(QJsonDocument::Compact);
+    }
+
+    if (cmd == u"search"_s) {
+        // DEV ONLY：搜索探针。text 为空等于清空搜索；返回结果数与本轮生效的上限。
+        if (!searchHandler.isCallable()) {
+            return fail(u"no search handler"_s);
+        }
+        QJSValueList args;
+        args << QJSValue(request.value(u"text"_s).toString());
+        const QVariantMap result = searchHandler.call(args).toVariant().toMap();
+        reply.insert(u"ok"_s, true);
+        reply.insert(u"result"_s, QJsonValue::fromVariant(result));
+        return QJsonDocument(reply).toJson(QJsonDocument::Compact);
+    }
+
+    if (cmd == u"select"_s) {
+        // DEV ONLY：选中探针。index 为行号；用于给删除确认探针准备确定的选中项。
+        if (!selectHandler.isCallable()) {
+            return fail(u"no select handler"_s);
+        }
+        QJSValueList args;
+        args << QJSValue(request.value(u"index"_s).toInt());
+        const QVariantMap result = selectHandler.call(args).toVariant().toMap();
+        reply.insert(u"ok"_s, true);
+        reply.insert(u"result"_s, QJsonValue::fromVariant(result));
+        return QJsonDocument(reply).toJson(QJsonDocument::Compact);
+    }
+
     if (cmd == u"quit"_s) {
         reply.insert(u"ok"_s, true);
         QMetaObject::invokeMethod(self, []() { QCoreApplication::quit(); }, Qt::QueuedConnection);
@@ -368,6 +476,26 @@ void DebugBridge::setSplitHandler(const QJSValue &handler)
 void DebugBridge::setNavigateHandler(const QJSValue &handler)
 {
     m_impl->navigateHandler = handler;
+}
+
+void DebugBridge::setDeleteHandler(const QJSValue &handler)
+{
+    m_impl->deleteHandler = handler;
+}
+
+void DebugBridge::setScrollHandler(const QJSValue &handler)
+{
+    m_impl->scrollHandler = handler;
+}
+
+void DebugBridge::setSearchHandler(const QJSValue &handler)
+{
+    m_impl->searchHandler = handler;
+}
+
+void DebugBridge::setSelectHandler(const QJSValue &handler)
+{
+    m_impl->selectHandler = handler;
 }
 
 QString DebugBridge::start(const QString &pipeName)

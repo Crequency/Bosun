@@ -4,6 +4,7 @@
 #include <QObject>
 #include <QQuickWindow>
 #include <QString>
+#include <QVariantMap>
 #include <QtQml/qqmlregistration.h>
 
 #include <memory>
@@ -29,6 +30,9 @@
 ///   {"cmd":"zoom","delta":1|-1}                              DEV ONLY：视图缩放，与 Ctrl+滚轮同一条函数
 ///   {"cmd":"split","direction":"horizontal|vertical","from":"active"}  DEV ONLY：分栏，与 UI 分栏按钮同一条函数
 ///   {"cmd":"navigate","target":"fs:D:/Temp"}                 DEV ONLY：导航，与地址栏提交同一条函数
+///   {"cmd":"openSettings"}                                   DEV ONLY：打开设置窗口
+///   {"cmd":"setSetting","key":"view.showHidden","value":true} DEV ONLY：写一项设置（与控件同一条路径）
+///   {"cmd":"settingsPage","page":"scroll"}                   DEV ONLY：切换设置分类（出图用）
 ///   {"cmd":"quit"}
 ///
 /// 坐标是窗口内逻辑像素；返回 {"ok":true,...} 或 {"ok":false,"error":"..."}。
@@ -47,6 +51,14 @@ public:
     /// QML 侧注册一个返回 QVariantMap 的函数，state 命令会调用它。
     Q_INVOKABLE void setStateProvider(const QJSValue &provider);
 
+    /// DEV ONLY：main.cpp 注入「只有 C++ 才知道的运行期状态」（生效的 micaEnabled、
+    /// settings 快照、dataDir 等）。state 命令在 provider 没给这些字段时补齐。
+    ///
+    /// 为什么从这里注入而不是写进 QML 的 provider：像"mica 是否真的应用成功"取决于
+    /// DWM/backdrop 支持，只有 main.cpp 知道；QML 的 provider 仍然是第一来源，
+    /// 这里只补缺失字段，避免两处各维护一份真相。
+    static void setRuntimeState(const QVariantMap &state);
+
     /// DEV ONLY：注册"探测命令处理器"，clearRegion 命令调用它。
     /// 无鼠标验证需要真实交互路径的行为（例如此电脑页"空白单击只清一区"）时用；
     /// 处理器由 QML 注入，C++ 只做转发，业务逻辑仍只有一份。
@@ -64,6 +76,19 @@ public:
     /// DEV ONLY：注册"导航探针处理器"，navigate 命令调用它。
     /// 走与地址栏提交同一条 QML 入口（activePane.navigate），用于断言虚拟位置切换。
     Q_INVOKABLE void setNavigateHandler(const QJSValue &handler);
+
+    /// DEV ONLY：注册"删除确认探针处理器"，delete 命令调用它。
+    /// 只走"是否需要确认 + 打开确认框"，不执行删除；确认后的执行仍由 UI 触发。
+    Q_INVOKABLE void setDeleteHandler(const QJSValue &handler);
+
+    /// DEV ONLY：滚轮探针处理器（scroll 命令）：注入一次滚轮到当前视图的滚动条。
+    Q_INVOKABLE void setScrollHandler(const QJSValue &handler);
+
+    /// DEV ONLY：搜索探针处理器（search 命令）：走与搜索框同一条查询。
+    Q_INVOKABLE void setSearchHandler(const QJSValue &handler);
+
+    /// DEV ONLY：选中探针处理器（select 命令）：走与单击同一套 selectOnly()。
+    Q_INVOKABLE void setSelectHandler(const QJSValue &handler);
 
     /// 监听命名管道，返回实际使用的名字；失败返回空串。
     Q_INVOKABLE QString start(const QString &pipeName);

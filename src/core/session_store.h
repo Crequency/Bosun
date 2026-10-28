@@ -5,7 +5,9 @@
 #include <QtQml/qqmlregistration.h>
 
 /// 会话持久化：窗口几何、各窗格的标签与历史。
-/// 存放在应用自己的配置目录（AppConfigLocation），不写注册表。
+///
+/// 路径统一由 AppPaths 决定（<dataDir>/session.json），不写注册表：这样 --data-dir
+/// 与开发实例（<dataDir> = ~/.dev/bosun）才能把会话隔离开，也才能整体迁移/备份。
 class SessionStore : public QObject
 {
     Q_OBJECT

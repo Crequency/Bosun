@@ -50,10 +50,11 @@ ApplicationWindow {
     /// 窗口是否真的处于激活态：由 titleChrome 从 WM_ACTIVATE/WM_NCACTIVATE 跟踪，
     /// 比 QWindow::active 可靠（子类化 WndProc 后 Qt 的 active 会滞后）。
     readonly property bool windowActive: titleChrome.windowActive
-    property bool showHidden: false
-    /// 右侧工具边栏：可见性、宽度、当前工具都要进会话。
+    /// 隐藏项是全局设置（settings.view.showHidden）：工具栏/设置窗口改它，所有窗格立即生效。
+    property bool showHidden: SettingsStore.showHidden
+    /// 右侧工具边栏：可见性、当前工具进会话；宽度以设置 settings.sidebar.width 为权威。
     property bool sidebarVisible: true
-    property int sidebarWidth: 280
+    property int sidebarWidth: SettingsStore.sidebarWidth
     property string sidebarTool: "preview"
     /// 正在预览的那一项：由预览面板决定（图片查看器翻页会改它），反向下发给各窗格画
     /// gutter 小眼睛。它与选中集是两件事——翻页不改选择，所以这条回路必须独立于选择集。
@@ -86,14 +87,43 @@ ApplicationWindow {
         debugBridge.attach(root)
         // DEV ONLY：debug-pipe 的 clearRegion 命令 → 与"空白单击"同一个清空函数
         // （ThisPcView.clearRegionSelection），不是另一条旁路。
-        debugBridge.setProbeHandler(function (action, region) {
-            const pane = root.activePane
-            if (!pane || pane.locationUri !== "thispc:") {
-                return ({ "cleared": false })
+        debugBridge.setProbeHandler(function (action, key, raw) {
+            // 此电脑页的框选/清空探针
+            if (action === "band" || action === "clear") {
+                const pane = root.activePane
+                if (!pane || pane.locationUri !== "thispc:") {
+                    return ({ "cleared": false })
+                }
+                return action === "band"
+                       ? pane.thisPcBandProbe(String(key))
+                       : pane.clearThisPcRegion(String(key))
             }
-            return action === "band"
-                   ? pane.thisPcBandProbe(String(region))
-                   : pane.clearThisPcRegion(String(region))
+            // 设置窗口探针：打开 / 写一项 / 切分类（切分类只用于出图）
+            if (action === "openSettings") {
+                root.openSettings()
+                return ({ "open": true })
+            }
+            if (action === "setSetting") {
+                // raw 已经是原生 JS 值（C++ 侧用 QJSValue::fromVariant 传过来的）；
+                // 万一是字符串形态的 JSON，再兜一次解析。
+                let value = raw
+                if (typeof value === "string") {
+                    // 探针把值序列化成 JSON 文本传过来，这里还原成原生 JS 值。
+                    try {
+                        value = JSON.parse(value)
+                    } catch (error) {
+                        value = raw
+                    }
+                }
+                settingsWindow.setValue(String(key), value)
+                return ({ "key": String(key), "value": value,
+                          "now": String(settingsWindow.valueOf(String(key))) })
+            }
+            if (action === "settingsPage") {
+                settingsWindow.pageId = String(key)
+                return ({ "page": settingsWindow.pageId })
+            }
+            return ({ "ok": false })
         })
         // DEV ONLY：debug-pipe 的 zoom 命令 → 与 Ctrl+滚轮 / Ctrl+= / Ctrl+- 同一个
         // 缩放入口（activePane.zoomStep），返回缩放后的三字段供断言。
@@ -113,6 +143,58 @@ ApplicationWindow {
             }
             root.activePane.navigate(String(target))
             return ({ "ok": true, "activePaneId": root.activePaneId, "panes": root.paneDetails() })
+        })
+        // DEV ONLY：删除确认探针（trash|permanent）。只走到"是否需要确认"与确认框本身，
+        // 不执行真正的删除（避免静默验证误删夹具）；确认后的执行仍走 UI 按钮同一条函数。
+        // DEV ONLY：滚轮探针 → 当前文件视图的 SmoothScrollBar.devWheelOnce()，
+        // 用来断言 scroll.smooth=false 时一次滚轮直接到位（animated=false）。
+        debugBridge.setScrollHandler(function (angle) {
+            const pane = root.activePane
+            if (!pane || !pane.paneItem) {
+                return ({ "ok": false })
+            }
+            return pane.paneItem.devScrollOnce(Number(angle))
+        })
+        // DEV ONLY：搜索探针 → 与搜索框同一条 refreshSearchResults()；返回结果数与上限。
+        debugBridge.setSearchHandler(function (text) {
+            searchField.text = String(text)
+            root.refreshSearchResults()
+            return ({ "text": searchField.text,
+                      "results": root.searchResults.length,
+                      "limit": SettingsStore.searchResultLimit })
+        })
+        // DEV ONLY：选中探针（select 命令）→ 与单击同一套 selectOnly()，用于给删除确认
+        // 探针准备一个确定的选中项（reload 后选择会被清，不能假设自动选中还在）。
+        debugBridge.setSelectHandler(function (index) {
+            const pane = root.activePane
+            if (!pane || !pane.paneItem) {
+                return ({ "ok": false })
+            }
+            pane.paneItem.selectOnly(Number(index))
+            return ({ "selectedCount": pane.selectedCount, "selected": pane.selectedPaths() })
+        })
+        debugBridge.setDeleteHandler(function (mode) {
+            // try/catch 是防御：QJSValue.call 抛异常时 C++ 拿到的结果是 undefined，
+            // 探针会静默变成空对象；把异常原文带回给调用方，排查时不用猜。
+            try {
+                const paths = root.activePane ? root.activePane.selectedPaths() : []
+                if (mode === "trash") {
+                    if (!SettingsStore.confirmTrash) {
+                        return ({ "needsConfirm": false, "count": paths.length })
+                    }
+                    root.deleteSelection()
+                    return ({ "needsConfirm": true, "trashVisible": trashConfirm.visible,
+                              "count": paths.length })
+                }
+                if (!SettingsStore.permanentDeleteConfirm) {
+                    return ({ "needsConfirm": false, "count": paths.length })
+                }
+                root.permanentDeleteSelection()
+                return ({ "needsConfirm": true, "deleteVisible": deleteConfirm.visible,
+                          "count": paths.length })
+            } catch (error) {
+                return ({ "error": String(error) })
+            }
         })
         debugBridge.setZoomHandler(function (delta) {
             const pane = root.activePane
@@ -182,6 +264,9 @@ ApplicationWindow {
                 "search": searchField.text,
                 "searchResults": root.searchResults.length,
                 "showHidden": root.showHidden,
+                // FilePane 实际生效的隐藏项开关（root → PaneHost → FilePane 链路的中间值，
+                // 设置不生效时用它区分"设置没传下去"还是"模型没重载"）。
+                "paneShowHidden": pane && pane.paneItem ? pane.paneItem.showHidden : false,
                 "previewPath": sidebar.activePreviewPath,
                 "previewingPath": root.previewingPath,
                 "previewCount": sidebar.previewPaths.length,
@@ -204,6 +289,11 @@ ApplicationWindow {
                 "tooltipVisible": root.anyTooltipVisible(),
 
                 "aboutVisible": aboutDialog.visible,
+                // 设置窗口：是否打开 + 关键项当前值（验收断言用）。
+                "settingsOpen": settingsWindow.visible,
+                "settingsPage": settingsWindow.pageId,
+                // 设置值直接取存储快照：和设置窗口里显示的是同一份数据。
+                "settings": SettingsStore.snapshot(),
                 // 删除确认框的可见状态与待删项数：静默验证时用它断言"确认框真的弹了"，
                 // 不用模拟点击。
                 "deleteConfirmVisible": deleteConfirm.visible,
@@ -212,6 +302,12 @@ ApplicationWindow {
                 // 默认焦点必须在「取消」上：安全要求，用 state 断言而不是靠肉眼。
                 "deleteConfirmFocus": deleteConfirm.focusedButton,
                 "deleteConfirmFocusReady": deleteConfirm.focusReady,
+                // 回收站二次确认（settings.files.confirmTrash=true 时才可能可见）。
+                "trashConfirmVisible": trashConfirm.visible,
+                "trashConfirmCount": trashConfirm.itemCount,
+                // 搜索上限与视频帧开关：设置生效的直接读出。
+                "searchLimit": SettingsStore.searchResultLimit,
+                "previewVideoFrames": SettingsStore.videoFrames,
                 // 删除结果（成功/失败汇总）落在 toast 上，state 里带一份才能静默断言。
                 "toast": root.toastText,
                 "toastOk": root.toastOk
@@ -267,15 +363,11 @@ ApplicationWindow {
         }
         const saved = session.load()
         root.restoreLayout(saved)
-        if (saved.showHidden !== undefined) {
-            root.showHidden = saved.showHidden
-        }
+        // showHidden 与侧栏宽度以 settings.json 为唯一权威：旧会话里的这两个字段不再生效
+        // （升级说明见 docs/dev-notes.md）。可见性与当前工具仍属于窗口会话。
         if (saved.sidebar) {
             if (saved.sidebar.visible !== undefined) {
                 root.sidebarVisible = saved.sidebar.visible
-            }
-            if (saved.sidebar.width !== undefined) {
-                root.sidebarWidth = saved.sidebar.width
             }
             if (saved.sidebar.tool !== undefined) {
                 root.sidebarTool = saved.sidebar.tool
@@ -367,12 +459,10 @@ ApplicationWindow {
                 "activePaneId": root.activePaneId,
                 "nextSerial": root.nextPaneSerial
             },
-            "showHidden": root.showHidden,
             "width": root.width,
             "height": root.height,
             "sidebar": {
                 "visible": root.sidebarVisible,
-                "width": root.sidebarWidth,
                 "tool": root.sidebarTool
             }
         })
@@ -809,6 +899,47 @@ ApplicationWindow {
         aboutDialog.open()
     }
 
+    /// 设置窗口：没有保存按钮，控件一变就走 onSettingChanged → applySetting 立刻作用到界面。
+    function openSettings() {
+        settingsWindow.open()
+    }
+
+    /// 设置 → 窗口层的实时同步：工具栏开关写 SettingsStore.showHidden、设置窗口改
+    /// sidebar.width 时，都要回灌到 root（PaneHost 再从 root.showHidden 分发给各窗格）。
+    Connections {
+        target: SettingsStore
+        function onShowHiddenChanged() {
+            if (root.showHidden !== SettingsStore.showHidden) {
+                root.showHidden = SettingsStore.showHidden
+            }
+        }
+        function onSidebarWidthChanged() {
+            if (!root.sidebarWidthReady) {
+                return
+            }
+            if (Math.abs(root.sidebarWidth - SettingsStore.sidebarWidth) >= 1) {
+                root.sidebarWidth = SettingsStore.sidebarWidth
+            }
+        }
+    }
+
+    /// 设置项 → 当前界面的实时作用点。
+    /// 这里只映射「窗口层能直接改」的项；其余（Mica、滚动参数、日志保留…）由各自子系统
+    /// 从设置存储里读，改完下一次使用就生效，不需要在这里再抄一遍。
+    function applySetting(prop, value) {
+        // 参数是 SettingsStore 的**属性名**（showHidden），不是 json 里的点号 key。
+        if (prop === "showHidden") {
+            root.showHidden = value === true
+            return
+        }
+        if (prop === "sidebarWidth") {
+            const width = Number(value)
+            if (isFinite(width) && width >= 160 && width <= 800) {
+                root.sidebarWidth = width
+            }
+        }
+    }
+
     function copySelection(cut) {
         const paths = root.activePane ? root.activePane.selectedPaths() : []
         if (paths.length === 0) {
@@ -884,23 +1015,46 @@ ApplicationWindow {
             return []
         }
         // 落点必须在删除动作之前记：删完选中集就没了，那时再问"第一行是哪个"已经太晚。
-        pane.rememberDeleteAnchor()
+        // root.activePane 是 PaneHost（布局层），rememberDeleteAnchor 在它的 FilePane 上。
+        if (pane.paneItem) {
+            pane.paneItem.rememberDeleteAnchor()
+        }
         return paths
     }
 
-    /// Delete：移到回收站（可撤销），不弹确认。
+    /// Delete：移到回收站（可撤销）。默认直接执行（与资源管理器一致，退路本来就在回收站里）；
+    /// settings.files.confirmTrash=true 时先弹二次确认。
     function deleteSelection() {
         const paths = root.pendingDeletePaths()
         if (paths.length === 0) {
             return
         }
+        if (SettingsStore.confirmTrash) {
+            trashConfirm.targetPaths = paths
+            trashConfirm.open()
+            return
+        }
         fileOps.trash(paths)
     }
 
-    /// Shift+Delete：先弹自绘确认框；真正的删除在确认之后执行。
+    function executeTrashDelete() {
+        const paths = trashConfirm.targetPaths
+        if (!paths || paths.length === 0) {
+            return
+        }
+        fileOps.trash(paths)
+    }
+
+    /// Shift+Delete：不可撤销。settings.files.permanentDeleteConfirm=true 时先弹确认框；
+    /// 关掉确认不是"没有风险提示"——设置窗口里仍用红字写明不可撤销，执行前再 toast 一次。
     function permanentDeleteSelection() {
         const paths = root.pendingDeletePaths()
         if (paths.length === 0) {
+            return
+        }
+        if (!SettingsStore.permanentDeleteConfirm) {
+            root.toast(qsTr("已跳过确认：永久删除 %1 项，不可撤销").arg(paths.length), false)
+            fileOps.removePermanently(paths)
             return
         }
         deleteConfirm.targetPaths = paths
@@ -948,7 +1102,7 @@ ApplicationWindow {
             root.searchResults = []
             return
         }
-        root.searchResults = fileIndex.query(text, 300)
+        root.searchResults = fileIndex.query(text, SettingsStore.searchResultLimit)
     }
 
     function runSearch() {
@@ -1040,6 +1194,7 @@ ApplicationWindow {
     Shortcut { sequences: [StandardKey.Find]; onActivated: searchField.forceActiveFocus() }
     Shortcut { sequences: ["Escape"]; onActivated: if (root.activePane) root.activePane.clearSelection() }
     Shortcut { sequences: ["Ctrl+Alt+P"]; onActivated: root.sidebarVisible = !root.sidebarVisible }
+    Shortcut { sequences: ["Ctrl+,"]; onActivated: root.openSettings() }
     /// 视图缩放：与 Ctrl+滚轮同一条处理函数。Ctrl+= 放大、Ctrl+- 缩小、Ctrl+0 回到网格最大档。
     Shortcut { sequences: ["Ctrl+="]; onActivated: if (root.activePane && root.activePane.paneItem) root.activePane.paneItem.zoomStep(1) }
     Shortcut { sequences: ["Ctrl+-"]; onActivated: if (root.activePane && root.activePane.paneItem) root.activePane.paneItem.zoomStep(-1) }
@@ -1153,9 +1308,22 @@ ApplicationWindow {
 
             }
 
+            /// 设置入口：齿轮放在三个窗口按钮**左侧**——右边 3×46 DIP 是原生 NC 命中区，
+            /// 落在里面的点击会被系统当成最小化/最大化/关闭，QML 收不到。
+            CaptionButton {
+                anchors.top: parent.top
+                anchors.right: captionRow.left
+                anchors.topMargin: -8
+                width: 40
+                height: 48
+                glyph: "\uE713"
+                onClicked: root.openSettings()
+            }
+
             // 三个窗口按钮：贴窗口右上角 46x32 无缝隙，与原生 NC 命中区重合。
             // 用 anchors 抵消 Fluent header 内容区的 8 DIP 内边距，不依赖 C++ 返回的坐标偏移。
             Row {
+                id: captionRow
                 anchors.top: parent.top
                 anchors.right: parent.right
                 anchors.topMargin: -8
@@ -1249,8 +1417,20 @@ ApplicationWindow {
             host: root
         }
 
+        /// 侧栏宽度拖动落盘防抖：拖动过程只改内存，停手后再写 settings.sidebar.width。
+        Timer {
+            id: sidebarWidthPersist
+            interval: 400
+            repeat: false
+            onTriggered: {
+                if (root.sidebarWidth !== SettingsStore.sidebarWidth) {
+                    SettingsStore.sidebarWidth = root.sidebarWidth
+                }
+            }
+        }
+
         /// 右侧工具边栏：图标栏常驻，收起只收内容区。宽度 = 图标栏 + 内容宽。
-        /// 拖动结果写回 root.sidebarWidth（只记内容宽），供下次启动恢复。
+        /// 拖动结果写回 root.sidebarWidth，停手后落盘到 settings.sidebar.width。
         RightSidebar {
             id: sidebar
             expanded: root.sidebarVisible
@@ -1272,6 +1452,8 @@ ApplicationWindow {
                 if (root.sidebarWidthReady && root.sidebarVisible && content >= 200
                         && Math.abs(root.sidebarWidth - content) >= 1) {
                     root.sidebarWidth = content
+                    // 拖动中每帧写盘会把 QSaveFile 打满；停手 400ms 后再落盘。
+                    sidebarWidthPersist.restart()
                 }
                 root.requestRepaint()
             }
@@ -1322,11 +1504,97 @@ ApplicationWindow {
         gpuBlur: graphicsInfo.accelerated
     }
 
+    /// 设置窗口：与关于/删除确认共用同一套 GPU 模糊背景。
+    /// store 先留空（设置存储单例由数据层任务提供），窗口内部有内存兜底，
+    /// 单例就位后这里改成 store: settings 即可，窗口其余代码不用动。
+    SettingsWindow {
+        id: settingsWindow
+        backdropSource: mainSplit
+        gpuBlur: graphicsInfo.accelerated
+        onSettingChanged: function (key, value) {
+            root.applySetting(key, value)
+        }
+    }
+
     ConfirmDeleteDialog {
         id: deleteConfirm
         backdropSource: mainSplit
         gpuBlur: graphicsInfo.accelerated
         onConfirmed: root.executePermanentDelete()
+    }
+
+    /// 回收站删除的二次确认（settings.files.confirmTrash=true 时才出现）。
+    /// 与永久删除分开：文案必须写明"可还原"，否则用户会把它当成不可逆操作。
+    /// 定位跟 ConfirmDeleteDialog 一致：锚到 Overlay，而不是 parent（Popup 的 parent 不是
+    /// 可锚的 Item，直接用 anchors.centerIn: parent 会拿不到有效父项）。
+    Dialog {
+        id: trashConfirm
+
+        property var targetPaths: []
+        readonly property int itemCount: targetPaths ? targetPaths.length : 0
+
+        anchors.centerIn: Overlay.overlay
+        width: 420
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape
+        padding: 0
+        /// 安全默认：焦点落在「取消」上（与永久删除确认同一约定）。
+        onOpened: trashCancel.forceActiveFocus()
+
+        contentItem: Item {
+            implicitWidth: 420
+            implicitHeight: trashColumn.implicitHeight + 40
+
+            ColumnLayout {
+                id: trashColumn
+                anchors.fill: parent
+                anchors.margins: 20
+                spacing: 10
+
+                Label {
+                    id: trashBody
+                Layout.fillWidth: true
+                text: qsTr("移到回收站")
+                font.pixelSize: 16
+                font.weight: Font.DemiBold
+                color: "#F5F5F7"
+            }
+                Label {
+                    Layout.fillWidth: true
+                    text: qsTr("将 %1 个项目移到回收站？").arg(trashConfirm.itemCount)
+                    font.pixelSize: 13
+                    color: "#e6e6e6"
+                    wrapMode: Text.Wrap
+                }
+                Label {
+                    Layout.fillWidth: true
+                    text: qsTr("删除后可以从回收站还原。")
+                    font.pixelSize: 11
+                    color: "#9aa0a6"
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    Layout.topMargin: 6
+                    spacing: 8
+
+                    Item { Layout.fillWidth: true }
+
+                    Button {
+                    id: trashCancel
+                    text: qsTr("取消")
+                    onClicked: trashConfirm.close()
+                }
+                Button {
+                    text: qsTr("移到回收站")
+                    onClicked: {
+                        trashConfirm.close()
+                        root.executeTrashDelete()
+                    }
+                }
+            }
+        }
+    }
     }
 
     Popup {

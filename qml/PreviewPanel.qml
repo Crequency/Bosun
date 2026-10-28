@@ -27,6 +27,9 @@ Pane {
     property bool videoFile: false
     /// 视频帧抽不出来（provider 未注册 / 编码不支持）时置位，退回属性视图而不是留一块空白。
     property bool videoFrameFailed: false
+    /// 是否允许用 provider 抽帧：设置 settings.preview.videoFrames 关闭时直接不请求
+    /// image://videoframe/，也就不会因为一张缩略图去起 ffmpeg。
+    readonly property bool videoFrameEnabled: SettingsStore.videoFrames
     /// 自带图标资源的文件（可执行文件 / DLL / 图标 / 快捷方式 / 安装包）。它们既不是图片
     /// 也不是文本，属性视图里给一张按路径问 Shell 要回来的大图标，比通用文档图标有信息量。
     property bool iconFile: false
@@ -516,7 +519,7 @@ Pane {
                         Image {
                             Layout.fillWidth: true
                             Layout.preferredHeight: Math.min(180, details.width * 0.56)
-                            visible: preview.videoFile && !preview.videoFrameFailed
+                            visible: preview.videoFile && !preview.videoFrameFailed && preview.videoFrameEnabled
                             source: visible ? "image://videoframe/" + encodeURIComponent(preview.activePath) : ""
                             fillMode: Image.PreserveAspectFit
                             asynchronous: true

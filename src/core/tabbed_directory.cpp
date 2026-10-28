@@ -1,5 +1,7 @@
 #include "core/tabbed_directory.h"
 
+#include "core/settings_store.h"
+
 #include <QList>
 
 using namespace bosun;
@@ -65,6 +67,7 @@ void TabbedDirectory::ensureNonEmpty()
 
     Tab tab;
     tab.model = new DirectoryModel(this);
+    tab.model->setShowHidden(SettingsStore::instance().showHidden());
     connectModel(tab);
     m_tabs.push_back(tab);
     m_currentIndex = 0;
@@ -140,6 +143,9 @@ int TabbedDirectory::addTab(const QString &target)
 {
     Tab tab;
     tab.model = new DirectoryModel(this);
+    // 新页签的隐藏项开关必须与全局设置一致，且要在 navigate() 之前设置：否则 10 万项目录
+    // 会先按 false 枚举一遍、收到 currentChanged 后再 reload 一遍，切页签时白抖一次。
+    tab.model->setShowHidden(SettingsStore::instance().showHidden());
     connectModel(tab);
     m_tabs.push_back(tab);
 
@@ -403,6 +409,8 @@ void TabbedDirectory::restore(const QVariantList &state)
         const QVariantMap entry = item.toMap();
         Tab tab;
         tab.model = new DirectoryModel(this);
+        // 恢复同理：setLocation 之前设好，避免"先按默认过滤枚举、再 reload"。
+        tab.model->setShowHidden(SettingsStore::instance().showHidden());
         connectModel(tab);
         tab.history = entry.value(QStringLiteral("history")).toStringList();
         tab.historyIndex = entry.value(QStringLiteral("index")).toInt();

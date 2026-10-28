@@ -1,18 +1,18 @@
 #include "core/session_store.h"
 
+#include "core/app_paths.h"
+
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QStandardPaths>
 
 namespace {
 
 QString sessionFilePath()
 {
-    const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
-    return dir + QStringLiteral("/session.json");
+    return bosun::AppPaths::sessionFile();
 }
 
 } // namespace
@@ -43,8 +43,6 @@ QVariantMap SessionStore::load() const
 
 void SessionStore::save(const QVariantMap &state)
 {
-    QDir().mkpath(QFileInfo(sessionFilePath()).absolutePath());
-
     QDir().mkpath(QFileInfo(sessionFilePath()).absolutePath());
 
     QFile file(sessionFilePath());

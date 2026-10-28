@@ -820,6 +820,17 @@ Explorer 的新式菜单是它进程内的 XAML 宿主，第三方没有入口�
 `WH_MOUSE_LL` 钩子做"父项矩形 ∪ 子菜单矩形"的热区判定，离开即关（另有 90ms 定时器兜底，
 指针不动时不打扰键盘高亮）；关父菜单/根菜单时递归销毁所有子窗口。
 
+## 22. v0.3.2 设置迁移：showHidden 与侧栏宽度改由 settings.json 控制
+
+v0.3.2 起 `view.showHidden` 与 `sidebar.width` 以 `<dataDir>/settings.json` 为唯一权威：
+
+- 旧 `session.json` 里的 `showHidden` / `sidebar.width` 字段升级后**不再生效**（字段保留但不再读写，
+  避免会话与设置双写、也避免"设置窗口显示的值"和"实际生效的值"不一致）；
+- 数据目录：安装版 `%USERPROFILE%\.bosun`，开发实例（`build/debug|release|agent-*` 下运行）
+  `%USERPROFILE%\.dev\bosun`，可用 `--data-dir` 覆盖；旧 `%LOCALAPPDATA%\Crequency\Bosun`
+  只复制不移动（旧目录保留，可回退）；
+- 想让隐藏项恢复默认（false）之外的行为，改设置窗口「视图 → 显示隐藏文件」，所有窗格即时生效。
+
 
 
 

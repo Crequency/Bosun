@@ -8,15 +8,29 @@ Pane {
     property string title: qsTr("窗格")
     property string initialPath: ""
     property bool activePane: false
-    property bool showHidden: false
-    property string viewMode: startupView
+    /// 隐藏项是全局设置（settings.view.showHidden）：所有窗格共享一个开关。
+    /// 默认绑定设置；PaneHost 会显式传值（同一份设置的读数），链路与改造前一致。
+    property bool showHidden: SettingsStore.showHidden
+    /// 新页签默认视图：--view icons 仍可强制（截图/演示用），其它情况读设置。
+    readonly property string initialViewMode: startupView === "icons" ? "icons" : SettingsStore.viewMode
+    property string viewMode: pane.initialViewMode
 
     // ---- 视图缩放（Ctrl+滚轮 / Ctrl+= / Ctrl+- / Ctrl+0） ----
     //
     // 档位是离散的：5..0 = 网格（单元 200→72），-1 = 列表（详细信息），-2 = 双栏（图标+名称���。
     // 网格最小档再缩小进列表，列表再缩小进双栏；放大逐级返回，与资源管理器一致。
     // 缩放只改档位/单元尺寸，模型与选择集都不动。
-    property int fileZoomLevel: pane.viewMode === "icons" ? 5 : -1
+    /// 新页签的默认缩放档：settings.view.zoomLevel，按 view.mode 归一
+    /// （icons 不能落在负档、details 不能落在网格档）；--view icons 仍强制最高网格档。
+    function defaultFileZoom() {
+        if (startupView === "icons") {
+            return 5
+        }
+        const level = SettingsStore.zoomLevel
+        return SettingsStore.viewMode === "icons" ? Math.max(0, Math.min(5, level))
+                                                  : Math.max(-2, Math.min(-1, level))
+    }
+    property int fileZoomLevel: pane.defaultFileZoom()
     /// 按文件夹记住缩放档位（key = Location URI）。会话级：TODO 接 W3.3 的持久化视图记忆。
     property var zoomMemory: ({})
     property string zoomMemoryKey: ""
@@ -110,7 +124,8 @@ Pane {
     }
 
     function rememberZoomForPath(key) {
-        if (!key) {
+        // 设置关掉「按文件夹记住」时不记：下次进入回到默认档，而不是上一次的临时档。
+        if (!key || !SettingsStore.rememberZoomPerFolder) {
             return
         }
         const memory = pane.zoomMemory
@@ -122,14 +137,14 @@ Pane {
         if (!key) {
             return
         }
-        const stored = pane.zoomMemory[key]
+        const stored = SettingsStore.rememberZoomPerFolder ? pane.zoomMemory[key] : undefined
         if (key === "thispc:") {
             if (thisPcPage) {
                 thisPcPage.zoomLevel = stored === undefined ? 2 : Math.max(-1, Math.min(5, Number(stored)))
             }
             return
         }
-        pane.applyFileZoom(stored === undefined ? (pane.viewMode === "icons" ? 5 : -1) : stored)
+        pane.applyFileZoom(stored === undefined ? pane.defaultFileZoom() : stored)
     }
 
     /// Ctrl+滚轮 / 快捷键 / debug 探针共用的唯一入口：delta +1 放大、-1 缩小。
@@ -663,6 +678,13 @@ Pane {
         }
         view.contentY = next
         return true
+    }
+
+    /// DEV ONLY：对当前视图的滚动条注入一次滚轮（angleDelta 语义），返回前后 contentY、
+    /// 是否带动画、以及当前 smooth/adaptive 参数。用来断言 scroll.smooth=false 一次到位。
+    function devScrollOnce(angleDeltaY) {
+        const bar = pane.activeFileScroll()
+        return bar ? bar.devWheelOnce(Number(angleDeltaY)) : ({})
     }
 
     /// DEV ONLY：当前视图滚动条的速度自适应状态 + 慢/快节奏探针（走 debug-pipe 的 state 断言）。
@@ -1440,7 +1462,8 @@ Pane {
                 checkable: true
                 checked: pane.showHidden
                 focusPolicy: Qt.NoFocus
-                onToggled: pane.showHidden = checked
+                /// 写回设置（所有窗格立即生效）；不回写 pane.showHidden，避免把绑定打断。
+                onToggled: SettingsStore.showHidden = checked
             }
             IconButton {
                 iconName: "new-folder"

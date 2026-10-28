@@ -2,6 +2,7 @@
 #include <QDir>
 #include <QEventLoop>
 #include <QFile>
+#include <QFileInfo>
 #include <QGuiApplication>
 #include <QIcon>
 #include <QImage>
@@ -17,8 +18,11 @@
 #include <QElapsedTimer>
 #include <QVariantMap>
 
+#include "core/app_paths.h"
 #include "core/file_operations.h"
+#include "dev/debug_bridge.h"
 #include "core/search_index.h"
+#include "core/settings_store.h"
 #include "platform/crash_reporter.h"
 #include "platform/mica_effect.h"
 #include "platform/wallpaper_tone.h"
@@ -160,7 +164,141 @@ int runSelfTest()
         }
     }
 
-    // 8. 清理
+    // 8. v0.3.2 数据目录 / 设置存储 / 旧目录迁移
+    {
+        // 8.1 三种数据目录解析模式（纯函数：不读进程状态、不建目录）
+        const QString home = QDir::homePath();
+        const QString installedExe = QStringLiteral("C:/Program Files/Bosun/Bosun.exe");
+        const QString devExe =
+            QStringLiteral("D:/Projects/Crequency/Bosun/build/debug/bin/Bosun.exe");
+        const QString agentExe =
+            QStringLiteral("D:/Projects/Crequency/Bosun/build/agent-search/bin/Bosun.exe");
+        check(bosun::AppPaths::isDevBuildPath(devExe),
+              QStringLiteral("AppPaths: build/debug 判定为开发实例"));
+        check(bosun::AppPaths::isDevBuildPath(agentExe),
+              QStringLiteral("AppPaths: build/agent-* 判定为开发实例"));
+        check(!bosun::AppPaths::isDevBuildPath(installedExe),
+              QStringLiteral("AppPaths: 安装路径不是开发实例"));
+        check(bosun::AppPaths::resolveDataDirFor(installedExe, QString())
+                  == QDir::cleanPath(QDir(home).filePath(QStringLiteral(".bosun"))),
+              QStringLiteral("AppPaths: 安装版数据目录 = ~/.bosun"));
+        check(bosun::AppPaths::resolveDataDirFor(devExe, QString())
+                  == QDir::cleanPath(QDir(home).filePath(QStringLiteral(".dev/bosun"))),
+              QStringLiteral("AppPaths: 开发实例数据目录 = ~/.dev/bosun"));
+        check(bosun::AppPaths::resolveDataDirFor(installedExe, QStringLiteral("D:/temp/cfg"))
+                  == QDir::cleanPath(QStringLiteral("D:/temp/cfg")),
+              QStringLiteral("AppPaths: --data-dir 覆盖优先于一切"));
+
+        // 8.2 设置存储：默认值 / 写读往返 / 类型与范围归一化 / reset
+        const QString probeDir = base + QStringLiteral("/cfg");
+        QDir().mkpath(probeDir);
+        const QString probeFile = probeDir + QStringLiteral("/settings.json");
+        check(!QFileInfo::exists(probeFile),
+              QStringLiteral("SettingsStore: 目录里还没有 settings.json"));
+        {
+            bosun::SettingsStore store(probeFile);
+            check(store.viewMode() == QStringLiteral("details"),
+                  QStringLiteral("SettingsStore: 默认 view.mode = details"));
+            check(store.zoomLevel() == -1, QStringLiteral("SettingsStore: 默认 view.zoomLevel = -1"));
+            check(store.permanentDeleteConfirm(),
+                  QStringLiteral("SettingsStore: 默认 files.permanentDeleteConfirm = true"));
+            check(store.logRetentionDays() == 7,
+                  QStringLiteral("SettingsStore: 默认 advanced.logRetentionDays = 7"));
+            check(!QFileInfo::exists(probeFile),
+                  QStringLiteral("SettingsStore: 构造本身不落盘"));
+
+            store.ensureFile();
+            check(QFileInfo::exists(probeFile),
+                  QStringLiteral("SettingsStore: ensureFile 写出 settings.json"));
+
+            store.setViewMode(QStringLiteral("icons"));
+            store.setZoomLevel(3);
+            store.setWheelStep(1.25);
+            QVariantMap batch;
+            batch.insert(QStringLiteral("sidebar.width"), 320);
+            batch.insert(QStringLiteral("search.resultLimit"), 500);
+            store.apply(batch);
+            check(store.viewMode() == QStringLiteral("icons") && store.zoomLevel() == 3,
+                  QStringLiteral("SettingsStore: 单项 setter 生效"));
+            check(qAbs(store.wheelStep() - 1.25) < 0.001,
+                  QStringLiteral("SettingsStore: 实数项 setter 生效"));
+            check(store.sidebarWidth() == 320 && store.searchResultLimit() == 500,
+                  QStringLiteral("SettingsStore: apply() 批量写入生效"));
+
+            store.setZoomLevel(99);
+            check(store.zoomLevel() == 5, QStringLiteral("SettingsStore: zoomLevel 夹紧到 5"));
+            store.setViewMode(QStringLiteral("bogus"));
+            check(store.viewMode() == QStringLiteral("details"),
+                  QStringLiteral("SettingsStore: 非法 view.mode 回落默认值"));
+            store.setSidebarWidth(10);
+            check(store.sidebarWidth() == 160, QStringLiteral("SettingsStore: sidebar.width 夹紧到 160"));
+        }
+        {
+            // 新实例从磁盘读回：验证真的写进了文件，而不是只改了内存。
+            bosun::SettingsStore reloaded(probeFile);
+            check(reloaded.sidebarWidth() == 160 && reloaded.searchResultLimit() == 500,
+                  QStringLiteral("SettingsStore: 重启后写读往返一致"));
+            reloaded.reset(QStringLiteral("sidebar.width"));
+            check(reloaded.sidebarWidth() == 280,
+                  QStringLiteral("SettingsStore: reset(key) 恢复单项默认值"));
+            reloaded.resetAll();
+            check(reloaded.zoomLevel() == -1 && reloaded.searchResultLimit() == 300
+                      && reloaded.viewMode() == QStringLiteral("details"),
+                  QStringLiteral("SettingsStore: resetAll 全部回默认"));
+        }
+
+        // 8.3 旧目录迁移：复制到位 + 写标记 + 幂等
+        const QString legacy = base + QStringLiteral("/legacy");
+        const QString target = base + QStringLiteral("/target");
+        QDir().mkpath(legacy + QStringLiteral("/logs"));
+        {
+            QFile session(legacy + QStringLiteral("/session.json"));
+            session.open(QIODevice::WriteOnly);
+            session.write("{\"v\":1}");
+            session.close();
+            QFile log(legacy + QStringLiteral("/logs/bosun-20260101.log"));
+            log.open(QIODevice::WriteOnly);
+            log.write("legacy log");
+            log.close();
+        }
+        QString migrationError;
+        check(bosun::AppPaths::migrateFrom(legacy, target, &migrationError),
+              QStringLiteral("迁移: 首次迁移成功"));
+        check(QFileInfo::exists(target + QStringLiteral("/session.json")),
+              QStringLiteral("迁移: session.json 已复制"));
+        check(QFileInfo::exists(target + QStringLiteral("/logs/bosun-20260101.log")),
+              QStringLiteral("迁移: logs 目录递归复制"));
+        check(bosun::AppPaths::hasMigrationMarker(target), QStringLiteral("迁移: 写入迁移标记"));
+        check(QFileInfo::exists(legacy + QStringLiteral("/session.json")),
+              QStringLiteral("迁移: 旧目录保持原样（可回退）"));
+
+        {
+            // 幂等：旧目录内容变了也不再复制第二次
+            QFile session(legacy + QStringLiteral("/session.json"));
+            session.open(QIODevice::WriteOnly | QIODevice::Truncate);
+            session.write("{\"v\":2}");
+            session.close();
+        }
+        migrationError.clear();
+        check(!bosun::AppPaths::migrateFrom(legacy, target, &migrationError),
+              QStringLiteral("迁移: 第二次不再执行（幂等）"));
+        {
+            QFile session(target + QStringLiteral("/session.json"));
+            session.open(QIODevice::ReadOnly);
+            const QByteArray content = session.readAll();
+            check(content == QByteArray("{\"v\":1}"),
+                  QStringLiteral("迁移: 目标内容没被第二次覆盖"));
+        }
+        migrationError.clear();
+        check(!bosun::AppPaths::migrateFrom(target, target, &migrationError),
+              QStringLiteral("迁移: 源与目标相同被拒绝"));
+        migrationError.clear();
+        check(!bosun::AppPaths::migrateFrom(base + QStringLiteral("/no-legacy"),
+                                            base + QStringLiteral("/target2"), &migrationError),
+              QStringLiteral("迁移: 旧目录不存在时不动手"));
+    }
+
+    // 9. 清理
     runAndWait([&]() { ops.removePermanently({base}); });
     check(!QDir(base).exists(), QStringLiteral("removePermanently 清理临时目录"));
 
@@ -222,9 +360,9 @@ int main(int argc, char *argv[])
     app.setApplicationVersion(QStringLiteral("0.3.1"));
     app.setWindowIcon(QIcon(QStringLiteral(":/qt/qml/Bosun/assets/logo/bosun.ico")));
 
-    // 日志与崩溃捕获要在任何业务代码之前装好：WIN32 子系统没有控制台，qWarning 默认直接丢失。
-    bosun::platform::initializeLogging();
-    bosun::platform::installCrashHandler(app.applicationVersion());
+    // 日志/崩溃捕获的初始化挪到 parser.process() 之后：日志目录由 AppPaths 决定，
+    // 而 AppPaths 又依赖 --data-dir，所以必须先解析完命令行再装 handler（启动早期没有
+    // 会丢日志的业务代码，不冲突）。
 
     QCommandLineParser parser;
     parser.setApplicationDescription(QStringLiteral("Bosun - high performance file manager"));
@@ -266,6 +404,12 @@ int main(int argc, char *argv[])
         QStringLiteral("debug-pipe"),
         QStringLiteral("Listen on this local named pipe for in-process UI automation commands."),
         QStringLiteral("name"));
+    QCommandLineOption dataDirOption(
+        QStringLiteral("data-dir"),
+        QStringLiteral("Override the application data directory (settings.json, session.json, "
+                       "logs/). Defaults to ~/.bosun, or ~/.dev/bosun when running from a build/ "
+                       "directory. Mainly for tests and portable setups."),
+        QStringLiteral("path"));
     QCommandLineOption pathOption(
         QStringLiteral("path"),
         QStringLiteral("Startup directory; skips session restore and session saving "
@@ -273,11 +417,13 @@ int main(int argc, char *argv[])
         QStringLiteral("dir"));
     QCommandLineOption micaOption(
         QStringLiteral("mica"),
-        QStringLiteral("Enable the Windows 11 system backdrop (Mica). This needs a layered "
-                       "window, which costs the native minimize/maximize animations."));
+        QStringLiteral("Force the Windows 11 system backdrop (Mica) ON for this session only. "
+                       "Does not change the persistent appearance.mica setting."));
     QCommandLineOption noMicaOption(
         QStringLiteral("no-mica"),
-        QStringLiteral("Deprecated alias for the default: no system backdrop."));
+        QStringLiteral("Force the system backdrop OFF for this session only. Does not change "
+                       "the persistent appearance.mica setting (use the settings window for "
+                       "that)."));
     QCommandLineOption nativeFrameOption(
         QStringLiteral("native-frame"),
         QStringLiteral("Keep the native Windows title bar instead of the custom frameless one "
@@ -299,6 +445,7 @@ int main(int argc, char *argv[])
     parser.addOption(searchRootOption);
     parser.addOption(demoPreviewOption);
     parser.addOption(pathOption);
+    parser.addOption(dataDirOption);
     parser.addOption(demoSearchOption);
     parser.addOption(demoDeleteConfirmOption);
     parser.addOption(debugPipeOption);
@@ -309,8 +456,32 @@ int main(int argc, char *argv[])
     parser.addOption(crashTestOption);
     parser.process(app);
 
+    // ---- 数据目录（--data-dir > 开发实例 ~/.dev/bosun > 安装版 ~/.bosun）----
+    bosun::AppPaths::setDataDirOverride(parser.value(dataDirOption));
+    const QString legacyDataDir = bosun::AppPaths::legacyDataDir();
+    QString migrationError;
+    const bool migrated = bosun::AppPaths::migrateLegacyData(&migrationError);
+
+    // 设置单例：先确保配置文件存在（首次启动把默认值写出来），再让日志用它。
+    bosun::SettingsStore &settings = bosun::SettingsStore::instance();
+    settings.ensureFile();
+
+    // 日志与崩溃捕获必须赶在任何业务代码之前：WIN32 子系统没有控制台，qWarning 默认直接丢失。
+    bosun::platform::initializeLogging(bosun::AppPaths::logsDir(), settings.logRetentionDays());
+    bosun::platform::installCrashHandler(app.applicationVersion());
+
+    qInfo().noquote() << "[paths] dataDir:" << bosun::AppPaths::dataDir()
+                      << "devInstance:" << bosun::AppPaths::isDevInstance()
+                      << "config:" << settings.configFile();
+    if (migrated) {
+        qInfo().noquote() << "[paths] migrated legacy data from" << legacyDataDir;
+    } else if (!migrationError.isEmpty()) {
+        qWarning().noquote() << "[paths] legacy data migration skipped:" << migrationError;
+    }
+
     // 看门狗必须在崩溃测试之前起来：它要在本进程退出后才判断要不要弹窗。
-    if (!parser.isSet(noCrashHelperOption)) {
+    // 设置里关掉（advanced.crashHelper）或命令行 --no-crash-helper 都能禁用它。
+    if (!parser.isSet(noCrashHelperOption) && settings.crashHelper()) {
         bosun::platform::launchCrashHelper();
     }
     const QString crashTest = parser.value(crashTestOption);
@@ -337,10 +508,22 @@ int main(int argc, char *argv[])
 
     // Mica 需要逐像素 alpha，Qt 只在开启 alpha buffer 时才把窗口建成分层窗口；
     // 系统窗口动画与分层窗口无关（见 docs/dev-notes.md 第 14 节），所以默认开启。
-    // --screenshot 走 grabWindow，抓不到 DWM 合成出来的系统背景，固定关掉 backdrop。
+    //
+    // 三层优先级（都只影响"本次会话"的可见行为，只有设置项会落盘）：
+    //   1. settings.appearance.mica —— 持久默认，设置窗口写它；
+    //   2. --mica / --no-mica        —— 本次会话强制开/关，**不写回设置**（自动化与应急用）；
+    //   3. --screenshot / 系统不支持 backdrop —— 本次会话强制关（抓图抓不到 DWM 合成的背景）。
+    const bool micaSetting = settings.mica();
+    bool micaEnabled = micaSetting;
+    if (parser.isSet(micaOption)) {
+        micaEnabled = true;
+    } else if (parser.isSet(noMicaOption)) {
+        micaEnabled = false;
+    }
     const bool micaRequested =
-        !parser.isSet(noMicaOption) && !parser.isSet(shotOption)
-        && bosun::platform::isBackdropSupported();
+        micaEnabled && !parser.isSet(shotOption) && bosun::platform::isBackdropSupported();
+    // 真正应用成功的值（backdrop 可能在 DWM 层失败），state 里的 micaEnabled 报它。
+    bool micaEffective = false;
 
     // 透明窗口的 alpha buffer 只在创建第一个 QQuickWindow 时生效，必须赶在 QML 建窗之前打开。
     QQuickWindow::setDefaultAlphaBuffer(micaRequested);
@@ -378,10 +561,18 @@ int main(int argc, char *argv[])
     engine.addImageProvider(QStringLiteral("shell-icon"), new ShellIconProvider);
     // 按路径取真实图标（.exe/.dll/.ico/.lnk 自带图标资源），见 shell_icon_path_provider.h。
     engine.addImageProvider(QStringLiteral("shell-icon-path"), new ShellIconPathProvider(256));
-    engine.addImageProvider(QStringLiteral("thumbnail"), new ThumbnailProvider(128));
+    // 缩略图磁盘缓存跟随数据目录：<dataDir>/thumbnails（--data-dir 与开发实例都作用于它）。
+    // 路径推导留在 main（core::AppPaths），provider 只收目录参数，platform 层不反向依赖 core。
+    engine.addImageProvider(
+        QStringLiteral("thumbnail"),
+        new ThumbnailProvider(128, QDir(bosun::AppPaths::dataDir()).filePath(
+                                       QStringLiteral("thumbnails"))));
     // 视频静帧：image://videoframe/<encodeURIComponent(绝对路径)>，由 ffmpeg 抽帧（见 video_frame_provider.h）。
     engine.addImageProvider(QStringLiteral("videoframe"), new VideoFrameProvider(1280));
 
+    // 设置单例同时以 context property 暴露：QML 里 settings.xxx 与 SettingsStore.xxx 是同一个对象，
+    // 设置窗口可以用任一种写法（与现有的 graphicsInfo / keyboard 风格一致）。
+    engine.rootContext()->setContextProperty(QStringLiteral("settings"), &settings);
     engine.rootContext()->setContextProperty(QStringLiteral("qtVersion"),
                                             QString::fromLatin1(qVersion()));
     engine.rootContext()->setContextProperty(QStringLiteral("screenshotMode"),
@@ -435,7 +626,7 @@ int main(int argc, char *argv[])
     // 窗口创建后再下发 backdrop：先要原生 HWND，也要等 QML 把窗口色和 frameless flag 设好。
     QObject::connect(
         &engine, &QQmlApplicationEngine::objectCreated, &app,
-        [micaRequested, &engine](QObject *object, const QUrl &) {
+        [micaRequested, &engine, &micaEffective](QObject *object, const QUrl &) {
             auto *window = qobject_cast<QQuickWindow *>(object);
             if (window == nullptr) {
                 return;
@@ -456,10 +647,30 @@ int main(int argc, char *argv[])
             }
             window->setColor(Qt::transparent);
             engine.rootContext()->setContextProperty(QStringLiteral("micaEnabled"), true);
+            micaEffective = true;
         },
         Qt::QueuedConnection);
 
     engine.loadFromModule("Bosun", "Main");
+
+    // 调试接口 state 需要两个 mica 值：本次会话"生效值"（micaEffective，backdrop 真应用成功才算）
+    // 与"持久值"（settings.appearance.mica，设置窗口写的那份）。这两者只有 main 知道，
+    // 而 QML 的 state provider 在 qml/（本任务不碰），所以通过 DebugBridge 注入补字段。
+    //
+    // 必须等到事件循环第一拍再注入：backdrop 是在 objectCreated 的**队列**连接里应用的，
+    // 而 loadFromModule() 返回时那条队列任务还没跑；同步读 micaEffective 只会拿到 false。
+    QTimer::singleShot(0, &app, [micaRequested, micaSetting, &settings, &micaEffective]() {
+        QVariantMap runtimeState;
+        runtimeState.insert(QStringLiteral("micaEnabled"), micaEffective);
+        runtimeState.insert(QStringLiteral("settingsMica"), micaSetting);
+        runtimeState.insert(QStringLiteral("settings"), settings.snapshot());
+        runtimeState.insert(QStringLiteral("dataDir"), bosun::AppPaths::dataDir());
+        runtimeState.insert(QStringLiteral("devInstance"), bosun::AppPaths::isDevInstance());
+        DebugBridge::setRuntimeState(runtimeState);
+        qInfo().noquote() << "[mica] requested:" << micaRequested
+                          << "effective:" << micaEffective
+                          << "persistent(settings.mica):" << micaSetting;
+    });
 
     // 关于面板的实时背景模糊依赖 GPU：软件后端下效果模块不生效，界面上会只剩一层暗色。
     if (!engine.rootObjects().isEmpty()) {

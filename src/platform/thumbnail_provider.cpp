@@ -5,7 +5,6 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QImage>
-#include <QStandardPaths>
 #include <QUrl>
 
 #include <windows.h>
@@ -70,10 +69,14 @@ QImage hbitmapToImage(HBITMAP bitmap)
 
 } // namespace
 
-ThumbnailProvider::ThumbnailProvider(int size)
+ThumbnailProvider::ThumbnailProvider(int size, const QString &cacheDirectory)
     : QQuickImageProvider(QQuickImageProvider::Image)
     , m_size(size)
+    , m_cacheDirectory(QDir::cleanPath(cacheDirectory))
 {
+    if (!m_cacheDirectory.isEmpty()) {
+        QDir().mkpath(m_cacheDirectory);
+    }
 }
 
 QImage ThumbnailProvider::requestImage(const QString &id, QSize *size, const QSize &requestedSize)
@@ -168,8 +171,8 @@ QImage ThumbnailProvider::loadFromShell(const QString &path, int pixels)
 
 QString ThumbnailProvider::cachePathForKey(const QString &path, int pixels) const
 {
-    const QString root = QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
-    if (root.isEmpty()) {
+    if (m_cacheDirectory.isEmpty()) {
+        // 没注入缓存目录 = 只用内存缓存（缩略图仍能显示，只是不跨进程复用）。
         return {};
     }
 
@@ -178,5 +181,5 @@ QString ThumbnailProvider::cachePathForKey(const QString &path, int pixels) cons
                                 QCryptographicHash::Md5)
                                 .toHex();
 
-    return root + QStringLiteral("/thumbnails/") + QString::fromLatin1(hash) + QStringLiteral(".png");
+    return QDir(m_cacheDirectory).filePath(QString::fromLatin1(hash) + QStringLiteral(".png"));
 }
