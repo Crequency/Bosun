@@ -95,6 +95,23 @@ ApplicationWindow {
                    ? pane.thisPcBandProbe(String(region))
                    : pane.clearThisPcRegion(String(region))
         })
+        // DEV ONLY：debug-pipe 的 zoom 命令 → 与 Ctrl+滚轮 / Ctrl+= / Ctrl+- 同一个
+        // 缩放入口（activePane.zoomStep），返回缩放后的三字段供断言。
+        debugBridge.setZoomHandler(function (delta) {
+            const pane = root.activePane
+            // PaneHost.paneItem 是布局层暴露 FilePane 的既有通道；缩放状态与函数都在 FilePane 上。
+            const zoom = pane ? pane.paneItem : null
+            if (!zoom) {
+                return ({ "ok": false })
+            }
+            zoom.zoomStep(Number(delta))
+            return ({
+                "zoomLevel": zoom.zoomLevel,
+                "viewModeText": zoom.viewModeText,
+                "gridCell": zoom.gridCell,
+                "path": zoom.currentPath
+            })
+        })
         debugBridge.setStateProvider(function () {
             const pane = root.activePane
             return {
@@ -117,6 +134,20 @@ ApplicationWindow {
                 "thisPcTopSelected": pane ? pane.thisPcTopSelected : 0,
                 "thisPcBottomSelected": pane ? pane.thisPcBottomSelected : 0,
                 "viewMode": pane ? pane.viewMode : "",
+                // 视图缩放：档位 / 视图语义（grid|list|twoColumn|tiles）/ 单元宽×高。
+                "zoomLevel": pane && pane.paneItem ? pane.paneItem.zoomLevel : 0,
+                "viewModeText": pane && pane.paneItem ? pane.paneItem.viewModeText : "",
+                "gridCell": pane && pane.paneItem ? pane.paneItem.gridCell : "",
+                // 滚轮速度自适应：当前参数 + DEV ONLY 的慢/快节奏探针。
+                // 本轮禁止模拟滚轮输入，慢滚/快滚的参数差异只能靠这里的函数级探针断言。
+                // PaneHost 暂时没有转发这个 DEV 探针；兼容两种暴露方式，别让 state 因缺一个
+                // 调试字段整体抛错（QJSValue.call 抛错会返回 undefined，整个 state 就空了）。
+                "scroll": pane
+                          ? (typeof pane.scrollDebugSnapshot === "function"
+                             ? pane.scrollDebugSnapshot()
+                             : (pane.paneItem && typeof pane.paneItem.scrollDebugSnapshot === "function"
+                                ? pane.paneItem.scrollDebugSnapshot() : ({})))
+                          : ({}),
                 "selectedCount": pane ? pane.selectedCount : 0,
                 "selected": pane ? pane.selectedPaths() : [],
                 "search": searchField.text,
@@ -922,6 +953,10 @@ ApplicationWindow {
     Shortcut { sequences: [StandardKey.Find]; onActivated: searchField.forceActiveFocus() }
     Shortcut { sequences: ["Escape"]; onActivated: if (root.activePane) root.activePane.clearSelection() }
     Shortcut { sequences: ["Ctrl+Alt+P"]; onActivated: root.sidebarVisible = !root.sidebarVisible }
+    /// 视图缩放：与 Ctrl+滚轮同一条处理函数。Ctrl+= 放大、Ctrl+- 缩小、Ctrl+0 回到网格最大档。
+    Shortcut { sequences: ["Ctrl+="]; onActivated: if (root.activePane && root.activePane.paneItem) root.activePane.paneItem.zoomStep(1) }
+    Shortcut { sequences: ["Ctrl+-"]; onActivated: if (root.activePane && root.activePane.paneItem) root.activePane.paneItem.zoomStep(-1) }
+    Shortcut { sequences: ["Ctrl+0"]; onActivated: if (root.activePane && root.activePane.paneItem) root.activePane.paneItem.resetZoom() }
     Shortcut { sequences: ["Ctrl+\\"]; onActivated: root.splitPane(root.activePaneId, "row") }
     Shortcut { sequences: ["Ctrl+Shift+\\"]; onActivated: root.splitPane(root.activePaneId, "column") }
     Shortcut { sequences: ["Return"]; enabled: !root.textInputFocused(); onActivated: {

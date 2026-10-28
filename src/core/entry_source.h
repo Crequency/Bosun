@@ -102,6 +102,9 @@ signals:
 protected:
     void resetEntries();
     void appendEntries(std::vector<Entry> &&batch);
+    /// 用一整批条目替换现有内容（只发一次 reset）。给"一次性装满"的来源用：
+    /// 逐条 rowsInserted 在 QML 侧是 O(已有行数) 的，10 万行必须走"单次替换"。
+    void replaceEntries(std::vector<Entry> &&entries);
     void setLoading();
     void setReady();
     void setFailed(const QString &message);
@@ -162,6 +165,12 @@ inline void EntrySource::setShowHidden(bool enabled)
 inline void EntrySource::resetEntries()
 {
     m_entries.clear();
+    emit reset();
+}
+
+inline void EntrySource::replaceEntries(std::vector<Entry> &&entries)
+{
+    m_entries = std::move(entries);
     emit reset();
 }
 

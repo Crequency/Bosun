@@ -4,6 +4,7 @@
 #include "core/location.h"
 
 #include <QAbstractListModel>
+#include <QElapsedTimer>
 #include <QString>
 #include <QtQml/qqmlregistration.h>
 
@@ -35,6 +36,11 @@ class DirectoryModel : public QAbstractListModel
     Q_PROPERTY(QString sortKey READ sortKey WRITE setSortKey NOTIFY sortKeyChanged)
     Q_PROPERTY(bool sortDescending READ sortDescending WRITE setSortDescending NOTIFY sortDescendingChanged)
     Q_PROPERTY(QString filter READ filter WRITE setFilter NOTIFY filterChanged)
+    /// 一次加载的耗时指标（毫秒）。QML 侧通过 debug state 暴露，用来断言 10 万项目录的
+    /// "首帧 / 全量 / 排序" 三个数字，也给未来的状态栏留口子。
+    Q_PROPERTY(int firstBatchMs READ firstBatchMs NOTIFY loadStatsChanged)
+    Q_PROPERTY(int loadMs READ loadMs NOTIFY loadStatsChanged)
+    Q_PROPERTY(int sortMs READ sortMs NOTIFY loadStatsChanged)
 
 public:
     enum Roles
@@ -97,6 +103,13 @@ public:
     QString filter() const { return m_filter; }
     void setFilter(const QString &text);
 
+    /// 从 setLocation() 到第一条 rowsInserted 的耗时（"看得见第一行"）。
+    int firstBatchMs() const { return m_firstBatchMs; }
+    /// 从 setLocation() 到 Source 报 Ready 的耗时（"全量完成"）。
+    int loadMs() const { return m_loadMs; }
+    /// 最近一次 applySort() 的耗时。10 万项时它会明显大于 0，所以必须能看见。
+    int sortMs() const { return m_sortMs; }
+
     Q_INVOKABLE QString pathAt(int row) const;
     Q_INVOKABLE QString nameAt(int row) const;
     Q_INVOKABLE int indexOfPath(const QString &path) const;
@@ -118,6 +131,7 @@ signals:
     void sortKeyChanged();
     void sortDescendingChanged();
     void filterChanged();
+    void loadStatsChanged();
 
 private:
     void ensureSource(bosun::LocationScheme scheme);
@@ -142,6 +156,12 @@ private:
     QString m_sortKey = QStringLiteral("name");
     bool m_sortDescending = false;
     QString m_filter;
+
+    QElapsedTimer m_loadClock;
+    int m_firstBatchMs = 0;
+    int m_loadMs = 0;
+    int m_sortMs = 0;
+    bool m_firstBatchSeen = false;
 
     bosun::EntrySource *m_source = nullptr;
     std::vector<int> m_visible; ///< 可见行 → m_source->entries() 下标

@@ -49,6 +49,11 @@ public:
     /// 处理器由 QML 注入，C++ 只做转发，业务逻辑仍只有一份。
     Q_INVOKABLE void setProbeHandler(const QJSValue &handler);
 
+    /// DEV ONLY：注册"缩放探针处理器"，zoom 命令调用它。
+    /// 与 Ctrl+滚轮/快捷键走同一条 QML 处理函数（activePane.zoomStep），
+    /// C++ 只转发 delta，避免在探针里再实现一份缩放逻辑。
+    Q_INVOKABLE void setZoomHandler(const QJSValue &handler);
+
     /// 监听命名管道，返回实际使用的名字；失败返回空串。
     Q_INVOKABLE QString start(const QString &pipeName);
     Q_INVOKABLE void stop();

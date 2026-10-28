@@ -11,6 +11,160 @@ Pane {
     property bool showHidden: false
     property string viewMode: startupView
 
+    // ---- 视图缩放（Ctrl+滚轮 / Ctrl+= / Ctrl+- / Ctrl+0） ----
+    //
+    // 档位是离散的：5..0 = 网格（单元 200→72），-1 = 列表（详细信息），-2 = 双栏（图标+名称���。
+    // 网格最小档再缩小进列表，列表再缩小进双栏；放大逐级返回，与资源管理器一致。
+    // 缩放只改档位/单元尺寸，模型与选择集都不动。
+    property int fileZoomLevel: pane.viewMode === "icons" ? 5 : -1
+    /// 按文件夹记住缩放档位（key = Location URI）。会话级：TODO 接 W3.3 的持久化视图记忆。
+    property var zoomMemory: ({})
+    property string zoomMemoryKey: ""
+    readonly property var gridCellWidths: [72, 96, 116, 140, 168, 200]
+    readonly property var gridIconSizes: [32, 40, 48, 60, 72, 88]
+    readonly property int gridLevel: Math.max(0, Math.min(5, pane.fileZoomLevel))
+    readonly property int gridCellWidth: pane.gridCellWidths[pane.gridLevel]
+    /// 高度至少容得下"图标 + 间距 + 两行名字"：小档位若按 4:3 算会把文字挤出格子。
+    readonly property int gridCellHeight: Math.max(pane.gridCellWidth - 12, pane.gridIconSize + 38)
+    readonly property int gridIconSize: pane.gridIconSizes[pane.gridLevel]
+    readonly property bool twoColumnActive: pane.fileZoomLevel === -2 && !pane.thisPcActive
+
+    /// 对外（PaneHost/state）的缩放视图：此电脑页走它自己的档位。
+    readonly property int zoomLevel: pane.thisPcActive && thisPcPage ? thisPcPage.zoomLevel
+                                                                    : pane.fileZoomLevel
+    readonly property string viewModeText: pane.thisPcActive && thisPcPage
+                                          ? thisPcPage.viewModeText
+                                          : (pane.fileZoomLevel >= 0 ? "grid"
+                                                                     : (pane.fileZoomLevel === -1 ? "list" : "twoColumn"))
+    readonly property string gridCell: pane.thisPcActive && thisPcPage
+                                       ? thisPcPage.gridCell
+                                       : (pane.gridCellWidth + "×" + pane.gridCellHeight)
+
+    onViewModeChanged: {
+        pane.updateSelection()
+        if (pane.thisPcActive) {
+            return
+        }
+        if (pane.viewMode === "icons" && pane.fileZoomLevel < 0) {
+            pane.fileZoomLevel = 5
+        } else if (pane.viewMode === "details" && pane.fileZoomLevel >= 0) {
+            pane.fileZoomLevel = -1
+        }
+    }
+    onLocationUriChanged: {
+        pane.rememberZoomForPath(pane.zoomMemoryKey)
+        pane.zoomMemoryKey = pane.locationUri
+        pane.restoreZoomForPath(pane.zoomMemoryKey)
+        pane.applyLocationSortKey()
+        pane.clearSelection()
+    }
+    Component.onCompleted: {
+        pane.zoomMemoryKey = pane.locationUri
+        pane.restoreZoomForPath(pane.zoomMemoryKey)
+    }
+
+    /// 当前文件视图：双栏用两列 GridView，其它沿用原列表/网格。
+    function activeFileView() {
+        if (pane.fileZoomLevel === -2) {
+            return twoColGrid
+        }
+        return pane.viewMode === "icons" ? iconGrid : list
+    }
+
+    function activeFileScroll() {
+        if (pane.fileZoomLevel === -2) {
+            return twoColScroll
+        }
+        return pane.viewMode === "icons" ? iconScroll : listScroll
+    }
+
+    /// 应用文件页档位（不写记忆；调用方负责 remember）。
+    function applyFileZoom(level) {
+        const clamped = Math.max(-2, Math.min(5, Math.round(Number(level))))
+        pane.fileZoomLevel = clamped
+        const mode = clamped >= 0 ? "icons" : "details"
+        if (pane.viewMode !== mode) {
+            pane.viewMode = mode
+        }
+    }
+
+    /// 缩放前记下视口中心项，缩放后用同一个索引恢复，视觉上以视口中心为锚点。
+    function currentViewAnchorIndex() {
+        const view = pane.activeFileView()
+        if (!view || view.count <= 0) {
+            return -1
+        }
+        const index = view.indexAt(view.width / 2, view.height / 2)
+        return index >= 0 ? index : 0
+    }
+
+    function rememberZoomForPath(key) {
+        if (!key) {
+            return
+        }
+        const memory = pane.zoomMemory
+        memory[key] = pane.thisPcActive && thisPcPage ? thisPcPage.zoomLevel : pane.fileZoomLevel
+        pane.zoomMemory = memory
+    }
+
+    function restoreZoomForPath(key) {
+        if (!key) {
+            return
+        }
+        const stored = pane.zoomMemory[key]
+        if (key === "thispc:") {
+            if (thisPcPage) {
+                thisPcPage.zoomLevel = stored === undefined ? 2 : Math.max(-1, Math.min(5, Number(stored)))
+            }
+            return
+        }
+        pane.applyFileZoom(stored === undefined ? (pane.viewMode === "icons" ? 5 : -1) : stored)
+    }
+
+    /// Ctrl+滚轮 / 快捷键 / debug 探针共用的唯一入口：delta +1 放大、-1 缩小。
+    function zoomStep(delta) {
+        const step = Number(delta) > 0 ? 1 : (Number(delta) < 0 ? -1 : 0)
+        if (step === 0) {
+            return
+        }
+        if (pane.thisPcActive) {
+            if (thisPcPage) {
+                thisPcPage.zoomStep(step)
+            }
+            pane.rememberZoomForPath("thispc:")
+            return
+        }
+        const before = pane.fileZoomLevel
+        const target = Math.max(-2, Math.min(5, before + step))
+        if (target === before) {
+            return
+        }
+        const anchor = pane.currentViewAnchorIndex()
+        pane.applyFileZoom(target)
+        pane.rememberZoomForPath(pane.zoomMemoryKey.length > 0 ? pane.zoomMemoryKey : pane.locationUri)
+        if (anchor >= 0) {
+            Qt.callLater(function () {
+                const view = pane.activeFileView()
+                if (!view || view.count <= anchor) {
+                    return
+                }
+                view.positionViewAtIndex(anchor, pane.fileZoomLevel === -1 ? ListView.Center : GridView.Center)
+            })
+        }
+    }
+
+    function resetZoom() {
+        if (pane.thisPcActive) {
+            if (thisPcPage) {
+                thisPcPage.resetZoom()
+            }
+            pane.rememberZoomForPath("thispc:")
+            return
+        }
+        pane.applyFileZoom(5)
+        pane.rememberZoomForPath(pane.zoomMemoryKey.length > 0 ? pane.zoomMemoryKey : pane.locationUri)
+    }
+
     readonly property string currentPath: tabbed.currentPath
     /// 当前位置的 Location URI（"fs:D:/Temp" / "thispc:"）。会话恢复与调试断言都用它：
     /// 虚拟位置的 currentPath 是显示名（"此电脑"），把它回灌 navigate() 会被当成目录名。
@@ -94,7 +248,7 @@ Pane {
     /// 当前视图的竖向滚动偏移。框选要把起点锚在内容里，就必须能读到它；
     /// 这是个绑定，会跟着 contentY 走，所以 PaneArea 每帧读到的都是最新值。
     readonly property real scrollOffset: {
-        const view = pane.viewMode === "icons" ? iconGrid : list
+        const view = pane.activeFileView()
         return view.contentY
     }
 
@@ -190,6 +344,9 @@ Pane {
         id: placesModel
     }
 
+    /// TEMP-PROBE（task-40）：委托创建计数，用来确认"是不是把所有行都实例化了"。
+    property int probeDelegateCreations: 0
+
     QtObject {
         id: privateState
         property string selectionPath: ""
@@ -203,8 +360,6 @@ Pane {
             tabbed.current.showHidden = showHidden
         }
     }
-
-    onViewModeChanged: updateSelection()
 
     /// 进入/离开此电脑页面时切换排序列。
     /// 分组页必须保持数据源的行顺序（sortKey "none"）：一旦按名称重排，
@@ -223,11 +378,6 @@ Pane {
         } else if (tabbed.current.sortKey === "none") {
             tabbed.current.sortKey = pane.fsSortKey
         }
-    }
-
-    onLocationUriChanged: {
-        pane.applyLocationSortKey()
-        pane.clearSelection()
     }
 
     Connections {
@@ -251,10 +401,20 @@ Pane {
     Connections {
         target: tabbed.current
         ignoreUnknownSignals: true
-        function onCountChanged() { pane.autoSelect() }
-        function onModelReset() { pane.pruneSelection(); pane.updateSelection() }
+        function onCountChanged() {
+            const probeT0 = Date.now()
+            pane.autoSelect()
+            console.log("[qprobe] countChanged", tabbed.current ? tabbed.current.count : -1, "took", Date.now() - probeT0, "listH", list.height, "contentH", list.contentHeight, "creations", pane.probeDelegateCreations)
+        }
+        function onModelReset() {
+            const probeT0 = Date.now()
+            pane.pruneSelection(); pane.updateSelection()
+            console.log("[qprobe] modelReset took", Date.now() - probeT0)
+        }
         function onLoadingChanged() {
+            const probeT0 = Date.now()
             pane.realignCurrentToSelection()
+            console.log("[qprobe] loadingChanged took", Date.now() - probeT0)
             // finishLoad 末尾还会 applySort() 再 reset 一次模型（modelReset 会清掉当前行），
             // 所以删除落点必须延后到这一轮信号处理完之后再选，否则会被随后的 reset 抹掉。
             if (pane.pendingDeleteIndex >= 0 && tabbed.current && !tabbed.current.loading) {
@@ -410,7 +570,7 @@ Pane {
                 stop()
                 pane.setCurrentIndex(index)
                 pane.selectOnly(index)
-                const view = pane.viewMode === "icons" ? iconGrid : list
+                const view = pane.activeFileView()
                 view.positionViewAtIndex(index, ListView.Center)
                 pane.pendingReveal = ""
             }
@@ -418,15 +578,11 @@ Pane {
     }
 
     function currentIndex() {
-        return pane.viewMode === "icons" ? iconGrid.currentIndex : list.currentIndex
+        return pane.activeFileView().currentIndex
     }
 
     function setCurrentIndex(index) {
-        if (pane.viewMode === "icons") {
-            iconGrid.currentIndex = index
-        } else {
-            list.currentIndex = index
-        }
+        pane.activeFileView().currentIndex = index
         updateSelection()
     }
 
@@ -490,7 +646,7 @@ Pane {
     /// 逐个 16ms 帧反复重启动画只会被抹平成一跳一跳；框选要的是稳定匀速的累加。
     /// 内容不超出时直接返回 false，调用方据此自然停手。
     function scrollBy(delta) {
-        const view = pane.viewMode === "icons" ? iconGrid : list
+        const view = pane.activeFileView()
         const span = view.contentHeight - view.height
         if (span <= 0 || delta === 0) {
             return false
@@ -501,6 +657,19 @@ Pane {
         }
         view.contentY = next
         return true
+    }
+
+    /// DEV ONLY：当前视图滚动条的速度自适应状态 + 慢/快节奏探针（走 debug-pipe 的 state 断言）。
+    /// 探针用临时估计器重放节奏，不会带歪真实手感；生产路径不调用。
+    /// 外面包 try/catch：它是纯诊断字段，探针内部出问题不该把整个 state 拖成空表
+    /// （state 里一个有问题的取值会让 40 个字段一起消失）。出错时把异常文本放进 error 字段。
+    function scrollDebugSnapshot() {
+        try {
+            const scroll = pane.activeFileScroll()
+            return scroll ? scroll.devWheelProbe() : ({})
+        } catch (error) {
+            return ({ "error": String(error) })
+        }
     }
 
     function selectOnly(index) {
@@ -578,7 +747,7 @@ Pane {
 
     /// 跨 split 框选：PaneArea 传进来的矩形是窗格坐标，这里换算到列表/图标视图坐标再选。
     function selectRowsInPaneRect(x, y, w, h, base) {
-        const view = pane.viewMode === "icons" ? iconGrid : list
+        const view = pane.activeFileView()
         const origin = view.mapFromItem(pane, x, y)
         selectRowsInRect(Qt.rect(origin.x, origin.y, w, h), base)
     }
@@ -611,7 +780,7 @@ Pane {
             return
         }
         const count = tabbed.current.count
-        const view = pane.viewMode === "icons" ? iconGrid : list
+        const view = pane.activeFileView()
         const map = ({})
         if (base) {
             for (const key in base) {
@@ -805,8 +974,9 @@ Pane {
         }
         setCurrentIndex(target)
         selectOnly(target)
-        const view = pane.viewMode === "icons" ? iconGrid : list
-        view.positionViewAtIndex(target, pane.viewMode === "icons" ? GridView.Contain : ListView.Contain)
+        const view = pane.activeFileView()
+        view.positionViewAtIndex(target, pane.viewMode === "icons" || pane.fileZoomLevel === -2
+                                       ? GridView.Contain : ListView.Contain)
         return true
     }
 
@@ -1225,9 +1395,9 @@ Pane {
                 iconSize: 13
                 toolTip: qsTr("详细信息")
                 checkable: true
-                checked: pane.viewMode === "details"
+                checked: pane.viewMode === "details" && !pane.twoColumnActive
                 focusPolicy: Qt.NoFocus
-                onClicked: pane.viewMode = "details"
+                onClicked: pane.applyFileZoom(-1)
             }
             IconButton {
                 iconName: "view-grid"
@@ -1237,7 +1407,7 @@ Pane {
                 checkable: true
                 checked: pane.viewMode === "icons"
                 focusPolicy: Qt.NoFocus
-                onClicked: pane.viewMode = "icons"
+                onClicked: pane.applyFileZoom(5)
             }
             IconButton {
                 iconName: pane.showHidden ? "visible" : "hidden"
@@ -1297,8 +1467,8 @@ Pane {
         /// 两套列头叠在一起会出现"名称/大小/修改时间"和"名称/类型/总大小"互相打架。
         Rectangle {
             Layout.fillWidth: true
-            Layout.preferredHeight: pane.viewMode === "details" && !pane.thisPcActive ? 26 : 0
-            visible: pane.viewMode === "details" && !pane.thisPcActive
+            Layout.preferredHeight: pane.viewMode === "details" && !pane.thisPcActive && !pane.twoColumnActive ? 26 : 0
+            visible: pane.viewMode === "details" && !pane.thisPcActive && !pane.twoColumnActive
             color: pane.headerColor
 
             RowLayout {
@@ -1366,7 +1536,7 @@ Pane {
         }
 
         Item {
-            visible: pane.viewMode === "details" && !pane.thisPcActive
+            visible: pane.viewMode === "details" && !pane.thisPcActive && !pane.twoColumnActive
             Layout.fillWidth: true
             Layout.fillHeight: true
 
@@ -1425,15 +1595,21 @@ Pane {
                 }
             }
 
-            /// 滚轮只负责"转成位移"，真怎么滚交给滚动条：它带 180ms OutCubic 动画。
+            /// 滚轮只负责"转成位移"，真怎么滚交给滚动条：它按当前速度决定位移倍数与动画时长。
             /// 两边各自改 contentY 会互相覆盖，滚动就变成一顿一顿的。
+            /// pixelDelta 只在触控板/精密滚轮上非零（是真实像素增量，精度高于刻度），滚动条优先用它。
             WheelHandler {
                 acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
                 onWheel: function (event) {
+                    if ((event.modifiers & Qt.ControlModifier) !== 0) {
+                        pane.zoomStep(event.angleDelta.y > 0 ? 1 : -1)
+                        event.accepted = true
+                        return
+                    }
                     if (!listScroll.scrollable) {
                         return
                     }
-                    listScroll.stepBy(-event.angleDelta.y * listScroll.wheelStep)
+                    listScroll.wheelBy(event.angleDelta.y, event.pixelDelta.y)
                     event.accepted = true
                 }
             }
@@ -1449,9 +1625,16 @@ Pane {
                 id: list
                 anchors.fill: parent
                 clip: true
-                model: tabbed.current
+                // 只有当前视图挂模型：三个视图都绑同一个模型时，三个 DelegateModel 会各自
+                // 处理每一次 rowsInserted（隐藏的那个也照做），10 万行时把主线程拖死。
+                model: pane.viewMode === "details" && !pane.twoColumnActive ? tabbed.current : null
                 currentIndex: -1
                 interactive: false
+                // 虚拟化常开：委托只在"可见区 + cacheBuffer"里存在。reuseItems 让滚出视口的
+                // 委托被回收复用而不是销毁重建；cacheBuffer 取 1 屏左右（660px 视口、行高 30 →
+                // 30 行 ≈ 1 屏，900px 相当于前后各留半屏），再大只是多占内存。
+                reuseItems: true
+                cacheBuffer: 900
 
             delegate: Rectangle {
                 id: row
@@ -1470,6 +1653,13 @@ Pane {
                 width: list.width
                 height: 30
                 color: "transparent"
+
+                Component.onCompleted: {
+                    pane.probeDelegateCreations += 1
+                    if (pane.probeDelegateCreations % 100 === 0) {
+                        console.log("[qprobe] listDelegate#", pane.probeDelegateCreations, "row", row.index)
+                    }
+                }
 
                 // 高亮与命中区都从 gutter 起：左侧这 14 DIP 始终是面板底色，任意一行的高度
                 // 上都能从最左边缘起手拖框，不会先选中该行。
@@ -1658,6 +1848,7 @@ Pane {
                 anchors.top: parent.top
                 anchors.bottom: parent.bottom
                 anchors.right: parent.right
+                onZoomRequested: function (delta) { pane.zoomStep(delta) }
             }
 
         }
@@ -1718,13 +1909,19 @@ Pane {
                 }
             }
 
+            /// 与详细列表同一个入口：pixelDelta 优先，位移倍数与时长由滚动条按速度决定。
             WheelHandler {
                 acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
                 onWheel: function (event) {
+                    if ((event.modifiers & Qt.ControlModifier) !== 0) {
+                        pane.zoomStep(event.angleDelta.y > 0 ? 1 : -1)
+                        event.accepted = true
+                        return
+                    }
                     if (!iconScroll.scrollable) {
                         return
                     }
-                    iconScroll.stepBy(-event.angleDelta.y * iconScroll.wheelStep)
+                    iconScroll.wheelBy(event.angleDelta.y, event.pixelDelta.y)
                     event.accepted = true
                 }
             }
@@ -1739,11 +1936,14 @@ Pane {
                 id: iconGrid
                 anchors.fill: parent
                 clip: true
-                model: tabbed.current
+                model: pane.viewMode === "icons" && !pane.thisPcActive ? tabbed.current : null
                 currentIndex: -1
                 interactive: false
-                cellWidth: 116
-                cellHeight: 104
+                cellWidth: pane.gridCellWidth
+                cellHeight: pane.gridCellHeight
+                // 同详情列表：委托复用 + 前后各留约 1 屏（格高 ~104，700px ≈ 7 行）。
+                reuseItems: true
+                cacheBuffer: 700
 
             delegate: Item {
                 id: cell
@@ -1786,15 +1986,15 @@ Pane {
                     Image {
                         id: cellIcon
                         anchors.horizontalCenter: parent.horizontalCenter
-                        width: 48
-                        height: 48
+                        width: pane.gridIconSize
+                        height: pane.gridIconSize
                         source: cell.isImage
                                 ? ("image://thumbnail/" + encodeURIComponent(cell.path))
                                 : (cell.isLink
                                    ? ("image://shell-icon-path/" + encodeURIComponent(cell.path) + "?badge=1")
                                    : ("image://shell-icon/" + (cell.isDir ? "folder" : (cell.extension.length > 0 ? cell.extension : "file"))))
-                        sourceSize.width: cell.isImage ? 96 : 32
-                        sourceSize.height: cell.isImage ? 96 : 32
+                        sourceSize.width: cell.isImage ? Math.max(96, pane.gridIconSize * 2) : pane.gridIconSize
+                        sourceSize.height: cell.isImage ? Math.max(96, pane.gridIconSize * 2) : pane.gridIconSize
                         fillMode: Image.PreserveAspectFit
                         smooth: true
                         asynchronous: true
@@ -1879,8 +2079,186 @@ Pane {
                 anchors.top: parent.top
                 anchors.bottom: parent.bottom
                 anchors.right: parent.right
+                onZoomRequested: function (delta) { pane.zoomStep(delta) }
             }
 
+        }
+
+        /// 双栏：列表再缩小一档后的"紧凑双栏"（图标 + 名称，横向两列）。
+        /// 用 GridView 而不是 ListView：cellWidth 取半宽就天然两列，选择/滚动/定位都能复用现有视图接口。
+        Item {
+            visible: pane.twoColumnActive
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+
+            MouseArea {
+                anchors.fill: parent
+                acceptedButtons: Qt.LeftButton | Qt.RightButton
+
+                onPressed: function (mouse) {
+                    if (mouse.button === Qt.RightButton) {
+                        pane.clearSelection()
+                        const globalPoint = mapToGlobal(mouse.x, mouse.y)
+                        if (!shellMenu.showForFolder(pane, pane.currentPath, globalPoint.x, globalPoint.y)) {
+                            contextMenu.targetIndex = -1
+                            contextMenu.onEmpty = true
+                            contextMenu.popup()
+                        }
+                        return
+                    }
+                    pane.activated()
+                    pane.clearSelection()
+                }
+            }
+
+            WheelHandler {
+                acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                onWheel: function (event) {
+                    if ((event.modifiers & Qt.ControlModifier) !== 0) {
+                        pane.zoomStep(event.angleDelta.y > 0 ? 1 : -1)
+                        event.accepted = true
+                        return
+                    }
+                    if (!twoColScroll.scrollable) {
+                        return
+                    }
+                    twoColScroll.wheelBy(event.angleDelta.y, event.pixelDelta.y)
+                    event.accepted = true
+                }
+            }
+
+            HoverHandler {
+                onPointChanged: if (twoColScroll.scrollable) {
+                    twoColScroll.poke()
+                }
+            }
+
+            GridView {
+                id: twoColGrid
+                anchors.fill: parent
+                clip: true
+                model: pane.twoColumnActive ? tabbed.current : null
+                currentIndex: -1
+                interactive: false
+                cellWidth: Math.max(1, Math.floor(width / 2))
+                cellHeight: 34
+                // 双栏列表格高 34，600px ≈ 前后各 1 屏。
+                reuseItems: true
+                cacheBuffer: 600
+
+                delegate: Item {
+                    id: twoColCell
+
+                    required property int index
+                    required property string name
+                    required property string path
+                    required property string extension
+                    required property bool isDir
+                    required property bool isLink
+                    required property bool hidden
+
+                    width: twoColGrid.cellWidth
+                    height: twoColGrid.cellHeight
+
+                    Rectangle {
+                        anchors.fill: parent
+                        anchors.margins: 2
+                        radius: 3
+                        color: privateState.selection[path] === true
+                               ? (pane.activePane ? "#2f4d76" : "#3a3a3a")
+                               : (twoColMouse.containsMouse ? "#242424" : "transparent")
+                    }
+
+                    Row {
+                        anchors.left: parent.left
+                        anchors.leftMargin: 8
+                        anchors.right: parent.right
+                        anchors.rightMargin: 8
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 6
+
+                        Image {
+                            width: 18
+                            height: 18
+                            anchors.verticalCenter: parent.verticalCenter
+                            source: twoColCell.isLink
+                                    ? ("image://shell-icon-path/" + encodeURIComponent(twoColCell.path) + "?badge=1")
+                                    : ("image://shell-icon/" + (twoColCell.isDir
+                                                                ? "folder"
+                                                                : (twoColCell.extension.length > 0 ? twoColCell.extension : "file")))
+                            sourceSize.width: 18
+                            sourceSize.height: 18
+                            fillMode: Image.PreserveAspectFit
+                            smooth: true
+                            opacity: twoColCell.hidden ? 0.55 : 1.0
+                        }
+                        Label {
+                            width: Math.max(0, parent.width - 30)
+                            text: twoColCell.name
+                            elide: Text.ElideRight
+                            font.pixelSize: 12
+                            color: twoColCell.hidden ? "#8a8a8a" : "#e6e6e6"
+                        }
+                    }
+
+                    MouseArea {
+                        id: twoColMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        acceptedButtons: Qt.LeftButton | Qt.RightButton
+
+                        property real pressX: 0
+                        property real pressY: 0
+                        property bool dragStarted: false
+
+                        onPressed: function (mouse) {
+                            if (mouse.button === Qt.RightButton) {
+                                if (!pane.isRowSelected(twoColCell.index)) {
+                                    pane.selectOnly(twoColCell.index)
+                                }
+                                pane.setCurrentIndex(twoColCell.index)
+                                pane.activated()
+                                const globalPoint = twoColCell.mapToGlobal(mouse.x, mouse.y)
+                                shellMenu.show(pane, pane.selectedPaths(), globalPoint.x, globalPoint.y)
+                                return
+                            }
+                            pane.handleRowPress(twoColCell.index, mouse.modifiers)
+                            pane.activated()
+                            pressX = mouse.x
+                            pressY = mouse.y
+                            dragStarted = false
+                        }
+                        onPositionChanged: function (mouse) {
+                            if (!pressed || dragStarted) {
+                                return
+                            }
+                            if (Math.abs(mouse.x - pressX) < 5 && Math.abs(mouse.y - pressY) < 5) {
+                                return
+                            }
+                            dragStarted = true
+                            if (!pane.isRowSelected(twoColCell.index)) {
+                                pane.selectOnly(twoColCell.index)
+                            }
+                            pane.setCurrentIndex(twoColCell.index)
+                            pane.activated()
+                            dragHelper.startFileDrag(twoColCell, pane.selectedPaths(), false)
+                        }
+                        onDoubleClicked: {
+                            pane.activated()
+                            pane.openRow(twoColCell.index)
+                        }
+                    }
+                }
+            }
+
+            SmoothScrollBar {
+                id: twoColScroll
+                target: twoColGrid
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                anchors.right: parent.right
+                onZoomRequested: function (delta) { pane.zoomStep(delta) }
+            }
         }
 
         /// 「此电脑」页面：thispc: 位置时替代上面的列表/网格。

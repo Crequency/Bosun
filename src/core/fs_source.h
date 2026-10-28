@@ -5,6 +5,7 @@
 #include <QTimer>
 
 #include <memory>
+#include <vector>
 
 namespace bosun {
 
@@ -37,6 +38,9 @@ private:
 
     std::shared_ptr<LoadState> m_state;
     QTimer m_flushTimer;
+    /// 累积中的条目。里程碑到达时才整体交给模型（见 flushPending 里关于 O(N²) 的说明）。
+    std::vector<Entry> m_pending;
+    int m_promoteAt = 2048;
 };
 
 } // namespace bosun

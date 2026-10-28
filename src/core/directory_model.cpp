@@ -5,10 +5,22 @@
 #include "core/this_pc_source.h"
 
 #include <QDir>
+#include <QElapsedTimer>
 
 #include <algorithm>
+#include <atomic>
 
 using namespace bosun;
+
+namespace {
+
+std::atomic<qint64> &probeDataCalls()
+{
+    static std::atomic<qint64> calls{0};
+    return calls;
+}
+
+} // namespace
 
 DirectoryModel::DirectoryModel(QObject *parent)
     : QAbstractListModel(parent)
@@ -48,7 +60,13 @@ const Entry *DirectoryModel::entryAt(int row) const
 
 QVariant DirectoryModel::data(const QModelIndex &index, int role) const
 {
+    probeDataCalls().fetch_add(1, std::memory_order_relaxed);
     if (!index.isValid()) {
+        return {};
+    }
+    // TEMP-PROBE（task-40）：用环境变量切换"data() 变空"，把模型取数成本和 Qt 自身簿记分开。
+    static const bool probeEmptyData = qEnvironmentVariableIsSet("BOSUN_PROBE_EMPTY_DATA");
+    if (probeEmptyData) {
         return {};
     }
     const Entry *entry = entryAt(index.row());
@@ -149,6 +167,14 @@ void DirectoryModel::setLocation(const Location &location)
         return;
     }
 
+    // 统计口径从「开始打开」算起：首帧 = 第一批行到达，全量 = Source 报 Ready。
+    m_loadClock.start();
+    m_firstBatchMs = 0;
+    m_loadMs = 0;
+    m_sortMs = 0;
+    m_firstBatchSeen = false;
+    emit loadStatsChanged();
+
     ensureSource(location.scheme);
     m_source->open(location);
 }
@@ -195,14 +221,14 @@ void DirectoryModel::attachSource(EntrySource *source)
 
 void DirectoryModel::handleSourceReset()
 {
-    beginResetModel();
-    m_visible.clear();
-    endResetModel();
-    emit countChanged();
+    // reset 之后源里可能已经装好整批条目（replaceEntries），所以这里要按新内容重建可见集，
+    // 而不是简单清空：单次 reset 让 QML 只重排可见区，10 万行也不会卡。
+    rebuildVisible();
 }
 
 void DirectoryModel::handleSourceRowsInserted(int first, int last)
 {
+    qInfo("[probe] model rowsInserted %d..%d visible=%d", first, last, count());
     if (m_source == nullptr || last < first) {
         return;
     }
@@ -212,13 +238,25 @@ void DirectoryModel::handleSourceRowsInserted(int first, int last)
         return;
     }
 
+    if (!m_firstBatchSeen) {
+        m_firstBatchSeen = true;
+        m_firstBatchMs = int(m_loadClock.elapsed());
+        emit loadStatsChanged();
+    }
+
     const int added = last - first + 1;
     const int offset = int(m_visible.size());
+    QElapsedTimer probeInsert;
+    probeInsert.start();
+    const qint64 probeCallsBefore = probeDataCalls().load();
     beginInsertRows(QModelIndex(), offset, offset + added - 1);
     for (int index = first; index <= last; ++index) {
         m_visible.push_back(index);
     }
     endInsertRows();
+    qInfo("[probe] begin->end %lld ms for %d rows (offset %d) dataCalls=%lld",
+          (long long)probeInsert.elapsed(), added, offset,
+          (long long)(probeDataCalls().load() - probeCallsBefore));
     emit countChanged();
 }
 
@@ -240,8 +278,15 @@ void DirectoryModel::handleSourceStateChanged()
     }
 
     if (state == EntrySource::State::Ready || state == EntrySource::State::Failed) {
-        // 加载期间行是「到达顺序」，不保证排序；收尾时统一排一次（与 v0.3.0 一致）。
+        if (state == EntrySource::State::Ready) {
+            m_loadMs = int(m_loadClock.elapsed());
+        }
+        QElapsedTimer sortClock;
+        sortClock.start();
         applySort();
+        m_sortMs = int(sortClock.elapsed());
+        qInfo("[probe] model ready loadMs=%d sortMs=%d visible=%d", m_loadMs, m_sortMs, count());
+        emit loadStatsChanged();
     }
 }
 

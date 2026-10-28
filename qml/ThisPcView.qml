@@ -26,20 +26,44 @@ Item {
     /// thispc: 位置的模型（DirectoryModel，来自 ThisPcSource）。
     property var model: pane ? pane.fileModel : null
 
-    // ---- 平铺尺寸 --------------------------------------------------------
+    // ---- 平铺尺寸（Ctrl+滚轮缩放档位） ---------------------------------
     //
-    // 272×96：8(左内边距) + 48(图标) + 8(间距) + 200(内容列) + 8(右内边距)。
+    // 档位 5..0 从大到小，宽/高/图标一起缩放（文件夹块与设备块同比）。默认档 2 = 272×96，
+    // 与改造前完全一致。再缩一档（-1）进入"紧凑双栏"：每区两列，只留图标 + 名称。
+    //
+    // 272×96 的来历：8(左内边距) + 48(图标) + 8(间距) + 200(内容列) + 8(右内边距)。
     // 曾经固定 260，200 宽的内容列必然被挤出卡片右缘——容量条就画到卡片外面去了，
     // 看起来像"两个量表拼在一起"。要让轨道严格等于 200，卡片必须留够 272。
-    readonly property int tileWidth: 272
-    readonly property int tileHeight: 96
-    readonly property int tileIconSize: 48
-    readonly property int barWidth: 200
+    readonly property var tileWidths: [220, 244, 272, 296, 320, 348]
+    readonly property var tileHeights: [84, 90, 96, 104, 112, 124]
+    readonly property var tileIconSizes: [40, 44, 48, 54, 60, 68]
+    readonly property var folderWidths: [180, 196, 220, 240, 260, 284]
+    readonly property var folderHeights: [40, 42, 44, 48, 52, 56]
+
+    /// 缩放档位：5..0 = 平铺（大到小），-1 = 紧凑双栏。按位置记住（FilePane.zoomMemory）。
+    property int zoomLevel: 2
+    readonly property int tileLevel: Math.max(0, Math.min(5, Math.round(view.zoomLevel)))
+    readonly property bool compactMode: view.zoomLevel < 0
+
+    /// 紧凑双栏的块宽要按"每区两列"反推：usable = width - 24，设备区 spacing 12，
+    /// 两块 + 间距不能超过 usable，否则 place() 会退化成单列（445 宽 + 12 间距 = 902 > 898）。
+    readonly property int tileWidth: view.compactMode
+                                     ? Math.max(160, Math.floor((view.width - 40) / 2))
+                                     : view.tileWidths[view.tileLevel]
+    readonly property int tileHeight: view.compactMode ? 30 : view.tileHeights[view.tileLevel]
+    readonly property int tileIconSize: view.compactMode ? 16 : view.tileIconSizes[view.tileLevel]
+    readonly property int folderTileWidth: view.compactMode ? view.tileWidth
+                                                            : view.folderWidths[view.tileLevel]
+    readonly property int folderTileHeight: view.compactMode ? 30 : view.folderHeights[view.tileLevel]
+    readonly property int barWidth: view.compactMode ? 0 : view.tileWidth - 72
     readonly property int barHeight: 4
-    /// 文件夹块：只要图标 + 名字，矮一半。
-    readonly property int folderTileWidth: 220
-    readonly property int folderTileHeight: 44
+    readonly property string viewModeText: view.compactMode ? "twoColumn" : "tiles"
+    readonly property string gridCell: view.tileWidth + "×" + view.tileHeight
     readonly property int groupSpacing: 16
+
+    /// 两个分栏的 Flickable 与缩放前的滚动比例：缩放后按同一比例恢复，视口中心近似不动。
+    property var regionFlicks: ({})
+    property var scrollRatios: ({})
 
     /// 强调色与网络盘绿色（Explorer 的约定：网络位置用绿色容量条）。
     readonly property color accentColor: "#4c9aff"
@@ -51,6 +75,56 @@ Item {
     /// 指针停在哪一行（-1 = 没有）。三个组的委托都写这一个值，
     /// 块底色只读它，避免每块各自一份 hover 状态。
     property int hoverRow: -1
+
+    // ---- 缩放 ------------------------------------------------------------
+
+    /// Ctrl+滚轮 / 快捷键 / debug 探针共用入口：delta +1 放大、-1 缩小。
+    function zoomStep(delta) {
+        const step = Number(delta) > 0 ? 1 : (Number(delta) < 0 ? -1 : 0)
+        if (step === 0) {
+            return
+        }
+        const target = Math.max(-1, Math.min(5, view.zoomLevel + step))
+        if (target === view.zoomLevel) {
+            return
+        }
+        view.captureRegionScroll()
+        view.zoomLevel = target
+        Qt.callLater(function () { view.restoreRegionScroll() })
+    }
+
+    function resetZoom() {
+        view.captureRegionScroll()
+        view.zoomLevel = 2
+        Qt.callLater(function () { view.restoreRegionScroll() })
+    }
+
+    function registerRegionFlick(regionId, flick) {
+        const flicks = view.regionFlicks
+        flicks[regionId] = flick
+        view.regionFlicks = flicks
+    }
+
+    function captureRegionScroll() {
+        const ratios = ({})
+        for (const key in view.regionFlicks) {
+            const flick = view.regionFlicks[key]
+            const span = Math.max(1, flick.contentHeight - flick.height)
+            ratios[key] = flick.contentY / span
+        }
+        view.scrollRatios = ratios
+    }
+
+    function restoreRegionScroll() {
+        for (const key in view.regionFlicks) {
+            const flick = view.regionFlicks[key]
+            const ratio = view.scrollRatios[key]
+            if (ratio === undefined) {
+                continue
+            }
+            flick.contentY = Math.max(0, Math.min(1, ratio)) * Math.max(0, flick.contentHeight - flick.height)
+        }
+    }
 
     // ---- 分组判定 --------------------------------------------------------
 
@@ -659,6 +733,8 @@ Item {
             property string regionId: ""
             readonly property var block: view.layoutCache[regionId]
 
+            Component.onCompleted: view.registerRegionFlick(regionRoot.regionId, regionFlick)
+
             clip: true
 
             Flickable {
@@ -777,10 +853,15 @@ Item {
             WheelHandler {
                 acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
                 onWheel: function (event) {
+                    if ((event.modifiers & Qt.ControlModifier) !== 0) {
+                        view.zoomStep(event.angleDelta.y > 0 ? 1 : -1)
+                        event.accepted = true
+                        return
+                    }
                     if (!regionScroll.scrollable) {
                         return
                     }
-                    regionScroll.stepBy(-event.angleDelta.y * regionScroll.wheelStep)
+                    regionScroll.wheelBy(event.angleDelta.y, event.pixelDelta.y)
                     event.accepted = true
                 }
             }
@@ -791,6 +872,7 @@ Item {
                 anchors.top: parent.top
                 anchors.bottom: parent.bottom
                 anchors.right: parent.right
+                onZoomRequested: function (delta) { view.zoomStep(delta) }
             }
         }
     }
@@ -910,10 +992,10 @@ Item {
 
                 Image {
                     anchors.verticalCenter: parent.verticalCenter
-                    width: 24
-                    height: 24
-                    sourceSize.width: 32
-                    sourceSize.height: 32
+                    width: view.compactMode ? 16 : 24
+                    height: view.compactMode ? 16 : 24
+                    sourceSize.width: view.compactMode ? 16 : 32
+                    sourceSize.height: view.compactMode ? 16 : 32
                     fillMode: Image.PreserveAspectFit
                     /// 每个系统文件夹有各自的 Shell 图标（桌面是桌面、下载带箭头、音乐是音符…），
                     /// 统一画成 folder 会让 6 个块长得一模一样。取不到时回退通用文件夹图标。
@@ -924,10 +1006,10 @@ Item {
                 }
                 Label {
                     anchors.verticalCenter: parent.verticalCenter
-                    width: view.folderTileWidth - 44
+                    width: view.folderTileWidth - (view.compactMode ? 34 : 44)
                     text: model.name
                     elide: Text.ElideRight
-                    font.pixelSize: 12
+                    font.pixelSize: view.compactMode ? 11 : 12
                     color: "#e6e6e6"
                 }
             }
@@ -1021,7 +1103,18 @@ Item {
                     source: view.iconSource(index, model.path, "devices")
                 }
 
+                Label {
+                    visible: view.compactMode
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: Math.max(0, view.tileWidth - 16 - view.tileIconSize - 8)
+                    text: model.name
+                    elide: Text.ElideRight
+                    font.pixelSize: 11
+                    color: "#e6e6e6"
+                }
+
                 Column {
+                    visible: !view.compactMode
                     anchors.verticalCenter: parent.verticalCenter
                     width: view.barWidth
                     spacing: 4
@@ -1148,7 +1241,18 @@ Item {
                     source: view.iconSource(index, model.path, "network")
                 }
 
+                Label {
+                    visible: view.compactMode
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: Math.max(0, view.tileWidth - 16 - view.tileIconSize - 8)
+                    text: model.name
+                    elide: Text.ElideRight
+                    font.pixelSize: 11
+                    color: "#e6e6e6"
+                }
+
                 Column {
+                    visible: !view.compactMode
                     anchors.verticalCenter: parent.verticalCenter
                     width: view.barWidth
                     spacing: 4

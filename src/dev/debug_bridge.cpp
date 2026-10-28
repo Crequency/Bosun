@@ -100,6 +100,7 @@ public:
     QQuickWindow *window = nullptr;
     QJSValue stateProvider;
     QJSValue probeHandler;
+    QJSValue zoomHandler;
     QLocalServer *server = nullptr;
     QString pipeName;
     Qt::MouseButtons heldButtons = Qt::NoButton;
@@ -263,6 +264,24 @@ QByteArray DebugBridge::Impl::dispatch(const QByteArray &line, DebugBridge *self
         return QJsonDocument(reply).toJson(QJsonDocument::Compact);
     }
 
+    if (cmd == u"zoom"_s) {
+        // DEV ONLY：视图缩放探针。delta = -1（缩小）/ +1（放大），
+        // 交给 QML 注入的处理器——与 Ctrl+滚轮、Ctrl+= / Ctrl+- 是同一条函数。
+        if (!zoomHandler.isCallable()) {
+            return fail(u"no zoom handler"_s);
+        }
+        const int delta = request.value(u"delta"_s).toInt();
+        if (delta != 1 && delta != -1) {
+            return fail(u"delta must be 1 or -1"_s);
+        }
+        QJSValueList args;
+        args << QJSValue(delta);
+        const QVariantMap result = zoomHandler.call(args).toVariant().toMap();
+        reply.insert(u"ok"_s, true);
+        reply.insert(u"result"_s, QJsonValue::fromVariant(result));
+        return QJsonDocument(reply).toJson(QJsonDocument::Compact);
+    }
+
     if (cmd == u"quit"_s) {
         reply.insert(u"ok"_s, true);
         QMetaObject::invokeMethod(self, []() { QCoreApplication::quit(); }, Qt::QueuedConnection);
@@ -296,6 +315,11 @@ void DebugBridge::setStateProvider(const QJSValue &provider)
 void DebugBridge::setProbeHandler(const QJSValue &handler)
 {
     m_impl->probeHandler = handler;
+}
+
+void DebugBridge::setZoomHandler(const QJSValue &handler)
+{
+    m_impl->zoomHandler = handler;
 }
 
 QString DebugBridge::start(const QString &pipeName)
