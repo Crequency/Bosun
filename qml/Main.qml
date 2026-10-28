@@ -114,10 +114,22 @@ ApplicationWindow {
         })
         debugBridge.setStateProvider(function () {
             const pane = root.activePane
+            const paneFile = pane && pane.paneItem ? pane.paneItem : null
+            const paneModel = paneFile ? paneFile.fileModel : null
             return {
                 "path": pane ? pane.currentPath : "",
                 "location": pane ? pane.locationUri : "",
                 "entryCount": pane ? pane.entryCount : 0,
+                // 10 万项目录的验收指标（W6）：模型行数 / 实际实例化的委托数 / 首帧 / 全量 / 排序。
+                // visibleDelegateCount 与 modelCount 无关，10 万行时应停在几十个。
+                "modelCount": paneModel ? paneModel.count : 0,
+                "visibleDelegateCount": paneFile ? paneFile.visibleDelegateCount : 0,
+                "firstBatchMs": paneModel ? paneModel.firstBatchMs : -1,
+                "loadMs": paneModel ? paneModel.loadMs : -1,
+                "sortMs": paneModel ? paneModel.sortMs : -1,
+                // DEV ONLY：框选 1000 行的耗时（走框选松开时同一条几何→选择集路径，量完恢复选择）。
+                "bandSelect1000Ms": (paneFile && paneModel && paneModel.count >= 1000)
+                                        ? paneFile.probeBandSelectRows(1000) : -1,
                 "groupCount": pane ? pane.thisPcGroupCount : 0,
                 // 此电脑页的容量条几何（条宽/填充/比例）与文件夹图标 URL：验收断言用，
                 // 数据直接来自委托实际绘制的值，不是另算一遍。

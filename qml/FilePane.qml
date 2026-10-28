@@ -63,6 +63,17 @@ Pane {
         pane.restoreZoomForPath(pane.zoomMemoryKey)
     }
 
+    /// 当前视图**实际实例化**的委托数量。ListView/GridView 只为"可见区 + cacheBuffer"建委托，
+    /// 所以 10 万项目录下这个数也应停在几十个；它才是"虚拟化有没有真的生效"的证据，
+    /// 比模型行数更能说明问题（曾经 ThisPcView 里的 Repeater 会为每一行建委托）。
+    readonly property int visibleDelegateCount: {
+        const view = pane.thisPcActive && thisPcPage ? null : pane.activeFileView()
+        if (!view || !view.contentItem) {
+            return 0
+        }
+        return view.contentItem.children.length
+    }
+
     /// 当前文件视图：双栏用两列 GridView，其它沿用原列表/网格。
     function activeFileView() {
         if (pane.fileZoomLevel === -2) {
@@ -344,9 +355,6 @@ Pane {
         id: placesModel
     }
 
-    /// TEMP-PROBE（task-40）：委托创建计数，用来确认"是不是把所有行都实例化了"。
-    property int probeDelegateCreations: 0
-
     QtObject {
         id: privateState
         property string selectionPath: ""
@@ -401,20 +409,10 @@ Pane {
     Connections {
         target: tabbed.current
         ignoreUnknownSignals: true
-        function onCountChanged() {
-            const probeT0 = Date.now()
-            pane.autoSelect()
-            console.log("[qprobe] countChanged", tabbed.current ? tabbed.current.count : -1, "took", Date.now() - probeT0, "listH", list.height, "contentH", list.contentHeight, "creations", pane.probeDelegateCreations)
-        }
-        function onModelReset() {
-            const probeT0 = Date.now()
-            pane.pruneSelection(); pane.updateSelection()
-            console.log("[qprobe] modelReset took", Date.now() - probeT0)
-        }
+        function onCountChanged() { pane.autoSelect() }
+        function onModelReset() { pane.pruneSelection(); pane.updateSelection() }
         function onLoadingChanged() {
-            const probeT0 = Date.now()
             pane.realignCurrentToSelection()
-            console.log("[qprobe] loadingChanged took", Date.now() - probeT0)
             // finishLoad 末尾还会 applySort() 再 reset 一次模型（modelReset 会清掉当前行），
             // 所以删除落点必须延后到这一轮信号处理完之后再选，否则会被随后的 reset 抹掉。
             if (pane.pendingDeleteIndex >= 0 && tabbed.current && !tabbed.current.loading) {
@@ -598,14 +596,14 @@ Pane {
         if (pane.thisPcActive && thisPcPage) {
             return thisPcPage.selectedPathsList
         }
+        // 直接遍历选中表（O(选中数)），不要遍历模型行（O(总行数)）：
+        // 选中集本来就是一个"路径 → true"的 map，10 万行目录下按行扫一遍要几十毫秒，
+        // 而 state/复制/删除这些入口每帧都可能调它。
         const paths = []
-        if (!tabbed.current) {
-            return paths
-        }
-        for (let i = 0; i < tabbed.current.count; ++i) {
-            const path = tabbed.current.pathAt(i)
-            if (privateState.selection[path] === true) {
-                paths.push(path)
+        const selection = privateState.selection
+        for (const key in selection) {
+            if (selection[key] === true) {
+                paths.push(key)
             }
         }
         return paths
@@ -719,6 +717,23 @@ Pane {
         }
         privateState.selection = map
         syncSelectionCount()
+    }
+
+    /// DEV ONLY：量一次"框选 1000 行"的耗时（几何区间 → 选择集 → 计数），给验收数字用。
+    /// 不模拟鼠标：直接调框选松开时走的同一条 selectRangeTo 路径，量完把选择恢复回去。
+    function probeBandSelectRows(rowCount) {
+        if (!tabbed.current || tabbed.current.count <= 0) {
+            return -1
+        }
+        const snapshot = pane.selectionSnapshot()
+        const currentPath = privateState.selectionPath
+        const index = Math.min(Math.max(0, rowCount - 1), tabbed.current.count - 1)
+        const started = Date.now()
+        pane.selectRangeTo(index, false)
+        const elapsed = Date.now() - started
+        pane.applySelection(snapshot)
+        privateState.selectionPath = currentPath
+        return elapsed
     }
 
     function selectAllRows() {
@@ -1654,13 +1669,6 @@ Pane {
                 height: 30
                 color: "transparent"
 
-                Component.onCompleted: {
-                    pane.probeDelegateCreations += 1
-                    if (pane.probeDelegateCreations % 100 === 0) {
-                        console.log("[qprobe] listDelegate#", pane.probeDelegateCreations, "row", row.index)
-                    }
-                }
-
                 // 高亮与命中区都从 gutter 起：左侧这 14 DIP 始终是面板底色，任意一行的高度
                 // 上都能从最左边缘起手拖框，不会先选中该行。
                 Rectangle {
@@ -2268,7 +2276,10 @@ Pane {
             Layout.fillWidth: true
             Layout.fillHeight: true
             pane: pane
-            model: pane.fileModel
+            // 只在真的进「此电脑」时才挂模型：ThisPcView 内部用 Repeater 摆分组块，而
+            // Repeater 没有虚拟化——挂在普通目录上会给 10 万行各建一个委托（每个还同步拉
+            // 96px shell 图标），实测直接把主线程卡死 > 60s、内存涨到 1 GB。
+            model: pane.thisPcActive ? pane.fileModel : null
             /// 初始比例来自窗格（会话恢复时已经填好），拖动分隔条时页面会写回 pane。
             splitRatio: pane.thisPcSplitRatio
         }

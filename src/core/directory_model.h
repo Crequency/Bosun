@@ -4,20 +4,25 @@
 #include "core/location.h"
 
 #include <QAbstractListModel>
+#include <QDateTime>
 #include <QElapsedTimer>
 #include <QString>
 #include <QtQml/qqmlregistration.h>
 
+#include <thread>
 #include <vector>
 
 /// 目录内容模型：把 EntrySource 交来的条目做成 QML 能直接绑定的行。
 ///
 /// v0.4.0 起模型**不再自己枚举**：枚举、来源、隐藏过滤都在 EntrySource（fs 位置是 FsSource），
-/// 模型只负责「过滤 → 排序 → 分批插入信号」这三件纯内存的事。这样「此电脑」「回收站」
-/// 只需要换一个 Source，QML 的 role 与绑定一行都不用改。
+/// 模型只负责「过滤 → 排序 → 分批插入信号」这三件纯内存的事。
 ///
-/// 行与源条目之间用**下标**而不是拷贝（m_visible 存源 entries() 的下标）：
-/// 10 万项时复制一遍 Entry（5 个 QString）要多花几十 MB，还让每次排序比较都变成 cache miss。
+/// 为什么 10 万行不会卡住主线程：
+///   1. 行只存源 entries() 的**下标**（m_visible），不拷贝 Entry；
+///   2. 过滤 + 排序在**后台线程**算（requestRebuild → computeOrder），主线程只做一次
+///      beginResetModel/endResetModel 把排好的下标换上——100k 行的稳定排序实测 ~230 ms，
+///      留在主线程就是一个能被用户看出来的卡顿；
+///   3. 枚举期间边到边追加（rowsInserted 区间精确），首帧不必等全量。
 ///
 /// 位置的切换由 setLocation() 负责：scheme 变了就换 Source（createSource 是唯一接入点），
 /// 同一个 scheme 内换目录只是 source->open()。TabbedDirectory 只记录 Location 与历史。
@@ -107,7 +112,7 @@ public:
     int firstBatchMs() const { return m_firstBatchMs; }
     /// 从 setLocation() 到 Source 报 Ready 的耗时（"全量完成"）。
     int loadMs() const { return m_loadMs; }
-    /// 最近一次 applySort() 的耗时。10 万项时它会明显大于 0，所以必须能看见。
+    /// 最近一次过滤/排序在后台线程的耗时。
     int sortMs() const { return m_sortMs; }
 
     Q_INVOKABLE QString pathAt(int row) const;
@@ -134,6 +139,18 @@ signals:
     void loadStatsChanged();
 
 private:
+    /// 后台排序的快照。worker 只在主线程拍好的快照上算，绝不直接读 EntrySource：
+    /// 换目录时 Source 会在主线程 reset，worker 读 entries() 就是数据竞争。
+    struct SortKey
+    {
+        int index = 0;
+        bool isDir = false;
+        qint64 size = 0;
+        QDateTime modified;
+        QString name;
+        QString extension;
+    };
+
     void ensureSource(bosun::LocationScheme scheme);
     /// 唯一的 Source 接入点：W1.3 加 ThisPcSource、W3.7 加 RecycleSource 都只动这里。
     bosun::EntrySource *createSource(bosun::LocationScheme scheme);
@@ -143,9 +160,14 @@ private:
     void handleSourceRowsInserted(int first, int last);
     void handleSourceStateChanged();
 
-    void rebuildVisible();
-    void sortVisible(const std::vector<bosun::Entry> &entries);
-    void applySort();
+    /// 主线程：拍快照 → 后台线程算可见顺序 → 回到主线程一次性 reset 应用。
+    /// 连续请求会合并成"跑完后补一次"，不会堆起一串线程。
+    void requestRebuild();
+    void applyOrder(std::vector<int> order);
+    std::vector<SortKey> snapshotKeys() const;
+    static std::vector<int> computeOrder(const std::vector<SortKey> &keys, const QString &filter,
+                                         const QString &sortKey, bool descending);
+
     const bosun::Entry *entryAt(int row) const;
 
     bosun::Location m_location;
@@ -158,6 +180,7 @@ private:
     QString m_filter;
 
     QElapsedTimer m_loadClock;
+    QElapsedTimer m_sortClock;
     int m_firstBatchMs = 0;
     int m_loadMs = 0;
     int m_sortMs = 0;
@@ -165,4 +188,9 @@ private:
 
     bosun::EntrySource *m_source = nullptr;
     std::vector<int> m_visible; ///< 可见行 → m_source->entries() 下标
+
+    std::thread m_rebuildThread;
+    bool m_rebuildRunning = false;
+    bool m_rebuildQueued = false;
+    quint64 m_rebuildGeneration = 0;
 };

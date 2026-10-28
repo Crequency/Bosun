@@ -116,9 +116,6 @@ void FsSource::startLoad()
     const QString path = location().path;
     const bool withHidden = showHidden();
 
-    m_pending.clear();
-    m_promoteAt = 2048;
-
     setLoading();
     m_flushTimer.start();
 
@@ -164,29 +161,28 @@ void FsSource::flushPending()
         error = state->error;
     }
 
-    // 为什么不是「每 30 ms 来一次 rowsInserted」：
-    // QML 的 DelegateModel/ItemView 处理一次 rowsInserted 的开销与**插入后的总行数**同阶
-    //（实测插 512 行要 2.5~4 s、插 2048 行更久，且与数据量本身无关——把 data() 换成空实现
-    // 耗时不变），所以"边枚举边追加"在 10 万行上是 O(N²)，必然卡死。
-    // 对策：在 Source 里累积，只在成倍增长的里程碑上做**一次整体替换（reset）**——
-    // reset 对视图是 O(可见行数)，10 万行也只重排可见区。
-    // 里程碑 2k → 8k → 32k → 全部：首帧仍能在几百毫秒内出现，全程只有 ~4 次重排。
-    m_pending.insert(m_pending.end(), std::make_move_iterator(batch.begin()),
-                     std::make_move_iterator(batch.end()));
-
-    if (!done && int(m_pending.size()) < m_promoteAt) {
-        return;
+    // 分块交给模型：QML 侧一次 rowsInserted 的处理成本与"插入后的总行数"同阶
+    //（实测插 512 行要 2.5~4 s——真凶是 ThisPcView 里没有虚拟化的 Repeater，见 FilePane.qml 的
+    // model 绑定），所以无论修没修 Repeater，都不该让一次信号塞进上万行。
+    // 第一块 512 行用于首帧，之后 2048 行一块：10 万行 ~50 次信号，每次只重排可见区。
+    constexpr size_t kFirstChunk = 512;
+    constexpr size_t kMaxChunk = 2048;
+    size_t offset = 0;
+    while (offset < batch.size()) {
+        const size_t chunkSize = offset == 0 ? kFirstChunk : kMaxChunk;
+        const size_t take = std::min(chunkSize, batch.size() - offset);
+        std::vector<Entry> chunk;
+        chunk.reserve(take);
+        for (size_t index = 0; index < take; ++index) {
+            chunk.push_back(std::move(batch[offset + index]));
+        }
+        offset += take;
+        appendEntries(std::move(chunk));
     }
 
     if (!done) {
-        // 复制一份给模型（Source 还要继续累积），下一次里程碑 ×4。
-        replaceEntries(std::vector<Entry>(m_pending));
-        m_promoteAt = std::min(m_promoteAt * 4, 1 << 24);
         return;
     }
-
-    replaceEntries(std::move(m_pending));
-    m_pending.clear();
 
     m_flushTimer.stop();
     if (m_state == state) {
@@ -202,7 +198,6 @@ void FsSource::flushPending()
 
 void FsSource::cancelCurrent()
 {
-    m_pending.clear();
     if (m_state) {
         m_state->cancel.store(true, std::memory_order_relaxed);
         m_state.reset();

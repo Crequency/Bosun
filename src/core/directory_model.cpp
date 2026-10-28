@@ -5,22 +5,12 @@
 #include "core/this_pc_source.h"
 
 #include <QDir>
-#include <QElapsedTimer>
+#include <QMetaObject>
 
 #include <algorithm>
-#include <atomic>
+#include <utility>
 
 using namespace bosun;
-
-namespace {
-
-std::atomic<qint64> &probeDataCalls()
-{
-    static std::atomic<qint64> calls{0};
-    return calls;
-}
-
-} // namespace
 
 DirectoryModel::DirectoryModel(QObject *parent)
     : QAbstractListModel(parent)
@@ -30,10 +20,15 @@ DirectoryModel::DirectoryModel(QObject *parent)
 DirectoryModel::~DirectoryModel()
 {
     // 源是 this 的子对象，析构顺序由 QObject 决定；这里先让后台枚举停下来，
-    // 否则工作线程可能在 QObject 析构之后还往缓冲里写（虽然缓冲是 shared_ptr，不会崩，
+    // 否则工作线程可能在 QObject 析构之后还往缓冲里写（缓冲是 shared_ptr，不会崩，
     // 但继续扫目录纯属浪费 IO）。
     if (m_source != nullptr) {
         m_source->cancel();
+    }
+    // 排序线程必须在 QObject 销毁前收掉：它回调里会 emit 信号。
+    ++m_rebuildGeneration;
+    if (m_rebuildThread.joinable()) {
+        m_rebuildThread.join();
     }
 }
 
@@ -60,13 +55,7 @@ const Entry *DirectoryModel::entryAt(int row) const
 
 QVariant DirectoryModel::data(const QModelIndex &index, int role) const
 {
-    probeDataCalls().fetch_add(1, std::memory_order_relaxed);
     if (!index.isValid()) {
-        return {};
-    }
-    // TEMP-PROBE（task-40）：用环境变量切换"data() 变空"，把模型取数成本和 Qt 自身簿记分开。
-    static const bool probeEmptyData = qEnvironmentVariableIsSet("BOSUN_PROBE_EMPTY_DATA");
-    if (probeEmptyData) {
         return {};
     }
     const Entry *entry = entryAt(index.row());
@@ -156,6 +145,10 @@ void DirectoryModel::setLocation(const Location &location)
     }
     emit locationChanged();
 
+    // 换位置先把上一轮的排序结果作废：后台线程可能还在算旧目录的顺序。
+    ++m_rebuildGeneration;
+    m_rebuildQueued = false;
+
     if (!location.isValid()) {
         if (m_source != nullptr) {
             m_source->cancel();
@@ -221,20 +214,18 @@ void DirectoryModel::attachSource(EntrySource *source)
 
 void DirectoryModel::handleSourceReset()
 {
-    // reset 之后源里可能已经装好整批条目（replaceEntries），所以这里要按新内容重建可见集，
-    // 而不是简单清空：单次 reset 让 QML 只重排可见区，10 万行也不会卡。
-    rebuildVisible();
+    // 一轮加载开始：整表作废。排序结果也要一起作废（后台可能还在算旧内容）。
+    ++m_rebuildGeneration;
+    m_rebuildQueued = false;
+    beginResetModel();
+    m_visible.clear();
+    endResetModel();
+    emit countChanged();
 }
 
 void DirectoryModel::handleSourceRowsInserted(int first, int last)
 {
-    qInfo("[probe] model rowsInserted %d..%d visible=%d", first, last, count());
     if (m_source == nullptr || last < first) {
-        return;
-    }
-    if (!m_filter.isEmpty()) {
-        // 有名称过滤时无法「尾部追加」：过滤命中的新条目会插在中间，只能整体重建。
-        rebuildVisible();
         return;
     }
 
@@ -244,19 +235,19 @@ void DirectoryModel::handleSourceRowsInserted(int first, int last)
         emit loadStatsChanged();
     }
 
+    if (!m_filter.isEmpty()) {
+        // 有名称过滤时无法「尾部追加」：过滤命中的新条目会插在中间，交给后台重建。
+        requestRebuild();
+        return;
+    }
+
     const int added = last - first + 1;
     const int offset = int(m_visible.size());
-    QElapsedTimer probeInsert;
-    probeInsert.start();
-    const qint64 probeCallsBefore = probeDataCalls().load();
     beginInsertRows(QModelIndex(), offset, offset + added - 1);
     for (int index = first; index <= last; ++index) {
         m_visible.push_back(index);
     }
     endInsertRows();
-    qInfo("[probe] begin->end %lld ms for %d rows (offset %d) dataCalls=%lld",
-          (long long)probeInsert.elapsed(), added, offset,
-          (long long)(probeDataCalls().load() - probeCallsBefore));
     emit countChanged();
 }
 
@@ -281,11 +272,8 @@ void DirectoryModel::handleSourceStateChanged()
         if (state == EntrySource::State::Ready) {
             m_loadMs = int(m_loadClock.elapsed());
         }
-        QElapsedTimer sortClock;
-        sortClock.start();
-        applySort();
-        m_sortMs = int(sortClock.elapsed());
-        qInfo("[probe] model ready loadMs=%d sortMs=%d visible=%d", m_loadMs, m_sortMs, count());
+        // 收尾统一排序/过滤（后台线程），用户看到的第一帧本来可以是到达顺序。
+        requestRebuild();
         emit loadStatsChanged();
     }
 }
@@ -325,7 +313,7 @@ void DirectoryModel::setSortKey(const QString &key)
     }
     m_sortKey = key;
     emit sortKeyChanged();
-    applySort();
+    requestRebuild();
 }
 
 void DirectoryModel::setSortDescending(bool enabled)
@@ -335,7 +323,7 @@ void DirectoryModel::setSortDescending(bool enabled)
     }
     m_sortDescending = enabled;
     emit sortDescendingChanged();
-    applySort();
+    requestRebuild();
 }
 
 void DirectoryModel::setFilter(const QString &text)
@@ -345,7 +333,7 @@ void DirectoryModel::setFilter(const QString &text)
     }
     m_filter = text;
     emit filterChanged();
-    rebuildVisible();
+    requestRebuild();
 }
 
 void DirectoryModel::sortBy(const QString &key, bool descending)
@@ -360,7 +348,7 @@ void DirectoryModel::sortBy(const QString &key, bool descending)
     if (orderChanged) {
         emit sortDescendingChanged();
     }
-    applySort();
+    requestRebuild();
 }
 
 QString DirectoryModel::pathAt(int row) const
@@ -415,62 +403,135 @@ void DirectoryModel::reload()
     m_source->open(m_location);
 }
 
-void DirectoryModel::applySort()
+void DirectoryModel::requestRebuild()
 {
-    rebuildVisible();
-}
-
-void DirectoryModel::rebuildVisible()
-{
-    beginResetModel();
-    m_visible.clear();
-
-    if (m_source != nullptr) {
-        const std::vector<Entry> &entries = m_source->entries();
-        const QString needle = m_filter.toLower();
-        m_visible.reserve(entries.size());
-        for (int index = 0; index < int(entries.size()); ++index) {
-            if (!needle.isEmpty()
-                && !entries[static_cast<size_t>(index)].name.toLower().contains(needle)) {
-                continue;
-            }
-            m_visible.push_back(index);
-        }
-        sortVisible(entries);
-    }
-
-    endResetModel();
-    emit countChanged();
-}
-
-void DirectoryModel::sortVisible(const std::vector<Entry> &entries)
-{
-    const QString key = m_sortKey;
-    if (key.isEmpty() || key == QLatin1String("none")) {
+    if (m_source == nullptr) {
         return;
     }
+    if (m_rebuildRunning) {
+        // 已经有后台任务在算：记一笔，等它落地后用最新参数再跑一次。
+        m_rebuildQueued = true;
+        return;
+    }
+
+    m_rebuildRunning = true;
+    const quint64 generation = ++m_rebuildGeneration;
+    m_sortClock.start();
+
+    std::vector<SortKey> keys = snapshotKeys();
+    const QString filter = m_filter;
+    const QString sortKey = m_sortKey;
     const bool descending = m_sortDescending;
 
-    std::stable_sort(m_visible.begin(), m_visible.end(),
-                     [&entries, key, descending](int lhs, int rhs) {
-                         const Entry &left = entries[static_cast<size_t>(lhs)];
-                         const Entry &right = entries[static_cast<size_t>(rhs)];
-                         if (left.isDir != right.isDir) {
-                             return left.isDir;
+    m_rebuildThread = std::thread([this, keys = std::move(keys), filter, sortKey, descending,
+                                   generation]() {
+        std::vector<int> order = computeOrder(keys, filter, sortKey, descending);
+        QMetaObject::invokeMethod(
+            this,
+            [this, order = std::move(order), generation]() {
+                if (m_rebuildThread.joinable()) {
+                    m_rebuildThread.join();
+                }
+                m_rebuildRunning = false;
+                if (generation == m_rebuildGeneration) {
+                    applyOrder(std::move(order));
+                }
+                if (m_rebuildQueued) {
+                    m_rebuildQueued = false;
+                    requestRebuild();
+                }
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+std::vector<DirectoryModel::SortKey> DirectoryModel::snapshotKeys() const
+{
+    std::vector<SortKey> keys;
+    if (m_source == nullptr) {
+        return keys;
+    }
+    const std::vector<Entry> &entries = m_source->entries();
+    keys.reserve(entries.size());
+    for (int index = 0; index < int(entries.size()); ++index) {
+        const Entry &entry = entries[static_cast<size_t>(index)];
+        SortKey key;
+        key.index = index;
+        key.isDir = entry.isDir;
+        key.size = entry.size;
+        key.modified = entry.modified;
+        key.name = entry.name;
+        key.extension = entry.extension;
+        keys.push_back(std::move(key));
+    }
+    return keys;
+}
+
+std::vector<int> DirectoryModel::computeOrder(const std::vector<SortKey> &keys,
+                                              const QString &filter, const QString &sortKey,
+                                              bool descending)
+{
+    std::vector<int> order;
+    order.reserve(keys.size());
+
+    const QString needle = filter.toLower();
+    for (const SortKey &key : keys) {
+        if (!needle.isEmpty() && !key.name.toLower().contains(needle)) {
+            continue;
+        }
+        order.push_back(key.index);
+    }
+
+    // "none"（或空）= 保持 Source 到达顺序：此电脑页要按 [文件夹][设备][网络] 分组渲染，
+    // 一旦按名称重排，任务书里的 folderCount()/deviceCount() 边界就对不上行了。
+    if (sortKey.isEmpty() || sortKey == QLatin1String("none")) {
+        return order;
+    }
+
+    std::vector<const SortKey *> byIndex(keys.size(), nullptr);
+    for (const SortKey &key : keys) {
+        if (key.index >= 0 && key.index < int(byIndex.size())) {
+            byIndex[static_cast<size_t>(key.index)] = &key;
+        }
+    }
+
+    std::stable_sort(order.begin(), order.end(),
+                     [&byIndex, sortKey, descending](int lhs, int rhs) {
+                         const SortKey *left = byIndex[static_cast<size_t>(lhs)];
+                         const SortKey *right = byIndex[static_cast<size_t>(rhs)];
+                         if (left == nullptr || right == nullptr) {
+                             return lhs < rhs;
+                         }
+                         if (left->isDir != right->isDir) {
+                             return left->isDir;
                          }
                          int result = 0;
-                         if (key == QLatin1String("size")) {
-                             result = left.size < right.size ? -1 : (left.size > right.size ? 1 : 0);
-                         } else if (key == QLatin1String("modified")) {
-                             result = left.modified < right.modified
+                         if (sortKey == QLatin1String("size")) {
+                             result = left->size < right->size
                                           ? -1
-                                          : (left.modified > right.modified ? 1 : 0);
-                         } else if (key == QLatin1String("type")) {
-                             result = left.extension.compare(right.extension, Qt::CaseInsensitive);
+                                          : (left->size > right->size ? 1 : 0);
+                         } else if (sortKey == QLatin1String("modified")) {
+                             result = left->modified < right->modified
+                                          ? -1
+                                          : (left->modified > right->modified ? 1 : 0);
+                         } else if (sortKey == QLatin1String("type")) {
+                             result = left->extension.compare(right->extension,
+                                                              Qt::CaseInsensitive);
                          }
                          if (result == 0) {
-                             result = QString::localeAwareCompare(left.name, right.name);
+                             result = QString::localeAwareCompare(left->name, right->name);
                          }
                          return descending ? result > 0 : result < 0;
                      });
+    return order;
+}
+
+void DirectoryModel::applyOrder(std::vector<int> order)
+{
+    m_sortMs = int(m_sortClock.elapsed());
+    beginResetModel();
+    m_visible = std::move(order);
+    endResetModel();
+    emit countChanged();
+    emit loadStatsChanged();
 }
