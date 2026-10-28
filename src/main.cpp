@@ -219,7 +219,7 @@ int main(int argc, char *argv[])
     app.setApplicationName(QStringLiteral("Bosun"));
     app.setApplicationDisplayName(QStringLiteral("Bosun"));
     app.setOrganizationName(QStringLiteral("Crequency"));
-    app.setApplicationVersion(QStringLiteral("0.3.0"));
+    app.setApplicationVersion(QStringLiteral("0.3.1"));
     app.setWindowIcon(QIcon(QStringLiteral(":/qt/qml/Bosun/assets/logo/bosun.ico")));
 
     // 日志与崩溃捕获要在任何业务代码之前装好：WIN32 子系统没有控制台，qWarning 默认直接丢失。
