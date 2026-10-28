@@ -24,6 +24,8 @@
 ///   {"cmd":"type","text":"note-05"}                             逐字符输入
 ///   {"cmd":"resize","width":1200,"height":800}
 ///   {"cmd":"shot","path":"D:/Temp/x.png"}                       窗口截图（不含原生子窗口）
+///   {"cmd":"clearRegion","region":"top|bottom"}              DEV ONLY：清一个分栏的选中（转给 QML 同一条函数）
+///   {"cmd":"band","region":"top|bottom"}                     DEV ONLY：在该分栏跑一次真实框选（同上）
 ///   {"cmd":"quit"}
 ///
 /// 坐标是窗口内逻辑像素；返回 {"ok":true,...} 或 {"ok":false,"error":"..."}。
@@ -41,6 +43,11 @@ public:
 
     /// QML 侧注册一个返回 QVariantMap 的函数，state 命令会调用它。
     Q_INVOKABLE void setStateProvider(const QJSValue &provider);
+
+    /// DEV ONLY：注册"探测命令处理器"，clearRegion 命令调用它。
+    /// 无鼠标验证需要真实交互路径的行为（例如此电脑页"空白单击只清一区"）时用；
+    /// 处理器由 QML 注入，C++ 只做转发，业务逻辑仍只有一份。
+    Q_INVOKABLE void setProbeHandler(const QJSValue &handler);
 
     /// 监听命名管道，返回实际使用的名字；失败返回空串。
     Q_INVOKABLE QString start(const QString &pipeName);

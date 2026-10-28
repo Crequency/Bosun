@@ -26,6 +26,9 @@ Pane {
     /// 此电脑页上下分栏的选中集与框选状态（验收断言用）。
     readonly property var thisPcSelection: thisPcActive && thisPcPage ? thisPcPage.selectedPathsList : []
     readonly property int thisPcSelected: thisPcActive && thisPcPage ? thisPcPage.selectedCount : 0
+    /// 两个分栏各自的选中数（空白单击只清一区，验收要能分别断言）。
+    readonly property int thisPcTopSelected: thisPcActive && thisPcPage ? thisPcPage.topSelectedCount : 0
+    readonly property int thisPcBottomSelected: thisPcActive && thisPcPage ? thisPcPage.bottomSelectedCount : 0
     readonly property bool thisPcBandActive: thisPcActive && thisPcPage ? thisPcPage.bandActive : false
     /// 两块区域的矩形，用 [x, y, w, h] 数组表示（Qt.rect 转成 JSON 会变成 null，没法断言）。
     readonly property var thisPcSplitRect: {
@@ -44,8 +47,17 @@ Pane {
     property real thisPcSplitRatio: 0.4
     /// DEV ONLY：无鼠标验证框选用。跑一次真实框选（与鼠标同一条 applyBand 路径），
     /// 返回选中的行数与路径；正式交互不调用它。
-    function thisPcBandProbe() {
-        return pane.thisPcActive && thisPcPage ? thisPcPage.runBandProbe() : ({ "count": 0, "paths": [] })
+    readonly property var thisPcLastBandProbe: thisPcActive && thisPcPage
+                                               ? thisPcPage.lastBandProbe : ({})
+    function thisPcBandProbe(region) {
+        return pane.thisPcActive && thisPcPage
+               ? thisPcPage.runBandProbe(region) : ({ "count": 0, "paths": [] })
+    }
+    /// DEV ONLY：只清一个分栏（走和"空白单击"同一个函数），返回清空后的两区计数。
+    function clearThisPcRegion(region) {
+        return pane.thisPcActive && thisPcPage
+               ? thisPcPage.clearRegionSelection(region)
+               : ({ "cleared": false, "region": String(region) })
     }
     /// 此电脑页改选中集后同步一次预览的"正在预览项"。
     function syncThisPcSelection() {

@@ -99,6 +99,7 @@ public:
 
     QQuickWindow *window = nullptr;
     QJSValue stateProvider;
+    QJSValue probeHandler;
     QLocalServer *server = nullptr;
     QString pipeName;
     Qt::MouseButtons heldButtons = Qt::NoButton;
@@ -245,6 +246,23 @@ QByteArray DebugBridge::Impl::dispatch(const QByteArray &line, DebugBridge *self
         return QJsonDocument(reply).toJson(QJsonDocument::Compact);
     }
 
+    if (cmd == u"clearRegion"_s || cmd == u"band"_s) {
+        // DEV ONLY：转给 QML 注入的处理器，保证测到的是"空白单击 / 框选"那条真实路径。
+        if (!probeHandler.isCallable()) {
+            return fail(u"no probe handler"_s);
+        }
+        const QString region = request.value(u"region"_s).toString();
+        if (region != u"top"_s && region != u"bottom"_s) {
+            return fail(u"region must be top|bottom"_s);
+        }
+        QJSValueList args;
+        args << QJSValue(cmd == u"band"_s ? u"band"_s : u"clear"_s) << QJSValue(region);
+        const QVariantMap result = probeHandler.call(args).toVariant().toMap();
+        reply.insert(u"ok"_s, true);
+        reply.insert(u"result"_s, QJsonValue::fromVariant(result));
+        return QJsonDocument(reply).toJson(QJsonDocument::Compact);
+    }
+
     if (cmd == u"quit"_s) {
         reply.insert(u"ok"_s, true);
         QMetaObject::invokeMethod(self, []() { QCoreApplication::quit(); }, Qt::QueuedConnection);
@@ -273,6 +291,11 @@ void DebugBridge::attach(QQuickWindow *window)
 void DebugBridge::setStateProvider(const QJSValue &provider)
 {
     m_impl->stateProvider = provider;
+}
+
+void DebugBridge::setProbeHandler(const QJSValue &handler)
+{
+    m_impl->probeHandler = handler;
 }
 
 QString DebugBridge::start(const QString &pipeName)

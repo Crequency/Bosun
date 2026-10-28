@@ -270,19 +270,26 @@ Item {
 
     // ---- 选择 ------------------------------------------------------------
 
-    /// 选中集：模型行号 → true。两个区域共用一份，Ctrl+A 才是"全选整页"。
-    property var selection: ({})
-    /// Shift 范围的锚点行（只在同一区域内成范围）。
+    /// 上区（文件夹）选中集：模型行号 → true。
+    property var topSelection: ({})
+    /// 下区（设备 + 网络）选中集。
+    property var bottomSelection: ({})
+    /// Shift 范围的锚点行（只在同一区内成范围）。
     property int anchorRow: -1
 
-    readonly property int selectedCount: {
-        let count = 0
-        for (const key in view.selection) {
-            if (view.selection[key] === true) {
-                count += 1
+    readonly property int topSelectedCount: view.countOf("top")
+    readonly property int bottomSelectedCount: view.countOf("bottom")
+    readonly property int selectedCount: view.topSelectedCount + view.bottomSelectedCount
+
+    readonly property var selectedRowList: {
+        const out = []
+        const total = view.model ? view.model.count : 0
+        for (let i = 0; i < total; ++i) {
+            if (view.isSelected(i)) {
+                out.push(i)
             }
         }
-        return count
+        return out
     }
 
     readonly property var selectedPathsList: {
@@ -294,68 +301,112 @@ Item {
         return out
     }
 
-    readonly property var selectedRowList: {
-        const out = []
-        const total = view.model ? view.model.count : 0
-        for (let i = 0; i < total; ++i) {
-            if (view.selection[i] === true) {
-                out.push(i)
+    /// 行属于哪个分栏："top"（文件夹）或 "bottom"（设备 + 网络）。
+    function regionOfRow(row) {
+        return view.groupOfRow(row) === "folders" ? "top" : "bottom"
+    }
+
+    /// 布局与区域 id 的对应：布局按组划分（"folders"/"drives"），选中按分栏（"top"/"bottom"）。
+    function layoutKeyOf(region) {
+        return region === "top" ? "folders" : "drives"
+    }
+
+    /// 反向：区域布局 id → 分栏 id。
+    function regionKeyOf(layoutKey) {
+        return layoutKey === "folders" ? "top" : "bottom"
+    }
+
+    function selectionOf(region) {
+        return region === "top" ? view.topSelection : view.bottomSelection
+    }
+
+    function countOf(region) {
+        const map = view.selectionOf(region)
+        let count = 0
+        for (const key in map) {
+            if (map[key] === true) {
+                count += 1
             }
         }
-        return out
+        return count
     }
 
     function isSelected(row) {
-        return view.selection[row] === true
+        return view.selectionOf(view.regionOfRow(row))[row] === true
     }
 
-    /// 区域内的行号序列（按显示顺序）：文件夹区只有文件夹组；磁盘区是设备 + 网络。
-    function rowsOfRegion(region) {
-        const out = []
-        const total = view.model ? view.model.count : 0
-        for (let i = 0; i < total; ++i) {
-            const group = view.groupOfRow(i)
-            if (region === "folders" ? group === "folders" : group !== "folders") {
-                out.push(i)
-            }
+    /// 写某一区的选中集。锚点只在同区里有效，换区时清掉。
+    function applyRegionSelection(region, map, anchor) {
+        if (region === "top") {
+            view.topSelection = map
+        } else {
+            view.bottomSelection = map
         }
-        return out
-    }
-
-    function applySelection(map, anchor) {
-        view.selection = map
         view.anchorRow = anchor
         if (view.pane) {
             view.pane.syncThisPcSelection()
         }
     }
 
+    /// 区域内的行号序列（按显示顺序）。
+    function rowsOfRegion(region) {
+        const out = []
+        const total = view.model ? view.model.count : 0
+        for (let i = 0; i < total; ++i) {
+            if (view.regionOfRow(i) === region) {
+                out.push(i)
+            }
+        }
+        return out
+    }
+
+    /// 整页清空（Esc 用）：两区一起清。
     function clearSelection() {
-        view.applySelection(({}), -1)
+        view.topSelection = ({})
+        view.bottomSelection = ({})
+        view.anchorRow = -1
+        if (view.pane) {
+            view.pane.syncThisPcSelection()
+        }
+    }
+
+    /// 只清一个分栏——**空白单击与 DEV ONLY 探针共用的唯一入口**。
+    /// 另一个分栏的选中、预览都保持不动；面板侧靠并集自己收敛。
+    function clearRegionSelection(region) {
+        if (region !== "top" && region !== "bottom") {
+            return ({ "cleared": false, "region": String(region) })
+        }
+        view.applyRegionSelection(region, ({}), -1)
+        return ({ "cleared": true, "region": region,
+                  "top": view.topSelectedCount, "bottom": view.bottomSelectedCount,
+                  "total": view.selectedCount })
     }
 
     function selectOnly(row) {
         const map = ({})
         map[row] = true
-        view.applySelection(map, row)
+        view.applyRegionSelection(view.regionOfRow(row), map, row)
     }
 
     function toggleRow(row) {
+        const region = view.regionOfRow(row)
+        const current = view.selectionOf(region)
         const map = ({})
-        for (const key in view.selection) {
-            if (view.selection[key] === true && Number(key) !== row) {
+        for (const key in current) {
+            if (current[key] === true && Number(key) !== row) {
                 map[key] = true
             }
         }
         if (!view.isSelected(row)) {
             map[row] = true
         }
-        view.applySelection(map, row)
+        view.applyRegionSelection(region, map, row)
     }
 
     /// 同一区域内的范围选择：以该区域的显示顺序为准，不跨区。
     function selectRangeTo(row) {
-        const rows = view.rowsOfRegion(view.groupOfRow(row) === "folders" ? "folders" : "drives")
+        const region = view.regionOfRow(row)
+        const rows = view.rowsOfRegion(region)
         let anchor = rows.indexOf(view.anchorRow)
         if (anchor < 0) {
             anchor = rows.indexOf(row)
@@ -369,16 +420,27 @@ Item {
         for (let i = Math.min(anchor, target); i <= Math.max(anchor, target); ++i) {
             map[rows[i]] = true
         }
-        view.applySelection(map, view.anchorRow)
+        view.applyRegionSelection(region, map, view.anchorRow)
     }
 
+    /// 整页全选（Ctrl+A）：两区都选满。
     function selectAll() {
-        const map = ({})
+        const top = ({})
+        const bottom = ({})
         const total = view.model ? view.model.count : 0
         for (let i = 0; i < total; ++i) {
-            map[i] = true
+            if (view.regionOfRow(i) === "top") {
+                top[i] = true
+            } else {
+                bottom[i] = true
+            }
         }
-        view.applySelection(map, -1)
+        view.topSelection = top
+        view.bottomSelection = bottom
+        view.anchorRow = -1
+        if (view.pane) {
+            view.pane.syncThisPcSelection()
+        }
     }
 
     /// 点在卡片上：Ctrl 切换、Shift 范围、否则单选。
@@ -405,8 +467,9 @@ Item {
     property var bandRect: Qt.rect(0, 0, 0, 0)
     property var bandBase: ({})
 
+    /// 起手框选。region 是分栏 id（"top"/"bottom"）；Ctrl 时以该区原选中集为底。
     function bandPress(region, x, y, extend) {
-        view.bandBase = extend ? view.selection : ({})
+        view.bandBase = extend ? view.selectionOf(region) : ({})
         view.bandRegion = region
         view.bandActive = true
         view.bandOriginX = x
@@ -425,17 +488,25 @@ Item {
         view.applyBand()
     }
 
+    /// 松手。位移小于 4 DIP 时按"空白单击"处理：只清起手那一区。
     function bandRelease() {
         if (!view.bandActive) {
             return
         }
+        const region = view.bandRegion
+        const rect = view.bandRect
         view.bandActive = false
         view.bandRect = Qt.rect(0, 0, 0, 0)
+        view.bandRegion = ""
+        if (rect.width < 4 && rect.height < 4) {
+            view.clearRegionSelection(region)
+        }
     }
 
     /// 用当前矩形重算选择：base ∪ 与矩形相交的卡片。
     function applyBand() {
-        const block = view.layoutCache[view.bandRegion]
+        const region = view.bandRegion
+        const block = view.layoutCache[view.layoutKeyOf(region)]
         if (!block) {
             return
         }
@@ -453,31 +524,41 @@ Item {
                 map[rowKey] = true
             }
         }
-        view.applySelection(map, -1)
+        view.applyRegionSelection(region, map, -1)
     }
 
     /// DEV ONLY：无鼠标验证框选用。
     /// 对上半区前两张卡片跑一次真实框选（走的是和鼠标完全相同的 applyBand 路径），
     /// 返回选中行与路径。state 里的 bandProbe 字段调用它；正式交互不会碰这个函数。
-    function runBandProbe() {
-        const rows = view.rowsOfRegion("folders")
+    /// 最近一次框选探针的结果。state 只读它，不会每次查询都重新框一遍
+    /// （否则"清空前后的选中数"永远读不到稳定值）。
+    property var lastBandProbe: ({ "count": 0, "paths": [] })
+
+    function runBandProbe(region) {
+        const target = region === "bottom" ? "bottom" : "top"
+        const rows = view.rowsOfRegion(target)
         if (rows.length === 0) {
             return ({ "count": 0, "paths": [] })
         }
-        const first = view.layoutCache.folders.tiles[rows[0]]
+        const first = view.layoutCache[view.layoutKeyOf(target)].tiles[rows[0]]
         if (!first) {
             return ({ "count": 0, "paths": [] })
         }
         const rect = Qt.rect(first.x - 2, first.y - 2, first.width + 4, first.height + 4)
         view.bandBase = ({})
-        view.bandRegion = "folders"
+        view.bandRegion = target
         view.bandActive = true
         view.bandOriginX = rect.x
         view.bandOriginY = rect.y
         view.bandRect = rect
         view.applyBand()
         view.bandActive = false
-        return ({ "count": view.selectedCount, "paths": view.selectedPathsList })
+        view.bandRegion = ""
+        const result = ({ "region": target, "count": view.countOf(target),
+                          "top": view.topSelectedCount, "bottom": view.bottomSelectedCount,
+                          "paths": view.selectedPathsList })
+        view.lastBandProbe = result
+        return result
     }
 
     // ---- 布局 ------------------------------------------------------------
@@ -632,7 +713,7 @@ Item {
                         acceptedButtons: Qt.LeftButton
                         onPressed: function (mouse) {
                             const point = mapToItem(regionContent, mouse.x, mouse.y)
-                            view.bandPress(regionRoot.regionId, point.x, point.y,
+                            view.bandPress(view.regionKeyOf(regionRoot.regionId), point.x, point.y,
                                            (mouse.modifiers & Qt.ControlModifier) !== 0)
                         }
                         onPositionChanged: function (mouse) {
@@ -680,7 +761,8 @@ Item {
 
                     /// 框选矩形：半透明蓝底 + 1 DIP 描边，只在本区域显示。
                     Rectangle {
-                        visible: view.bandActive && view.bandRegion === regionRoot.regionId
+                        visible: view.bandActive
+                                 && view.bandRegion === view.regionKeyOf(regionRoot.regionId)
                         x: view.bandRect.x
                         y: view.bandRect.y
                         width: view.bandRect.width

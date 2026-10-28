@@ -33,10 +33,16 @@ Item {
     /// 此电脑页上下分栏：两块矩形、选中数、框选状态，以及可持久化的比例。
     readonly property var thisPcSplitRect: pane.thisPcSplitRect
     readonly property int thisPcSelected: pane.thisPcSelected
+    /// 两个分栏各自的选中数。
+    readonly property int thisPcTopSelected: pane.thisPcTopSelected
+    readonly property int thisPcBottomSelected: pane.thisPcBottomSelected
     readonly property bool thisPcBandActive: pane.thisPcBandActive
     property real thisPcSplitRatio: pane.thisPcSplitRatio
-    /// DEV ONLY：跑一次真实框选并返回结果（state 里的 bandProbe 用）。
-    function thisPcBandProbe() { return pane.thisPcBandProbe() }
+    /// DEV ONLY：跑一次真实框选并返回结果（band 命令用）；state 只读 lastBandProbe。
+    readonly property var thisPcLastBandProbe: pane.thisPcLastBandProbe
+    function thisPcBandProbe(region) { return pane.thisPcBandProbe(region) }
+    /// DEV ONLY：只清一个分栏（clearRegion 命令用），走和空白单击同一个函数。
+    function clearThisPcRegion(region) { return pane.clearThisPcRegion(region) }
 
     /// 能否在当前窗格里再分一栏：两半都不能小于窗格最小尺寸。
     /// 依赖 owner.layoutVersion 是为了让窗格数量变化后这两个绑定重新求值。

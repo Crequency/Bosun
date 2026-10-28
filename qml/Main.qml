@@ -84,6 +84,17 @@ ApplicationWindow {
             return
         }
         debugBridge.attach(root)
+        // DEV ONLY：debug-pipe 的 clearRegion 命令 → 与"空白单击"同一个清空函数
+        // （ThisPcView.clearRegionSelection），不是另一条旁路。
+        debugBridge.setProbeHandler(function (action, region) {
+            const pane = root.activePane
+            if (!pane || pane.locationUri !== "thispc:") {
+                return ({ "cleared": false })
+            }
+            return action === "band"
+                   ? pane.thisPcBandProbe(String(region))
+                   : pane.clearThisPcRegion(String(region))
+        })
         debugBridge.setStateProvider(function () {
             const pane = root.activePane
             return {
@@ -100,8 +111,11 @@ ApplicationWindow {
                 "thisPcBandActive": pane ? pane.thisPcBandActive : false,
                 // DEV ONLY：在 state 里跑一次真实框选（与鼠标同一条路径）。放在选中数之前，
                 // 同一个 state 里就能读到"框完之后的选中集"，不必连查两次。
-                "bandProbe": pane && pane.locationUri === "thispc:" ? pane.thisPcBandProbe() : ({}),
+                "bandProbe": pane && pane.locationUri === "thispc:" ? pane.thisPcLastBandProbe : ({}),
                 "thisPcSelected": pane ? pane.thisPcSelected : 0,
+                // 两个分栏各自的选中数：空白单击只清一区，靠这两个数分辨清对了还是清多了。
+                "thisPcTopSelected": pane ? pane.thisPcTopSelected : 0,
+                "thisPcBottomSelected": pane ? pane.thisPcBottomSelected : 0,
                 "viewMode": pane ? pane.viewMode : "",
                 "selectedCount": pane ? pane.selectedCount : 0,
                 "selected": pane ? pane.selectedPaths() : [],
