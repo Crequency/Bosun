@@ -1,0 +1,36 @@
+// CrashHelper.exe 的资源段：图标 + comctl32 v6 manifest（TaskDialog 需要）。
+//
+// 这是 configure_file 的模板：图标/manifest 的绝对路径由 CMake 填进来，
+// 否则 windres 会以构建目录为基准解析相对路径，源码树里怎么放都找不到。
+#include <windows.h>
+
+IDI_CRASH_HELPER ICON "@CRASH_HELPER_ICON@"
+1 24 "@CRASH_HELPER_MANIFEST@"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION @CRASH_HELPER_VERSION_RC@
+ PRODUCTVERSION @CRASH_HELPER_VERSION_RC@
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName", "Crequency"
+            VALUE "FileDescription", "Bosun crash helper"
+            VALUE "FileVersion", "@PROJECT_VERSION@"
+            VALUE "InternalName", "CrashHelper"
+            VALUE "OriginalFilename", "CrashHelper.exe"
+            VALUE "ProductName", "Bosun"
+            VALUE "ProductVersion", "@PROJECT_VERSION@"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END

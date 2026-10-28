@@ -19,6 +19,7 @@
 
 #include "core/file_operations.h"
 #include "core/search_index.h"
+#include "platform/crash_reporter.h"
 #include "platform/mica_effect.h"
 #include "platform/wallpaper_tone.h"
 #include "platform/shell_icon_path_provider.h"
@@ -152,8 +153,12 @@ int main(int argc, char *argv[])
     app.setApplicationName(QStringLiteral("Bosun"));
     app.setApplicationDisplayName(QStringLiteral("Bosun"));
     app.setOrganizationName(QStringLiteral("Crequency"));
-    app.setApplicationVersion(QStringLiteral("0.2.3"));
+    app.setApplicationVersion(QStringLiteral("0.3.0"));
     app.setWindowIcon(QIcon(QStringLiteral(":/qt/qml/Bosun/assets/logo/bosun.ico")));
+
+    // 日志与崩溃捕获要在任何业务代码之前装好：WIN32 子系统没有控制台，qWarning 默认直接丢失。
+    bosun::platform::initializeLogging();
+    bosun::platform::installCrashHandler(app.applicationVersion());
 
     QCommandLineParser parser;
     parser.setApplicationDescription(QStringLiteral("Bosun - high performance file manager"));
@@ -207,6 +212,15 @@ int main(int argc, char *argv[])
         QStringLiteral("native-frame"),
         QStringLiteral("Keep the native Windows title bar instead of the custom frameless one "
                        "(escape hatch for comparison and broken window managers)."));
+    QCommandLineOption noCrashHelperOption(
+        QStringLiteral("no-crash-helper"),
+        QStringLiteral("Do not start CrashHelper.exe (the crash watchdog) for this session; "
+                       "used by automated tests and CI."));
+    QCommandLineOption crashTestOption(
+        QStringLiteral("crash-test"),
+        QStringLiteral("DEV ONLY: trigger a crash after ~1.5s to verify the crash reporter. "
+                       "One of: access, terminate, fatal."),
+        QStringLiteral("kind"));
     parser.addOption(shotOption);
     parser.addOption(selfTestOption);
     parser.addOption(viewOption);
@@ -220,7 +234,20 @@ int main(int argc, char *argv[])
     parser.addOption(micaOption);
     parser.addOption(noMicaOption);
     parser.addOption(nativeFrameOption);
+    parser.addOption(noCrashHelperOption);
+    parser.addOption(crashTestOption);
     parser.process(app);
+
+    // 看门狗必须在崩溃测试之前起来：它要在本进程退出后才判断要不要弹窗。
+    if (!parser.isSet(noCrashHelperOption)) {
+        bosun::platform::launchCrashHelper();
+    }
+    const QString crashTest = parser.value(crashTestOption);
+    if (!crashTest.isEmpty()) {
+        // 给日志/看门狗一点启动时间，再按参数触发对应崩溃；仅用于静默验证。
+        QTimer::singleShot(1500, &app,
+                           [crashTest]() { bosun::platform::runCrashTest(crashTest); });
+    }
 
     if (parser.isSet(selfTestOption)) {
         return runSelfTest();

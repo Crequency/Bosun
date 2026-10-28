@@ -14,6 +14,11 @@
   #error 找不到 ..\dist\Bosun\Bosun.exe：先跑 scripts\package.ps1 组装 dist
 #endif
 
+; 崩溃看门狗：Bosun 启动时会拉起同目录的 CrashHelper.exe，缺了它崩溃就没有弹窗。
+#if !FileExists(AddBackslash(SourcePath) + '..\dist\Bosun\CrashHelper.exe')
+  #error 找不到 ..\dist\Bosun\CrashHelper.exe：先跑 scripts\package.ps1 组装 dist
+#endif
+
 #define AppName "Bosun"
 #define AppExeName "Bosun.exe"
 #define AppPublisher "Crequency"

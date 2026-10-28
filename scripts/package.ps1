@@ -158,6 +158,7 @@ function Assert-StageLayout {
     Write-Step '检查部署结果'
     $required = @(
         'Bosun.exe',
+        'CrashHelper.exe',
         'Qt6Core.dll', 'Qt6Gui.dll', 'Qt6Qml.dll', 'Qt6Quick.dll', 'Qt6QuickControls2.dll',
         'Qt6QuickControls2FluentWinUI3StyleImpl.dll',
         'Qt6Test.dll',
@@ -327,6 +328,14 @@ if (Test-Path $distDir) {
 New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
 Copy-Item $releaseExe (Join-Path $stageDir 'Bosun.exe')
 Write-Note ("Bosun.exe  {0:N1} MB" -f ((Get-Item $releaseExe).Length / 1MB))
+
+# 崩溃看门狗是独立目标（不链接 Qt），windeployqt 不认识它，必须手动放进 dist。
+$releaseHelper = Join-Path (Split-Path -Parent $releaseExe) 'CrashHelper.exe'
+if (-not (Test-Path $releaseHelper)) {
+    throw "找不到 release 产物：$releaseHelper（去掉 -SkipBuild 先构建一次）"
+}
+Copy-Item $releaseHelper (Join-Path $stageDir 'CrashHelper.exe')
+Write-Note ("CrashHelper.exe  {0:N1} MB" -f ((Get-Item $releaseHelper).Length / 1MB))
 
 Invoke-WindeployQt -Stage $stageDir
 Copy-MingwRuntime -Stage $stageDir

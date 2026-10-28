@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(Bosun VERSION 0.2.3 LANGUAGES CXX)
+project(Bosun VERSION 0.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -90,4 +90,34 @@ if (MSVC)
     target_compile_options(Bosun PRIVATE /W4 /permissive-)
 else()
     target_compile_options(Bosun PRIVATE -Wall -Wextra)
+endif()
+
+# ---- CrashHelper：独立崩溃看门狗（纯 Win32，不链接 Qt） ----
+# 为什么单独一个目标：崩溃弹窗必须在 Bosun 已经死掉之后还能活着；又不能依赖 Qt
+# （Qt DLL 可能正是崩溃的那一环）。源码放 tools/crash_helper/，不在 src/ 下，
+# 否则会被 BOSUN_SOURCES 的 CONFIGURE_DEPENDS glob 收进 Bosun 目标。
+if (WIN32)
+    file(TO_CMAKE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/assets/logo/bosun.ico" CRASH_HELPER_ICON)
+    file(TO_CMAKE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/tools/crash_helper/crash_helper.manifest"
+         CRASH_HELPER_MANIFEST)
+    string(REPLACE "." "," CRASH_HELPER_VERSION_RC "${PROJECT_VERSION}")
+    set(CRASH_HELPER_VERSION_RC "${CRASH_HELPER_VERSION_RC},0")
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/tools/crash_helper/crash_helper.rc"
+                   "${CMAKE_CURRENT_BINARY_DIR}/crash_helper.rc" @ONLY)
+
+    add_executable(CrashHelper WIN32
+        tools/crash_helper/main.cpp
+        "${CMAKE_CURRENT_BINARY_DIR}/crash_helper.rc")
+    # comctl32 的 TaskDialogIndirect + shell32 的 ShellExecute（打开日志目录）。
+    target_link_libraries(CrashHelper PRIVATE comctl32 shell32 user32)
+    # 静态链接 CRT/标准库：CrashHelper 要能在"只有自己一个 exe"的目录里跑（崩溃现场的
+    # 部署可能已经残缺），也能在 dist 里独立于 MinGW 运行时 DLL 存在。
+    if (MINGW)
+        target_link_options(CrashHelper PRIVATE -static)
+    endif()
+    if (MSVC)
+        target_compile_options(CrashHelper PRIVATE /W4)
+    else()
+        target_compile_options(CrashHelper PRIVATE -Wall -Wextra)
+    endif()
 endif()
