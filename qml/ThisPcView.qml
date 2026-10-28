@@ -28,9 +28,10 @@ Item {
 
     // ---- 平铺尺寸 --------------------------------------------------------
     //
-    // 260×96 是照 Explorer 量的：48 图标 + 8 间距 + 200 的内容区，
-    // 内容区正好放下「200 宽的容量条」与「586 GB 可用，共 1.81 TB」这一行。
-    readonly property int tileWidth: 260
+    // 272×96：8(左内边距) + 48(图标) + 8(间距) + 200(内容列) + 8(右内边距)。
+    // 曾经固定 260，200 宽的内容列必然被挤出卡片右缘——容量条就画到卡片外面去了，
+    // 看起来像"两个量表拼在一起"。要让轨道严格等于 200，卡片必须留够 272。
+    readonly property int tileWidth: 272
     readonly property int tileHeight: 96
     readonly property int tileIconSize: 48
     readonly property int barWidth: 200
@@ -47,6 +48,9 @@ Item {
     readonly property color criticalColor: "#e5484d"
 
     property int selectedRow: -1
+    /// 指针停在哪一行（-1 = 没有）。三个组的委托都写这一个值，
+    /// 块底色只读它，避免每块各自一份 hover 状态。
+    property int hoverRow: -1
 
     // ---- 分组判定 --------------------------------------------------------
 
@@ -84,6 +88,51 @@ Item {
             }
         }
         return "folders"
+    }
+
+    /// 验收用：每个驱动器块的容量条几何。
+    /// 由 driveTile 委托在完成/比例变化时登记——报的是**屏幕上真正算出来的宽度**，
+    /// 不是另用一份数据再算一遍，所以 state 里的 barWidth/fillWidth 和截图必然自洽。
+    property var barGeometry: ({})
+
+    function registerBar(row, name, total, free, ratio, barWidth) {
+        const next = {}
+        for (const key in view.barGeometry) {
+            next[key] = view.barGeometry[key]
+        }
+        const clamped = Math.max(0, Math.min(1, ratio))
+        next[row] = ({
+            "name": String(name),
+            "total": Number(total),
+            "free": Number(free),
+            "usedRatio": Math.round(clamped * 10000) / 10000,
+            "barWidth": barWidth,
+            "fillWidth": Math.round(barWidth * clamped)
+        })
+        view.barGeometry = next
+    }
+
+    readonly property var driveBars: {
+        const keys = Object.keys(view.barGeometry)
+        keys.sort(function (left, right) { return Number(left) - Number(right) })
+        const out = []
+        for (let i = 0; i < keys.length; ++i) {
+            out.push(view.barGeometry[keys[i]])
+        }
+        return out
+    }
+
+    /// 验收用：每个系统文件夹请求的图标 URL（用来断言"6 个文件夹走的是各自路径"）。
+    readonly property var folderIcons: {
+        const total = view.model ? view.model.count : 0
+        const out = []
+        for (let i = 0; i < total; ++i) {
+            if (view.groupOfRow(i) !== "folders") {
+                continue
+            }
+            out.push({ "name": view.model.nameAt(i), "icon": view.folderIconUrl(view.model.pathAt(i)) })
+        }
+        return out
     }
 
     /// 某组有多少条目。空组整组不显示（连标题一起）。
@@ -178,6 +227,11 @@ Item {
     ///
     /// 网络位置特殊：数据层里映射盘的 path 是 UNC（\\server\share），拿它去问 Shell 只会得到
     /// 文件夹图标；带盘符的映射盘改用盘符根（"E:/"）取，才能拿到资源管理器里那个驱动器图标。
+    /// 系统文件夹图标 URL：走 Shell 的按路径取图，6 个 KnownFolder 各有自己的图标。
+    function folderIconUrl(path) {
+        return "image://shell-icon-path/" + encodeURIComponent(String(path || ""))
+    }
+
     function iconSource(row, path, groupId) {
         if (groupId === "folders") {
             return "image://shell-icon/folder"
@@ -201,6 +255,311 @@ Item {
         view.pane.navigate(next)
     }
 
+    // ---- 上下分栏 --------------------------------------------------------
+
+    /// 上半区（文件夹）占可用高度的比例。默认 40%，拖分隔条后写回并从会话恢复。
+    property real splitRatio: 0.4
+    readonly property int splitterHeight: 6
+    readonly property int minRegionHeight: 96
+
+    /// 可拖动的高度 = 总高 - 分隔条。
+    readonly property real usableHeight: Math.max(0, view.height - view.splitterHeight)
+    readonly property real foldersHeight: Math.max(view.minRegionHeight,
+                                                   Math.min(view.usableHeight - view.minRegionHeight,
+                                                            Math.round(view.usableHeight * view.splitRatio)))
+
+    // ---- 选择 ------------------------------------------------------------
+
+    /// 选中集：模型行号 → true。两个区域共用一份，Ctrl+A 才是"全选整页"。
+    property var selection: ({})
+    /// Shift 范围的锚点行（只在同一区域内成范围）。
+    property int anchorRow: -1
+
+    readonly property int selectedCount: {
+        let count = 0
+        for (const key in view.selection) {
+            if (view.selection[key] === true) {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    readonly property var selectedPathsList: {
+        const rows = view.selectedRowList
+        const out = []
+        for (let i = 0; i < rows.length; ++i) {
+            out.push(view.model.pathAt(rows[i]))
+        }
+        return out
+    }
+
+    readonly property var selectedRowList: {
+        const out = []
+        const total = view.model ? view.model.count : 0
+        for (let i = 0; i < total; ++i) {
+            if (view.selection[i] === true) {
+                out.push(i)
+            }
+        }
+        return out
+    }
+
+    function isSelected(row) {
+        return view.selection[row] === true
+    }
+
+    /// 区域内的行号序列（按显示顺序）：文件夹区只有文件夹组；磁盘区是设备 + 网络。
+    function rowsOfRegion(region) {
+        const out = []
+        const total = view.model ? view.model.count : 0
+        for (let i = 0; i < total; ++i) {
+            const group = view.groupOfRow(i)
+            if (region === "folders" ? group === "folders" : group !== "folders") {
+                out.push(i)
+            }
+        }
+        return out
+    }
+
+    function applySelection(map, anchor) {
+        view.selection = map
+        view.anchorRow = anchor
+        if (view.pane) {
+            view.pane.syncThisPcSelection()
+        }
+    }
+
+    function clearSelection() {
+        view.applySelection(({}), -1)
+    }
+
+    function selectOnly(row) {
+        const map = ({})
+        map[row] = true
+        view.applySelection(map, row)
+    }
+
+    function toggleRow(row) {
+        const map = ({})
+        for (const key in view.selection) {
+            if (view.selection[key] === true && Number(key) !== row) {
+                map[key] = true
+            }
+        }
+        if (!view.isSelected(row)) {
+            map[row] = true
+        }
+        view.applySelection(map, row)
+    }
+
+    /// 同一区域内的范围选择：以该区域的显示顺序为准，不跨区。
+    function selectRangeTo(row) {
+        const rows = view.rowsOfRegion(view.groupOfRow(row) === "folders" ? "folders" : "drives")
+        let anchor = rows.indexOf(view.anchorRow)
+        if (anchor < 0) {
+            anchor = rows.indexOf(row)
+        }
+        const target = rows.indexOf(row)
+        if (anchor < 0 || target < 0) {
+            view.selectOnly(row)
+            return
+        }
+        const map = ({})
+        for (let i = Math.min(anchor, target); i <= Math.max(anchor, target); ++i) {
+            map[rows[i]] = true
+        }
+        view.applySelection(map, view.anchorRow)
+    }
+
+    function selectAll() {
+        const map = ({})
+        const total = view.model ? view.model.count : 0
+        for (let i = 0; i < total; ++i) {
+            map[i] = true
+        }
+        view.applySelection(map, -1)
+    }
+
+    /// 点在卡片上：Ctrl 切换、Shift 范围、否则单选。
+    function handleTilePress(row, modifiers) {
+        const ctrl = (modifiers & Qt.ControlModifier) !== 0
+        const shift = (modifiers & Qt.ShiftModifier) !== 0
+        if (shift) {
+            view.selectRangeTo(row)
+        } else if (ctrl) {
+            view.toggleRow(row)
+        } else {
+            view.selectOnly(row)
+        }
+    }
+
+    // ---- 框选（每个区域一套，互不扩散）----------------------------------
+    //
+    // 框只在起手区域里生效：MouseArea 只盖住该区域的内容层，矩形还会再夹一次区域高度，
+    // 所以拖到另一区既不会画出跨区矩形，也不会选中另一区的卡片。
+    // 不做"拖到边缘自动滚动"：两个区域都很短，为它引入定时器不值得（已在汇报里说明）。
+
+    property bool bandActive: false
+    property string bandRegion: ""
+    property var bandRect: Qt.rect(0, 0, 0, 0)
+    property var bandBase: ({})
+
+    function bandPress(region, x, y, extend) {
+        view.bandBase = extend ? view.selection : ({})
+        view.bandRegion = region
+        view.bandActive = true
+        view.bandOriginX = x
+        view.bandOriginY = y
+        view.bandRect = Qt.rect(x, y, 0, 0)
+    }
+    property real bandOriginX: 0
+    property real bandOriginY: 0
+
+    function bandMove(x, y) {
+        if (!view.bandActive) {
+            return
+        }
+        view.bandRect = Qt.rect(Math.min(view.bandOriginX, x), Math.min(view.bandOriginY, y),
+                                Math.abs(x - view.bandOriginX), Math.abs(y - view.bandOriginY))
+        view.applyBand()
+    }
+
+    function bandRelease() {
+        if (!view.bandActive) {
+            return
+        }
+        view.bandActive = false
+        view.bandRect = Qt.rect(0, 0, 0, 0)
+    }
+
+    /// 用当前矩形重算选择：base ∪ 与矩形相交的卡片。
+    function applyBand() {
+        const block = view.layoutCache[view.bandRegion]
+        if (!block) {
+            return
+        }
+        const map = ({})
+        for (const key in view.bandBase) {
+            if (view.bandBase[key] === true) {
+                map[key] = true
+            }
+        }
+        const rect = view.bandRect
+        for (const rowKey in block.tiles) {
+            const tile = block.tiles[rowKey]
+            if (tile.x < rect.x + rect.width && tile.x + tile.width > rect.x
+                    && tile.y < rect.y + rect.height && tile.y + tile.height > rect.y) {
+                map[rowKey] = true
+            }
+        }
+        view.applySelection(map, -1)
+    }
+
+    /// DEV ONLY：无鼠标验证框选用。
+    /// 对上半区前两张卡片跑一次真实框选（走的是和鼠标完全相同的 applyBand 路径），
+    /// 返回选中行与路径。state 里的 bandProbe 字段调用它；正式交互不会碰这个函数。
+    function runBandProbe() {
+        const rows = view.rowsOfRegion("folders")
+        if (rows.length === 0) {
+            return ({ "count": 0, "paths": [] })
+        }
+        const first = view.layoutCache.folders.tiles[rows[0]]
+        if (!first) {
+            return ({ "count": 0, "paths": [] })
+        }
+        const rect = Qt.rect(first.x - 2, first.y - 2, first.width + 4, first.height + 4)
+        view.bandBase = ({})
+        view.bandRegion = "folders"
+        view.bandActive = true
+        view.bandOriginX = rect.x
+        view.bandOriginY = rect.y
+        view.bandRect = rect
+        view.applyBand()
+        view.bandActive = false
+        return ({ "count": view.selectedCount, "paths": view.selectedPathsList })
+    }
+
+    // ---- 布局 ------------------------------------------------------------
+    //
+    // 卡片绝对定位，位置由这一份布局算出；框选命中用同一份矩形，
+    // 所以"看到的卡片"和"框住的卡片"不会因为两套坐标而错位。
+
+    readonly property int regionPadTop: 8
+    readonly property int groupHeaderHeight: 22
+    readonly property int groupGap: 10
+
+    readonly property var layoutCache: {
+        const width = view.width
+        const total = view.model ? view.model.count : 0
+        const result = ({
+            "folders": { "tiles": ({}), "headers": [], "height": view.regionPadTop },
+            "drives": { "tiles": ({}), "headers": [], "height": view.regionPadTop }
+        })
+
+        function place(block, rows, headerTitle, tileW, tileH, spacing) {
+            if (rows.length === 0) {
+                return
+            }
+            block.headers.push({ "title": headerTitle,
+                                 "x": 12,
+                                 "y": block.height,
+                                 "w": Math.max(0, width - 24),
+                                 "h": view.groupHeaderHeight })
+            block.height += view.groupHeaderHeight
+            const usable = Math.max(1, width - 24)
+            const cols = Math.max(1, Math.floor((usable + spacing) / (tileW + spacing)))
+            for (let i = 0; i < rows.length; ++i) {
+                const col = i % cols
+                const line = Math.floor(i / cols)
+                block.tiles[rows[i]] = Qt.rect(12 + col * (tileW + spacing),
+                                               block.height + line * (tileH + spacing),
+                                               tileW, tileH)
+            }
+            block.height += Math.ceil(rows.length / cols) * (tileH + spacing)
+        }
+
+        const folderRows = []
+        const deviceRows = []
+        const networkRows = []
+        for (let i = 0; i < total; ++i) {
+            const group = view.groupOfRow(i)
+            if (group === "folders") {
+                folderRows.push(i)
+            } else if (group === "devices") {
+                deviceRows.push(i)
+            } else {
+                networkRows.push(i)
+            }
+        }
+
+        place(result.folders, folderRows, view.groupTitle("folders"),
+              view.folderTileWidth, view.folderTileHeight, 8)
+        if (result.folders.height > view.regionPadTop) {
+            result.folders.height += 8
+        }
+        place(result.drives, deviceRows, view.groupTitle("devices"),
+              view.tileWidth, view.tileHeight, 12)
+        if (deviceRows.length > 0 && networkRows.length > 0) {
+            result.drives.height += view.groupGap
+        }
+        place(result.drives, networkRows, view.groupTitle("network"),
+              view.tileWidth, view.tileHeight, 12)
+        if (result.drives.height > view.regionPadTop) {
+            result.drives.height += 8
+        }
+        return result
+    }
+
+    function tileRectOf(region, row) {
+        const block = view.layoutCache[region]
+        if (!block) {
+            return Qt.rect(0, 0, 0, 0)
+        }
+        const rect = block.tiles[row]
+        return rect === undefined ? Qt.rect(0, 0, 0, 0) : rect
+    }
+
     // ---- 页面 ------------------------------------------------------------
 
     Icons {
@@ -208,150 +567,223 @@ Item {
     }
 
 
-    Flickable {
-        id: page
-        anchors.fill: parent
-        clip: true
-        contentWidth: width
-        contentHeight: pageColumn.implicitHeight + 16
-        boundsBehavior: Flickable.StopAtBounds
+    /// 一个分栏区域：自己滚动、自己框选。两个区域的代码结构相同，只有内容不同。
+    Component {
+        id: regionBody
 
-        Column {
-            id: pageColumn
-            width: page.width
-            y: 8
-            spacing: view.groupSpacing
+        Item {
+            id: regionRoot
 
-            // ---------------- 文件夹 ----------------
-            Column {
-                width: parent.width
-                spacing: 6
-                visible: view.countOfGroup("folders") > 0
+            /// "folders" 或 "drives"：决定用哪一份布局与哪一段行。
+            property string regionId: ""
+            readonly property var block: view.layoutCache[regionId]
 
-                Row {
-                    x: 12
-                    spacing: 4
-                    Label {
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: icons.glyph("chevron-down")
-                        font.family: icons.fontFamily
-                        font.pixelSize: 10
-                        color: "#a8aeb4"
-                    }
-                    Label {
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: view.groupTitle("folders")
-                        font.pixelSize: 12
-                        font.bold: true
-                        color: "#d8dde2"
-                    }
-                }
+            clip: true
 
-                Flow {
-                    x: 12
-                    width: parent.width - 24
-                    spacing: 8
+            Flickable {
+                id: regionFlick
+                anchors.fill: parent
+                clip: true
+                contentWidth: width
+                contentHeight: Math.max(height, regionRoot.block ? regionRoot.block.height : 0)
+                boundsBehavior: Flickable.StopAtBounds
 
+                Item {
+                    id: regionContent
+                    width: regionFlick.width
+                    height: regionFlick.contentHeight
+
+                    /// 组标题：位置与卡片一样来自 layoutCache，避免两套坐标。
                     Repeater {
-                        model: view.model
-                        delegate: folderTile
+                        model: regionRoot.block ? regionRoot.block.headers : []
+
+                        Item {
+                            required property var modelData
+                            x: modelData.x
+                            y: modelData.y
+                            width: modelData.w
+                            height: modelData.h
+
+                            Row {
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: 4
+
+                                Label {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: icons.glyph("chevron-down")
+                                    font.family: icons.fontFamily
+                                    font.pixelSize: 10
+                                    color: "#a8aeb4"
+                                }
+                                Label {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: modelData.title
+                                    font.pixelSize: 12
+                                    font.bold: true
+                                    color: "#d8dde2"
+                                }
+                            }
+                        }
+                    }
+
+                    /// 空白处起手框选：声明在卡片之前（z 序更低），卡片上的按下照旧归卡片。
+                    MouseArea {
+                        anchors.fill: parent
+                        acceptedButtons: Qt.LeftButton
+                        onPressed: function (mouse) {
+                            const point = mapToItem(regionContent, mouse.x, mouse.y)
+                            view.bandPress(regionRoot.regionId, point.x, point.y,
+                                           (mouse.modifiers & Qt.ControlModifier) !== 0)
+                        }
+                        onPositionChanged: function (mouse) {
+                            if (!pressed || !view.bandActive) {
+                                return
+                            }
+                            const point = mapToItem(regionContent, mouse.x, mouse.y)
+                            // 夹在本区域的可视范围内：拖到另一区既不扩散也不画出跨区矩形。
+                            const low = regionFlick.contentY
+                            const high = low + regionRoot.height
+                            view.bandMove(point.x,
+                                          Math.max(low, Math.min(high, point.y)))
+                        }
+                        onReleased: view.bandRelease()
+                        onCanceled: view.bandRelease()
+                    }
+
+                    /// 卡片：位置取 layoutCache，与框选命中用同一份矩形。
+                    ///
+                    /// 三个 Repeater 各包一层可见性开关：区域是"上面只放文件夹、下面放设备+网络"，
+                    /// 但一个 Repeater 只能有一种委托。整层隐藏最省事——Repeater 仍会建委托，
+                    /// 只是不渲染、不参与命中，所以布局与框选都不受影响。
+                    Item {
+                        anchors.fill: parent
+                        visible: regionRoot.regionId === "folders"
+
+                        Repeater {
+                            model: view.model
+                            delegate: folderTile
+                        }
+                    }
+                    Item {
+                        anchors.fill: parent
+                        visible: regionRoot.regionId === "drives"
+
+                        Repeater {
+                            model: view.model
+                            delegate: driveTile
+                        }
+                        Repeater {
+                            model: view.model
+                            delegate: networkTile
+                        }
+                    }
+
+                    /// 框选矩形：半透明蓝底 + 1 DIP 描边，只在本区域显示。
+                    Rectangle {
+                        visible: view.bandActive && view.bandRegion === regionRoot.regionId
+                        x: view.bandRect.x
+                        y: view.bandRect.y
+                        width: view.bandRect.width
+                        height: view.bandRect.height
+                        color: "#3a4c9aff"
+                        border.width: 1
+                        border.color: "#4c9aff"
                     }
                 }
             }
 
-            // ---------------- 设备和驱动器 ----------------
-            Column {
-                width: parent.width
-                spacing: 6
-                visible: view.countOfGroup("devices") > 0
-
-                Row {
-                    x: 12
-                    spacing: 4
-                    Label {
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: icons.glyph("chevron-down")
-                        font.family: icons.fontFamily
-                        font.pixelSize: 10
-                        color: "#a8aeb4"
+            WheelHandler {
+                acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                onWheel: function (event) {
+                    if (!regionScroll.scrollable) {
+                        return
                     }
-                    Label {
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: view.groupTitle("devices")
-                        font.pixelSize: 12
-                        font.bold: true
-                        color: "#d8dde2"
-                    }
-                }
-
-                Flow {
-                    x: 12
-                    width: parent.width - 24
-                    spacing: 12
-
-                    Repeater {
-                        model: view.model
-                        delegate: driveTile
-                    }
+                    regionScroll.stepBy(-event.angleDelta.y * regionScroll.wheelStep)
+                    event.accepted = true
                 }
             }
 
-            // ---------------- 网络位置 ----------------
-            Column {
-                width: parent.width
-                spacing: 6
-                visible: view.countOfGroup("network") > 0
+            SmoothScrollBar {
+                id: regionScroll
+                target: regionFlick
+                anchors.top: parent.top
+                anchors.bottom: parent.bottom
+                anchors.right: parent.right
+            }
+        }
+    }
 
-                Row {
-                    x: 12
-                    spacing: 4
-                    Label {
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: icons.glyph("chevron-down")
-                        font.family: icons.fontFamily
-                        font.pixelSize: 10
-                        color: "#a8aeb4"
-                    }
-                    Label {
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: view.groupTitle("network")
-                        font.pixelSize: 12
-                        font.bold: true
-                        color: "#d8dde2"
-                    }
+    Item {
+        id: foldersRegion
+        x: 0
+        y: 0
+        width: view.width
+        height: view.foldersHeight
+
+        Loader {
+            anchors.fill: parent
+            active: true
+            sourceComponent: regionBody
+            onLoaded: item.regionId = "folders"
+        }
+    }
+
+    /// 分隔条：6 DIP 透明轨道 + 中间 28×4 圆角把手，与工作区里的分隔条同一套视觉。
+    Rectangle {
+        id: splitter
+        x: 0
+        y: foldersRegion.height
+        width: view.width
+        height: view.splitterHeight
+        color: "transparent"
+
+        Rectangle {
+            anchors.centerIn: parent
+            width: 28
+            height: 4
+            radius: 2
+            color: splitterMouse.pressed ? "#4c9aff"
+                   : (splitterMouse.containsMouse ? "#5a5a5a" : "#3a3a3a")
+        }
+
+        MouseArea {
+            id: splitterMouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.SplitVCursor
+
+            onPositionChanged: function (mouse) {
+                if (!pressed) {
+                    return
                 }
-
-                Flow {
-                    x: 12
-                    width: parent.width - 24
-                    spacing: 12
-
-                    Repeater {
-                        model: view.model
-                        delegate: networkTile
-                    }
+                const usable = view.usableHeight
+                if (usable <= 2 * view.minRegionHeight) {
+                    return
+                }
+                const point = splitterMouse.mapToItem(view, mouse.x, mouse.y)
+                const ratio = Math.max(0.2, Math.min(0.8, point.y / usable))
+                view.splitRatio = ratio
+                // 写回窗格：Main 会把它存进会话，重开还是这个比例。
+                if (view.pane) {
+                    view.pane.thisPcSplitRatio = ratio
                 }
             }
         }
     }
 
-    WheelHandler {
-        acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
-        onWheel: function (event) {
-            if (!pageScroll.scrollable) {
-                return
-            }
-            pageScroll.stepBy(-event.angleDelta.y * pageScroll.wheelStep)
-            event.accepted = true
-        }
-    }
+    Item {
+        id: drivesRegion
+        x: 0
+        y: foldersRegion.height + view.splitterHeight
+        width: view.width
+        height: Math.max(0, view.height - y)
 
-    SmoothScrollBar {
-        id: pageScroll
-        target: page
-        anchors.top: parent.top
-        anchors.bottom: parent.bottom
-        anchors.right: parent.right
+        Loader {
+            anchors.fill: parent
+            active: true
+            sourceComponent: regionBody
+            onLoaded: item.regionId = "drives"
+        }
     }
 
     // ---- 平铺块 ----------------------------------------------------------
@@ -368,20 +800,24 @@ Item {
         id: folderTile
 
         Item {
-            width: view.folderTileWidth
-            height: view.folderTileHeight
+            /// 位置来自 layoutCache，与框选命中用的是同一份矩形——两套坐标会漂移。
+            readonly property var tileGeom: view.tileRectOf("folders", index)
+            x: tileGeom.x
+            y: tileGeom.y
+            width: tileGeom.width
+            height: tileGeom.height
             visible: view.groupOfRow(index) === "folders"
-
-                /// 只画选中态，**不画 hover 底色**：
-                /// 平铺块是一整块 260×96 的深色圆角矩形，指针恰好停在某块上时（比如窗口刚打开、
-                /// 系统光标就在那儿）它看起来就像一张"自己弹出来的浮层"——本次验收里被当成幽灵 ToolTip。
-                /// 悬停反馈改为只换光标形状；选中态才是需要长期可见的状态。
             Rectangle {
                 anchors.fill: parent
                 radius: 4
-                color: view.selectedRow === index
+                /// 悬停只叠 5% 白 + 1 DIP 半透明白描边：能看出指针落在哪一块，
+                /// 又不至于像整块深色填充那样被误认成浮层。选中态优先，悬停只在未选中时出现。
+                color: view.isSelected(index)
                        ? ((view.pane && view.pane.activePane) ? "#2f4d76" : "#3a3a3a")
-                       : "transparent"
+                       : (view.hoverRow === index ? Qt.rgba(1, 1, 1, 0.05) : "transparent")
+                border.width: view.isSelected(index) ? 0 : 1
+                border.color: view.hoverRow === index && !view.isSelected(index)
+                              ? "#1affffff" : "transparent"
             }
 
             Row {
@@ -397,7 +833,12 @@ Item {
                     sourceSize.width: 32
                     sourceSize.height: 32
                     fillMode: Image.PreserveAspectFit
-                    source: "image://shell-icon/folder"
+                    /// 每个系统文件夹有各自的 Shell 图标（桌面是桌面、下载带箭头、音乐是音符…），
+                    /// 统一画成 folder 会让 6 个块长得一模一样。取不到时回退通用文件夹图标。
+                    source: view.folderIconUrl(model.path)
+                    onStatusChanged: if (status === Image.Error) {
+                        source = "image://shell-icon/folder"
+                    }
                 }
                 Label {
                     anchors.verticalCenter: parent.verticalCenter
@@ -412,15 +853,28 @@ Item {
             MouseArea {
                 id: folderMouse
                 anchors.fill: parent
+                hoverEnabled: true
                 acceptedButtons: Qt.LeftButton | Qt.RightButton
                 cursorShape: Qt.PointingHandCursor
 
+                /// 只上报"我这一行是否被悬停"，-1 复位也只在仍然指着我时做，
+                /// 免得指针从 A 移到 B 时 A 的离开事件把 B 的悬停状态清掉。
+                onContainsMouseChanged: {
+                    if (containsMouse) {
+                        view.hoverRow = index
+                    } else if (view.hoverRow === index) {
+                        view.hoverRow = -1
+                    }
+                }
+
                 onPressed: function (mouse) {
-                    view.selectedRow = index
                     if (mouse.button === Qt.RightButton) {
+                        view.selectedRow = index
                         view.openMenu(index, model.navigateTarget, model.path, false, false,
                                       folderMouse.mapToItem(view, mouse.x, mouse.y))
+                        return
                     }
+                    view.handleTilePress(index, mouse.modifiers)
                 }
                 onDoubleClicked: view.activate(index, model.navigateTarget)
             }
@@ -432,23 +886,41 @@ Item {
 
         Item {
             id: driveItem
-            width: view.tileWidth
-            height: view.tileHeight
+            readonly property var tileGeom: view.tileRectOf("drives", index)
+            x: tileGeom.x
+            y: tileGeom.y
+            width: tileGeom.width
+            height: tileGeom.height
             visible: view.groupOfRow(index) === "devices"
 
             /// 这一块的容量比例，条和颜色共用。
             readonly property real tileRatio: view.usedRatio(model.totalSize, model.freeSize)
 
-                /// 只画选中态，**不画 hover 底色**：
-                /// 平铺块是一整块 260×96 的深色圆角矩形，指针恰好停在某块上时（比如窗口刚打开、
-                /// 系统光标就在那儿）它看起来就像一张"自己弹出来的浮层"——本次验收里被当成幽灵 ToolTip。
-                /// 悬停反馈改为只换光标形状；选中态才是需要长期可见的状态。
+            /// 把这一块的容量条几何登记给 view：state 的 driveBars 要断言"条宽 = 200、
+            /// 填充 = 200 × usedRatio"，登记的是本块真正用的那两个数，不会和截图对不上。
+            /// 只有真的属于设备组的行才登记：三个 Repeater 都会为**所有**行建委托，
+            /// 不判断就会把文件夹行也当成驱动器塞进 driveBars（total=-1 的假条目）。
+            function publishBar() {
+                if (view.groupOfRow(index) !== "devices") {
+                    return
+                }
+                view.registerBar(index, model.name, model.totalSize, model.freeSize,
+                                 driveItem.tileRatio, view.barWidth)
+            }
+
+            Component.onCompleted: publishBar()
+            onTileRatioChanged: publishBar()
             Rectangle {
                 anchors.fill: parent
                 radius: 4
-                color: view.selectedRow === index
+                /// 悬停只叠 5% 白 + 1 DIP 半透明白描边：能看出指针落在哪一块，
+                /// 又不至于像整块深色填充那样被误认成浮层。选中态优先，悬停只在未选中时出现。
+                color: view.isSelected(index)
                        ? ((view.pane && view.pane.activePane) ? "#2f4d76" : "#3a3a3a")
-                       : "transparent"
+                       : (view.hoverRow === index ? Qt.rgba(1, 1, 1, 0.05) : "transparent")
+                border.width: view.isSelected(index) ? 0 : 1
+                border.color: view.hoverRow === index && !view.isSelected(index)
+                              ? "#1affffff" : "transparent"
             }
 
             Row {
@@ -511,16 +983,29 @@ Item {
             MouseArea {
                 id: driveMouse
                 anchors.fill: parent
+                hoverEnabled: true
                 acceptedButtons: Qt.LeftButton | Qt.RightButton
                 cursorShape: Qt.PointingHandCursor
 
+                /// 只上报"我这一行是否被悬停"，-1 复位也只在仍然指着我时做，
+                /// 免得指针从 A 移到 B 时 A 的离开事件把 B 的悬停状态清掉。
+                onContainsMouseChanged: {
+                    if (containsMouse) {
+                        view.hoverRow = index
+                    } else if (view.hoverRow === index) {
+                        view.hoverRow = -1
+                    }
+                }
+
                 onPressed: function (mouse) {
-                    view.selectedRow = index
                     if (mouse.button === Qt.RightButton) {
+                        view.selectedRow = index
                         view.openMenu(index, model.navigateTarget, model.path, true,
                                       String(model.typeText) === qsTr("可移动磁盘"),
                                       driveMouse.mapToItem(view, mouse.x, mouse.y))
+                        return
                     }
+                    view.handleTilePress(index, mouse.modifiers)
                 }
                 onDoubleClicked: view.activate(index, model.navigateTarget)
             }
@@ -531,20 +1016,38 @@ Item {
         id: networkTile
 
         Item {
-            width: view.tileWidth
-            height: view.tileHeight
+            id: networkItem
+            readonly property var tileGeom: view.tileRectOf("drives", index)
+            x: tileGeom.x
+            y: tileGeom.y
+            width: tileGeom.width
+            height: tileGeom.height
             visible: view.groupOfRow(index) === "network"
 
-                /// 只画选中态，**不画 hover 底色**：
-                /// 平铺块是一整块 260×96 的深色圆角矩形，指针恰好停在某块上时（比如窗口刚打开、
-                /// 系统光标就在那儿）它看起来就像一张"自己弹出来的浮层"——本次验收里被当成幽灵 ToolTip。
-                /// 悬停反馈改为只换光标形状；选中态才是需要长期可见的状态。
+            readonly property real tileRatio: view.usedRatio(model.totalSize, model.freeSize)
+
+            /// 网络盘（映射/UNC）也要登记容量条几何：验收断言里 Storage (E:) 必须是 ≈4%。
+            function publishBar() {
+                if (view.groupOfRow(index) !== "network") {
+                    return
+                }
+                view.registerBar(index, model.name, model.totalSize, model.freeSize,
+                                 networkItem.tileRatio, view.barWidth)
+            }
+
+            Component.onCompleted: publishBar()
+            onTileRatioChanged: publishBar()
             Rectangle {
                 anchors.fill: parent
                 radius: 4
-                color: view.selectedRow === index
+                /// 悬停只叠 5% 白 + 1 DIP 半透明白描边：能看出指针落在哪一块，
+                /// 又不至于像整块深色填充那样被误认成浮层。选中态优先，悬停只在未选中时出现。
+                color: view.isSelected(index)
                        ? ((view.pane && view.pane.activePane) ? "#2f4d76" : "#3a3a3a")
-                       : "transparent"
+                       : (view.hoverRow === index ? Qt.rgba(1, 1, 1, 0.05) : "transparent")
+                border.width: view.isSelected(index) ? 0 : 1
+                border.color: view.hoverRow === index && !view.isSelected(index)
+                              ? "#1affffff" : "transparent"
             }
 
             Row {
@@ -608,15 +1111,28 @@ Item {
             MouseArea {
                 id: networkMouse
                 anchors.fill: parent
+                hoverEnabled: true
                 acceptedButtons: Qt.LeftButton | Qt.RightButton
                 cursorShape: Qt.PointingHandCursor
 
+                /// 只上报"我这一行是否被悬停"，-1 复位也只在仍然指着我时做，
+                /// 免得指针从 A 移到 B 时 A 的离开事件把 B 的悬停状态清掉。
+                onContainsMouseChanged: {
+                    if (containsMouse) {
+                        view.hoverRow = index
+                    } else if (view.hoverRow === index) {
+                        view.hoverRow = -1
+                    }
+                }
+
                 onPressed: function (mouse) {
-                    view.selectedRow = index
                     if (mouse.button === Qt.RightButton) {
+                        view.selectedRow = index
                         view.openMenu(index, model.navigateTarget, model.path, false, false,
                                       networkMouse.mapToItem(view, mouse.x, mouse.y))
+                        return
                     }
+                    view.handleTilePress(index, mouse.modifiers)
                 }
                 onDoubleClicked: view.activate(index, model.navigateTarget)
             }

@@ -26,7 +26,17 @@ Item {
     readonly property string viewMode: pane.viewMode
     /// 当前位置有多少行 /（此电脑页）有多少个非空分组，调试断言用。
     readonly property int entryCount: pane.fileModel ? pane.fileModel.count : 0
+    /// 此电脑页的容量条几何与文件夹图标 URL，验收断言用。
+    readonly property var thisPcDriveBars: pane.thisPcDriveBars
+    readonly property var thisPcFolderIcons: pane.thisPcFolderIcons
     readonly property int thisPcGroupCount: pane.thisPcGroupCount
+    /// 此电脑页上下分栏：两块矩形、选中数、框选状态，以及可持久化的比例。
+    readonly property var thisPcSplitRect: pane.thisPcSplitRect
+    readonly property int thisPcSelected: pane.thisPcSelected
+    readonly property bool thisPcBandActive: pane.thisPcBandActive
+    property real thisPcSplitRatio: pane.thisPcSplitRatio
+    /// DEV ONLY：跑一次真实框选并返回结果（state 里的 bandProbe 用）。
+    function thisPcBandProbe() { return pane.thisPcBandProbe() }
 
     /// 能否在当前窗格里再分一栏：两半都不能小于窗格最小尺寸。
     /// 依赖 owner.layoutVersion 是为了让窗格数量变化后这两个绑定重新求值。
@@ -146,6 +156,13 @@ Item {
         }
         if (state && state.viewMode) {
             pane.viewMode = state.viewMode
+        }
+        // 此电脑页的上下分栏比例：重开还是上次拖到的位置。
+        if (state && state.thisPcRatio !== undefined && state.thisPcRatio !== null) {
+            const ratio = Number(state.thisPcRatio)
+            if (isFinite(ratio) && ratio >= 0.2 && ratio <= 0.8) {
+                pane.thisPcSplitRatio = ratio
+            }
         }
     }
 

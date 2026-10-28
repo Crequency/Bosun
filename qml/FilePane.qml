@@ -19,18 +19,57 @@ Pane {
     readonly property bool thisPcActive: pane.locationUri === "thispc:"
     /// 此电脑页面的非空分组数（没有网络的机器只有 2 组），调试断言用。
     readonly property int thisPcGroupCount: thisPcActive && thisPcPage ? thisPcPage.groupCount : 0
+    /// 此电脑页面各驱动器块的容量条几何，调试/验收断言用（见 ThisPcView.driveBars）。
+    readonly property var thisPcDriveBars: thisPcActive && thisPcPage ? thisPcPage.driveBars : []
+    /// 此电脑页面 6 个系统文件夹请求的图标 URL，调试/验收断言用。
+    readonly property var thisPcFolderIcons: thisPcActive && thisPcPage ? thisPcPage.folderIcons : []
+    /// 此电脑页上下分栏的选中集与框选状态（验收断言用）。
+    readonly property var thisPcSelection: thisPcActive && thisPcPage ? thisPcPage.selectedPathsList : []
+    readonly property int thisPcSelected: thisPcActive && thisPcPage ? thisPcPage.selectedCount : 0
+    readonly property bool thisPcBandActive: thisPcActive && thisPcPage ? thisPcPage.bandActive : false
+    /// 两块区域的矩形，用 [x, y, w, h] 数组表示（Qt.rect 转成 JSON 会变成 null，没法断言）。
+    readonly property var thisPcSplitRect: {
+        if (!pane.thisPcActive || !thisPcPage) {
+            return ({})
+        }
+        const splitter = thisPcPage.splitterHeight
+        const top = thisPcPage.foldersHeight
+        return ({
+            "top": [0, 0, thisPcPage.width, top],
+            "splitter": [0, top, thisPcPage.width, splitter],
+            "bottom": [0, top + splitter, thisPcPage.width, thisPcPage.height - top - splitter]
+        })
+    }
+    /// 上下分栏比例（默认 40/60），拖动后写回并进会话。
+    property real thisPcSplitRatio: 0.4
+    /// DEV ONLY：无鼠标验证框选用。跑一次真实框选（与鼠标同一条 applyBand 路径），
+    /// 返回选中的行数与路径；正式交互不调用它。
+    function thisPcBandProbe() {
+        return pane.thisPcActive && thisPcPage ? thisPcPage.runBandProbe() : ({ "count": 0, "paths": [] })
+    }
+    /// 此电脑页改选中集后同步一次预览的"正在预览项"。
+    function syncThisPcSelection() {
+        pane.previewingPath = pane.thisPcActive && thisPcPage
+                              ? thisPcPage.selectedPathsList.length > 0
+                                ? thisPcPage.selectedPathsList[0] : ""
+                              : pane.previewingPath
+    }
     /// 进此电脑页面前用户的排序列。分组页必须用 sortKey "none" 保持源的行顺序，
     /// 否则组边界与行号对不上；退出时把用户的排序还原。
     property string fsSortKey: "name"
     readonly property bool canGoBack: tabbed.canGoBack
     readonly property bool canGoForward: tabbed.canGoForward
     readonly property var fileModel: tabbed.current
-    readonly property string selectionPath: privateState.selectionPath
+    readonly property string selectionPath: pane.thisPcActive && thisPcPage
+                                             ? (thisPcPage.selectedPathsList.length > 0
+                                                ? thisPcPage.selectedPathsList[0] : "")
+                                             : privateState.selectionPath
     /// 正在预览的那一项。可能不是选中项——图片查看器左右翻页只移动预览、不动选中集，
     /// 所以它必须是与 selectionPath 并列的独立输入，gutter 里的小眼睛画的就是它。
     property string previewingPath: ""
     readonly property var crumbs: tabbed.breadcrumbs
-    readonly property int selectedCount: privateState.selectedCount
+    readonly property int selectedCount: pane.thisPcActive && thisPcPage
+                                          ? thisPcPage.selectedCount : privateState.selectedCount
     property string pendingReveal: ""
     property int revealAttempts: 0
     property bool addressEditing: false
@@ -387,6 +426,10 @@ Pane {
     }
 
     function selectedPaths() {
+        // 此电脑页的选中集由页面自己维护（两个区域共用一份），不是 tabbed 模型的路径表。
+        if (pane.thisPcActive && thisPcPage) {
+            return thisPcPage.selectedPathsList
+        }
         const paths = []
         if (!tabbed.current) {
             return paths
@@ -413,6 +456,12 @@ Pane {
     /// 清空选择必须连"当前项"一起退掉：预览绑定的是 selectionPath，而 selectionPath
     /// 跟着 currentIndex 走——只清选中表，右侧预览会继续停在刚才那个文件上。
     function clearSelection() {
+        // 此电脑页：选中集在页面里，Esc 直接交给它。
+        if (pane.thisPcActive && thisPcPage) {
+            thisPcPage.clearSelection()
+            pane.syncThisPcSelection()
+            return
+        }
         // Esc 会在拖动途中走到这里：框选虽然还没松手，但内容已经不该继续自动滚了。
         if (pane.bandActive && pane.bandController) {
             pane.bandController.suppressAutoScroll()
@@ -492,6 +541,12 @@ Pane {
     }
 
     function selectAllRows() {
+        // 此电脑页：Ctrl+A 是"整页全选"（两个区域一起），语义与文件列表面向整个视图一致。
+        if (pane.thisPcActive && thisPcPage) {
+            thisPcPage.selectAll()
+            pane.syncThisPcSelection()
+            return
+        }
         if (!tabbed.current) {
             return
         }
@@ -1824,6 +1879,8 @@ Pane {
             Layout.fillHeight: true
             pane: pane
             model: pane.fileModel
+            /// 初始比例来自窗格（会话恢复时已经填好），拖动分隔条时页面会写回 pane。
+            splitRatio: pane.thisPcSplitRatio
         }
 
         Rectangle {

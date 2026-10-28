@@ -333,6 +333,12 @@ Item {
                 paneHost.applySelection(area.bandBases[id])
                 continue
             }
+            // 「此电脑」页有自己的框选（上下两个分栏各自一套，且明确不支持跨分栏），
+            // 所以它永远不参与工作区的矩形分发——包括 Alt 跨 split 扩选。
+            if (paneHost.paneItem && paneHost.paneItem.thisPcActive) {
+                paneHost.applySelection(area.bandBases[id])
+                continue
+            }
             const pane = area.paneRectOf(id)
             const base = area.bandBases[id]
             const isSource = id === area.bandPaneId

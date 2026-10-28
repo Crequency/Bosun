@@ -91,6 +91,17 @@ ApplicationWindow {
                 "location": pane ? pane.locationUri : "",
                 "entryCount": pane ? pane.entryCount : 0,
                 "groupCount": pane ? pane.thisPcGroupCount : 0,
+                // 此电脑页的容量条几何（条宽/填充/比例）与文件夹图标 URL：验收断言用，
+                // 数据直接来自委托实际绘制的值，不是另算一遍。
+                "driveBars": pane ? pane.thisPcDriveBars : [],
+                "folderIcons": pane ? pane.thisPcFolderIcons : [],
+                // 此电脑页的上下双分栏：两块矩形、框选状态（验收断言用）。
+                "thisPcSplit": pane ? pane.thisPcSplitRect : ({}),
+                "thisPcBandActive": pane ? pane.thisPcBandActive : false,
+                // DEV ONLY：在 state 里跑一次真实框选（与鼠标同一条路径）。放在选中数之前，
+                // 同一个 state 里就能读到"框完之后的选中集"，不必连查两次。
+                "bandProbe": pane && pane.locationUri === "thispc:" ? pane.thisPcBandProbe() : ({}),
+                "thisPcSelected": pane ? pane.thisPcSelected : 0,
                 "viewMode": pane ? pane.viewMode : "",
                 "selectedCount": pane ? pane.selectedCount : 0,
                 "selected": pane ? pane.selectedPaths() : [],
@@ -394,8 +405,10 @@ ApplicationWindow {
             const old = root.paneStates[id] || ({})
             // path 存 Location URI（"fs:D:/Temp" / "thispc:"）：虚拟位置没有文件系统路径，
             // 存显示名（"此电脑"）会在恢复时被当成一个叫"此电脑"的目录。
+            // thisPcRatio：此电脑页上下分栏的比例，跟着窗格状态一起进会话。
             next[id] = host
-                ? ({ "tabs": host.serializeTabs(), "path": host.locationUri, "viewMode": host.viewMode })
+                ? ({ "tabs": host.serializeTabs(), "path": host.locationUri,
+                     "viewMode": host.viewMode, "thisPcRatio": host.thisPcSplitRatio })
                 : old
         }
         root.paneStates = next
