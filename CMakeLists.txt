@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(Bosun VERSION 0.2.2 LANGUAGES CXX)
+project(Bosun VERSION 0.2.3 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -60,6 +60,20 @@ qt_add_qml_module(Bosun
     SOURCES
         ${BOSUN_HEADERS}
 )
+
+# Windows 资源段（exe 图标 + 版本信息）。MinGW 下由 windres 编译，缺了它：
+#   - 资源管理器里 exe 是空白图标；
+#   - 任务栏/Alt-Tab 在进程启动前就用 exe 图标渲染，拿不到；
+# 版本号从 project(VERSION) 取，rc 里的 FILEVERSION 用逗号分隔（x,y,z,0）。
+if (WIN32)
+    enable_language(RC)
+    set(BOSUN_ICON_PATH "${CMAKE_CURRENT_SOURCE_DIR}/assets/logo/bosun.ico")
+    string(REPLACE "." "," BOSUN_VERSION_RC "${PROJECT_VERSION}")
+    set(BOSUN_VERSION_RC "${BOSUN_VERSION_RC},0")
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/packaging/app.rc.in"
+                   "${CMAKE_CURRENT_BINARY_DIR}/app.rc" @ONLY)
+    target_sources(Bosun PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/app.rc")
+endif()
 
 target_link_libraries(Bosun PRIVATE
     Qt6::Core

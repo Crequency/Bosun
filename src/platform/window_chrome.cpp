@@ -504,6 +504,36 @@ LRESULT CALLBACK chromeWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM
 namespace bosun::platform
 {
 
+/// 把编译进 exe 的图标资源设到窗口与窗口类上。
+///
+/// Qt 虽然会给窗口设窗口图标，但我们是 frameless + 子类化 WndProc，实测任务栏仍然拿不到图标：
+/// 任务栏/Alt-Tab 在进程启动早期就按 exe 的图标资源渲染，窗口自绘的图标不一定赶得上。
+/// 这里两条路一起兜：WM_SETICON 管窗口本身，GCLP_HICON/GCLP_HICONSM 管窗口类（同类的
+/// 后续窗口、任务栏回退都会读它）。资源 ID 与 packaging/app.rc.in 里的 "1 ICON" 对应。
+void applyWindowIcons(HWND hwnd)
+{
+    const auto instance = reinterpret_cast<HINSTANCE>(GetModuleHandleW(nullptr));
+    if (instance == nullptr || hwnd == nullptr) {
+        return;
+    }
+    const auto load = [instance](int cx, int cy) {
+        return reinterpret_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON, cx, cy,
+                                                 LR_DEFAULTCOLOR));
+    };
+    HICON big = load(GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON));
+    HICON small = load(GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
+    if (big != nullptr) {
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(big));
+        SetClassLongPtrW(hwnd, GCLP_HICON, reinterpret_cast<LONG_PTR>(big));
+    }
+    if (small != nullptr) {
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(small));
+        SetClassLongPtrW(hwnd, GCLP_HICONSM, reinterpret_cast<LONG_PTR>(small));
+    }
+    // 资源段缺失时这里会 load 到空句柄——那说明 app.rc 没编进去，任务栏和 Explorer 都会是空白图标。
+    qInfo().noquote() << "[icons] window icons applied:" << (big != nullptr) << (small != nullptr);
+}
+
 bool enableSystemDecorations(QQuickWindow *window)
 {
     if (window == nullptr) {
@@ -530,6 +560,9 @@ bool enableSystemDecorations(QQuickWindow *window)
         qWarning().noquote() << "[chrome] 窗口没有原生句柄，跳过系统装饰";
         return false;
     }
+
+    // 图标要在换窗口过程前后都能生效，放在最前面做最稳。
+    applyWindowIcons(hwnd);
 
     const quintptr handle = reinterpret_cast<quintptr>(hwnd);
     decoratedHandles().insert(handle);
