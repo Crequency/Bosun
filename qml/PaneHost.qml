@@ -22,8 +22,12 @@ Item {
     readonly property int selectedCount: pane.selectedCount
     /// 选中态与当前行：state 断言用。竖条只表达选中，currentRowIndex 不参与视觉。
     readonly property int currentRowIndex: pane.currentRowIndex
-    readonly property var selectedRows: pane.selectedRows()
-    readonly property var accentBarRows: pane.accentBarRows()
+    /// 注意：selectedRows/accentBarRows 必须是**函数**而不是 var 绑定。
+    /// 绑定会在每次 selection 变化（框选每帧都是新对象）时重新求值，10 万行时
+    /// 每帧摊平两次全表 → 拖动框选 200ms+/帧（task-48 的卡顿根因）。
+    /// 只让 state/探针调用函数，按需算一次（内部还有缓存）。
+    function selectedRowsList() { return pane.selectedRows() }
+    function accentBarRowsList() { return pane.accentBarRows() }
     /// DEV ONLY：框选探针（bandSelect 命令）。
     function bandSelectProbe(count) { return pane.bandSelectRows(count) }
     /// 正在预览的那一项，来自窗口根对象：预览面板决定、由 Main 反向下发，
@@ -155,15 +159,26 @@ Item {
     /// 当前视图的滚动偏移：框选锚点要从屏幕坐标折算回内容坐标。
     readonly property real scrollOffset: pane.scrollOffset
 
-    Component.onCompleted: {
-        if (!owner) {
+    /// 已应用的会话状态引用（幂等键）。onCompleted 与 Main.restoreLayout 都会调 applyState：
+    /// 单窗格且布局结构没变时 PaneHost 不会重建，onCompleted 读到的还是空状态（默认路径），
+    /// 只有 Main 恢复完 paneStates 后再补一次，会话里的视图/位置才真正生效。
+    property var appliedState: null
+
+    /// 应用一份窗格会话状态。顺序：视图 → 位置 → 此电脑比例。
+    /// 视图先于位置：位置恢复会触发 FilePane.onLocationUriChanged → restoreZoomForPath 按
+    /// 目录记忆/设置默认档推导档位并同步 viewMode；先记下会话视图（sessionViewMode /
+    /// sessionZoomLevel），推导才会按会话值走（否则 icons/双栏被默认 details 覆盖）。
+    /// 没有会话（新页签/新窗格）：什么都不做，pane.viewMode 的初值绑定就是设置默认值。
+    function applyState(state) {
+        if (state === host.appliedState) {
             return
         }
-        owner.registerPaneHost(paneId, host)
-        const state = owner.paneStateFor(paneId)
-        // 位置恢复的优先级：tabs（内部带 location）→ locationUri → path（旧会话兼容）。
-        // 注意 path 字段只保证"人类可读"，不能当传递对象使用；navigate() 的宽容解析
-        // 只用于 v0.3 的裸路径会话，新会话一律写 locationUri。
+        host.appliedState = state
+        if (state && (state.viewMode || state.zoomLevel !== undefined)) {
+            pane.restoreViewMode(state.viewMode, state.zoomLevel)
+        }
+        // 位置优先级：tabs（内部带 location）→ locationUri → path（旧会话兼容）。
+        // path 只保证"人类可读"，不能当传递对象；navigate() 的宽容解析只用于 v0.3 裸路径会话。
         if (state && state.tabs && state.tabs.length > 0) {
             pane.restoreTabs(state.tabs)
         } else if (state && state.locationUri && state.locationUri.length > 0) {
@@ -173,9 +188,6 @@ Item {
         } else {
             pane.initDefaultPath()
         }
-        if (state && state.viewMode) {
-            pane.viewMode = state.viewMode
-        }
         // 此电脑页的上下分栏比例：重开还是上次拖到的位置。
         if (state && state.thisPcRatio !== undefined && state.thisPcRatio !== null) {
             const ratio = Number(state.thisPcRatio)
@@ -183,6 +195,14 @@ Item {
                 pane.thisPcSplitRatio = ratio
             }
         }
+    }
+
+    Component.onCompleted: {
+        if (!owner) {
+            return
+        }
+        owner.registerPaneHost(paneId, host)
+        host.applyState(owner.paneStateFor(paneId))
     }
 
     Component.onDestruction: if (owner) {

@@ -248,6 +248,31 @@ QByteArray DebugBridge::Impl::dispatch(const QByteArray &line, DebugBridge *self
         return QJsonDocument(reply).toJson(QJsonDocument::Compact);
     }
 
+    if (cmd == u"maximize"_s || cmd == u"restoreDown"_s) {
+        // DEV ONLY：最大化/还原。窗口按钮走的是原生 NC 命中区，测试里没法点，
+        // 但"最大化状态要进会话"必须能验，所以给一条等价探针。
+        if (cmd == u"maximize"_s) {
+            window->showMaximized();
+        } else {
+            window->showNormal();
+        }
+        reply.insert(u"ok"_s, true);
+        reply.insert(u"maximized"_s, window->visibility() == QWindow::Maximized);
+        return QJsonDocument(reply).toJson(QJsonDocument::Compact);
+    }
+
+    if (cmd == u"moveWindow"_s) {
+        // 窗口位置探针：会话持久化验收要能"真的把窗口挪走"，再看 session.json 有没有记住。
+        // 用 QWindow::setPosition（逻辑像素、虚拟桌面坐标），和用户拖动标题栏改的是同一个值。
+        const int x = request.value(u"x"_s).toInt(window->x());
+        const int y = request.value(u"y"_s).toInt(window->y());
+        window->setPosition(x, y);
+        reply.insert(u"ok"_s, true);
+        reply.insert(u"x"_s, window->x());
+        reply.insert(u"y"_s, window->y());
+        return QJsonDocument(reply).toJson(QJsonDocument::Compact);
+    }
+
     if (cmd == u"resize"_s) {
         window->resize(request.value(u"width"_s).toInt(window->width()),
                        request.value(u"height"_s).toInt(window->height()));
@@ -295,6 +320,21 @@ QByteArray DebugBridge::Impl::dispatch(const QByteArray &line, DebugBridge *self
         } else if (cmd == u"settingsPage"_s) {
             args << QJSValue(request.value(u"page"_s).toString());
         }
+        const QVariantMap result = probeHandler.call(args).toVariant().toMap();
+        reply.insert(u"ok"_s, true);
+        reply.insert(u"result"_s, QJsonValue::fromVariant(result));
+        return QJsonDocument(reply).toJson(QJsonDocument::Compact);
+    }
+
+    if (cmd == u"addTab"_s || cmd == u"viewMode"_s) {
+        // DEV ONLY：页签与视图模式探针。布局恢复验收（两页签 + icons 视图）需要能造出这个状态，
+        // 而禁止模拟鼠标，所以给两条转给 QML 的等价命令（QML 里调的就是按钮调的函数）。
+        if (!probeHandler.isCallable()) {
+            return fail(u"no probe handler"_s);
+        }
+        QJSValueList args;
+        args << QJSValue(cmd);
+        args << QJSValue(request.value(cmd == u"addTab"_s ? u"target"_s : u"mode"_s).toString());
         const QVariantMap result = probeHandler.call(args).toVariant().toMap();
         reply.insert(u"ok"_s, true);
         reply.insert(u"result"_s, QJsonValue::fromVariant(result));
@@ -436,6 +476,20 @@ QByteArray DebugBridge::Impl::dispatch(const QByteArray &line, DebugBridge *self
         }
         QJSValueList args;
         args << QJSValue(request.value(u"count"_s).toInt());
+        const QVariantMap result = bandSelectHandler.call(args).toVariant().toMap();
+        reply.insert(u"ok"_s, true);
+        reply.insert(u"result"_s, QJsonValue::fromVariant(result));
+        return QJsonDocument(reply).toJson(QJsonDocument::Compact);
+    }
+
+    if (cmd == u"bandDragProbe"_s) {
+        // DEV ONLY：框选拖拽探针。steps 步、每步 dy 像素；只调 QML 里的框选函数，不注入鼠标。
+        if (!bandSelectHandler.isCallable()) {
+            return fail(u"no bandSelect handler"_s);
+        }
+        QJSValueList args;
+        args << QJSValue(request.value(u"steps"_s).toInt())
+             << QJSValue(request.value(u"dy"_s).toInt());
         const QVariantMap result = bandSelectHandler.call(args).toVariant().toMap();
         reply.insert(u"ok"_s, true);
         reply.insert(u"result"_s, QJsonValue::fromVariant(result));

@@ -14,6 +14,15 @@ Pane {
     /// 新页签默认视图：--view icons 仍可强制（截图/演示用），其它情况读设置。
     readonly property string initialViewMode: startupView === "icons" ? "icons" : SettingsStore.viewMode
     property string viewMode: pane.initialViewMode
+    /// 会话恢复的视图/档位（PaneHost 在 onCompleted 里调用 restoreViewMode 写入）。
+    /// 为什么不能在初值绑定上做恢复：FilePane 是 PaneHost 的子项，Component.onCompleted
+    /// 比 PaneHost 的恢复早；等 PaneHost 拿到 paneStates 写 pane.viewMode 时，位置恢复
+    /// 又会触发 onLocationUriChanged → restoreZoomForPath 按"目录记忆/设置默认档"推导，
+    /// applyFileZoom() 把 viewMode 覆盖回 details。所以会话值单独记一份（sessionViewMode /
+    /// sessionZoomLevel），让默认档推导以它为准，直到用户主动切视图/缩放为止。
+    property string sessionViewMode: ""
+    /// 会话恢复的档位（-99 = 没有会话值）。只存 viewMode 恢复不了双栏（-2），必须存档位。
+    property int sessionZoomLevel: -99
 
     // ---- 视图缩放（Ctrl+滚轮 / Ctrl+= / Ctrl+- / Ctrl+0） ----
     //
@@ -104,12 +113,44 @@ Pane {
     }
 
     /// 应用文件页档位（不写记忆；调用方负责 remember）。
-    function applyFileZoom(level) {
+    /// fromUser：工具栏/快捷键/滚轮缩放都是"用户主动换视图"，从这一刻起会话里的旧视图
+    /// 不再作数（之后新目录按设置默认档）；导航恢复（restoreZoomForPath）传 false，
+    /// 保持会话视图不被默认档推导覆盖。
+    function applyFileZoom(level, fromUser) {
         const clamped = Math.max(-2, Math.min(5, Math.round(Number(level))))
         pane.fileZoomLevel = clamped
         const mode = clamped >= 0 ? "icons" : "details"
         if (pane.viewMode !== mode) {
             pane.viewMode = mode
+        }
+        if (fromUser === true) {
+            pane.sessionViewMode = ""
+            pane.sessionZoomLevel = -99
+        }
+    }
+
+    /// 会话恢复入口（PaneHost 的 Component.onCompleted 调用）：把会话的视图/档位固定下来。
+    /// 档位优先于 viewMode：双栏（-2）与列表（-1）的 viewMode 都是 details，只靠 viewMode
+    /// 恢复不出双栏；两者矛盾时以档位为准（档位是用户直接操作的维度）。
+    function restoreViewMode(mode, zoomLevel) {
+        const validMode = mode === "icons" || mode === "details"
+        if (validMode) {
+            pane.sessionViewMode = mode
+        }
+        const level = Number(zoomLevel)
+        if (isFinite(level) && level >= -2 && level <= 5) {
+            pane.sessionZoomLevel = Math.round(level)
+        }
+        if (pane.sessionZoomLevel > -99) {
+            pane.fileZoomLevel = pane.sessionZoomLevel
+        } else if (validMode) {
+            pane.fileZoomLevel = mode === "icons" ? 5 : -1
+        } else {
+            return
+        }
+        const modeFromLevel = pane.fileZoomLevel >= 0 ? "icons" : "details"
+        if (pane.viewMode !== modeFromLevel) {
+            pane.viewMode = modeFromLevel
         }
     }
 
@@ -144,7 +185,15 @@ Pane {
             }
             return
         }
-        pane.applyFileZoom(stored === undefined ? pane.defaultFileZoom() : stored)
+        // 没有目录记忆时：有会话视图/档位就用它，否则用设置默认档。
+        // 这一步会在恢复位置时被触发（restoreTabs → 换目录），所以必须认识会话值，
+        // 否则默认档推导会把刚恢复的 icons/双栏覆盖回 details。
+        const fallback = pane.sessionZoomLevel > -99
+                         ? pane.sessionZoomLevel
+                         : (pane.sessionViewMode !== ""
+                            ? (pane.sessionViewMode === "icons" ? 5 : -1)
+                            : pane.defaultFileZoom())
+        pane.applyFileZoom(stored === undefined ? fallback : stored)
     }
 
     /// Ctrl+滚轮 / 快捷键 / debug 探针共用的唯一入口：delta +1 放大、-1 缩小。
@@ -166,7 +215,7 @@ Pane {
             return
         }
         const anchor = pane.currentViewAnchorIndex()
-        pane.applyFileZoom(target)
+        pane.applyFileZoom(target, true)
         pane.rememberZoomForPath(pane.zoomMemoryKey.length > 0 ? pane.zoomMemoryKey : pane.locationUri)
         if (anchor >= 0) {
             Qt.callLater(function () {
@@ -187,7 +236,7 @@ Pane {
             pane.rememberZoomForPath("thispc:")
             return
         }
-        pane.applyFileZoom(5)
+        pane.applyFileZoom(5, true)
         pane.rememberZoomForPath(pane.zoomMemoryKey.length > 0 ? pane.zoomMemoryKey : pane.locationUri)
     }
 
@@ -379,6 +428,19 @@ Pane {
         property var selection: ({})
         property int anchorIndex: -1
         property int selectedCount: 0
+        /// selectedRows() 的缓存：state 每次会读 selectedRows + accentBarRows，
+        /// 两次都摊平 10 万行的话光一次 state 就要 400ms。按"选中表对象 + 选中数"作缓存键，
+        /// 选中集一变（每次都是新对象）自然失效。
+        property var rowsCache: []
+        property var rowsCacheSource: null
+        property int rowsCacheCount: -1
+        /// 选中表版本号：委托高亮/竖条绑定依赖它。框选增量更新时改的是同一个对象，
+        /// 只赋值 selection 不会通知（同一个引用），必须靠版本号推进来重算。
+        property int selectionVersion: 0
+        /// 框选增量状态：上一次框选用的基线对象 + 上一次矩形覆盖的行区间 [first,last]。
+        /// 拖动时每帧只处理区间差集，不做"复制整张选中表"的 O(选中数) 工作。
+        property var bandBase: null
+        property var bandRows: null
     }
 
     onShowHiddenChanged: {
@@ -609,18 +671,41 @@ Pane {
     }
 
     /// 当前目录里被选中的行号。选中真相是 privateState.selection（路径集合），
-    /// 这里只是按当前模型行序摊平成行号数组，供 state 断言。
+    /// 这里只是按当前模型行序摊平成行号数组，供 state/探针断言。
+    ///
+    /// 性能约束（10 万项目录）：
+    /// - 空选区直接返回 []，绝不为一次 state 遍历全表；
+    /// - 大选区（>16 行）不摊平：10 万项的行号数组既算不动也传不动（state 往返 ≤20ms）；
+    ///   断言用小选区即可（框选 3~9 行），大选区看 selectedCount；
+    /// - 小选区用 C++ 的 indexOfPath 反查（O(K×N) 但 K≤16），而不是遍历全表 O(N)；
+    /// - 结果按"选中表对象 + 选中数"缓存：accentBarRows 紧接着再问一次时直接复用。
     function selectedRows() {
         const rows = []
-        if (!tabbed.current) {
+        if (!tabbed.current || privateState.selectedCount === 0) {
             return rows
         }
-        const count = tabbed.current.count
-        for (let i = 0; i < count; ++i) {
-            if (pane.isRowSelected(i)) {
-                rows.push(i)
+        if (privateState.rowsCacheSource === privateState.selection
+                && privateState.rowsCacheCount === privateState.selectedCount) {
+            return privateState.rowsCache
+        }
+        if (privateState.selectedCount > 16) {
+            privateState.rowsCache = rows
+            privateState.rowsCacheSource = privateState.selection
+            privateState.rowsCacheCount = privateState.selectedCount
+            return rows
+        }
+        for (const key in privateState.selection) {
+            if (privateState.selection[key] === true) {
+                const index = tabbed.current.indexOfPath(key)
+                if (index >= 0) {
+                    rows.push(index)
+                }
             }
         }
+        rows.sort(function (a, b) { return a - b })
+        privateState.rowsCache = rows
+        privateState.rowsCacheSource = privateState.selection
+        privateState.rowsCacheCount = privateState.selectedCount
         return rows
     }
 
@@ -637,6 +722,7 @@ Pane {
     /// 与鼠标框选得到的选中集等价；返回 state 同款字段供断言。
     /// 注意：上面 probeBandSelectRows 是"框选 1000 行耗时"的另一条探针，别混用。
     function bandSelectRows(count) {
+        const started = Date.now()
         const total = tabbed.current ? tabbed.current.count : 0
         const n = Math.max(0, Math.min(Number(count) || 0, total))
         const map = ({})
@@ -646,12 +732,57 @@ Pane {
         privateState.selection = map
         privateState.anchorIndex = n > 0 ? 0 : -1
         syncSelectionCount()
+        const selectMs = Date.now() - started
+        const currentStarted = Date.now()
         pane.setCurrentIndex(n > 0 ? n - 1 : -1)
+        const currentMs = Date.now() - currentStarted
+        // selectMs：构造选中集（map + 计数）；currentMs：把当前行挪到末行（会实例化一个
+        // 离屏委托、刷新预览，量级和"选中"本身无关）。分开计时，避免把 UI 代价算进选区构造。
         return ({ "selectedCount": pane.selectedCount,
                   "selected": pane.selectedPaths(),
                   "selectedRows": pane.selectedRows(),
                   "accentBarRows": pane.accentBarRows(),
-                  "currentIndex": pane.currentRowIndex })
+                  "currentIndex": pane.currentRowIndex,
+                  "selectMs": selectMs,
+                  "currentMs": currentMs,
+                  "buildMs": Date.now() - started })
+    }
+
+    /// DEV ONLY：框选拖拽探针（debug-pipe 的 bandDragProbe 命令）。模拟"按住向下拖"：
+    /// 每步把矩形高度增加 dy，走与鼠标框选完全相同的 selectRowsInRect 路径（含 base 语义），
+    /// 但不注入任何鼠标事件。返回每步耗时统计，是量化拖动卡顿的唯一口径。
+    function bandDragProbe(steps, dy) {
+        const view = pane.activeFileView()
+        if (!view || !tabbed.current || tabbed.current.count <= 0) {
+            return ({ "steps": 0, "totalMs": 0, "maxStepMs": 0, "avgStepMs": 0,
+                      "selectedCount": pane.selectedCount })
+        }
+        const n = Math.max(1, Math.min(Number(steps) || 30, 300))
+        const stepPx = Number(dy) > 0 ? Number(dy) : 8
+        const base = pane.selectionSnapshot()
+        const times = []
+        const started = Date.now()
+        for (let i = 1; i <= n; ++i) {
+            const t0 = Date.now()
+            pane.selectRowsInRect(Qt.rect(0, 0, view.width, i * stepPx), base)
+            times.push(Date.now() - t0)
+        }
+        const totalMs = Date.now() - started
+        let maxStepMs = 0
+        let sum = 0
+        for (let i = 0; i < times.length; ++i) {
+            if (times[i] > maxStepMs) {
+                maxStepMs = times[i]
+            }
+            sum += times[i]
+        }
+        return ({ "steps": n, "totalMs": totalMs, "maxStepMs": maxStepMs,
+                  "avgStepMs": sum / times.length,
+                  "selectedCount": pane.selectedCount,
+                  "selectedRows": pane.selectedRows(),
+                  "accentBarRows": pane.accentBarRows(),
+                  "visibleDelegateCount": pane.visibleDelegateCount,
+                  "rowHeight": view.contentHeight / tabbed.current.count })
     }
 
     function setCurrentIndex(index) {
@@ -692,6 +823,8 @@ Pane {
             }
         }
         privateState.selectedCount = count
+        // 选中表重建后推进版本号：委托高亮/竖条绑定依赖它（见 privateState.selectionVersion）。
+        privateState.selectionVersion++
     }
 
     /// 清空选择必须连"当前项"一起退掉：预览绑定的是 selectionPath，而 selectionPath
@@ -710,6 +843,7 @@ Pane {
         privateState.selection = ({})
         privateState.anchorIndex = -1
         privateState.selectedCount = 0
+        privateState.selectionVersion++
         setCurrentIndex(-1)
     }
 
@@ -898,6 +1032,8 @@ Pane {
 
         if (pane.viewMode === "icons") {
             // 网格：每行 cols 个格子，先把矩形换算成行列区间，再逐行逐列落索引。
+            // 网格不做增量（行数少、列区间会让差集计算复杂）；同时清掉增量状态，
+            // 避免下一次切回列表时拿网格的区间做差集。
             const cols = Math.max(1, Math.floor(view.width / view.cellWidth))
             const rowHeight = view.cellHeight
             const lastRow = Math.floor((count - 1) / cols)
@@ -913,19 +1049,65 @@ Pane {
                     }
                 }
             }
-        } else {
-            // 列表：行高按"内容总高 / 行数"反推，行高将来变了这里不用跟着改。
-            const rowHeight = view.contentHeight / count
-            if (rowHeight > 0) {
-                const first = Math.max(0, Math.floor(top / rowHeight))
-                const last = Math.min(count - 1, Math.floor(bottom / rowHeight))
-                for (let index = first; index <= last; ++index) {
-                    map[tabbed.current.pathAt(index)] = true
-                }
-            }
+            privateState.bandBase = null
+            privateState.bandRows = null
+            privateState.selection = map
+            syncSelectionCount()
+            return
         }
 
+        // 列表 / 双栏：行高按"内容总高 / 行数"反推，行高将来变了这里不用跟着改。
+        const rowHeight = view.contentHeight / count
+        if (rowHeight <= 0) {
+            privateState.selection = map
+            syncSelectionCount()
+            return
+        }
+        const first = Math.max(0, Math.floor(top / rowHeight))
+        const last = Math.min(count - 1, Math.floor(bottom / rowHeight))
+
+        // 增量路径：同一个拖动（base 引用不变）且上一帧区间还在 → 只处理两帧区间的差集。
+        // 这样每帧代价是 O(|Δ区间|)，不随"已选中的总行数"增长（10 万行框选不退化）。
+        const prev = privateState.bandRows
+        if (base === privateState.bandBase && prev !== null) {
+            if (first === prev[0] && last === prev[1]) {
+                return
+            }
+            const sel = privateState.selection
+            let selected = privateState.selectedCount
+            for (let i = prev[0]; i <= prev[1]; ++i) {
+                if (i >= first && i <= last) {
+                    continue
+                }
+                const path = tabbed.current.pathAt(i)
+                if (sel[path] === true && !(base && base[path] === true)) {
+                    delete sel[path]
+                    --selected
+                }
+            }
+            for (let i = first; i <= last; ++i) {
+                if (i >= prev[0] && i <= prev[1]) {
+                    continue
+                }
+                const path = tabbed.current.pathAt(i)
+                if (sel[path] !== true) {
+                    sel[path] = true
+                    ++selected
+                }
+            }
+            privateState.selectedCount = selected
+            privateState.selectionVersion++
+            privateState.bandRows = [first, last]
+            return
+        }
+
+        // 全量路径：新拖动（base 变化）或第一次框选，按"基线 + 矩形覆盖行区间"重建。
+        for (let index = first; index <= last; ++index) {
+            map[tabbed.current.pathAt(index)] = true
+        }
         privateState.selection = map
+        privateState.bandBase = base
+        privateState.bandRows = [first, last]
         syncSelectionCount()
     }
 
@@ -1505,7 +1687,7 @@ Pane {
                 checkable: true
                 checked: pane.viewMode === "details" && !pane.twoColumnActive
                 focusPolicy: Qt.NoFocus
-                onClicked: pane.applyFileZoom(-1)
+                onClicked: pane.applyFileZoom(-1, true)
             }
             IconButton {
                 iconName: "view-grid"
@@ -1515,7 +1697,7 @@ Pane {
                 checkable: true
                 checked: pane.viewMode === "icons"
                 focusPolicy: Qt.NoFocus
-                onClicked: pane.applyFileZoom(5)
+                onClicked: pane.applyFileZoom(5, true)
             }
             IconButton {
                 iconName: pane.showHidden ? "visible" : "hidden"
@@ -1768,7 +1950,9 @@ Pane {
                 Rectangle {
                     anchors.fill: parent
                     anchors.leftMargin: pane.gutter
-                    color: privateState.selection[path] === true
+                    // 依赖 selectionVersion：框选增量更新的是同一个选中表对象，只赋值 selection
+                    // 不会通知绑定，版本号推进才能让高亮跟着区间变化重算。
+                    color: privateState.selectionVersion >= 0 && privateState.selection[path] === true
                            ? (pane.activePane ? "#2f4d76" : "#3a3a3a")
                            : (rowMouse.containsMouse ? "#242424" : "transparent")
                 }
@@ -1780,8 +1964,8 @@ Pane {
                     width: 3
                     height: parent.height
                     x: pane.gutter
-                    color: privateState.selection[path] === true && pane.activePane
-                           ? "#4c9aff" : "transparent"
+                    color: privateState.selectionVersion >= 0 && privateState.selection[path] === true
+                           && pane.activePane ? "#4c9aff" : "transparent"
                 }
 
                 // gutter 里的"正在预览"标记。它与选中态是两件事（查看器翻页会移动它却不动
@@ -2074,7 +2258,7 @@ Pane {
                     anchors.fill: parent
                     anchors.margins: 3
                     radius: 4
-                    color: privateState.selection[path] === true
+                    color: privateState.selectionVersion >= 0 && privateState.selection[path] === true
                            ? (pane.activePane ? "#2f4d76" : "#3a3a3a")
                            : (cellMouse.containsMouse ? "#242424" : "transparent")
                 }

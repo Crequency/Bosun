@@ -24,7 +24,11 @@
 ///   {"cmd":"key","key":"Key_Return|Key_Escape|Key_F5","modifier":"ctrl"}  名字按 Qt::Key 枚举（QMetaEnum）
 ///   {"cmd":"type","text":"note-05"}                             逐字符输入
 ///   {"cmd":"resize","width":1200,"height":800}
+///   {"cmd":"moveWindow","x":200,"y":120}                        DEV ONLY：挪窗口位置（窗口几何持久化验收用）
+///   {"cmd":"maximize"} / {"cmd":"restoreDown"}                   DEV ONLY：最大化/还原（会话里最大化状态验收用）
 ///   {"cmd":"shot","path":"D:/Temp/x.png"}                       窗口截图（不含原生子窗口）
+///   {"cmd":"addTab","target":"fs:D:/Temp"}                   DEV ONLY：在当前窗格新开页签（会话布局恢复验收）
+///   {"cmd":"viewMode","mode":"details|icons"}                DEV ONLY：切换当前窗格视图模式（同上）
 ///   {"cmd":"clearRegion","region":"top|bottom"}              DEV ONLY：清一个分栏的选中（转给 QML 同一条函数）
 ///   {"cmd":"band","region":"top|bottom"}                     DEV ONLY：在该分栏跑一次真实框选（同上）
 ///   {"cmd":"zoom","delta":1|-1}                              DEV ONLY：视图缩放，与 Ctrl+滚轮同一条函数

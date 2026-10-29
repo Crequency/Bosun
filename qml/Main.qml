@@ -8,7 +8,10 @@ ApplicationWindow {
 
     width: 1440
     height: 880
-    visible: true
+    /// 先不显示：启动时要读会话里的 x/y/宽高/最大化，**必须在窗口第一次显示前**摆好。
+    /// 否则会先按默认位置闪一下；分层窗口（Mica）显示后再改几何还会留下重画残影。
+    /// 真正的显示在 Component.onCompleted 末尾的 finishStartup() 里。
+    visible: false
     title: "Bosun"
 
     // 必须铺满整窗：header/footer 有内边距，最外几像素若没有绘制，Mica 会从缝里透出浅色带；
@@ -54,6 +57,9 @@ ApplicationWindow {
     property bool showHidden: SettingsStore.showHidden
     /// 右侧工具边栏：可见性、当前工具进会话；宽度以设置 settings.sidebar.width 为权威。
     property bool sidebarVisible: true
+    /// 左侧导航栏宽度：会话内记忆，拖动后 400ms 防抖落盘。
+    property int navWidth: 190
+    /// 右侧工具边栏内容宽（= settings.sidebar.width 的当前生效值）。
     property int sidebarWidth: SettingsStore.sidebarWidth
     property string sidebarTool: "preview"
     /// 正在预览的那一项：由预览面板决定（图片查看器翻页会改它），反向下发给各窗格画
@@ -119,6 +125,22 @@ ApplicationWindow {
                 return ({ "key": String(key), "value": value,
                           "now": String(settingsWindow.valueOf(String(key))) })
             }
+            if (action === "addTab") {
+                if (root.activePane) {
+                    root.activePane.addTab(String(key))
+                    return ({ "tabs": root.layoutSummary() })
+                }
+                return ({ "ok": false })
+            }
+            if (action === "viewMode") {
+                if (root.activePane && root.activePane.paneItem) {
+                    // 写 paneItem：PaneHost.viewMode 只是只读转发，写它不会生效。
+                    root.activePane.paneItem.viewMode = String(key)
+                    root.persistSession()
+                    return ({ "viewMode": String(key) })
+                }
+                return ({ "ok": false })
+            }
             if (action === "settingsPage") {
                 settingsWindow.pageId = String(key)
                 return ({ "page": settingsWindow.pageId })
@@ -175,10 +197,14 @@ ApplicationWindow {
         })
         // DEV ONLY：框选探针（bandSelect 命令）。按行号选中前 count 行，与鼠标框选
         // 得到的选中集等价；返回 selectedRows / accentBarRows / currentIndex 供断言。
-        debugBridge.setBandSelectHandler(function (count) {
+        debugBridge.setBandSelectHandler(function (count, dy) {
             const pane = root.activePane
             if (!pane || !pane.paneItem) {
                 return ({ "ok": false })
+            }
+            // 带 dy 的是 bandDragProbe（拖动 30 步的耗时统计），不带的仍是 bandSelect。
+            if (dy !== undefined) {
+                return pane.paneItem.bandDragProbe(Number(count), Number(dy))
             }
             return pane.paneItem.bandSelectRows(Number(count))
         })
@@ -273,8 +299,8 @@ ApplicationWindow {
                 // 选中态断言：当前行（无选中时必须 -1）、选中行号、以及"会画竖条的行号"。
                 // accentBarRows 必须 ⊆ selectedRows——竖条只表达选中，不表达 currentIndex。
                 "currentIndex": pane ? pane.currentRowIndex : -1,
-                "selectedRows": pane ? pane.selectedRows : [],
-                "accentBarRows": pane ? pane.accentBarRows : [],
+                "selectedRows": pane ? pane.selectedRowsList() : [],
+                "accentBarRows": pane ? pane.accentBarRowsList() : [],
                 "search": searchField.text,
                 "searchResults": root.searchResults.length,
                 "showHidden": root.showHidden,
@@ -306,6 +332,13 @@ ApplicationWindow {
                 // 设置窗口：是否打开 + 关键项当前值（验收断言用）。
                 // 标题栏三段布局的几何：验收要断言"齿轮不与搜索框/窗口按钮相交且间隔 ≥8"。
                 "windowSize": [root.width, root.height],
+                // 窗口几何与两侧栏宽度：窗口/侧栏持久化的验收断言用。
+                "windowGeometry": ({ "x": root.x, "y": root.y,
+                                     "width": root.width, "height": root.height,
+                                     "maximized": root.visibility === Window.Maximized }),
+                "navWidth": root.navWidth,
+                "toolWidth": root.sidebarWidth,
+                "layoutSummary": root.layoutSummary(),
                 "searchFieldRect": root.rectOf(searchField),
                 "settingsButtonRect": root.rectOf(settingsButton),
                 "captionButtonsRect": root.rectOf(captionRow),
@@ -378,6 +411,8 @@ ApplicationWindow {
             }
             root.sessionReady = true
             root.applyDemoSearch()
+            // --path 模式也要显示窗口（几何不恢复，用默认值）。
+            root.finishStartup()
             return
         }
         const saved = session.load()
@@ -392,15 +427,144 @@ ApplicationWindow {
                 root.sidebarTool = saved.sidebar.tool
             }
         }
-        if (saved.width !== undefined) {
-            root.width = saved.width
+        // 两个侧栏宽度：会话里存的是"上次窗口里实际多宽"，比 settings 的偏好值更贴近现状。
+        if (saved.sidebars) {
+            const nav = Number(saved.sidebars.nav)
+            if (isFinite(nav) && nav >= 150 && nav <= 320) {
+                root.navWidth = nav
+            }
+            const tool = Number(saved.sidebars.tool)
+            if (isFinite(tool) && tool >= 160 && tool <= 720) {
+                root.sidebarWidth = tool
+            }
         }
-        if (saved.height !== undefined) {
-            root.height = saved.height
-        }
+        root.restoreWindowState(saved)
         root.sessionReady = true
         root.persistSession()
         root.applyDemoSearch()
+        root.finishStartup()
+    }
+
+    /// 恢复窗口几何：x/y/宽高来自会话，**离屏保护**后应用；最大化交给 showMaximized。
+    ///
+    /// 为什么不在 restoreLayout 里做：窗口几何与面板布局是两件事，一个失败不该拖累另一个；
+    /// 而且这里要用到"当前有哪些屏幕"，必须在窗口对象已经存在之后才可靠。
+    function restoreWindowState(saved) {
+        if (!saved || !saved.window) {
+            return
+        }
+        const win = saved.window
+        const width = Number(win.width)
+        const height = Number(win.height)
+        const x = Number(win.x)
+        const y = Number(win.y)
+        if (!isFinite(width) || !isFinite(height) || !isFinite(x) || !isFinite(y)) {
+            return
+        }
+        const rect = root.clampWindowRect({ "x": x, "y": y, "width": width, "height": height })
+        root.x = rect.x
+        root.y = rect.y
+        root.width = rect.width
+        root.height = rect.height
+        root.pendingMaximized = win.maximized === true
+    }
+
+    /// 待恢复的最大化状态：等窗口真正显示时再 showMaximized（先 show 再最大化会有一次闪烁）。
+    property bool pendingMaximized: false
+
+    /// 最近一次"窗口态"几何。
+    /// 最大化时 root.width/root.height 是最大化后的尺寸，如果直接存进会话，
+    /// 下次从最大化还原出来的窗口会是全屏大小。所以落盘用这份窗口态快照。
+    property var lastWindowedGeometry: null
+
+    /// 当前屏幕的可用区：用 Screen 附加属性读一次缓存下来。
+    /// 不能在函数里写 root.screen.availableGeometry——QWindow::screen 暴露到 QML 是 undefined，
+    /// 附加属性 Screen 才是可靠入口。
+    readonly property rect screenAvailableRect: Screen.availableGeometry
+
+    /// 当前所有屏幕的矩形（逻辑像素）。
+    ///
+    /// 注意属性名：Qt.application.screens 里的元素是 QQuickScreenInfo，它只有 width/height/
+    /// virtualX/virtualY；availableGeometry 只在 Screen 附加属性上才有（写错就是 undefined 崩在 .x）。
+    function screenRects() {
+        const out = []
+        const screens = Qt.application.screens
+        for (let i = 0; i < screens.length; ++i) {
+            const item = screens[i]
+            const width = item.width !== undefined ? item.width : 0
+            const height = item.height !== undefined ? item.height : 0
+            if (!(width > 0) || !(height > 0)) {
+                continue
+            }
+            out.push({
+                "x": item.virtualX !== undefined ? item.virtualX : 0,
+                "y": item.virtualY !== undefined ? item.virtualY : 0,
+                "width": width,
+                "height": height
+            })
+        }
+        if (out.length === 0) {
+            const fallback = root.screenAvailableRect
+            out.push({ "x": fallback.x, "y": fallback.y,
+                       "width": fallback.width, "height": fallback.height })
+        }
+        return out
+    }
+
+    /// 离屏保护：窗口矩形与任何屏幕可用区都不相交时（外接屏拔掉了），退回主屏居中；
+    /// 尺寸夹到 900×600 ~ 屏幕可用区之间。
+    function clampWindowRect(rect) {
+        const screens = root.screenRects()
+        const minWidth = 900
+        const minHeight = 600
+        if (screens.length === 0) {
+            return ({ "x": rect.x, "y": rect.y,
+                      "width": Math.max(minWidth, rect.width),
+                      "height": Math.max(minHeight, rect.height) })
+        }
+        // 落点优先用窗口当前屏幕的**可用区**（要减掉任务栏），拿不到就退回第一个屏幕的整块矩形。
+        const available = root.screenAvailableRect
+        const home = available.width > 0
+                     ? { "x": available.x, "y": available.y,
+                         "width": available.width, "height": available.height }
+                     : screens[0]
+
+        let target = rect
+        let visible = false
+        for (let i = 0; i < screens.length; ++i) {
+            const screen = screens[i]
+            const overlapWidth = Math.min(rect.x + rect.width, screen.x + screen.width)
+                                 - Math.max(rect.x, screen.x)
+            const overlapHeight = Math.min(rect.y + rect.height, screen.y + screen.height)
+                                  - Math.max(rect.y, screen.y)
+            if (overlapWidth > 32 && overlapHeight > 32) {
+                visible = true
+                break
+            }
+        }
+        if (!visible) {
+            // 完全离屏：回到主屏居中，尺寸也按主屏夹一遍。
+            const width = Math.max(minWidth, Math.min(rect.width, home.width))
+            const height = Math.max(minHeight, Math.min(rect.height, home.height))
+            target = ({ "x": home.x + Math.round((home.width - width) / 2),
+                        "y": home.y + Math.round((home.height - height) / 2),
+                        "width": width, "height": height })
+        }
+        const width = Math.max(minWidth, target.width)
+        const height = Math.max(minHeight, target.height)
+        return ({ "x": target.x, "y": target.y, "width": width, "height": height })
+    }
+
+    /// 窗口第一次显示：先摆几何，最大化状态用 showMaximized（而不是 show 之后再最大化）。
+    function finishStartup() {
+        if (root.visible) {
+            return
+        }
+        if (root.pendingMaximized) {
+            root.showMaximized()
+        } else {
+            root.show()
+        }
     }
 
     // 会话恢复是在首帧之后才把宽高改成上次保存的值，DWM 不会跟着补画窗口框架，
@@ -466,6 +630,72 @@ ApplicationWindow {
         onTriggered: root.persistSession()
     }
 
+    /// 窗口移动/缩放的落盘防抖：拖动过程中每帧写一次 QSaveFile 会打满磁盘，
+    /// 停手 500ms 后才写一次。最大化/还原是离散动作，见下面的 onVisibilityChanged。
+    Timer {
+        id: windowGeometryPersist
+        interval: 500
+        repeat: false
+        onTriggered: root.persistSession()
+    }
+
+    onXChanged: {
+        root.rememberWindowedGeometry()
+        if (root.sessionReady) {
+            windowGeometryPersist.restart()
+        }
+    }
+    onYChanged: {
+        root.rememberWindowedGeometry()
+        if (root.sessionReady) {
+            windowGeometryPersist.restart()
+        }
+    }
+    onWidthChanged: {
+        root.rememberWindowedGeometry()
+        if (root.sessionReady) {
+            windowGeometryPersist.restart()
+        }
+    }
+    onHeightChanged: {
+        root.rememberWindowedGeometry()
+        if (root.sessionReady) {
+            windowGeometryPersist.restart()
+        }
+    }
+
+    /// 只在窗口态记录几何；最大化/最小化的尺寸不进快照。
+    /// 窗口还没显示时也跳过：启动恢复那一串赋值会把中间值记进来。
+    function rememberWindowedGeometry() {
+        if (!root.visible || root.visibility !== Window.Windowed) {
+            return
+        }
+        root.lastWindowedGeometry = ({ "x": root.x, "y": root.y,
+                                       "width": root.width, "height": root.height })
+    }
+    /// 最大化/还原没有"拖动过程"，立即落盘；最小化不算几何变化，跳过。
+    onVisibilityChanged: {
+        if (!root.sessionReady) {
+            return
+        }
+        if (root.visibility === Window.Maximized) {
+            root.persistSession()
+            return
+        }
+        if (root.visibility === Window.Windowed) {
+            // 从最大化还原：我们是"先摆窗口态尺寸、再 showMaximized"，Qt 记的 normalGeometry
+            // 会变成最大化后的边界，还原出来就是全屏大小。用自己记的窗口态几何纠回来。
+            const geometry = root.lastWindowedGeometry
+            if (geometry !== null) {
+                root.x = geometry.x
+                root.y = geometry.y
+                root.width = geometry.width
+                root.height = geometry.height
+            }
+            root.persistSession()
+        }
+    }
+
     function persistSession() {
         if (!root.sessionReady || bootPath.length > 0) {
             return
@@ -478,6 +708,21 @@ ApplicationWindow {
                 "activePaneId": root.activePaneId,
                 "nextSerial": root.nextPaneSerial
             },
+            /// 窗口几何：x/y 是窗口自身坐标（多屏下是虚拟桌面坐标，可能为负）。
+            /// 宽高优先用"窗口态"快照：最大化时存全屏尺寸，还原后窗口会变全屏大小。
+            "window": {
+                "x": root.lastWindowedGeometry !== null ? root.lastWindowedGeometry.x : root.x,
+                "y": root.lastWindowedGeometry !== null ? root.lastWindowedGeometry.y : root.y,
+                "width": root.lastWindowedGeometry !== null ? root.lastWindowedGeometry.width : root.width,
+                "height": root.lastWindowedGeometry !== null ? root.lastWindowedGeometry.height : root.height,
+                "maximized": root.visibility === Window.Maximized
+            },
+            /// 两个侧栏各自的宽度：左导航 / 右工具面板。
+            "sidebars": {
+                "nav": root.navWidth,
+                "tool": root.sidebarWidth
+            },
+            /// 旧字段保留一份：旧版本读回时不会丢宽高（新代码只读 window/sidebars）。
             "width": root.width,
             "height": root.height,
             "sidebar": {
@@ -559,11 +804,14 @@ ApplicationWindow {
                 "locationUri": host.locationUri,
                 "entryCount": host.entryCount,
                 "addressText": host.addressText,
+                // 视图恢复的直接断言依据：会话里的 viewMode + 档位（双栏靠档位区分）。
+                "viewMode": host.viewMode,
+                "zoomLevel": host.paneItem ? host.paneItem.fileZoomLevel : -1,
                 // 每个窗格各自的选中态：分栏后两个窗格互不污染。
                 "selectedCount": host.selectedCount,
                 "currentIndex": host.currentRowIndex,
-                "selectedRows": host.selectedRows,
-                "accentBarRows": host.accentBarRows
+                "selectedRows": host.selectedRowsList(),
+                "accentBarRows": host.accentBarRowsList()
             })
         }
         return out
@@ -627,6 +875,17 @@ ApplicationWindow {
         }
     }
 
+    /// 恢复后把会话状态补给已注册的 PaneHost（见 restoreLayout 的注释）。
+    function applyPaneStatesToHosts() {
+        const ids = root.paneIds()
+        for (let i = 0; i < ids.length; ++i) {
+            const host = root.paneHosts[ids[i]]
+            if (host) {
+                host.applyState(root.paneStates[ids[i]])
+            }
+        }
+    }
+
     /// 把每个窗格当前的页签/路径抄进 paneStates。结构变化前必须先跑一次：
     /// 窗格会被重建，重建时能拿到的最新状态只有这里存下来的。
     function capturePaneStates() {
@@ -643,7 +902,11 @@ ApplicationWindow {
                 ? ({ "tabs": host.serializeTabs(),
                      "locationUri": host.locationUri,
                      "path": host.paneItem.currentPath,
-                     "viewMode": host.viewMode, "thisPcRatio": host.thisPcSplitRatio })
+                     "viewMode": host.viewMode,
+                     // 档位也要进会话：双栏（-2）与列表（-1）的 viewMode 都是 details，
+                     // 只存 viewMode 恢复不出双栏。
+                     "zoomLevel": host.paneItem ? host.paneItem.fileZoomLevel : -1,
+                     "thisPcRatio": host.thisPcSplitRatio })
                 : old
         }
         root.paneStates = next
@@ -775,7 +1038,9 @@ ApplicationWindow {
                                      "index": 0 }],
                            "locationUri": locationUri,
                            "path": readablePath,
-                           "viewMode": host ? host.viewMode : startupView })
+                           // 视图不继承原窗格：新窗格是"没有会话状态"的那一类，按设置默认值走。
+                           // 写 viewMode 会让新窗格沿用旧窗格的 details，设置里的默认视图就不生效了。
+                           "viewMode": "" })
         root.paneStates = states
         root.nextPaneSerial = root.nextPaneSerial + 1
         root.layoutTree = root.replacePaneNode(root.layoutTree, id, ({
@@ -825,6 +1090,11 @@ ApplicationWindow {
             root.nextPaneSerial = saved.layout.nextSerial || 2
             root.layoutTree = saved.layout.tree
             root.layoutVersion++
+            // PaneHost 的 onCompleted 早于这里执行（子项先完成）：单窗格、树结构又与默认
+            // 相同的情况下布局不会重建，PaneHost 读到的还是空状态（默认路径/默认视图）。
+            // 这里把晚到的会话状态补给已经存在的窗格；重建出来的窗格由自己的
+            // onCompleted 应用（applyState 用 state 引用做幂等键，不会重复恢复）。
+            root.applyPaneStatesToHosts()
             return
         }
         // 旧会话（左右两个固定窗格）迁移：某一侧没有页签就退化成单窗格。
@@ -926,6 +1196,26 @@ ApplicationWindow {
     /// 设置窗口：没有保存按钮，控件一变就走 onSettingChanged → applySetting 立刻作用到界面。
     function openSettings() {
         settingsWindow.open()
+    }
+
+    /// 布局摘要：窗格数 + 每个窗格的页签数与视图模式。
+    /// 先 captureLayout 一次，保证读到的是当前真实状态（不是上一次落盘时的快照）。
+    function layoutSummary() {
+        root.captureLayout()
+        const panes = []
+        const states = root.paneStates
+        for (const id in states) {
+            const state = states[id]
+            panes.push({
+                "id": String(id),
+                "tabs": state && state.tabs ? state.tabs.length : 0,
+                "viewMode": state && state.viewMode ? String(state.viewMode) : ""
+            })
+        }
+        panes.sort(function (left, right) {
+            return left.id < right.id ? -1 : (left.id > right.id ? 1 : 0)
+        })
+        return ({ "paneCount": panes.length, "panes": panes })
     }
 
     /// 控件在窗口客户区里的矩形，用 [x, y, w, h] 数组表示。
@@ -1449,11 +1739,27 @@ ApplicationWindow {
             }
         }
 
+        /// 左导航宽度落盘防抖：拖动过程只改内存，停手 400ms 后写会话。
+        Timer {
+            id: navWidthPersist
+            interval: 400
+            repeat: false
+            onTriggered: root.persistSession()
+        }
+
         NavigationSidebar {
             id: navSidebar
-            SplitView.preferredWidth: 190
+            SplitView.preferredWidth: root.navWidth
             SplitView.minimumWidth: 150
             SplitView.maximumWidth: 320
+            /// 拖动结束后把实际宽度记到 navWidth（首帧布局会给最小值，等 sidebarWidthReady 之后才认）。
+            onWidthChanged: {
+                if (root.sidebarWidthReady && width >= 150 && width <= 320
+                        && Math.abs(root.navWidth - width) >= 1) {
+                    root.navWidth = width
+                    navWidthPersist.restart()
+                }
+            }
             /// 当前位置：fs 路径用于盘符高亮，Location URI 用于树自动展开与「此电脑」高亮。
             currentPath: root.activePane ? root.activePane.currentPath : ""
             currentLocationUri: root.activePane ? root.activePane.locationUri : ""
