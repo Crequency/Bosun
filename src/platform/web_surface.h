@@ -1,64 +1,75 @@
 #pragma once
 
-#include <QImage>
-#include <QRect>
+#include <QObject>
 #include <QString>
 #include <QStringList>
+#include <QVariantList>
 #include <QVariantMap>
+#include <QtQml/qqmlregistration.h>
 
-#include <functional>
 #include <memory>
 
-/// 单一可移动的 WebView2 渲染面（ADR 0013 / P0 spike）。
+class QQuickItem;
+class QQuickWindow;
+class QTimer;
+
+/// 预览窗格的 WebView2 渲染面（ADR 0013 / P1 组件化）。
 ///
-/// 这个类只做「把一块 WebView2 嵌进我们窗口的指定矩形」这件事，不掺预览业务：
-///  - 运行时 LoadLibraryW 加载 WebView2Loader.dll（MinGW 没有 SDK 的 import lib）；
-///  - 手写 ABI 见 webview2_abi.h —— 槽位顺序来自 WebView2 SDK 的 IDL，不可删改；
-///  - 自定义协议 bosun:// 由 add_WebResourceRequestedFilter + WebResourceRequested 拦截，
-///    文件内容由宿主从 --web-root 读取，**支持 Range（206 + Content-Range）**；
-///  - 快捷键挂在 ICoreWebView2Controller::add_AcceleratorKeyPressed（CoreWebView2 上没有这个事件）；
-///  - put_Bounds 用物理像素；put_RasterizationScale 需要 ICoreWebView2Controller3。
+/// 与 P0 spike 的区别：不再是 main 里的探针函数，而是一个 QML 可用的组件：
+///  - attach(QQuickItem*) 绑定容器，自己跟随容器几何/可见性（滚动仍由页面内部处理）；
+///  - 按需创建：attach 不立刻创建 WebView2，第一次 navigatePreview()/setSelection() 才启动；
+///  - destroySurface() 手动销毁（P2 再做空闲自动销毁），销毁后可以再次创建；
+///  - 资源协议：https://bosun.local/app/* 走 QRC，https://bosun.local/file/<编码后的绝对路径>
+///    走宿主白名单（setAllowedRoots），越权一律 403；
+///  - 快捷键白名单（Ctrl+F / Ctrl+A / Delete / F2 / Enter / Backspace / Alt+←→）命中后
+///    Handled=true 并发 accelerator 信号，其余键放行；
+///  - 页面 → 宿主消息走 WebMessageReceived，解析 {type:"ready"|"command"|"state"} 后转成信号。
 ///
-/// 所有 WebView2 回调都在创建它的线程（GUI 线程）上派发，Qt 事件循环负责泵消息。
-class WebSurface
+/// 几何约束（和 ADR 的结论一致）：
+///  - QQuickItem 的 scene 坐标本来就是 DIP；put_Bounds 也吃 DIP，所以 bounds = mapRectToScene
+///    （不要再乘 devicePixelRatio，那是 RasterizationScale 的事）；
+///  - put_RasterizationScale = window->effectiveDevicePixelRatio()，150% 下才清晰；
+///  - 容器/窗口不可见时 put_IsVisible(false)，省掉渲染与合成开销。
+class WebSurface : public QObject
 {
+    Q_OBJECT
+    QML_ELEMENT
+
+    Q_PROPERTY(bool ready READ ready NOTIFY stateChanged)
+    Q_PROPERTY(QString backendState READ backendState NOTIFY stateChanged)
+
 public:
-    WebSurface();
-    ~WebSurface();
+    explicit WebSurface(QObject *parent = nullptr);
+    ~WebSurface() override;
 
-    WebSurface(const WebSurface &) = delete;
-    WebSurface &operator=(const WebSurface &) = delete;
+    /// 应用级实例：debug-pipe 探针与 --self-test 用（QML 侧也可以直接实例化）。
+    static WebSurface *instance();
 
-    /// 允许读取的目录（只允许该目录下的相对路径）。
-    void setWebRoot(const QString &root);
+    bool ready() const;
+    QString backendState() const;
 
-    /// 在 parentHwnd 里创建 WebView2；boundsPx 是父窗口客户区物理像素。
-    /// onReady 在首次导航完成（成功或失败）时回调。
-    void start(HWND parentHwnd, const QRect &boundsPx, double rasterizationScale,
-               std::function<void(bool ok, const QString &error)> onReady);
+    Q_INVOKABLE bool attach(QQuickItem *container);
+    Q_INVOKABLE void detach();
 
-    void setBounds(const QRect &boundsPx);
-    /// 返回 false 表示当前 Runtime 不支持 Controller3（DPI 会退化成由系统缩放）。
-    bool setRasterizationScale(double scale);
+    Q_INVOKABLE void setAllowedRoots(const QStringList &roots);
+    Q_INVOKABLE QStringList allowedRoots() const;
+    Q_INVOKABLE bool isPathAllowed(const QString &absolutePath) const;
 
-    void navigate(const QString &uri);
+    Q_INVOKABLE void setSelection(const QVariantList &items);
+    Q_INVOKABLE void navigatePreview();
+    Q_INVOKABLE void destroySurface();
 
-    bool isReady() const;
-    bool navigationFinished() const;
-    bool navigationSucceeded() const;
-    int webErrorStatus() const;
+    Q_INVOKABLE QVariantMap probeReport() const;
 
-    /// 抓父窗口里 WebView 所在矩形（物理像素，屏幕坐标）；返回 nonBackgroundPercent 供探针判断。
-    QImage capture(int *nonBackgroundPercent) const;
+    /// 纯函数：白名单按键 → action 名（空串 = 放行）。自测用它覆盖 Handled 分支。
+    Q_INVOKABLE QString acceleratorAction(int virtualKey, bool control, bool alt, bool shift) const;
 
-    QVariantMap probeReport() const;
-
-    /// 关掉控制器并释放所有 COM/WinRT 引用（探针退出前调用，避免 WebView2 子进程滞留）。
-    void shutdown();
-
-    /// cpp 里的 COM 回调需要拿到实现；公开声明只是因为这点（同 pdf_render 的写法）。
-    struct Private;
+signals:
+    void command(const QString &name, const QVariantMap &payload);
+    void accelerator(const QString &name);
+    void stateChanged();
 
 private:
+    struct Private;
     std::unique_ptr<Private> d;
 };

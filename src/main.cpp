@@ -14,6 +14,7 @@
 
 #include "platform/gpu_info.h"
 #include "platform/keyboard_state.h"
+#include <QThread>
 #include <QTimer>
 
 #include <QElapsedTimer>
@@ -453,6 +454,95 @@ int runSelfTest()
         }
     }
 
+// 12. WebSurface（ADR 0013 P1 组件）：白名单 / 快捷键映射 / 二次创建销毁
+    {
+        WebSurface *surface = WebSurface::instance();
+        check(surface->acceleratorAction(0x46, true, false, false) == QStringLiteral("find"),
+              QStringLiteral("webSurface: Ctrl+F -> find"));
+        check(surface->acceleratorAction(0x41, true, false, false) == QStringLiteral("selectAll"),
+              QStringLiteral("webSurface: Ctrl+A -> selectAll"));
+        check(surface->acceleratorAction(0x2E, false, false, false) == QStringLiteral("delete"),
+              QStringLiteral("webSurface: Delete -> delete"));
+        check(surface->acceleratorAction(0x71, false, false, false) == QStringLiteral("rename"),
+              QStringLiteral("webSurface: F2 -> rename"));
+        check(surface->acceleratorAction(0x0D, false, false, false) == QStringLiteral("open"),
+              QStringLiteral("webSurface: Enter -> open"));
+        check(surface->acceleratorAction(0x08, false, false, false) == QStringLiteral("back"),
+              QStringLiteral("webSurface: Backspace -> back"));
+        check(surface->acceleratorAction(0x25, false, true, false)
+                  == QStringLiteral("navBack"),
+              QStringLiteral("webSurface: Alt+Left -> navBack"));
+        check(surface->acceleratorAction(0x27, false, true, false)
+                  == QStringLiteral("navForward"),
+              QStringLiteral("webSurface: Alt+Right -> navForward"));
+        check(surface->acceleratorAction(0x5A, true, false, false).isEmpty(),
+              QStringLiteral("webSurface: 非白名单按键放行"));
+
+        surface->setAllowedRoots({QStringLiteral("D:/Temp/Bosun-Test")});
+        check(surface->isPathAllowed(QStringLiteral("D:/Temp/Bosun-Test/preview-mix/real-01.pdf")),
+              QStringLiteral("webSurface: 白名单内路径允许"));
+        check(!surface->isPathAllowed(QStringLiteral("C:/Windows/win.ini")),
+              QStringLiteral("webSurface: 越权 1（C:/Windows）被拒"));
+        check(!surface->isPathAllowed(QStringLiteral("D:/Temp/Other/x.png")),
+              QStringLiteral("webSurface: 越权 2（非根目录）被拒"));
+        check(!surface->isPathAllowed(QStringLiteral("D:/Temp/Bosun-Test/../secret.txt")),
+              QStringLiteral("webSurface: 越权 3（.. 上跳）被拒"));
+
+        QQuickWindow window;
+        window.resize(800, 600);
+        window.create();
+        auto *container = new QQuickItem(window.contentItem());
+        container->setPosition(QPointF(20, 20));
+        container->setSize(QSizeF(600, 400));
+
+        const auto waitReady = [](WebSurface *candidate) {
+            QElapsedTimer timer;
+            timer.start();
+            while (!candidate->ready() && timer.elapsed() < 20000) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+                QThread::msleep(20);
+            }
+            return candidate->ready();
+        };
+
+        check(surface->attach(container), QStringLiteral("webSurface: attach 容器"));
+        const qint64 rssBeforeCreate = surface->probeReport().value(QStringLiteral("rssNow")).toLongLong();
+        surface->navigatePreview();
+        check(waitReady(surface), QStringLiteral("webSurface: 首次创建 ready"));
+        if (surface->ready()) {
+            const QVariantMap report = surface->probeReport();
+            const QVariantList bounds = report.value(QStringLiteral("bounds")).toList();
+            check(bounds.size() == 4 && bounds.value(2).toInt() > 0,
+                  QStringLiteral("webSurface: bounds 已跟随容器"));
+            check(report.value(QStringLiteral("rasterizationScale")).toDouble() > 0.5,
+                  QStringLiteral("webSurface: rasterizationScale 有效"));
+            qInfo().noquote() << "[webSurface] bounds=" << bounds
+                              << "envCreateMs=" << report.value(QStringLiteral("envCreateMs")).toLongLong();
+        }
+        surface->destroySurface();
+        check(!surface->ready(), QStringLiteral("webSurface: destroySurface 后不再 ready"));
+
+        surface->navigatePreview();
+        check(waitReady(surface), QStringLiteral("webSurface: 二次创建 ready"));
+        surface->destroySurface();
+        const qint64 rssAfterDestroy =
+            surface->probeReport().value(QStringLiteral("rssNow")).toLongLong();
+        if (rssBeforeCreate > 0 && rssAfterDestroy > 0) {
+            const qint64 growth = rssAfterDestroy - rssBeforeCreate;
+            qInfo().noquote() << "[webSurface] RSS before/after(MB)="
+                              << (rssBeforeCreate / (1024.0 * 1024.0)) << "/"
+                              << (rssAfterDestroy / (1024.0 * 1024.0));
+            check(growth < 50LL * 1024 * 1024,
+                  QStringLiteral("webSurface: 二次创建/销毁 RSS 增长 < 50MB"));
+        }
+        const QString userDataDir = QDir::tempPath()
+                                    + QStringLiteral("/bosun-webview-%1")
+                                          .arg(QCoreApplication::applicationPid());
+        check(!QDir(userDataDir).exists(),
+              QStringLiteral("webSurface: destroy 后 user data 临时目录已清理"));
+        surface->setAllowedRoots({});
+    }
+
     // 9. 清理
     runAndWait([&]() { ops.removePermanently({base}); });
     check(!QDir(base).exists(), QStringLiteral("removePermanently 清理临时目录"));
@@ -460,73 +550,6 @@ int runSelfTest()
     qInfo().noquote() << (g_failures == 0 ? "SELF-TEST: ALL PASSED"
                                           : QStringLiteral("SELF-TEST: %1 FAILED").arg(g_failures));
     return g_failures == 0 ? 0 : 1;
-}
-
-/// P0 spike：把 WebView2 渲染面嵌进主窗口，跑一遍导航 + 资源拦截，打印 JSON 探针并退出。
-void runWebViewProbe(QQuickWindow *window, const QString &webRoot)
-{
-    auto surface = std::make_shared<WebSurface>();
-    surface->setWebRoot(webRoot);
-
-    // put_Bounds 在官方语义里是 DIP：容器矩形 = 客户区物理像素 / devicePixelRatio。
-    // RasterizationScale 保持物理 DPR，两者配合才是 150% 下不糊、不错位的写法。
-    const qreal ratio = window->devicePixelRatio();
-    RECT client{};
-    GetClientRect(reinterpret_cast<HWND>(window->winId()), &client);
-    const int clientWidth = client.right - client.left;
-    const int clientHeight = client.bottom - client.top;
-    const QRect bounds(qRound(40.0 / ratio), qRound(120.0 / ratio),
-                       qMax(300, qRound((clientWidth - 80) / ratio)),
-                       qMax(200, qRound((clientHeight - 180) / ratio)));
-
-    const auto finish = [surface](const QString &note) {
-        int nonBackground = -1;
-        const QImage image = surface->capture(&nonBackground);
-        if (!image.isNull()) {
-            image.save(QStringLiteral("D:/Temp/webview-probe.png"));
-        }
-        QJsonObject report = QJsonObject::fromVariantMap(surface->probeReport());
-        report.insert(QStringLiteral("pdfRendered"), nonBackground);
-        report.insert(QStringLiteral("usedScheme"), QStringLiteral("https"));
-        report.insert(QStringLiteral("note"), note);
-        report.insert(QStringLiteral("screenshot"), QStringLiteral("D:/Temp/webview-probe.png"));
-        qInfo().noquote() << "WEBVIEW_PROBE"
-                          << QString::fromUtf8(
-                                 QJsonDocument(report).toJson(QJsonDocument::Compact));
-        surface->shutdown(); // 先关控制器，避免 msedgewebview2 子进程滞留
-        QCoreApplication::quit();
-    };
-
-    surface->start(reinterpret_cast<HWND>(window->winId()), bounds, ratio,
-                   [surface, finish](bool ok, const QString &error) {
-                       if (!ok) {
-                           qInfo().noquote() << "WEBVIEW_PROBE start failed:" << error;
-                           finish(QStringLiteral("start-failed"));
-                           return;
-                       }
-                       // ADR 0013 P0 修正：不做自定义 scheme，统一走 https 虚拟主机 +
-                       // WebResourceRequested 拦截（Range/206 已验证）。
-                       surface->navigate(QStringLiteral("https://bosun.local/app/index.html"));
-                       auto *timer = new QTimer();
-                       timer->setInterval(200);
-                       auto attempts = std::make_shared<int>(0);
-                       QObject::connect(timer, &QTimer::timeout,
-                                        [surface, finish, timer, attempts]() {
-                                            if (!surface->navigationFinished()) {
-                                                if (++*attempts > 100) {
-                                                    timer->stop();
-                                                    finish(QStringLiteral("navigation-timeout"));
-                                                }
-                                                return;
-                                            }
-                                            timer->stop();
-                                            // 主框架完成后再给 iframe / PDF 阅读器一点时间。
-                                            QTimer::singleShot(2500, timer, [finish]() {
-                                                finish(QStringLiteral("done"));
-                                            });
-                                        });
-                       timer->start();
-                   });
 }
 
 /// 全盘搜索的命令行验证入口：不依赖窗口，把查询串原样交给 Everything 并打印命中，
@@ -659,15 +682,6 @@ int main(int argc, char *argv[])
         QStringLiteral("DEV ONLY: trigger a crash after ~1.5s to verify the crash reporter. "
                        "One of: access, terminate, fatal."),
         QStringLiteral("kind"));
-    QCommandLineOption webViewProbeOption(
-        QStringLiteral("webview-probe"),
-        QStringLiteral("DEV ONLY: embed one WebView2 surface, run the P0 spike probe, print JSON "
-                       "and quit."));
-    QCommandLineOption webRootOption(
-        QStringLiteral("web-root"),
-        QStringLiteral("Directory that bosun://file/... is allowed to read "
-                       "(default D:/Temp/Bosun-Test)."),
-        QStringLiteral("dir"));
     parser.addOption(shotOption);
     parser.addOption(selfTestOption);
     parser.addOption(viewOption);
@@ -685,8 +699,6 @@ int main(int argc, char *argv[])
     parser.addOption(nativeFrameOption);
     parser.addOption(noCrashHelperOption);
     parser.addOption(crashTestOption);
-    parser.addOption(webViewProbeOption);
-    parser.addOption(webRootOption);
     parser.process(app);
 
     // ---- 数据目录（--data-dir > 开发实例 ~/.dev/bosun > 安装版 ~/.bosun）----
@@ -808,6 +820,9 @@ int main(int argc, char *argv[])
     // 原生预览池：QML 可以按需用 previewHostPool，debug 探针与 --self-test 共用同一个实例。
     engine.rootContext()->setContextProperty(QStringLiteral("previewHostPool"),
                                              PreviewHostPool::instance());
+    // WebView2 预览渲染面（ADR 0013 P1）：QML 侧 attach 到自己的 Item，按需创建。
+    engine.rootContext()->setContextProperty(QStringLiteral("webSurface"),
+                                             WebSurface::instance());
     // PDF 页面渲染：image://pdfpage/<encodeURIComponent(path)>?page=N&width=W 交给 QML Image。
     // 不用原生子窗口，滚动/旋转/镜像全部由 QML 的 Image + transform 完成。
     engine.addImageProvider(QStringLiteral("pdfpage"),
@@ -917,14 +932,6 @@ int main(int argc, char *argv[])
     if (!engine.rootObjects().isEmpty()) {
         if (auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst())) {
             graphicsInfo->attach(window);
-            if (parser.isSet(webViewProbeOption)) {
-                const QString webRoot = parser.value(webRootOption).isEmpty()
-                                            ? QStringLiteral("D:/Temp/Bosun-Test")
-                                            : parser.value(webRootOption);
-                QTimer::singleShot(2500, window, [window, webRoot]() {
-                    runWebViewProbe(window, webRoot);
-                });
-            }
         }
     }
 

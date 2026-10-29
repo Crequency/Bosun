@@ -52,6 +52,8 @@ struct ICoreWebView2RasterizationScaleChangedEventHandler;
 struct ICoreWebView2ScriptDialogOpeningEventArgs;
 struct ICoreWebView2ScriptDialogOpeningEventHandler;
 struct ICoreWebView2Settings;
+struct ICoreWebView2Settings2;
+struct ICoreWebView2Settings3;
 struct ICoreWebView2SourceChangedEventArgs;
 struct ICoreWebView2SourceChangedEventHandler;
 struct ICoreWebView2WebMessageReceivedEventArgs;
@@ -1120,6 +1122,30 @@ typedef COREWEBVIEW2_WEB_RESOURCE_CONTEXT COREWEBVIEW2_WEB_RESOURCE_CONTEXT;
         
         virtual /* [propput] */ HRESULT STDMETHODCALLTYPE put_IsBuiltInErrorPageEnabled( 
             /* [in] */ BOOL enabled) = 0;
+        
+    };
+
+    MIDL_INTERFACE("ee9a0f68-f46c-4e32-ac23-ef8cac224d2a")
+    ICoreWebView2Settings2 : public ICoreWebView2Settings
+    {
+    public:
+        virtual /* [propget] */ HRESULT STDMETHODCALLTYPE get_UserAgent( 
+            /* [retval][out] */ LPWSTR *value) = 0;
+        
+        virtual /* [propput] */ HRESULT STDMETHODCALLTYPE put_UserAgent( 
+            /* [in] */ LPCWSTR value) = 0;
+        
+    };
+
+    MIDL_INTERFACE("fdb5ab74-af33-4854-84f0-0a631deb5eba")
+    ICoreWebView2Settings3 : public ICoreWebView2Settings2
+    {
+    public:
+        virtual /* [propget] */ HRESULT STDMETHODCALLTYPE get_AreBrowserAcceleratorKeysEnabled( 
+            /* [retval][out] */ BOOL *value) = 0;
+        
+        virtual /* [propput] */ HRESULT STDMETHODCALLTYPE put_AreBrowserAcceleratorKeysEnabled( 
+            /* [in] */ BOOL value) = 0;
         
     };
 

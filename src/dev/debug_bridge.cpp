@@ -2,6 +2,7 @@
 
 #include "core/tabbed_directory.h"
 #include "platform/preview_host_pool.h"
+#include "platform/web_surface.h"
 
 #include <QCoreApplication>
 #include <QElapsedTimer>
@@ -753,6 +754,14 @@ QByteArray DebugBridge::Impl::dispatch(const QByteArray &line, DebugBridge *self
         reply.insert(u"position"_s, videoTool->property("positionMs").toInt());
         reply.insert(u"muted"_s, videoTool->property("muted").toBool());
         reply.insert(u"error"_s, playbackError);
+        return QJsonDocument(reply).toJson(QJsonDocument::Compact);
+    }
+
+    if (cmd == u"webSurfaceProbe"_s) {
+        // DEV ONLY：WebView2 预览渲染面状态（白名单/请求日志/命令与快捷键计数）。
+        reply.insert(u"ok"_s, true);
+        reply.insert(u"result"_s,
+                     QJsonValue::fromVariant(WebSurface::instance()->probeReport()));
         return QJsonDocument(reply).toJson(QJsonDocument::Compact);
     }
 

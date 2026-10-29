@@ -4,15 +4,19 @@
 
 #include <QCoreApplication>
 #include <QDateTime>
-#include <QEventLoop>
 #include <QDir>
+#include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
-#include <QImage>
-#include <QRegularExpression>
-#include <QStandardPaths>
-#include <QStringList>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QPointer>
+#include <QQuickItem>
+#include <QQuickWindow>
+#include <QTimer>
 #include <QUrl>
+#include <QVariantList>
 #include <QVariantMap>
 
 #include <windows.h>
@@ -57,50 +61,17 @@ qint64 currentRss()
     return static_cast<qint64>(counters.WorkingSetSize);
 }
 
-/// CapturePreview 的完成回调（异步一次）。
-class CapturePreviewHandler : public ICoreWebView2CapturePreviewCompletedHandler
-{
-public:
-    CapturePreviewHandler(HRESULT *result, bool *finished) : m_result(result), m_finished(finished) {}
-    virtual ~CapturePreviewHandler() = default;
-
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **object) override
-    {
-        if (object == nullptr) {
-            return E_POINTER;
-        }
-        *object = static_cast<ICoreWebView2CapturePreviewCompletedHandler *>(this);
-        AddRef();
-        return S_OK;
-    }
-    ULONG STDMETHODCALLTYPE AddRef() override { return ++m_ref; }
-    ULONG STDMETHODCALLTYPE Release() override
-    {
-        const ULONG remaining = --m_ref;
-        if (remaining == 0) {
-            delete this;
-        }
-        return remaining;
-    }
-
-    HRESULT STDMETHODCALLTYPE Invoke(HRESULT result) override
-    {
-        *m_result = result;
-        *m_finished = true;
-        return S_OK;
-    }
-
-private:
-    LONG m_ref = 1;
-    HRESULT *m_result = nullptr;
-    bool *m_finished = nullptr;
-};
-
 QString contentTypeFor(const QString &path)
 {
     const QString suffix = QFileInfo(path).suffix().toLower();
     if (suffix == QStringLiteral("html") || suffix == QStringLiteral("htm")) {
         return QStringLiteral("text/html; charset=utf-8");
+    }
+    if (suffix == QStringLiteral("js")) {
+        return QStringLiteral("text/javascript; charset=utf-8");
+    }
+    if (suffix == QStringLiteral("css")) {
+        return QStringLiteral("text/css; charset=utf-8");
     }
     if (suffix == QStringLiteral("png")) {
         return QStringLiteral("image/png");
@@ -108,14 +79,14 @@ QString contentTypeFor(const QString &path)
     if (suffix == QStringLiteral("jpg") || suffix == QStringLiteral("jpeg")) {
         return QStringLiteral("image/jpeg");
     }
+    if (suffix == QStringLiteral("svg")) {
+        return QStringLiteral("image/svg+xml");
+    }
     if (suffix == QStringLiteral("pdf")) {
         return QStringLiteral("application/pdf");
     }
-    if (suffix == QStringLiteral("css")) {
-        return QStringLiteral("text/css");
-    }
-    if (suffix == QStringLiteral("js")) {
-        return QStringLiteral("text/javascript");
+    if (suffix == QStringLiteral("mp4")) {
+        return QStringLiteral("video/mp4");
     }
     return QStringLiteral("application/octet-stream");
 }
@@ -128,7 +99,6 @@ QString jsonEscape(const QString &text)
     return escaped;
 }
 
-/// 从 Range: bytes=start-end 里解析；返回 false 表示没有 Range 头。
 bool parseRange(const QString &header, qint64 total, qint64 *start, qint64 *end)
 {
     static const QRegularExpression pattern(QStringLiteral("bytes=(\\d*)-(\\d*)"));
@@ -157,9 +127,46 @@ QByteArray rangeSlice(const QByteArray &data, qint64 start, qint64 end)
     return data.mid(static_cast<int>(start), static_cast<int>(end - start + 1));
 }
 
+/// CapturePreview 的完成回调（异步一次）。
+class CapturePreviewHandler : public ICoreWebView2CapturePreviewCompletedHandler
+{
+public:
+    CapturePreviewHandler(HRESULT *result, bool *finished) : m_result(result), m_finished(finished) {}
+    virtual ~CapturePreviewHandler() = default;
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **object) override
+    {
+        if (object == nullptr) {
+            return E_POINTER;
+        }
+        *object = static_cast<ICoreWebView2CapturePreviewCompletedHandler *>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++m_ref; }
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        const ULONG remaining = --m_ref;
+        if (remaining == 0) {
+            delete this;
+        }
+        return remaining;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(HRESULT result) override
+    {
+        *m_result = result;
+        *m_finished = true;
+        return S_OK;
+    }
+
+private:
+    LONG m_ref = 1;
+    HRESULT *m_result = nullptr;
+    bool *m_finished = nullptr;
+};
+
 } // namespace
 
-/// 所有 WebView2 状态与回调都挂在这里；向外只暴露 WebSurface 的薄接口。
 struct WebSurface::Private
 {
     using CreateEnvironmentFn = HRESULT(WINAPI *)(PCWSTR, PCWSTR, ICoreWebView2EnvironmentOptions *,
@@ -170,19 +177,9 @@ struct WebSurface::Private
     class WebResourceRequestedHandler;
     class NavigationCompletedHandler;
     class AcceleratorKeyHandler;
+    class WebMessageReceivedHandler;
 
-    void start(HWND parentWindow, const QRect &boundsPx, double scale,
-               std::function<void(bool, const QString &)> readyCallback);
-    void onEnvironmentCreated(HRESULT result, ICoreWebView2Environment *created);
-    void onControllerCreated(HRESULT result, ICoreWebView2Controller *created);
-    void onNavigationCompleted(ICoreWebView2NavigationCompletedEventArgs *args);
-    void onAcceleratorKey(ICoreWebView2AcceleratorKeyPressedEventArgs *args);
-    void serveResource(ICoreWebView2WebResourceRequestedEventArgs *args);
-    void applyBounds();
-    void fail(const QString &message);
-    void close();
-    QString indexHtml() const;
-
+    WebSurface *owner = nullptr;
     HMODULE loaderModule = nullptr;
     CreateEnvironmentFn createEnvironment = nullptr;
     ICoreWebView2Environment *environment = nullptr;
@@ -193,47 +190,65 @@ struct WebSurface::Private
     EventRegistrationToken navigationToken{};
     EventRegistrationToken resourceToken{};
     EventRegistrationToken acceleratorToken{};
+    EventRegistrationToken webMessageToken{};
 
-    HWND parent = nullptr;
-    QRect bounds;
+    QPointer<QQuickItem> container;
+    QPointer<QQuickWindow> window;
+    QTimer *geometryTimer = nullptr;
+    QRect boundsDip;
     double rasterScale = 1.0;
-    QString webRoot;
-    QString pageBase; ///< 页面自身的 scheme 前缀（bosun:// 或 https://bosun.local）
+
+    QStringList allowedRoots;
+    QVariantList selection;
     QStringList requestLog;
+    QString userDataDir;
+    QString backendState = QStringLiteral("idle");
+    bool ready = false;
+    bool pendingNavigate = false;
 
     qint64 envCreateStarted = 0;
     qint64 envCreateMs = -1;
     qint64 navigationStarted = 0;
     qint64 navigationMs = -1;
-    bool ready = false;
-    bool navigationFinished = false;
-    bool navigationOk = false;
-    int webErrorStatus = -1;
-    int acceleratorEvents = 0;
-    int lastVirtualKey = 0;
-    QImage lastCapture;
-    int lastNonBackgroundPercent = -1;
-    qint64 rssBefore = 0; ///< 还没创建 WebView2
-    qint64 rssBlank = 0;  ///< 创建好控制器、还没导航（空白）
-    QString error;
-    bool failed = false;
+    int commandCount = 0;
+    int acceleratorCount = 0;
+    qint64 rssBefore = 0;
+    qint64 rssBlank = 0;
 
-    std::function<void(bool, const QString &)> onReady;
+    QList<QMetaObject::Connection> geometryConnections;
     std::unique_ptr<EnvironmentCompletedHandler> environmentHandler;
     std::unique_ptr<ControllerCompletedHandler> controllerHandler;
     std::unique_ptr<WebResourceRequestedHandler> resourceHandler;
     std::unique_ptr<NavigationCompletedHandler> navigationHandler;
     std::unique_ptr<AcceleratorKeyHandler> acceleratorHandler;
+    std::unique_ptr<WebMessageReceivedHandler> webMessageHandler;
+
+    void attachContainer(QQuickItem *item);
+    void scheduleGeometry();
+    void updateGeometry();
+    void applyBounds();
+    void ensureStarted();
+    void startEnvironment();
+    void onEnvironmentCreated(HRESULT result, ICoreWebView2Environment *created);
+    void onControllerCreated(HRESULT result, ICoreWebView2Controller *created);
+    void onNavigationCompleted(ICoreWebView2NavigationCompletedEventArgs *args);
+    void onAcceleratorKey(ICoreWebView2AcceleratorKeyPressedEventArgs *args);
+    void onWebMessage(ICoreWebView2WebMessageReceivedEventArgs *args);
+    void serveResource(ICoreWebView2WebResourceRequestedEventArgs *args);
+    void postSelection();
+    void closeSurface(bool removeUserData);
+    void setState(const QString &state);
+    bool isPathAllowedInternal(const QString &absolutePath) const;
+    QString acceleratorActionInternal(int virtualKey, bool control, bool alt, bool shift) const;
 };
 
-// ---- COM 回调对象：只实现 Invoke，QueryInterface 返回自身（运行时只按自己的 IID 查询）----
+// ---- COM 回调：QueryInterface 返回自身（运行时只按自己的 IID 查询）----
 
 class WebSurface::Private::EnvironmentCompletedHandler
     : public ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler
 {
 public:
     explicit EnvironmentCompletedHandler(Private *owner) : m_owner(owner) {}
-
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **object) override
     {
         if (object == nullptr) {
@@ -245,7 +260,6 @@ public:
     }
     ULONG STDMETHODCALLTYPE AddRef() override { return ++m_ref; }
     ULONG STDMETHODCALLTYPE Release() override { return --m_ref; }
-
     HRESULT STDMETHODCALLTYPE Invoke(HRESULT errorCode, ICoreWebView2Environment *result) override
     {
         m_owner->onEnvironmentCreated(errorCode, result);
@@ -262,7 +276,6 @@ class WebSurface::Private::ControllerCompletedHandler
 {
 public:
     explicit ControllerCompletedHandler(Private *owner) : m_owner(owner) {}
-
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **object) override
     {
         if (object == nullptr) {
@@ -274,7 +287,6 @@ public:
     }
     ULONG STDMETHODCALLTYPE AddRef() override { return ++m_ref; }
     ULONG STDMETHODCALLTYPE Release() override { return --m_ref; }
-
     HRESULT STDMETHODCALLTYPE Invoke(HRESULT errorCode, ICoreWebView2Controller *result) override
     {
         m_owner->onControllerCreated(errorCode, result);
@@ -291,7 +303,6 @@ class WebSurface::Private::WebResourceRequestedHandler
 {
 public:
     explicit WebResourceRequestedHandler(Private *owner) : m_owner(owner) {}
-
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **object) override
     {
         if (object == nullptr) {
@@ -303,7 +314,6 @@ public:
     }
     ULONG STDMETHODCALLTYPE AddRef() override { return ++m_ref; }
     ULONG STDMETHODCALLTYPE Release() override { return --m_ref; }
-
     HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2 *, ICoreWebView2WebResourceRequestedEventArgs *args) override
     {
         m_owner->serveResource(args);
@@ -320,7 +330,6 @@ class WebSurface::Private::NavigationCompletedHandler
 {
 public:
     explicit NavigationCompletedHandler(Private *owner) : m_owner(owner) {}
-
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **object) override
     {
         if (object == nullptr) {
@@ -332,7 +341,6 @@ public:
     }
     ULONG STDMETHODCALLTYPE AddRef() override { return ++m_ref; }
     ULONG STDMETHODCALLTYPE Release() override { return --m_ref; }
-
     HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2 *, ICoreWebView2NavigationCompletedEventArgs *args) override
     {
         m_owner->onNavigationCompleted(args);
@@ -349,7 +357,6 @@ class WebSurface::Private::AcceleratorKeyHandler
 {
 public:
     explicit AcceleratorKeyHandler(Private *owner) : m_owner(owner) {}
-
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **object) override
     {
         if (object == nullptr) {
@@ -361,7 +368,6 @@ public:
     }
     ULONG STDMETHODCALLTYPE AddRef() override { return ++m_ref; }
     ULONG STDMETHODCALLTYPE Release() override { return --m_ref; }
-
     HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2Controller *, ICoreWebView2AcceleratorKeyPressedEventArgs *args) override
     {
         m_owner->onAcceleratorKey(args);
@@ -373,153 +379,94 @@ private:
     Private *m_owner = nullptr;
 };
 
+class WebSurface::Private::WebMessageReceivedHandler
+    : public ICoreWebView2WebMessageReceivedEventHandler
+{
+public:
+    explicit WebMessageReceivedHandler(Private *owner) : m_owner(owner) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **object) override
+    {
+        if (object == nullptr) {
+            return E_POINTER;
+        }
+        *object = static_cast<ICoreWebView2WebMessageReceivedEventHandler *>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++m_ref; }
+    ULONG STDMETHODCALLTYPE Release() override { return --m_ref; }
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2 *, ICoreWebView2WebMessageReceivedEventArgs *args) override
+    {
+        m_owner->onWebMessage(args);
+        return S_OK;
+    }
+
+private:
+    LONG m_ref = 1;
+    Private *m_owner = nullptr;
+};
+
 // ---- Private 实现 ----
 
-void WebSurface::Private::fail(const QString &message)
+void WebSurface::Private::attachContainer(QQuickItem *item)
 {
-    failed = true;
-    error = message;
-    if (onReady) {
-        onReady(false, message);
-        onReady = nullptr;
+    for (const auto &connection : geometryConnections) {
+        QObject::disconnect(connection);
+    }
+    geometryConnections.clear();
+    container = item;
+    window = item != nullptr ? item->window() : nullptr;
+    if (item == nullptr) {
+        return;
+    }
+    const auto schedule = [this]() { scheduleGeometry(); };
+    geometryConnections << QObject::connect(item, &QQuickItem::xChanged, owner, schedule);
+    geometryConnections << QObject::connect(item, &QQuickItem::yChanged, owner, schedule);
+    geometryConnections << QObject::connect(item, &QQuickItem::widthChanged, owner, schedule);
+    geometryConnections << QObject::connect(item, &QQuickItem::heightChanged, owner, schedule);
+    geometryConnections << QObject::connect(item, &QQuickItem::visibleChanged, owner, schedule);
+    geometryConnections << QObject::connect(item, &QQuickItem::windowChanged, owner, schedule);
+    geometryConnections << QObject::connect(item, &QObject::destroyed, owner, [this]() {
+        container = nullptr;
+        window = nullptr;
+        closeSurface(false);
+    });
+    if (window != nullptr) {
+        geometryConnections << QObject::connect(window, &QWindow::screenChanged, owner, schedule);
+        geometryConnections << QObject::connect(window, &QWindow::visibleChanged, owner, schedule);
+    }
+    updateGeometry();
+}
+
+void WebSurface::Private::scheduleGeometry()
+{
+    if (geometryTimer != nullptr) {
+        geometryTimer->start();
+    } else {
+        updateGeometry();
     }
 }
 
-QString WebSurface::Private::indexHtml() const
+void WebSurface::Private::updateGeometry()
 {
-    return QStringLiteral(
-               "<!doctype html><html><head><meta charset=\"utf-8\">"
-               "<style>body{margin:0;background:#202020;color:#e6e6e6;"
-               "font-family:'Segoe UI',sans-serif}h2{margin:8px 12px 6px;font-size:18px}"
-               "img{display:block;margin:0 12px 8px;width:180px;border:1px solid #3a3a3a}"
-               "video{display:block;margin:0 12px 8px;width:260px}"
-               "iframe{display:block;margin:0 12px;width:calc(100% - 24px);height:340px;border:1px solid #3a3a3a}"
-               "</style></head><body><h2>Bosun WebView2 spike</h2>"
-               "<img src=\"%1/file/photo-00.png\">"
-               "<video controls preload=\"metadata\" src=\"%1/file/range-probe.mp4\"></video>"
-               "<iframe src=\"%1/file/pdf-large.pdf\"></iframe>"
-               "</body></html>")
-        .arg(pageBase);
-}
-
-void WebSurface::Private::start(HWND parentWindow, const QRect &boundsPx, double scale,
-                                std::function<void(bool, const QString &)> readyCallback)
-{
-    parent = parentWindow;
-    bounds = boundsPx;
-    rasterScale = scale;
-    onReady = std::move(readyCallback);
-    rssBefore = currentRss();
-    envCreateStarted = QDateTime::currentMSecsSinceEpoch();
-
-    const QString loaderPath = QCoreApplication::applicationDirPath() + QStringLiteral("/WebView2Loader.dll");
-    loaderModule = LoadLibraryW(toWide(loaderPath).c_str());
-    if (loaderModule == nullptr) {
-        fail(QStringLiteral("无法加载 WebView2Loader.dll（%1，GetLastError=%2）")
-                 .arg(loaderPath)
-                 .arg(GetLastError()));
+    if (container == nullptr || window == nullptr) {
         return;
     }
-    const FARPROC address = GetProcAddress(loaderModule, "CreateCoreWebView2EnvironmentWithOptions");
-    CreateEnvironmentFn create = nullptr;
-    static_assert(sizeof(create) == sizeof(address), "FARPROC 必须与函数指针同宽");
-    std::memcpy(&create, &address, sizeof(create));
-    createEnvironment = create;
-    if (createEnvironment == nullptr) {
-        fail(QStringLiteral("WebView2Loader.dll 缺少 CreateCoreWebView2EnvironmentWithOptions"));
-        return;
+    // scene 坐标就是 DIP；不要乘 devicePixelRatio（那是 RasterizationScale 的事）。
+    // 即使当前不可见也要算好 bounds：这样一开始可见就能立刻对上容器，不用等下一拍。
+    const QRectF sceneRect =
+        container->mapRectToScene(QRectF(0, 0, container->width(), container->height()));
+    const QRect windowRect(0, 0, window->width(), window->height());
+    const QRect dip = sceneRect.toAlignedRect().intersected(windowRect);
+    if (dip.width() >= 1 && dip.height() >= 1) {
+        boundsDip = dip;
+        rasterScale = window->effectiveDevicePixelRatio();
+        applyBounds();
     }
-
-    // WebView2 需要调用线程至少初始化过 COM；Qt 主线程通常已经是 STA（拖放），这里补一次。
-    const HRESULT comResult = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    if (FAILED(comResult) && comResult != RPC_E_CHANGED_MODE) {
-        fail(QStringLiteral("CoInitializeEx 失败 0x%1")
-                 .arg(static_cast<quint32>(comResult), 8, 16, QLatin1Char('0')));
-        return;
-    }
-
-    QString userData = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
-    if (userData.isEmpty()) {
-        userData = QDir::tempPath() + QStringLiteral("/bosun-webview2");
-    }
-    userData += QStringLiteral("/webview2");
-    QDir().mkpath(userData);
-
-    environmentHandler = std::make_unique<EnvironmentCompletedHandler>(this);
-    const HRESULT hr = createEnvironment(nullptr, toWide(userData).c_str(), nullptr,
-                                         environmentHandler.get());
-    if (FAILED(hr)) {
-        fail(QStringLiteral("CreateCoreWebView2EnvironmentWithOptions 失败 0x%1")
-                 .arg(static_cast<quint32>(hr), 8, 16, QLatin1Char('0')));
-    }
-}
-
-void WebSurface::Private::onEnvironmentCreated(HRESULT result, ICoreWebView2Environment *created)
-{
-    envCreateMs = QDateTime::currentMSecsSinceEpoch() - envCreateStarted;
-    if (FAILED(result) || created == nullptr) {
-        fail(QStringLiteral("WebView2 环境创建失败 0x%1")
-                 .arg(static_cast<quint32>(result), 8, 16, QLatin1Char('0')));
-        return;
-    }
-    environment = created;
-    environment->AddRef();
-
-    if (parent == nullptr) {
-        fail(QStringLiteral("父窗口句柄为空"));
-        return;
-    }
-    controllerHandler = std::make_unique<ControllerCompletedHandler>(this);
-    const HRESULT hr = environment->CreateCoreWebView2Controller(parent, controllerHandler.get());
-    if (FAILED(hr)) {
-        fail(QStringLiteral("CreateCoreWebView2Controller 失败 0x%1")
-                 .arg(static_cast<quint32>(hr), 8, 16, QLatin1Char('0')));
-    }
-}
-
-void WebSurface::Private::onControllerCreated(HRESULT result, ICoreWebView2Controller *created)
-{
-    if (FAILED(result) || created == nullptr) {
-        fail(QStringLiteral("WebView2 控制器创建失败 0x%1")
-                 .arg(static_cast<quint32>(result), 8, 16, QLatin1Char('0')));
-        return;
-    }
-    controller = created;
-    controller->AddRef();
-
-    ICoreWebView2Controller3 *controller3Interface = nullptr;
-    if (SUCCEEDED(controller->QueryInterface(kIidController3,
-                                             reinterpret_cast<void **>(&controller3Interface)))) {
-        controller3 = controller3Interface;
-        controller3->put_RasterizationScale(rasterScale);
-    }
-
-    controller->put_IsVisible(TRUE);
-    applyBounds();
-
-    if (FAILED(controller->get_CoreWebView2(&webview)) || webview == nullptr) {
-        fail(QStringLiteral("get_CoreWebView2 失败"));
-        return;
-    }
-
-    resourceHandler = std::make_unique<WebResourceRequestedHandler>(this);
-    navigationHandler = std::make_unique<NavigationCompletedHandler>(this);
-    acceleratorHandler = std::make_unique<AcceleratorKeyHandler>(this);
-
-    webview->AddWebResourceRequestedFilter(L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
-    webview->add_WebResourceRequested(resourceHandler.get(), &resourceToken);
-    webview->add_NavigationCompleted(navigationHandler.get(), &navigationToken);
-    const HRESULT acceleratorResult =
-        controller->add_AcceleratorKeyPressed(acceleratorHandler.get(), &acceleratorToken);
-
-    requestLog.append(QStringLiteral("controller ready (accelerator hook=%1)")
-                          .arg(SUCCEEDED(acceleratorResult) ? QStringLiteral("ok")
-                                                            : QStringLiteral("failed")));
-    rssBlank = currentRss();
-    ready = true;
-    if (onReady) {
-        onReady(true, QString());
-        onReady = nullptr;
+    const bool visible = window->isVisible() && container->isVisible()
+                         && container->width() >= 1 && container->height() >= 1;
+    if (controller != nullptr) {
+        controller->put_IsVisible(visible ? TRUE : FALSE);
     }
 }
 
@@ -528,8 +475,142 @@ void WebSurface::Private::applyBounds()
     if (controller == nullptr) {
         return;
     }
-    RECT rect{bounds.left(), bounds.top(), bounds.right() + 1, bounds.bottom() + 1};
+    const RECT rect{boundsDip.left(), boundsDip.top(), boundsDip.right() + 1,
+                    boundsDip.bottom() + 1};
     controller->put_Bounds(rect);
+    if (controller3 != nullptr) {
+        controller3->put_RasterizationScale(rasterScale);
+    }
+}
+
+void WebSurface::Private::setState(const QString &state)
+{
+    backendState = state;
+    emit owner->stateChanged();
+}
+
+void WebSurface::Private::ensureStarted()
+{
+    if (controller != nullptr || loaderModule != nullptr) {
+        return;
+    }
+    if (container == nullptr || window == nullptr) {
+        setState(QStringLiteral("failed: 还没有挂载容器"));
+        return;
+    }
+    startEnvironment();
+}
+
+void WebSurface::Private::startEnvironment()
+{
+    rssBefore = currentRss();
+    envCreateStarted = QDateTime::currentMSecsSinceEpoch();
+    const QString loaderPath =
+        QCoreApplication::applicationDirPath() + QStringLiteral("/WebView2Loader.dll");
+    loaderModule = LoadLibraryW(toWide(loaderPath).c_str());
+    if (loaderModule == nullptr) {
+        setState(QStringLiteral("failed: 无法加载 WebView2Loader.dll（GetLastError=%1）")
+                     .arg(GetLastError()));
+        return;
+    }
+    const FARPROC address = GetProcAddress(loaderModule, "CreateCoreWebView2EnvironmentWithOptions");
+    CreateEnvironmentFn create = nullptr;
+    static_assert(sizeof(create) == sizeof(address), "FARPROC 必须与函数指针同宽");
+    std::memcpy(&create, &address, sizeof(create));
+    createEnvironment = create;
+    if (createEnvironment == nullptr) {
+        setState(QStringLiteral("failed: WebView2Loader.dll 缺少 CreateCoreWebView2EnvironmentWithOptions"));
+        return;
+    }
+
+    const HRESULT comResult = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(comResult) && comResult != RPC_E_CHANGED_MODE) {
+        setState(QStringLiteral("failed: CoInitializeEx 0x%1")
+                     .arg(static_cast<quint32>(comResult), 8, 16, QLatin1Char('0')));
+        return;
+    }
+
+    userDataDir = QDir::tempPath()
+                  + QStringLiteral("/bosun-webview-%1").arg(QCoreApplication::applicationPid());
+    QDir().mkpath(userDataDir);
+
+    setState(QStringLiteral("loading"));
+    environmentHandler = std::make_unique<EnvironmentCompletedHandler>(this);
+    const HRESULT hr = createEnvironment(nullptr, toWide(userDataDir).c_str(), nullptr,
+                                         environmentHandler.get());
+    if (FAILED(hr)) {
+        setState(QStringLiteral("failed: CreateCoreWebView2EnvironmentWithOptions 0x%1")
+                     .arg(static_cast<quint32>(hr), 8, 16, QLatin1Char('0')));
+    }
+}
+
+void WebSurface::Private::onEnvironmentCreated(HRESULT result, ICoreWebView2Environment *created)
+{
+    envCreateMs = QDateTime::currentMSecsSinceEpoch() - envCreateStarted;
+    if (FAILED(result) || created == nullptr) {
+        setState(QStringLiteral("failed: WebView2 环境创建失败 0x%1")
+                     .arg(static_cast<quint32>(result), 8, 16, QLatin1Char('0')));
+        return;
+    }
+    environment = created;
+    environment->AddRef();
+    if (container == nullptr || window == nullptr) {
+        setState(QStringLiteral("failed: 容器已失效"));
+        return;
+    }
+    controllerHandler = std::make_unique<ControllerCompletedHandler>(this);
+    const HRESULT hr = environment->CreateCoreWebView2Controller(
+        reinterpret_cast<HWND>(window->winId()), controllerHandler.get());
+    if (FAILED(hr)) {
+        setState(QStringLiteral("failed: CreateCoreWebView2Controller 0x%1")
+                     .arg(static_cast<quint32>(hr), 8, 16, QLatin1Char('0')));
+    }
+}
+
+void WebSurface::Private::onControllerCreated(HRESULT result, ICoreWebView2Controller *created)
+{
+    if (FAILED(result) || created == nullptr) {
+        setState(QStringLiteral("failed: WebView2 控制器创建失败 0x%1")
+                     .arg(static_cast<quint32>(result), 8, 16, QLatin1Char('0')));
+        return;
+    }
+    controller = created;
+    controller->AddRef();
+    ICoreWebView2Controller3 *controller3Interface = nullptr;
+    if (SUCCEEDED(controller->QueryInterface(kIidController3,
+                                             reinterpret_cast<void **>(&controller3Interface)))) {
+        controller3 = controller3Interface;
+    }
+    if (FAILED(controller->get_CoreWebView2(&webview)) || webview == nullptr) {
+        setState(QStringLiteral("failed: get_CoreWebView2 失败"));
+        return;
+    }
+
+    resourceHandler = std::make_unique<WebResourceRequestedHandler>(this);
+    navigationHandler = std::make_unique<NavigationCompletedHandler>(this);
+    acceleratorHandler = std::make_unique<AcceleratorKeyHandler>(this);
+    webMessageHandler = std::make_unique<WebMessageReceivedHandler>(this);
+
+    webview->AddWebResourceRequestedFilter(L"https://bosun.local/*",
+                                           COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+    webview->add_WebResourceRequested(resourceHandler.get(), &resourceToken);
+    webview->add_NavigationCompleted(navigationHandler.get(), &navigationToken);
+    webview->add_WebMessageReceived(webMessageHandler.get(), &webMessageToken);
+    controller->add_AcceleratorKeyPressed(acceleratorHandler.get(), &acceleratorToken);
+
+    rssBlank = currentRss();
+    ready = true;
+    updateGeometry();
+    setState(QStringLiteral("ready"));
+
+    if (pendingNavigate) {
+        pendingNavigate = false;
+        navigationStarted = QDateTime::currentMSecsSinceEpoch();
+        webview->Navigate(L"https://bosun.local/app/index.html");
+    }
+    if (!selection.isEmpty()) {
+        postSelection();
+    }
 }
 
 void WebSurface::Private::onNavigationCompleted(ICoreWebView2NavigationCompletedEventArgs *args)
@@ -540,11 +621,47 @@ void WebSurface::Private::onNavigationCompleted(ICoreWebView2NavigationCompleted
     navigationMs = QDateTime::currentMSecsSinceEpoch() - navigationStarted;
     BOOL success = FALSE;
     args->get_IsSuccess(&success);
-    navigationOk = success != FALSE;
-    COREWEBVIEW2_WEB_ERROR_STATUS status = COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN;
-    args->get_WebErrorStatus(&status);
-    webErrorStatus = static_cast<int>(status);
-    navigationFinished = true;
+    requestLog.append(QStringLiteral("navigation %1 ms success=%2")
+                          .arg(navigationMs)
+                          .arg(success != FALSE ? 1 : 0));
+    emit owner->stateChanged();
+}
+
+QString WebSurface::Private::acceleratorActionInternal(int virtualKey, bool control, bool alt,
+                                                       bool shift) const
+{
+    const bool plain = !control && !alt && !shift;
+    if (control && !alt && !shift) {
+        if (virtualKey == 0x46) { // F
+            return QStringLiteral("find");
+        }
+        if (virtualKey == 0x41) { // A
+            return QStringLiteral("selectAll");
+        }
+    }
+    if (alt && !control && !shift) {
+        if (virtualKey == 0x25) { // Left
+            return QStringLiteral("navBack");
+        }
+        if (virtualKey == 0x27) { // Right
+            return QStringLiteral("navForward");
+        }
+    }
+    if (plain) {
+        if (virtualKey == 0x2E) { // Delete
+            return QStringLiteral("delete");
+        }
+        if (virtualKey == 0x71) { // F2
+            return QStringLiteral("rename");
+        }
+        if (virtualKey == 0x0D) { // Enter
+            return QStringLiteral("open");
+        }
+        if (virtualKey == 0x08) { // Backspace
+            return QStringLiteral("back");
+        }
+    }
+    return {};
 }
 
 void WebSurface::Private::onAcceleratorKey(ICoreWebView2AcceleratorKeyPressedEventArgs *args)
@@ -552,12 +669,100 @@ void WebSurface::Private::onAcceleratorKey(ICoreWebView2AcceleratorKeyPressedEve
     if (args == nullptr) {
         return;
     }
-    ++acceleratorEvents;
+    COREWEBVIEW2_KEY_EVENT_KIND kind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
+    args->get_KeyEventKind(&kind);
+    if (kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN
+        && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN) {
+        args->put_Handled(FALSE);
+        return;
+    }
     UINT virtualKey = 0;
     args->get_VirtualKey(&virtualKey);
-    lastVirtualKey = static_cast<int>(virtualKey);
-    BOOL handled = FALSE;
-    args->put_Handled(handled); // 让 QML/宿主仍然能拿到按键
+    const bool control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+    const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    const QString action =
+        acceleratorActionInternal(static_cast<int>(virtualKey), control, alt, shift);
+    if (action.isEmpty()) {
+        args->put_Handled(FALSE);
+        return;
+    }
+    args->put_Handled(TRUE);
+    ++acceleratorCount;
+    emit owner->accelerator(action);
+}
+
+void WebSurface::Private::onWebMessage(ICoreWebView2WebMessageReceivedEventArgs *args)
+{
+    if (args == nullptr) {
+        return;
+    }
+    LPWSTR jsonRaw = nullptr;
+    QString json;
+    if (SUCCEEDED(args->get_WebMessageAsJson(&jsonRaw)) && jsonRaw != nullptr) {
+        json = fromWide(jsonRaw);
+        CoTaskMemFree(jsonRaw);
+    }
+    const QJsonDocument document = QJsonDocument::fromJson(json.toUtf8());
+    if (!document.isObject()) {
+        return;
+    }
+    const QJsonObject message = document.object();
+    const QString type = message.value(QStringLiteral("type")).toString();
+    if (type == QStringLiteral("ready")) {
+        setState(QStringLiteral("ready"));
+        return;
+    }
+    if (type == QStringLiteral("command")) {
+        const QString name = message.value(QStringLiteral("name")).toString();
+        QVariantMap payload;
+        for (auto it = message.begin(); it != message.end(); ++it) {
+            if (it.key() == QStringLiteral("type") || it.key() == QStringLiteral("name")) {
+                continue;
+            }
+            payload.insert(it.key(), it.value().toVariant());
+        }
+        ++commandCount;
+        emit owner->command(name, payload);
+        return;
+    }
+    emit owner->stateChanged();
+}
+
+void WebSurface::Private::postSelection()
+{
+    if (webview == nullptr) {
+        return;
+    }
+    QJsonObject message;
+    message.insert(QStringLiteral("type"), QStringLiteral("selection"));
+    message.insert(QStringLiteral("items"), QJsonArray::fromVariantList(selection));
+    const QString json = QString::fromUtf8(QJsonDocument(message).toJson(QJsonDocument::Compact));
+    webview->PostWebMessageAsJson(toWide(json).c_str());
+}
+
+bool WebSurface::Private::isPathAllowedInternal(const QString &absolutePath) const
+{
+    if (absolutePath.isEmpty()) {
+        return false;
+    }
+    const QString cleaned = QDir::cleanPath(QDir::fromNativeSeparators(absolutePath));
+    if (!QDir::isAbsolutePath(cleaned)) {
+        return false;
+    }
+    for (const QString &root : allowedRoots) {
+        const QString cleanedRoot = QDir::cleanPath(QDir::fromNativeSeparators(root));
+        if (cleanedRoot.isEmpty()) {
+            continue;
+        }
+        if (cleaned.compare(cleanedRoot, Qt::CaseInsensitive) == 0) {
+            return true;
+        }
+        if (cleaned.startsWith(cleanedRoot + QLatin1Char('/'), Qt::CaseInsensitive)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void WebSurface::Private::serveResource(ICoreWebView2WebResourceRequestedEventArgs *args)
@@ -577,69 +782,58 @@ void WebSurface::Private::serveResource(ICoreWebView2WebResourceRequestedEventAr
     }
 
     const QUrl url(uri);
-    const QString scheme = url.scheme();
-    const QString host = url.host();
+    if (url.scheme() != QStringLiteral("https") || url.host() != QStringLiteral("bosun.local")) {
+        request->Release();
+        return;
+    }
     const QString path = url.path();
 
-    const bool isBosunApp = scheme == QStringLiteral("bosun") && host == QStringLiteral("app");
-    const bool isBosunFile = scheme == QStringLiteral("bosun") && host == QStringLiteral("file");
-    const bool isHttpsHost = scheme == QStringLiteral("https") && host == QStringLiteral("bosun.local");
-    if (!isBosunApp && !isBosunFile && !isHttpsHost) {
-        request->Release();
-        return; // 其它请求（about:blank、devtools 等）不拦截
-    }
-
-    const bool isAppRequest =
-        isBosunApp
-        || (isHttpsHost
-            && (path.isEmpty() || path == QStringLiteral("/") || path == QStringLiteral("/app/")
-                || path == QStringLiteral("/app/index.html")));
-
-    QString relative;
-    if (isBosunFile) {
-        relative = path;
-    } else if (isHttpsHost && path.startsWith(QStringLiteral("/file/"))) {
-        relative = path.mid(5);
-    }
-    relative = QUrl::fromPercentEncoding(relative.toUtf8());
-    while (relative.startsWith(QLatin1Char('/'))) {
-        relative.remove(0, 1);
-    }
-
-    // 页面里的子资源前缀：页面是哪种 scheme 加载的，就用哪种（WebView2 不认未注册的 bosun://，
-    // 探测到失败会退回 https://bosun.local，见 main.cpp 的 fallback）。
-    pageBase = isBosunApp || isBosunFile ? QStringLiteral("bosun://app")
-                                         : QStringLiteral("https://bosun.local");
-
     QByteArray body;
-    QString contentType = QStringLiteral("text/html; charset=utf-8");
+    QString contentType = QStringLiteral("application/octet-stream");
     int statusCode = 200;
     QString reason = QStringLiteral("OK");
 
-    if (isAppRequest) {
-        body = indexHtml().toUtf8();
-    } else if (!relative.isEmpty()) {
-        // 白名单：只允许 --web-root 下的相对路径，且不能逃出目录。
-        bool served = false;
-        if (!webRoot.isEmpty() && !relative.contains(QStringLiteral(".."))) {
-            const QFileInfo info(QDir(webRoot).filePath(relative));
-            const QString canonicalRoot = QFileInfo(webRoot).canonicalFilePath();
-            const QString canonicalFile = info.canonicalFilePath();
-            if (!canonicalRoot.isEmpty() && !canonicalFile.isEmpty()
-                && canonicalFile.startsWith(canonicalRoot + QLatin1Char('/'))) {
-                QFile file(canonicalFile);
-                if (file.open(QIODevice::ReadOnly)) {
-                    body = file.readAll();
-                    contentType = contentTypeFor(canonicalFile);
-                    served = true;
-                }
-            }
+    if (path == QStringLiteral("/app") || path == QStringLiteral("/app/")
+        || path == QStringLiteral("/app/index.html")) {
+        QFile file(QStringLiteral(":/qt/qml/web/preview/index.html"));
+        if (file.open(QIODevice::ReadOnly)) {
+            body = file.readAll();
+            contentType = QStringLiteral("text/html; charset=utf-8");
+        } else {
+            statusCode = 500;
+            reason = QStringLiteral("Internal Server Error");
+            body = "qrc index.html missing";
         }
-        if (!served) {
+    } else if (path.startsWith(QStringLiteral("/app/"))) {
+        const QString relative = path.mid(5);
+        QFile file(QStringLiteral(":/qt/qml/web/preview/") + relative);
+        if (file.open(QIODevice::ReadOnly)) {
+            body = file.readAll();
+            contentType = contentTypeFor(relative);
+        } else {
             statusCode = 404;
             reason = QStringLiteral("Not Found");
             body = "not found";
             contentType = QStringLiteral("text/plain");
+        }
+    } else if (path.startsWith(QStringLiteral("/file/"))) {
+        const QString decoded = QUrl::fromPercentEncoding(path.mid(6).toUtf8());
+        if (!isPathAllowedInternal(decoded)) {
+            statusCode = 403;
+            reason = QStringLiteral("Forbidden");
+            body = "403 path is not under an allowed root";
+            contentType = QStringLiteral("text/plain");
+        } else {
+            QFile file(decoded);
+            if (file.open(QIODevice::ReadOnly)) {
+                body = file.readAll();
+                contentType = contentTypeFor(decoded);
+            } else {
+                statusCode = 404;
+                reason = QStringLiteral("Not Found");
+                body = "not found";
+                contentType = QStringLiteral("text/plain");
+            }
         }
     } else {
         statusCode = 404;
@@ -647,8 +841,6 @@ void WebSurface::Private::serveResource(ICoreWebView2WebResourceRequestedEventAr
         body = "not found";
         contentType = QStringLiteral("text/plain");
     }
-
-    QByteArray payload = body;
 
     QString rangeHeader;
     ICoreWebView2HttpRequestHeaders *headers = nullptr;
@@ -661,8 +853,9 @@ void WebSurface::Private::serveResource(ICoreWebView2WebResourceRequestedEventAr
         headers->Release();
     }
 
+    QByteArray payload = body;
     QString extraHeaders;
-    if (!rangeHeader.isEmpty()) {
+    if (statusCode == 200 && !rangeHeader.isEmpty()) {
         qint64 start = 0;
         qint64 end = 0;
         if (parseRange(rangeHeader, body.size(), &start, &end)) {
@@ -676,11 +869,12 @@ void WebSurface::Private::serveResource(ICoreWebView2WebResourceRequestedEventAr
         }
     }
 
-    const QString headersJson = QStringLiteral("{\"Content-Type\":\"%1\",\"Cache-Control\":\"no-store\","
-                                               "\"Accept-Ranges\":\"bytes\",\"Content-Length\":\"%2\"%3}")
-                                    .arg(jsonEscape(contentType))
-                                    .arg(payload.size())
-                                    .arg(extraHeaders);
+    const QString headersJson =
+        QStringLiteral("{\"Content-Type\":\"%1\",\"Cache-Control\":\"no-store\","
+                       "\"Accept-Ranges\":\"bytes\",\"Content-Length\":\"%2\"%3}")
+            .arg(jsonEscape(contentType))
+            .arg(payload.size())
+            .arg(extraHeaders);
 
     IStream *stream = SHCreateMemStream(reinterpret_cast<const BYTE *>(payload.constData()),
                                         static_cast<UINT>(payload.size()));
@@ -707,17 +901,16 @@ void WebSurface::Private::serveResource(ICoreWebView2WebResourceRequestedEventAr
                                                       : QStringLiteral(" %1").arg(extraHeaders)));
 }
 
-void WebSurface::Private::close()
+void WebSurface::Private::closeSurface(bool removeUserData)
 {
     if (controller != nullptr) {
-        if (SUCCEEDED(controller->remove_AcceleratorKeyPressed(acceleratorToken))) {
-            acceleratorToken = {};
-        }
+        controller->remove_AcceleratorKeyPressed(acceleratorToken);
         controller->Close();
     }
     if (webview != nullptr) {
         webview->remove_WebResourceRequested(resourceToken);
         webview->remove_NavigationCompleted(navigationToken);
+        webview->remove_WebMessageReceived(webMessageToken);
         webview->Release();
         webview = nullptr;
     }
@@ -737,244 +930,152 @@ void WebSurface::Private::close()
         FreeLibrary(loaderModule);
         loaderModule = nullptr;
     }
+    environmentHandler.reset();
+    controllerHandler.reset();
+    resourceHandler.reset();
+    navigationHandler.reset();
+    acceleratorHandler.reset();
+    webMessageHandler.reset();
+
     ready = false;
+    pendingNavigate = false;
+    navigationMs = -1;
+    if (removeUserData && !userDataDir.isEmpty()) {
+        for (int attempt = 0; attempt < 5; ++attempt) {
+            if (QDir(userDataDir).removeRecursively()) {
+                break;
+            }
+            Sleep(100);
+        }
+    }
+    setState(QStringLiteral("idle"));
 }
 
 // ---- WebSurface 公开接口 ----
 
-WebSurface::WebSurface()
-    : d(std::make_unique<Private>())
+WebSurface::WebSurface(QObject *parent)
+    : QObject(parent)
+    , d(std::make_unique<Private>())
 {
+    d->owner = this;
+    d->geometryTimer = new QTimer(this);
+    d->geometryTimer->setSingleShot(true);
+    d->geometryTimer->setInterval(0);
+    connect(d->geometryTimer, &QTimer::timeout, this, [this]() { d->updateGeometry(); });
+
+    // DPR / screen 变化没有统一信号：500ms 校验一次（只在已 attach 时有开销）。
+    auto *validation = new QTimer(this);
+    validation->setInterval(500);
+    connect(validation, &QTimer::timeout, this, [this]() {
+        if (d->container != nullptr && d->window != nullptr) {
+            d->updateGeometry();
+        }
+    });
+    validation->start();
 }
 
 WebSurface::~WebSurface()
 {
-    d->close();
+    d->closeSurface(true);
 }
 
-void WebSurface::shutdown()
+WebSurface *WebSurface::instance()
 {
-    d->close();
+    static WebSurface *surface = new WebSurface(QCoreApplication::instance());
+    return surface;
 }
 
-void WebSurface::setWebRoot(const QString &root)
-{
-    d->webRoot = QDir::toNativeSeparators(root);
-}
-
-void WebSurface::start(HWND parentHwnd, const QRect &boundsPx, double rasterizationScale,
-                       std::function<void(bool, const QString &)> onReady)
-{
-    d->start(parentHwnd, boundsPx, rasterizationScale, std::move(onReady));
-}
-
-void WebSurface::setBounds(const QRect &boundsPx)
-{
-    d->bounds = boundsPx;
-    d->applyBounds();
-}
-
-bool WebSurface::setRasterizationScale(double scale)
-{
-    d->rasterScale = scale;
-    if (d->controller3 == nullptr) {
-        return false;
-    }
-    return SUCCEEDED(d->controller3->put_RasterizationScale(scale));
-}
-
-void WebSurface::navigate(const QString &uri)
-{
-    if (d->webview == nullptr) {
-        return;
-    }
-    d->navigationStarted = QDateTime::currentMSecsSinceEpoch();
-    d->navigationFinished = false;
-    d->webview->Navigate(toWide(uri).c_str());
-}
-
-bool WebSurface::isReady() const
+bool WebSurface::ready() const
 {
     return d->ready;
 }
 
-bool WebSurface::navigationFinished() const
+QString WebSurface::backendState() const
 {
-    return d->navigationFinished;
+    return d->backendState;
 }
 
-bool WebSurface::navigationSucceeded() const
+bool WebSurface::attach(QQuickItem *container)
 {
-    return d->navigationOk;
+    if (container == nullptr) {
+        return false;
+    }
+    d->attachContainer(container);
+    return true;
 }
 
-int WebSurface::webErrorStatus() const
+void WebSurface::detach()
 {
-    return d->webErrorStatus;
+    d->attachContainer(nullptr);
+    if (d->controller != nullptr) {
+        d->controller->put_IsVisible(FALSE);
+    }
 }
 
-QImage WebSurface::capture(int *nonBackgroundPercent) const
+void WebSurface::setAllowedRoots(const QStringList &roots)
 {
-    if (d->controller == nullptr) {
-        return {};
-    }
-    // 优先用官方 CapturePreview：它是 WebView 自己的帧缓冲，不受「窗口是否在前台/被遮挡」影响。
-    if (d->webview != nullptr) {
-        IStream *stream = nullptr;
-        if (SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) && stream != nullptr) {
-            HRESULT previewResult = E_PENDING;
-            bool finished = false;
-            auto *handler = new CapturePreviewHandler(&previewResult, &finished);
-            const HRESULT startResult = d->webview->CapturePreview(
-                COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, stream, handler);
-            if (SUCCEEDED(startResult)) {
-                for (int attempt = 0; attempt < 500 && !finished; ++attempt) {
-                    QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
-                    Sleep(10);
-                }
-            }
-            QImage preview;
-            if (finished && SUCCEEDED(previewResult)) {
-                LARGE_INTEGER zero{};
-                stream->Seek(zero, STREAM_SEEK_SET, nullptr);
-                QByteArray bytes;
-                char buffer[64 * 1024];
-                for (;;) {
-                    ULONG read = 0;
-                    const HRESULT readResult = stream->Read(buffer, sizeof(buffer), &read);
-                    if (read > 0) {
-                        bytes.append(buffer, static_cast<int>(read));
-                    }
-                    if (readResult != S_OK || read == 0) {
-                        break;
-                    }
-                }
-                if (!bytes.isEmpty()) {
-                    preview = QImage::fromData(bytes);
-                }
-            }
-            handler->Release();
-            stream->Release();
-            if (!preview.isNull()) {
-                if (nonBackgroundPercent != nullptr) {
-                    int nonBackground = 0;
-                    const int total = preview.width() * preview.height();
-                    for (int y = 0; y < preview.height(); ++y) {
-                        const auto *line = reinterpret_cast<const QRgb *>(preview.constScanLine(y));
-                        for (int x = 0; x < preview.width(); ++x) {
-                            const QRgb pixel = line[x];
-                            const int delta = qAbs(qRed(pixel) - 0x20)
-                                              + qAbs(qGreen(pixel) - 0x20)
-                                              + qAbs(qBlue(pixel) - 0x20);
-                            if (delta > 30) {
-                                ++nonBackground;
-                            }
-                        }
-                    }
-                    *nonBackgroundPercent = total > 0 ? (nonBackground * 100) / total : 0;
-                }
-                return preview;
-            }
-        }
-    }
+    d->allowedRoots = roots;
+}
 
-    // 回退：屏幕 BitBlt（CapturePreview 不受支持时）。
-    // put_Bounds / get_Bounds 的坐标系是 DIP（官方语义），截屏要乘 RasterizationScale 换成物理像素。
-    RECT rect{};
-    d->controller->get_Bounds(&rect);
-    const double scale = d->rasterScale > 0 ? d->rasterScale : 1.0;
-    const int width = qRound((rect.right - rect.left) * scale);
-    const int height = qRound((rect.bottom - rect.top) * scale);
-    if (width <= 0 || height <= 0) {
-        return {};
-    }
-    // 只抓父窗口客户区里与 bounds 的交集：越界会把桌面/别的窗口拍进来。
-    int left = qRound(rect.left * scale);
-    int top = qRound(rect.top * scale);
-    int capturedWidth = width;
-    int capturedHeight = height;
-    if (d->parent != nullptr) {
-        RECT client{};
-        GetClientRect(d->parent, &client);
-        const int maxWidth = client.right - client.left;
-        const int maxHeight = client.bottom - client.top;
-        left = qBound(0, left, qMax(0, maxWidth - 1));
-        top = qBound(0, top, qMax(0, maxHeight - 1));
-        capturedWidth = qBound(1, width, maxWidth - left);
-        capturedHeight = qBound(1, height, maxHeight - top);
-    }
-    POINT origin{left, top};
-    if (d->parent != nullptr) {
-        ClientToScreen(d->parent, &origin);
-    }
+QStringList WebSurface::allowedRoots() const
+{
+    return d->allowedRoots;
+}
 
-    HDC screen = GetDC(nullptr);
-    HDC memory = CreateCompatibleDC(screen);
-    HBITMAP bitmap = CreateCompatibleBitmap(screen, capturedWidth, capturedHeight);
-    HGDIOBJ previous = SelectObject(memory, bitmap);
-    const BOOL copied = BitBlt(memory, 0, 0, capturedWidth, capturedHeight, screen, origin.x,
-                               origin.y, SRCCOPY);
+bool WebSurface::isPathAllowed(const QString &absolutePath) const
+{
+    return d->isPathAllowedInternal(absolutePath);
+}
 
-    QImage image(capturedWidth, capturedHeight, QImage::Format_RGB32);
-    if (copied) {
-        BITMAPINFO info{};
-        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        info.bmiHeader.biWidth = capturedWidth;
-        info.bmiHeader.biHeight = -capturedHeight;
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        info.bmiHeader.biCompression = BI_RGB;
-        GetDIBits(memory, bitmap, 0, static_cast<UINT>(capturedHeight), image.bits(), &info,
-                  DIB_RGB_COLORS);
+void WebSurface::setSelection(const QVariantList &items)
+{
+    d->selection = items;
+    if (d->webview == nullptr) {
+        d->ensureStarted();
+        return;
     }
+    d->postSelection();
+}
 
-    SelectObject(memory, previous);
-    DeleteObject(bitmap);
-    DeleteDC(memory);
-    ReleaseDC(nullptr, screen);
+void WebSurface::navigatePreview()
+{
+    d->pendingNavigate = true;
+    if (d->webview == nullptr) {
+        d->ensureStarted();
+        return;
+    }
+    d->pendingNavigate = false;
+    d->navigationStarted = QDateTime::currentMSecsSinceEpoch();
+    d->webview->Navigate(L"https://bosun.local/app/index.html");
+}
 
-    if (!copied) {
-        return {};
-    }
-
-    // 非背景占比：把接近 #202020 的像素视为背景。
-    int nonBackground = 0;
-    const int total = capturedWidth * capturedHeight;
-    for (int y = 0; y < capturedHeight; ++y) {
-        const auto *line = reinterpret_cast<const QRgb *>(image.constScanLine(y));
-        for (int x = 0; x < capturedWidth; ++x) {
-            const QRgb pixel = line[x];
-            const int delta = qAbs(qRed(pixel) - 0x20) + qAbs(qGreen(pixel) - 0x20)
-                              + qAbs(qBlue(pixel) - 0x20);
-            if (delta > 30) {
-                ++nonBackground;
-            }
-        }
-    }
-    if (nonBackgroundPercent != nullptr) {
-        *nonBackgroundPercent = total > 0 ? (nonBackground * 100) / total : 0;
-    }
-    return image;
+void WebSurface::destroySurface()
+{
+    d->closeSurface(true);
 }
 
 QVariantMap WebSurface::probeReport() const
 {
     QVariantMap report;
-    report.insert(QStringLiteral("ok"), d->ready && d->navigationFinished && d->navigationOk);
-    report.insert(QStringLiteral("hwnd"), static_cast<qulonglong>(reinterpret_cast<quintptr>(d->parent)));
+    report.insert(QStringLiteral("state"), d->backendState);
+    report.insert(QStringLiteral("ready"), d->ready);
     report.insert(QStringLiteral("bounds"),
-                  QVariantList{d->bounds.x(), d->bounds.y(), d->bounds.width(), d->bounds.height()});
+                  QVariantList{d->boundsDip.x(), d->boundsDip.y(), d->boundsDip.width(),
+                               d->boundsDip.height()});
     report.insert(QStringLiteral("rasterizationScale"), d->rasterScale);
+    report.insert(QStringLiteral("allowedRoots"), d->allowedRoots);
+    report.insert(QStringLiteral("requests"), d->requestLog);
+    report.insert(QStringLiteral("commandCount"), d->commandCount);
+    report.insert(QStringLiteral("acceleratorCount"), d->acceleratorCount);
     report.insert(QStringLiteral("envCreateMs"), d->envCreateMs);
     report.insert(QStringLiteral("navMs"), d->navigationMs);
-    report.insert(QStringLiteral("navigationOk"), d->navigationOk);
-    report.insert(QStringLiteral("webErrorStatus"), d->webErrorStatus);
     report.insert(QStringLiteral("rssBefore"), d->rssBefore);
     report.insert(QStringLiteral("rssBlank"), d->rssBlank);
-    report.insert(QStringLiteral("rssAfter"), currentRss());
-    report.insert(QStringLiteral("acceleratorEvents"), d->acceleratorEvents);
-    report.insert(QStringLiteral("lastVirtualKey"), d->lastVirtualKey);
-    report.insert(QStringLiteral("requests"), d->requestLog);
-    report.insert(QStringLiteral("error"), d->error);
+    report.insert(QStringLiteral("rssNow"), currentRss());
     return report;
+}
+
+QString WebSurface::acceleratorAction(int virtualKey, bool control, bool alt, bool shift) const
+{
+    return d->acceleratorActionInternal(virtualKey, control, alt, shift);
 }
