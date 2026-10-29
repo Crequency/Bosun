@@ -107,6 +107,15 @@ if (MSVC)
     target_compile_options(Bosun PRIVATE /W4 /permissive-)
 else()
     target_compile_options(Bosun PRIVATE -Wall -Wextra)
+
+    # pdf_render.cpp 手写 WinRT ABI 接口（只有纯虚函数的 vtable）。GCC 13.1 (MinGW)
+    # 在 -O2/-O3 下会把这些「从 void* 转回来的接口指针」上的虚调用错误地去虚化，
+    # 直接调用纯虚槽位 —— debug/-O1 正常，release 一调 RoGetActivationFactory 出来的
+    # 工厂就 0xC0000005。只对这个文件关闭去虚化（实测 -O3 -fno-devirtualize 正常）。
+    set_source_files_properties(
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/pdf_render.cpp"
+        PROPERTIES COMPILE_OPTIONS "-fno-devirtualize"
+    )
 endif()
 
 # ---- CrashHelper：独立崩溃看门狗（纯 Win32，不链接 Qt） ----

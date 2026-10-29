@@ -385,17 +385,15 @@ void evictPages(PdfRender::Private &state)
 /// 加载文档（调用方已持有 mutex），成功时插入缓存并做 LRU 淘汰；失败只写 outcome->error。
 bool loadDocument(PdfRender::Private &state, const QString &path, RenderOutcome *outcome)
 {
-    PDF_TRACE("TRACE load: factory StorageFile");
     HString storageClass(QStringLiteral("Windows.Storage.StorageFile"));
-    StorageFileStaticsAbi *storageStatics = nullptr;
-    HRESULT hr = RoGetActivationFactory(storageClass.value(), kIidStorageFileStatics,
-                                        reinterpret_cast<void **>(&storageStatics));
+    void *rawStatics = nullptr;
+    HRESULT hr = RoGetActivationFactory(storageClass.value(), kIidStorageFileStatics, &rawStatics);
+    StorageFileStaticsAbi *storageStatics = static_cast<StorageFileStaticsAbi *>(rawStatics);
     if (FAILED(hr) || storageStatics == nullptr) {
         outcome->error = QStringLiteral("无法获取 StorageFile 激活工厂 %1").arg(hresultText(hr));
         return false;
     }
 
-    PDF_TRACE("TRACE load: GetFileFromPathAsync");
     HString nativePath(QDir::toNativeSeparators(path));
     AsyncOperationAbi *fileOperation = nullptr;
     hr = storageStatics->GetFileFromPathAsync(nativePath.value(), &fileOperation);
@@ -404,7 +402,6 @@ bool loadDocument(PdfRender::Private &state, const QString &path, RenderOutcome 
         outcome->error = QStringLiteral("无法创建 StorageFile %1").arg(hresultText(hr));
         return false;
     }
-    PDF_TRACE("TRACE load: waiting file async");
     HRESULT asyncError = S_OK;
     if (!waitForAsync(fileOperation, &asyncError)) {
         fileOperation->Release();
@@ -428,7 +425,6 @@ bool loadDocument(PdfRender::Private &state, const QString &path, RenderOutcome 
         outcome->error = QStringLiteral("无法获取 PdfDocument 激活工厂 %1").arg(hresultText(hr));
         return false;
     }
-    PDF_TRACE("TRACE load: LoadFromFileAsync");
     AsyncOperationAbi *documentOperation = nullptr;
     hr = pdfStatics->LoadFromFileAsync(storageFile, &documentOperation);
     pdfStatics->Release();
@@ -587,28 +583,21 @@ QImage renderPageFromDocument(PdfRender::Private::DocumentEntry &entry, int page
 }
 
 /// 后台线程：整条链路（含缓存读写）都在锁内跑，保证 cached 文档不会被并发 Release。
-#define PDF_TRACE(...) do { std::fprintf(stderr, __VA_ARGS__); std::fprintf(stderr, "\n"); std::fflush(stderr); } while (0)
-
 RenderOutcome renderOnWorkerThread(PdfRender::Private &state, const QString &path, int pageIndex,
                                    int targetWidth)
 {
     RenderOutcome outcome;
-    PDF_TRACE("TRACE worker start");
     WinRtSession session;
     if (!enterMta(&session)) {
         outcome.error = QStringLiteral("RoInitialize 失败（无法进入 WinRT）");
         return outcome;
     }
 
-    PDF_TRACE("TRACE mta ok");
     std::lock_guard<std::mutex> lock(state.mutex);
-    PDF_TRACE("TRACE locked");
     const QString key = documentKey(path);
 
     auto documentIt = state.documents.find(key);
-    PDF_TRACE("TRACE doc lookup done");
     if (documentIt == state.documents.end()) {
-        PDF_TRACE("TRACE loading document");
         const qint64 loadStarted = QDateTime::currentMSecsSinceEpoch();
         ++state.documentMisses;
         if (!loadDocument(state, path, &outcome)) {
