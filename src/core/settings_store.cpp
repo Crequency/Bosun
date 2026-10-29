@@ -38,8 +38,9 @@ const QVector<SettingsStore::Definition> &SettingsStore::definitions()
         {QStringLiteral("scroll.fadeDelay"), 1200},
         {QStringLiteral("sidebar.width"), 280},
         {QStringLiteral("preview.videoFrames"), true},
-        // 预览后端：默认 web（WebView2），native 是回退路径。
-        {QStringLiteral("preview.backend"), QStringLiteral("web")},
+        // 预览后端：默认 native（内置 QML 工具栈）。web（WebView2）是实验性的：
+        // 有用户报告 Edge 被异常关闭，无法排除相关性，先默认关闭、保留为可选项。
+        {QStringLiteral("preview.backend"), QStringLiteral("native")},
         {QStringLiteral("files.confirmTrash"), false},
         {QStringLiteral("files.permanentDeleteConfirm"), true},
         {QStringLiteral("search.resultLimit"), 300},

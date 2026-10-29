@@ -1101,7 +1101,11 @@ Pane {
     onWebActiveChanged: {
         if (preview.webActive) {
             if (typeof webSurface !== "undefined" && webSurface && webHost) {
-                webSurface.attach(webHost)
+                if (!webSurface.attach(webHost)) {
+                    preview.webFallback = true
+                    console.warn("[preview] web backend attach failed, falling back to native")
+                    return
+                }
                 webSurface.navigatePreview()
             }
             preview.queueWebSync()
@@ -1179,7 +1183,12 @@ Pane {
                 visible: preview.webActive
                 Component.onCompleted: {
                     if (preview.webBackend && typeof webSurface !== "undefined" && webSurface) {
-                        webSurface.attach(webHost)
+                        if (!webSurface.attach(webHost)) {
+                            // 创建/绑定失败（没有 WebView2 运行时等）：不静默，直接回退原生工具栈。
+                            preview.webFallback = true
+                            console.warn("[preview] web backend attach failed, falling back to native")
+                            return
+                        }
                         webSurface.navigatePreview()
                         preview.queueWebSync()
                     }

@@ -227,9 +227,11 @@ Dialog {
                 { "prop": "videoFrames", "type": "switch",
                   "title": qsTr("视频帧预览"),
                   "subtitle": qsTr("用 ffmpeg 抽一帧当缩略图；关掉后视频只显示图标。") },
-                { "prop": "previewBackend", "type": "combo", "options": ["web", "native"],
-                  "title": qsTr("预览后端"),
-                  "subtitle": qsTr("web：内嵌 WebView2 渲染面（默认）；native：内置 QML 工具栈。失败会自动回退 native。") }
+                { "prop": "previewBackend", "type": "combo",
+                  "options": ["native", "web"],
+                  "labels": [qsTr("原生（默认）"), qsTr("WebView2（实验性）")],
+                  "title": qsTr("预览后端（实验性）"),
+                  "subtitle": qsTr("实验性：可能影响系统浏览器，遇到异常请保持原生。原生＝内置工具栈；WebView2＝内嵌浏览器渲染，失败会自动回退原生。") }
             ]
         },
         {
@@ -569,7 +571,10 @@ Dialog {
                                             visible: settingCard.modelData.type === "combo"
                                             Layout.preferredWidth: 140
                                             model: settingCard.modelData.type === "combo"
-                                                   ? settingCard.modelData.labels : []
+                                                   ? (settingCard.modelData.labels !== undefined
+                                                      ? settingCard.modelData.labels
+                                                      : settingCard.modelData.options)
+                                                   : []
                                             Binding {
                                                 target: comboControl
                                                 property: "currentIndex"
