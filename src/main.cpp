@@ -8,6 +8,7 @@
 #include <QImage>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
+#include <QQuickItem>
 #include <QQuickStyle>
 #include <QQuickWindow>
 
@@ -25,6 +26,7 @@
 #include "core/settings_store.h"
 #include "platform/crash_reporter.h"
 #include "platform/mica_effect.h"
+#include "platform/preview_host_pool.h"
 #include "platform/wallpaper_tone.h"
 #include "platform/shell_icon_path_provider.h"
 #include "platform/shell_icons.h"
@@ -296,6 +298,66 @@ int runSelfTest()
         check(!bosun::AppPaths::migrateFrom(base + QStringLiteral("/no-legacy"),
                                             base + QStringLiteral("/target2"), &migrationError),
               QStringLiteral("迁移: 旧目录不存在时不动手"));
+    }
+
+    // 10. 原生预览宿主池：槽位生命周期
+    //
+    // 预览处理器依赖窗口与消息泵，这里用隐藏 QQuickWindow 造一个原生父窗口（create() 即建 HWND，
+    // 不需要显示）；没有 PDF 夹具/处理器的机器上只断言失败降级与幂等，不把环境差异算成回归。
+    {
+        PreviewHostPool *pool = PreviewHostPool::instance();
+        const int slotA = pool->acquire();
+        const int slotB = pool->acquire();
+        check(slotA > 0 && slotB > slotA, QStringLiteral("previewPool: acquire 递增 id"));
+        check(pool->slotCount() >= 2, QStringLiteral("previewPool: 槽位计数"));
+        check(pool->release(slotA), QStringLiteral("previewPool: release 已知槽位"));
+        check(!pool->release(slotA), QStringLiteral("previewPool: release 幂等（二次返回 false）"));
+        check(!pool->release(0x7fffff), QStringLiteral("previewPool: release 未知槽位返回 false"));
+        check(!pool->attach(0x7fffff, nullptr, QString()),
+              QStringLiteral("previewPool: attach 未知槽位失败"));
+        check(!pool->attach(slotB, nullptr, QString()),
+              QStringLiteral("previewPool: attach 空容器失败"));
+        check(!pool->statusTextOf(slotB).isEmpty(),
+              QStringLiteral("previewPool: 失败降级给出原因"));
+        check(pool->hostWindow(slotB) == 0, QStringLiteral("previewPool: 失败槽位没有子窗口"));
+
+        const QString fixture =
+            QStringLiteral("D:/Temp/Bosun-Test/preview-media/a-problem.pdf");
+        if (QFileInfo::exists(fixture)) {
+            QQuickWindow hiddenWindow;
+            hiddenWindow.resize(480, 360);
+            hiddenWindow.create();
+            auto *container = new QQuickItem(hiddenWindow.contentItem());
+            container->setSize(QSizeF(320, 240));
+
+            const int slot = pool->acquire();
+            bool attached = pool->attach(slot, container, fixture);
+            if (!attached) {
+                // 有些处理器（例如 PDF）拒绝往隐藏父窗口里渲染：退一步用一个不可见的
+                // 工具窗口（opacity 0、不进任务栏）再试一次，拿到真实 HWND 完成断言。
+                hiddenWindow.setFlag(Qt::Tool, true);
+                hiddenWindow.setOpacity(0.0);
+                hiddenWindow.show();
+                attached = pool->attach(slot, container, fixture);
+            }
+            const quintptr handle = pool->hostWindow(slot);
+            if (attached) {
+                check(handle != 0 && pool->isWindowAlive(handle),
+                      QStringLiteral("previewPool: attach 后子 HWND 存活"));
+            } else {
+                qInfo().noquote() << "[SKIP] 本机 PDF 预览处理器不可用，跳过热路径断言:"
+                                  << pool->statusTextOf(slot);
+            }
+            check(pool->release(slot), QStringLiteral("previewPool: release 有窗口的槽位"));
+            check(!pool->isWindowAlive(handle),
+                  QStringLiteral("previewPool: 释放后子 HWND 已销毁（IsWindow=false）"));
+            hiddenWindow.hide();
+        } else {
+            qInfo().noquote() << "[SKIP] 缺少 PDF 夹具，跳过 HWND 生命周期断言:" << fixture;
+        }
+
+        pool->release(slotB);
+        check(pool->slotCount() == 0, QStringLiteral("previewPool: 全部释放后没有残留槽位"));
     }
 
     // 9. 清理
@@ -572,6 +634,9 @@ int main(int argc, char *argv[])
 
     // 设置单例同时以 context property 暴露：QML 里 settings.xxx 与 SettingsStore.xxx 是同一个对象，
     // 设置窗口可以用任一种写法（与现有的 graphicsInfo / keyboard 风格一致）。
+    // 原生预览池：QML 可以按需用 previewHostPool，debug 探针与 --self-test 共用同一个实例。
+    engine.rootContext()->setContextProperty(QStringLiteral("previewHostPool"),
+                                             PreviewHostPool::instance());
     engine.rootContext()->setContextProperty(QStringLiteral("settings"), &settings);
     engine.rootContext()->setContextProperty(QStringLiteral("qtVersion"),
                                             QString::fromLatin1(qVersion()));

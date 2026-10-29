@@ -1,8 +1,10 @@
 #include "dev/debug_bridge.h"
 
 #include "core/tabbed_directory.h"
+#include "platform/preview_host_pool.h"
 
 #include <QCoreApplication>
+#include <QElapsedTimer>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -13,6 +15,7 @@
 #include <QMouseEvent>
 #include <QQuickItem>
 #include <QQuickWindow>
+#include <QThread>
 #include <QVariantMap>
 
 #include <QtTest/QTest>
@@ -326,6 +329,20 @@ QByteArray DebugBridge::Impl::dispatch(const QByteArray &line, DebugBridge *self
         return QJsonDocument(reply).toJson(QJsonDocument::Compact);
     }
 
+    if (cmd == u"sectionStep"_s) {
+        // DEV ONLY：分组模式翻页，与 pager 按钮 / 左右键同一条 QML stepSection()。
+        if (!probeHandler.isCallable()) {
+            return fail(u"no probe handler"_s);
+        }
+        QJSValueList args;
+        args << QJSValue(cmd) << QJSValue(request.value(u"kind"_s).toString())
+             << QJSValue(request.value(u"delta"_s).toInt(1));
+        const QVariantMap result = probeHandler.call(args).toVariant().toMap();
+        reply.insert(u"ok"_s, true);
+        reply.insert(u"result"_s, QJsonValue::fromVariant(result));
+        return QJsonDocument(reply).toJson(QJsonDocument::Compact);
+    }
+
     if (cmd == u"selectByExt"_s) {
         // DEV ONLY：按扩展名批量选中，用于多类型混选预览的静默验收（不模拟鼠标框选）。
         if (!probeHandler.isCallable()) {
@@ -506,6 +523,101 @@ QByteArray DebugBridge::Impl::dispatch(const QByteArray &line, DebugBridge *self
         const QVariantMap result = bandSelectHandler.call(args).toVariant().toMap();
         reply.insert(u"ok"_s, true);
         reply.insert(u"result"_s, QJsonValue::fromVariant(result));
+        return QJsonDocument(reply).toJson(QJsonDocument::Compact);
+    }
+
+    if (cmd == u"previewHostProbe"_s) {
+        // DEV ONLY：多实例原生预览探针。count 个槽位同时挂 PDF，验证三件事：
+        //   1) 每个槽位有独立的 IPreviewHandler / 子 HWND，且都 IsWindow；
+        //   2) 容器移动后子窗口几何跟随（SetWindowPos 走同一条 applyGeometry 路径）；
+        //   3) 释放一个槽位只销毁它自己的 HWND，其它槽位仍然存活。
+        PreviewHostPool *pool = PreviewHostPool::instance();
+        const int count = qBound(1, request.value(u"count"_s).toInt(2), 4);
+
+        QStringList paths;
+        const QJsonArray requestedPaths = request.value(u"paths"_s).toArray();
+        for (const QJsonValue &value : requestedPaths) {
+            paths.append(value.toString());
+        }
+        if (paths.isEmpty()) {
+            paths << QStringLiteral("D:/Temp/Bosun-Test/preview-media/a-problem.pdf")
+                  << QStringLiteral("D:/Temp/Bosun-Test/preview-media/b-solution.pdf")
+                  << QStringLiteral("D:/Temp/Bosun-Test/preview-media/c-extra.pdf");
+        }
+
+        QQuickItem *content = window->contentItem();
+        const qreal slotWidth = qMax(160.0, window->width() * 0.44);
+        const qreal slotHeight = qMax(160.0, window->height() - 160.0);
+
+        QList<QQuickItem *> containers;
+        QList<int> ids;
+        for (int index = 0; index < count; ++index) {
+            auto *item = new QQuickItem(content);
+            item->setPosition(QPointF(20.0 + index * (slotWidth + 12.0), 80.0));
+            item->setSize(QSizeF(slotWidth, slotHeight));
+            item->setClip(true);
+            containers.append(item);
+            const int id = pool->acquire();
+            ids.append(id);
+            pool->attach(id, item, paths.at(index % paths.size()));
+        }
+
+        const auto pump = [](int milliseconds) {
+            QElapsedTimer timer;
+            timer.start();
+            while (timer.elapsed() < milliseconds) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+                QThread::msleep(5);
+            }
+        };
+        pump(700); // 给 IPreviewHandler 初始化的时间（跨进程处理器要消息泵）
+
+        QJsonArray initial;
+        for (int id : ids) {
+            initial.append(QJsonValue::fromVariant(pool->slotInfo(id)));
+        }
+
+        // 几何跟随：把最后一个容器往下挪 24 逻辑像素，对应子窗口应跟着移动。
+        QJsonObject moved;
+        int movedId = 0;
+        if (!containers.isEmpty()) {
+            movedId = ids.last();
+            containers.last()->setY(containers.last()->y() + 24.0);
+            pump(250);
+            moved = QJsonObject::fromVariantMap(pool->slotInfo(movedId));
+        }
+
+        // 释放第一个槽位：它的 HWND 必须销毁，其余槽位必须还活着。
+        const int releasedId = ids.isEmpty() ? 0 : ids.first();
+        const quintptr releasedHandle = pool->hostWindow(releasedId);
+        const bool releaseReturned = pool->release(releasedId);
+        const bool releasedStillAlive = pool->isWindowAlive(releasedHandle);
+
+        QJsonArray remaining;
+        for (int index = 1; index < ids.size(); ++index) {
+            remaining.append(QJsonValue::fromVariant(pool->slotInfo(ids.at(index))));
+        }
+        const int slotCountAfterFirstRelease = pool->slotCount();
+
+        for (int index = 1; index < ids.size(); ++index) {
+            pool->release(ids.at(index));
+        }
+        for (QQuickItem *item : containers) {
+            delete item;
+        }
+
+        reply.insert(u"ok"_s, true);
+        reply.insert(u"count"_s, count);
+        reply.insert(u"initial"_s, initial);
+        reply.insert(u"movedId"_s, movedId);
+        reply.insert(u"moved"_s, moved);
+        reply.insert(u"releasedId"_s, releasedId);
+        reply.insert(u"releasedHandle"_s, static_cast<double>(releasedHandle));
+        reply.insert(u"releaseReturned"_s, releaseReturned);
+        reply.insert(u"releasedStillAlive"_s, releasedStillAlive);
+        reply.insert(u"remaining"_s, remaining);
+        reply.insert(u"slotCountAfterFirstRelease"_s, slotCountAfterFirstRelease);
+        reply.insert(u"slotCountAfterAll"_s, pool->slotCount());
         return QJsonDocument(reply).toJson(QJsonDocument::Compact);
     }
 

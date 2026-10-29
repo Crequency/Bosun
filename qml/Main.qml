@@ -165,6 +165,12 @@ ApplicationWindow {
                 return ({ "key": String(key), "value": value,
                           "now": String(settingsWindow.valueOf(String(key))) })
             }
+            if (action === "sectionStep") {
+                // DEV ONLY：与左右键同一条 stepSection()。
+                sidebar.previewStepSection(String(key), Number(raw))
+                return ({ "focus": sidebar.previewSectionFocus,
+                          "sections": sidebar.previewSectionsTool })
+            }
             if (action === "selectByExt") {
                 // DEV ONLY：按扩展名批量选中（多类型混选预览验收用）。全部走模型内存 + 现有
                 // applySelection，不改 FilePane 的选中逻辑。
@@ -383,6 +389,10 @@ ApplicationWindow {
                 // 图片组缩略图：Image.status（0 Null/1 Ready/2 Loading/3 Error）与前 3 条 URL。
                 "previewThumbStatus": sidebar.previewThumbStatus,
                 "previewThumbUrls": sidebar.previewThumbUrls,
+                // 分组模式（每组一个完整预览工具）：当前项/聚焦组/原生宿主状态。
+                "previewSections": sidebar.previewSectionsTool,
+                "previewSectionFocus": sidebar.previewSectionFocus,
+                "previewPdfHostStatus": sidebar.previewPdfHostStatus,
                 "sidebarVisible": root.sidebarVisible,
                 "sidebarWidth": root.sidebarWidth,
                 "sidebarGeometry": [sidebar.x, sidebar.width],

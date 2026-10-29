@@ -28,6 +28,12 @@ Pane {
     /// 图片组缩略图的加载状态与 URL（验收断言用）。
     readonly property var previewThumbStatus: preview.imageThumbState(8).statuses
     readonly property var previewThumbUrls: preview.imageThumbState(3).urls
+    /// 分组模式：每组当前项 + 聚焦组 + 原生宿主状态（验收断言用）。
+    readonly property var previewSectionsTool: preview.sectionsToolState
+    readonly property string previewSectionFocus: preview.sectionFocus
+    readonly property string previewPdfHostStatus: preview.pdfHostStatus
+    /// DEV ONLY：切某组前后项（与左右键同一条函数）。
+    function previewStepSection(kind, delta) { preview.stepSection(String(kind), Number(delta)) }
 
     signal previewSelectRequested(string path)
     signal previewOpenRequested(string path)

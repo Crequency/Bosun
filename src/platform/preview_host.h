@@ -43,8 +43,14 @@ public:
     Q_INVOKABLE bool attach(QQuickItem *container, const QString &path);
     Q_INVOKABLE void detach();
 
+    /// 原生宿主窗口句柄（探针与自测用；未 attach 时返回 0）。
+    /// 多实例池靠它做 IsWindow 生命周期断言，不需要把 windows.h 泄漏到头文件。
+    Q_INVOKABLE quintptr hostWindowHandle() const;
+
 signals:
     void stateChanged();
+    /// 原生子窗口的屏幕几何变了：预览池据此重排 z-order，避免后 attach 的槽位总是盖在上面。
+    void geometryChanged();
 
 private:
     void setState(State state, const QString &status);

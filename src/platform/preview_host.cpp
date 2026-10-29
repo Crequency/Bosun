@@ -1,6 +1,7 @@
 #include "platform/preview_host.h"
 
 #include <QDebug>
+#include <QDir>
 #include <QFileInfo>
 #include <QQuickItem>
 #include <QQuickWindow>
@@ -136,6 +137,7 @@ public:
     void attachSignals();
     void scheduleGeometry();
     void applyGeometry();
+    void restoreParentFocus();
     void teardown();
     bool hasResources() const
     {
@@ -214,7 +216,42 @@ void PreviewHost::Private::applyGeometry()
     const int width = qMax(1, qRound((scenePos.x() + container->width()) * ratio) - left);
     const int height = qMax(1, qRound((scenePos.y() + container->height()) * ratio) - top);
 
+    // 裁剪：容器可能被 ScrollView/父项 clip 掉一部分（滚动到半截、面板收起中）。
+    // 原生子窗口不认 Qt 的裁剪，所以自己算「容器 scene 矩形 ∩ 所有 clip 祖先 ∩ 窗口」
+    // 的可见部分：完全不可见就隐藏，部分可见就用 SetWindowRgn 把窗口裁到可见区，
+    // 否则会在面板外留下残影。
+    QRectF visible = QRectF(scenePos, QSizeF(container->width(), container->height()));
+    for (QQuickItem *ancestor = container->parentItem(); ancestor != nullptr;
+         ancestor = ancestor->parentItem()) {
+        if (!ancestor->clip()) {
+            continue;
+        }
+        const QPointF ancestorOrigin = ancestor->mapToScene(QPointF(0, 0));
+        visible = visible.intersected(
+            QRectF(ancestorOrigin, QSizeF(ancestor->width(), ancestor->height())));
+    }
+    visible = visible.intersected(QRectF(0, 0, window->width(), window->height()));
+    if (visible.width() < 1 || visible.height() < 1) {
+        ShowWindow(hostWindow, SW_HIDE);
+        return;
+    }
+
     SetWindowPos(hostWindow, nullptr, left, top, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+
+    const QRect visiblePhysical(
+        qRound((visible.left() - scenePos.x()) * ratio),
+        qRound((visible.top() - scenePos.y()) * ratio),
+        qMax(1, qRound(visible.width() * ratio)),
+        qMax(1, qRound(visible.height() * ratio)));
+    if (visiblePhysical == QRect(0, 0, width, height)) {
+        SetWindowRgn(hostWindow, nullptr, TRUE); // 完全可见：清掉旧 region
+    } else {
+        HRGN region = CreateRectRgn(visiblePhysical.left(), visiblePhysical.top(),
+                                    visiblePhysical.right() + 1, visiblePhysical.bottom() + 1);
+        if (SetWindowRgn(hostWindow, region, TRUE) == 0) {
+            DeleteObject(region);
+        }
+    }
 
     RECT rect{0, 0, width, height};
     if (!handlerWindowSet) {
@@ -223,6 +260,25 @@ void PreviewHost::Private::applyGeometry()
     }
     handler->SetRect(&rect);
     ShowWindow(hostWindow, SW_SHOWNA);
+    emit owner->geometryChanged();
+}
+
+/// 预览处理器在 DoPreview 时可能把焦点抢到自己的窗口，之后左右键就不再进 QML。
+/// 这里在首次显示后检查一次：焦点落在宿主窗口或其子窗口上就还给 Qt 主窗口。
+void PreviewHost::Private::restoreParentFocus()
+{
+    if (!hostWindow || !IsWindow(hostWindow)) {
+        return;
+    }
+    const HWND focus = GetFocus();
+    if (focus == nullptr) {
+        return;
+    }
+    if (focus == hostWindow || IsChild(hostWindow, focus)) {
+        if (window) {
+            SetFocus(reinterpret_cast<HWND>(window->winId()));
+        }
+    }
 }
 
 void PreviewHost::Private::teardown()
@@ -301,6 +357,10 @@ bool PreviewHost::attach(QQuickItem *container, const QString &path)
         return false;
     }
 
+    // Shell 的解析接口只认原生分隔符：QML/调试接口传进来的可能是 "D:/a/b.pdf"，
+    // 直接喂 SHCreateItemFromParsingName 会得到 E_INVALIDARG。
+    const QString nativePath = QDir::toNativeSeparators(path);
+
     const auto fail = [this, &path](State state, const QString &status) {
         // Unsupported 是正常降级（例如本机没有 mp4 处理器），只有真正的失败值得留在日志里。
         if (state == Failed) {
@@ -325,8 +385,8 @@ bool PreviewHost::attach(QQuickItem *container, const QString &path)
     d->ownsOle = (oleResult == S_OK);
 
     IShellItem *item = nullptr;
-    HRESULT result = SHCreateItemFromParsingName(reinterpret_cast<LPCWSTR>(path.utf16()), nullptr,
-                                                 IID_PPV_ARGS(&item));
+    HRESULT result = SHCreateItemFromParsingName(
+        reinterpret_cast<LPCWSTR>(nativePath.utf16()), nullptr, IID_PPV_ARGS(&item));
     if (FAILED(result) || !item) {
         return fail(Failed, QStringLiteral("无法解析 Shell 项目 %1").arg(hresultText(result)));
     }
@@ -360,7 +420,8 @@ bool PreviewHost::attach(QQuickItem *container, const QString &path)
     if (!initialized) {
         IInitializeWithFile *withFile = nullptr;
         if (SUCCEEDED(handler->QueryInterface(IID_PPV_ARGS(&withFile)))) {
-            initialized = SUCCEEDED(withFile->Initialize(reinterpret_cast<LPCWSTR>(path.utf16()), 0));
+            initialized = SUCCEEDED(
+                withFile->Initialize(reinterpret_cast<LPCWSTR>(nativePath.utf16()), 0));
             withFile->Release();
         }
     }
@@ -407,6 +468,7 @@ bool PreviewHost::attach(QQuickItem *container, const QString &path)
 
     d->attachSignals();
     ShowWindow(host, SW_SHOWNA);
+    d->restoreParentFocus();
     setState(Previewing, QStringLiteral("原生预览"));
     qInfo().noquote() << "[preview] attached" << path << "host=" << reinterpret_cast<quintptr>(host)
                       << "dpr=" << window->devicePixelRatio();
@@ -420,6 +482,11 @@ void PreviewHost::detach()
     }
     d->teardown();
     setState(Idle, QString());
+}
+
+quintptr PreviewHost::hostWindowHandle() const
+{
+    return d && d->hostWindow != nullptr ? reinterpret_cast<quintptr>(d->hostWindow) : 0;
 }
 
 void PreviewHost::setState(State state, const QString &status)

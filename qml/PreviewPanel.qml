@@ -321,6 +321,151 @@ Pane {
         return { "statuses": statuses, "urls": urls }
     }
 
+    // ---- 每组的"当前文件"（分组模式 = 每组一个完整预览工具）----------------
+
+    /// kind → 当前显示第几个（0 基）。每组独立：图片翻到第 3 张不影响 PDF 翻到第 2 个。
+    property var sectionIndexes: ({})
+    /// 当前聚焦的组（kind）。为空时左右键维持原来的全局语义。
+    property string sectionFocus: ""
+    /// 原生宿主状态：pending（还没挂）/ ready（已挂上）/ failed（宿主报错）。
+    property string pdfHostStatus: "pending"
+    /// 宿主给的人话状态（文件不存在 / 没有该扩展的处理器 / 启动失败 0x…）。
+    property string pdfHostStatusText: ""
+
+    /// 把某个 PDF/Office section 的容器挂到宿主池槽位上。
+    /// 槽位由 section 自己 acquire（每 section 一个 IPreviewHandler + 独立子窗口），
+    /// 这里只负责"切文件时 detach 旧路径再 attach 新路径"。
+    function attachNative(slotId, container, path) {
+        if (slotId <= 0 || !container || String(path).length === 0) {
+            return
+        }
+        previewHostPool.detach(slotId)
+        if (previewHostPool.attach(slotId, container, String(path))) {
+            pdfHostStatus = "ready"
+        } else {
+            pdfHostStatus = "failed"
+        }
+        pdfHostStatusText = previewHostPool.statusTextOf(slotId)
+    }
+
+    function releaseNative(slotId) {
+        if (slotId > 0) {
+            previewHostPool.release(slotId)
+        }
+    }
+
+    function sectionIndexOf(kind) {
+        const size = sectionSize(kind)
+        const raw = sectionIndexes[kind]
+        const index = raw === undefined ? 0 : Number(raw)
+        if (!(index >= 0)) {
+            return 0
+        }
+        return size > 0 ? Math.min(index, size - 1) : 0
+    }
+
+    /// 某组有多少项（sections 已经是"分组后"的结果）。
+    function sectionSize(kind) {
+        for (let i = 0; i < sections.length; ++i) {
+            if (sections[i].kind === kind) {
+                return sections[i].items.length
+            }
+        }
+        return 0
+    }
+
+    /// 各组当前项（文件）的路径。
+    function sectionCurrentPath(kind) {
+        for (let i = 0; i < sections.length; ++i) {
+            const section = sections[i]
+            if (section.kind !== kind) {
+                continue
+            }
+            const index = sectionIndexOf(kind)
+            return section.items.length > index ? section.items[index].path : ""
+        }
+        return ""
+    }
+
+    /// 内容区高度：图片/PDF/Office 给足（≥220），文本/文件夹/视频紧凑一些。
+    function sectionBodyHeight(kind) {
+        if (kind === "image" || kind === "pdf" || kind === "office") {
+            return 220
+        }
+        if (kind === "text") {
+            // 10 行等宽小字 + 文件名，120 装不下会压到下一组标题上。
+            return 156
+        }
+        if (kind === "video") {
+            return 150
+        }
+        return 120
+    }
+
+    /// 切某一组的前后一项。**翻页按钮、左右键、DEV 探针都走这一个函数。**
+    function stepSection(kind, delta) {
+        const size = sectionSize(kind)
+        if (size <= 1) {
+            return
+        }
+        const next = Math.max(0, Math.min(size - 1, sectionIndexOf(kind) + Math.sign(delta)))
+        if (next === sectionIndexOf(kind)) {
+            return
+        }
+        const map = ({})
+        for (const key in sectionIndexes) {
+            map[key] = sectionIndexes[key]
+        }
+        map[kind] = next
+        sectionIndexes = map
+        sectionFocus = kind
+        if (kind === "text") {
+            const path = sectionCurrentPath("text")
+            if (path !== sectionTextPath) {
+                sectionTextPath = path
+                sectionTextSnippet = path.length > 0 ? inspector.readTextPreview(path) : ""
+            }
+        }
+        focusSection(kind)
+    }
+
+    function focusSection(kind) {
+        sectionFocus = kind
+    }
+
+    /// 验收用：每组 {kind,count,index,currentName}。
+    readonly property var sectionsToolState: {
+        const out = []
+        for (let i = 0; i < sections.length; ++i) {
+            const section = sections[i]
+            const index = sectionIndexOf(section.kind)
+            const items = section.items
+            out.push({
+                "kind": section.kind,
+                "count": section.count,
+                "index": index,
+                "currentName": items.length > index ? items[index].name : ""
+            })
+        }
+        return out
+    }
+
+    /// 分组模式下左右键由**聚焦的那一组**响应；没聚焦时返回 false，
+    /// 让全局（图片查看器）的 Left/Right 继续生效。
+    readonly property bool sectionKeysActive: sectionsMode && sectionFocus.length > 0
+
+    Shortcut {
+        sequence: "Left"
+        enabled: preview.sectionKeysActive
+        onActivated: preview.stepSection(preview.sectionFocus, -1)
+    }
+
+    Shortcut {
+        sequence: "Right"
+        enabled: preview.sectionKeysActive
+        onActivated: preview.stepSection(preview.sectionFocus, 1)
+    }
+
     /// 点条目 = 选中该文件（同步主列表）；双击 = 系统默认程序打开。
     signal selectPathRequested(string path)
     signal openPathRequested(string path)
@@ -911,19 +1056,23 @@ Pane {
                 }
             }
         }
-    }
-    /// 多类型混选：纵向堆叠各类型的预览工具。
+    }    /// 多类型混选：纵向堆叠**完整的预览工具**（每组一个），不是缩略图网格。
     ///
-    /// 独立覆盖层而不是改造原内容区：原来的三种状态（单文件 / 图片查看器 / 聚合摘要）一行代码都不用动，
-    /// 混选时这层盖上去，退出混选自动消失，回归风险最小。
+    /// 用户要的是"同时看见两个预览工具"：PDF 工具里左右翻 PDF，图片工具里左右翻图片。
+    /// 所以每个 section 自带一份 {index}，标题行右侧是「‹ 2 / 5 ›」，内容只实例化**当前那一个**
+    /// 文件（1000 项混选时也只渲染每组的当前项）。
+    ///
+    /// 键盘：点进某个 section 让它聚焦（sectionFocus），左右键作用于它；焦点为空时左右键维持
+    /// 原来的全局语义（图片查看器翻页），互不抢键。
+    ///
+    /// PDF/Office 需要 C++ 多实例原生宿主（task-53）。宿主接口未就绪时这里显示占位卡片
+    /// （图标 + 名称 +「原生预览未就绪」），接口到了把占位换成 PreviewHost 即可。
     Item {
         id: sectionsView
         anchors.fill: parent
         z: 5
         visible: preview.sectionsMode
 
-        /// 这层是**替换**内容而不是叠加：底色必须几乎不透明，否则下面那份聚合摘要会透上来
-        /// 和分区标题叠字（Mica 的 surfaceAlpha 只有 0.4）。
         Rectangle {
             anchors.fill: parent
             color: micaEnabled ? Qt.rgba(0.10588, 0.10588, 0.10588, Math.max(0.96, surfaceAlpha))
@@ -935,15 +1084,13 @@ Pane {
             anchors.margins: 10
             spacing: 8
 
-            /// 顶部汇总：总项数 / 合计大小 / M 种类型。
             Label {
                 Layout.fillWidth: true
-                text: qsTr("%1 项 · %2 · %3 种类型")
-                      .arg(preview.summaryState.total)
+                text: qsTr("%1 项 · %2 · %3 种类型").arg(preview.summaryState.total)
                       .arg(preview.formatSize(preview.summaryState.totalSize))
                       .arg(preview.summaryState.kindCount)
                 font.pixelSize: 11
-                color: "#9aa0a6"
+                color: "#a8aeb4"
                 elide: Text.ElideRight
             }
 
@@ -959,208 +1106,292 @@ Pane {
                 Column {
                     id: sectionsColumn
                     width: sectionsFlick.width
-                    spacing: 10
+                    spacing: 12
 
                     Repeater {
                         model: preview.sections
 
                         Column {
+                            id: sectionColumn
                             required property var modelData
                             width: sectionsColumn.width
                             spacing: 4
 
-                            /// 标题行：类型名 + N 项（次要色小字），被占用的原生预览在标题里说明。
-                            Row {
-                                spacing: 6
+                            readonly property var section: modelData
+                            readonly property string kind: modelData.kind
+                            readonly property int index: preview.sectionIndexOf(modelData.kind)
+                            readonly property bool focused: preview.sectionFocus === modelData.kind
+                            /// PDF/Office 用宿主池槽位：每个 section 一个，acquire 一次到销毁。
+                            readonly property bool needsNative: modelData.kind === "pdf"
+                                                                 || modelData.kind === "office"
+                            property int slotId: 0
 
-                                Label {
-                                    text: modelData.title
-                                    font.pixelSize: 12
-                                    font.bold: true
-                                    color: "#d8dde2"
+                            /// 把当前文件挂到本 section 的槽位上。
+                            /// **首次创建时必须显式调一次**：currentPath 是初始值，不会发 onCurrentPathChanged，
+                            /// 只在信号里 attach 会导致"永远 pending"。
+                            function scheduleNativeAttach() {
+                                if (!needsNative || slotId <= 0 || currentPath.length === 0) {
+                                    return
                                 }
-                                Label {
-                                    text: qsTr("%1 项").arg(modelData.count)
-                                    font.pixelSize: 10
-                                    color: "#a8aeb4"
+                                // 等本帧布局跑完再挂：容器还是 0×0 时宿主会挂出一个空窗口。
+                                Qt.callLater(function () {
+                                    preview.attachNative(slotId, nativeSlot, currentPath)
+                                })
+                            }
+
+                            Component.onCompleted: {
+                                if (needsNative) {
+                                    slotId = previewHostPool.acquire()
+                                    scheduleNativeAttach()
+                                }
+                            }
+                            Component.onDestruction: preview.releaseNative(slotId)
+
+                            /// 兜底：槽位号或"是否需要原生"晚到时（布局/分组重算）再挂一次。
+                            onSlotIdChanged: scheduleNativeAttach()
+                            onNeedsNativeChanged: scheduleNativeAttach()
+                            /// 切文件（左右键 / pager / 切选择集）时重挂：detach 旧路径再 attach 新路径。
+                            onCurrentPathChanged: scheduleNativeAttach()
+                            readonly property string currentName: {
+                                const items = modelData.items
+                                const index = preview.sectionIndexOf(modelData.kind)
+                                return items.length > 0 && index < items.length ? items[index].name : ""
+                            }
+                            readonly property string currentPath: {
+                                const items = modelData.items
+                                const index = preview.sectionIndexOf(modelData.kind)
+                                return items.length > 0 && index < items.length ? items[index].path : ""
+                            }
+
+                            /// 标题行：类型 + N 项（左），翻页控件（右）。点整行的空白处让本组聚焦。
+                            Item {
+                                width: parent.width
+                                height: 22
+
+                                Row {
+                                    anchors.left: parent.left
                                     anchors.verticalCenter: parent.verticalCenter
+                                    spacing: 6
+
+                                    Label {
+                                        text: sectionColumn.section.title
+                                        font.pixelSize: 12
+                                        font.bold: true
+                                        color: "#d8dde2"
+                                    }
+                                    Label {
+                                        text: qsTr("%1 项").arg(sectionColumn.section.count)
+                                        font.pixelSize: 10
+                                        color: "#a8aeb4"
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
+                                    Label {
+                                        visible: sectionColumn.kind === "pdf" || sectionColumn.kind === "office"
+                                        text: preview.pdfHostStatus === "ready"
+                                              ? qsTr("· 原生预览") : qsTr("· 原生预览未就绪（占位）")
+                                        font.pixelSize: 10
+                                        color: preview.pdfHostStatus === "ready" ? "#8a9096" : "#e9a23b"
+                                        anchors.verticalCenter: parent.verticalCenter
+                                    }
                                 }
-                                Label {
-                                    visible: modelData.nativeHint
-                                    text: qsTr("· 原生预览在混选模式下不可用")
-                                    font.pixelSize: 10
-                                    color: "#e9a23b"
+
+                                /// 翻页：‹ 2 / 5 ›。按钮与左右键走同一条 stepSection()。
+                                Row {
+                                    anchors.right: parent.right
                                     anchors.verticalCenter: parent.verticalCenter
-                                }
-                            }
+                                    spacing: 4
+                                    visible: sectionColumn.section.count > 1
 
-                            /// 图片：缩略图（最多 8 个）
-                            Flow {
-                                width: parent.width
-                                /// 显式高度：Image 异步加载时隐式高度会先算成 0，
-                                /// 结果下一组的标题被压到这一组上面叠字。
-                                height: 74
-                                spacing: 6
-                                visible: modelData.kind === "image"
-
-                                Repeater {
-                                    model: modelData.kind === "image" ? modelData.items : []
-
-                                    Column {
-                                        required property var modelData
-                                        width: 76
-                                        spacing: 2
-
-                                        Image {
-                                            width: 64
-                                            height: 48
-                                            /// provider 名必须是 main.cpp 注册的 "thumbnail"；
-                                            /// sourceSize 决定 provider 生成多大的缩略图（不给会按原图解码大图）。
-                                            sourceSize.width: 128
-                                            sourceSize.height: 96
-                                            fillMode: Image.PreserveAspectCrop
-                                            asynchronous: true
-                                            cache: false
-                                            source: preview.thumbUrl(modelData.path)
-                                            onStatusChanged: preview.reportThumbStatus(modelData.path, status)
-                                        }
-                                        Label {
-                                            width: parent.width
-                                            text: modelData.name
-                                            font.pixelSize: 9
-                                            color: "#e6e6e6"
-                                            elide: Text.ElideMiddle
-                                        }
-                                        MouseArea {
-                                            anchors.fill: parent
-                                            acceptedButtons: Qt.LeftButton
-                                            onClicked: preview.selectPathRequested(modelData.path)
-                                            onDoubleClicked: preview.openPathRequested(modelData.path)
-                                        }
+                                    IconButton {
+                                        iconName: "chevron-left"
+                                        size: 20
+                                        iconSize: 10
+                                        iconFilled: false
+                                        enabled: sectionColumn.index > 0
+                                        toolTip: qsTr("上一项（←）")
+                                        focusPolicy: Qt.NoFocus
+                                        onClicked: preview.stepSection(sectionColumn.kind, -1)
+                                    }
+                                    Label {
+                                        text: (sectionColumn.index + 1) + " / " + sectionColumn.section.count
+                                        font.pixelSize: 10
+                                        color: sectionColumn.focused ? "#dbe8ff" : "#a8aeb4"
+                                    }
+                                    IconButton {
+                                        iconName: "chevron-right"
+                                        size: 20
+                                        iconSize: 10
+                                        enabled: sectionColumn.index < sectionColumn.section.count - 1
+                                        toolTip: qsTr("下一项（→）")
+                                        focusPolicy: Qt.NoFocus
+                                        onClicked: preview.stepSection(sectionColumn.kind, 1)
                                     }
                                 }
+
+                                /// 聚焦热区：点标题行任意空白处，本组接管左右键。
+                                MouseArea {
+                                    anchors.fill: parent
+                                    acceptedButtons: Qt.LeftButton
+                                    z: -1
+                                    onClicked: preview.focusSection(sectionColumn.kind)
+                                }
                             }
 
-                            /// 视频：首帧（最多 4 个），关掉抽帧设置时退回图标
-                            Flow {
+                            /// 内容：每组只渲染当前那一个文件。
+                            Item {
                                 width: parent.width
-                                height: 70
-                                spacing: 6
-                                visible: modelData.kind === "video"
+                                height: preview.sectionBodyHeight(sectionColumn.kind)
 
-                                Repeater {
-                                    model: modelData.kind === "video" ? modelData.items : []
+                                Rectangle {
+                                    anchors.fill: parent
+                                    radius: 6
+                                    color: sectionColumn.focused ? "#14FFFFFF" : "#0AFFFFFF"
+                                    border.width: 1
+                                    border.color: sectionColumn.focused ? "#4c9aff" : "#1AFFFFFF"
+                                }
 
-                                    Column {
-                                        required property var modelData
-                                        width: 96
-                                        spacing: 2
+                                /// 图片：大图（复用查看器的渲染方式，直接按原图缩放）
+                                Image {
+                                    anchors.fill: parent
+                                    anchors.margins: 8
+                                    visible: sectionColumn.kind === "image"
+                                    fillMode: Image.PreserveAspectFit
+                                    asynchronous: true
+                                    cache: false
+                                    sourceSize.width: 1024
+                                    sourceSize.height: 1024
+                                    source: sectionColumn.kind === "image" && sectionColumn.currentPath.length > 0
+                                            ? preview.fileUrl(sectionColumn.currentPath) : ""
+                                }
 
-                                        Image {
-                                            width: 84
-                                            height: 52
-                                            sourceSize.width: 168
-                                            sourceSize.height: 104
-                                            fillMode: Image.PreserveAspectCrop
-                                            asynchronous: true
-                                            cache: false
-                                            source: preview.videoFrameEnabled
-                                                    ? "image://videoframe/" + encodeURIComponent(modelData.path) : ""
-                                        }
-                                        Label {
-                                            width: parent.width
-                                            text: modelData.name
-                                            font.pixelSize: 9
-                                            color: "#e6e6e6"
-                                            elide: Text.ElideMiddle
-                                        }
-                                        MouseArea {
-                                            anchors.fill: parent
-                                            acceptedButtons: Qt.LeftButton
-                                            onClicked: preview.selectPathRequested(modelData.path)
-                                            onDoubleClicked: preview.openPathRequested(modelData.path)
-                                        }
+                                /// 视频：首帧 + 名称
+                                Column {
+                                    anchors.centerIn: parent
+                                    spacing: 4
+                                    visible: sectionColumn.kind === "video"
+
+                                    Image {
+                                        anchors.horizontalCenter: parent.horizontalCenter
+                                        width: Math.min(240, sectionColumn.width - 24)
+                                        height: 120
+                                        fillMode: Image.PreserveAspectFit
+                                        asynchronous: true
+                                        cache: false
+                                        sourceSize.width: 480
+                                        sourceSize.height: 240
+                                        source: preview.videoFrameEnabled
+                                                ? "image://videoframe/" + encodeURIComponent(sectionColumn.currentPath) : ""
+                                    }
+                                    Label {
+                                        anchors.horizontalCenter: parent.horizontalCenter
+                                        text: sectionColumn.currentName
+                                        font.pixelSize: 11
+                                        color: "#e6e6e6"
                                     }
                                 }
-                            }
 
-                            /// 文本：第一个文件的前 10 行
-                            Column {
-                                width: parent.width
-                                spacing: 2
-                                visible: modelData.kind === "text"
+                                /// 文本：当前文件的片段（≤10 行）
+                                Column {
+                                    anchors.fill: parent
+                                    anchors.margins: 8
+                                    spacing: 2
+                                    visible: sectionColumn.kind === "text"
 
-                                Label {
-                                    width: parent.width
-                                    text: modelData.items.length > 0 ? modelData.items[0].name : ""
-                                    font.pixelSize: 10
-                                    color: "#a8aeb4"
-                                    elide: Text.ElideMiddle
-                                }
-                                Label {
-                                    width: parent.width
-                                    text: {
-                                        const lines = String(preview.sectionTextSnippet).split("\n")
-                                        return lines.slice(0, 10).join("\n")
+                                    Label {
+                                        text: sectionColumn.currentName
+                                        font.pixelSize: 10
+                                        color: "#a8aeb4"
+                                        elide: Text.ElideMiddle
+                                        width: parent.width
                                     }
-                                    font.family: "Consolas"
-                                    font.pixelSize: 10
-                                    color: "#d0d0d0"
-                                    wrapMode: Text.NoWrap
-                                    elide: Text.ElideRight
-                                    maximumLineCount: 10
-                                }
-                            }
-
-                            /// 其余（pdf / office / 文件夹 / 程序 / 其他）：图标 + 名称
-                            Column {
-                                width: parent.width
-                                spacing: 2
-                                visible: modelData.kind !== "image" && modelData.kind !== "video"
-                                         && modelData.kind !== "text"
-
-                                Repeater {
-                                    model: (modelData.kind === "image" || modelData.kind === "video"
-                                            || modelData.kind === "text") ? [] : modelData.items
-
-                                    Row {
-                                        required property var modelData
-                                        width: sectionsColumn.width
-                                        height: 20
-                                        spacing: 6
-
-                                        Image {
-                                            width: 16
-                                            height: 16
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            sourceSize.width: 32
-                                            sourceSize.height: 32
-                                            asynchronous: true
-                                            source: "image://shell-icon-path/" + encodeURIComponent(modelData.path)
+                                    Label {
+                                        width: parent.width
+                                        text: {
+                                            const lines = String(preview.sectionTextSnippet).split("\n")
+                                            return lines.slice(0, 10).join("\n")
                                         }
-                                        Label {
-                                            anchors.verticalCenter: parent.verticalCenter
-                                            width: parent.width - 26
-                                            text: modelData.name
-                                            font.pixelSize: 11
-                                            color: "#e6e6e6"
-                                            elide: Text.ElideMiddle
-                                        }
-                                        MouseArea {
-                                            anchors.fill: parent
-                                            acceptedButtons: Qt.LeftButton
-                                            onClicked: preview.selectPathRequested(modelData.path)
-                                            onDoubleClicked: preview.openPathRequested(modelData.path)
-                                        }
+                                        font.family: "Consolas"
+                                        font.pixelSize: 10
+                                        color: "#d0d0d0"
+                                        maximumLineCount: 10
+                                        elide: Text.ElideRight
                                     }
                                 }
-                            }
 
-                            Label {
-                                visible: modelData.overflow > 0
-                                text: qsTr("还有 %1 项").arg(modelData.overflow)
-                                font.pixelSize: 10
-                                color: "#a8aeb4"
+                                /// PDF / Office：真正的原生预览容器（宿主池把子窗口铺在这个矩形上）
+                                Rectangle {
+                                    id: nativeSlot
+                                    anchors.fill: parent
+                                    anchors.margins: 6
+                                    visible: sectionColumn.needsNative
+                                    color: "transparent"
+                                    radius: 4
+                                    clip: true
+                                }
+
+                                /// 未就绪/失败时的占位：图标 + 名称 + 宿主给的人话状态
+                                Column {
+                                    anchors.centerIn: parent
+                                    spacing: 6
+                                    visible: sectionColumn.needsNative && preview.pdfHostStatus !== "ready"
+
+                                    Image {
+                                        anchors.horizontalCenter: parent.horizontalCenter
+                                        width: 32
+                                        height: 32
+                                        sourceSize.width: 64
+                                        sourceSize.height: 64
+                                        asynchronous: true
+                                        source: "image://shell-icon-path/" + encodeURIComponent(sectionColumn.currentPath)
+                                    }
+                                    Label {
+                                        anchors.horizontalCenter: parent.horizontalCenter
+                                        text: sectionColumn.currentName
+                                        font.pixelSize: 11
+                                        color: "#e6e6e6"
+                                    }
+                                    Label {
+                                        anchors.horizontalCenter: parent.horizontalCenter
+                                        text: preview.pdfHostStatusText.length > 0
+                                              ? preview.pdfHostStatusText
+                                              : qsTr("原生预览未就绪（等待多实例宿主）")
+                                        font.pixelSize: 10
+                                        color: "#e9a23b"
+                                    }
+                                }
+
+                                /// 文件夹 / 程序 / 其他：图标 + 名称
+                                Column {
+                                    anchors.centerIn: parent
+                                    spacing: 6
+                                    visible: sectionColumn.kind !== "image" && sectionColumn.kind !== "video"
+                                             && sectionColumn.kind !== "text" && sectionColumn.kind !== "pdf"
+                                             && sectionColumn.kind !== "office"
+
+                                    Image {
+                                        anchors.horizontalCenter: parent.horizontalCenter
+                                        width: 32
+                                        height: 32
+                                        sourceSize.width: 64
+                                        sourceSize.height: 64
+                                        asynchronous: true
+                                        source: "image://shell-icon-path/" + encodeURIComponent(sectionColumn.currentPath)
+                                    }
+                                    Label {
+                                        anchors.horizontalCenter: parent.horizontalCenter
+                                        text: sectionColumn.currentName
+                                        font.pixelSize: 11
+                                        color: "#e6e6e6"
+                                    }
+                                }
+
+                                /// 点内容区：聚焦本组（并在双击时打开当前文件）
+                                MouseArea {
+                                    anchors.fill: parent
+                                    acceptedButtons: Qt.LeftButton
+                                    onClicked: preview.focusSection(sectionColumn.kind)
+                                    onDoubleClicked: preview.openPathRequested(sectionColumn.currentPath)
+                                }
                             }
                         }
                     }
@@ -1176,8 +1407,9 @@ Pane {
         WheelHandler {
             acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
             onWheel: function (event) {
-                sectionsFlick.contentY = Math.max(0, Math.min(sectionsFlick.contentHeight - sectionsFlick.height,
-                                                              sectionsFlick.contentY - event.angleDelta.y * 0.5))
+                sectionsFlick.contentY = Math.max(0,
+                                                  Math.min(sectionsFlick.contentHeight - sectionsFlick.height,
+                                                           sectionsFlick.contentY - event.angleDelta.y * 0.5))
                 event.accepted = true
             }
         }
