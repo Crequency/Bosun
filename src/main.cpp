@@ -26,6 +26,7 @@
 #include "core/settings_store.h"
 #include "platform/crash_reporter.h"
 #include "platform/mica_effect.h"
+#include "platform/pdf_render.h"
 #include "platform/preview_host_pool.h"
 #include "platform/wallpaper_tone.h"
 #include "platform/shell_icon_path_provider.h"
@@ -360,6 +361,94 @@ int runSelfTest()
         check(pool->slotCount() == 0, QStringLiteral("previewPool: 全部释放后没有残留槽位"));
     }
 
+    // 11. PDF 渲染（WinRT）+ 两级缓存：命中、分项耗时、LRU 淘汰、clearCaches
+    {
+        const QString fixture =
+            QStringLiteral("D:/Temp/Bosun-Test/preview-mix/real-01.pdf");
+        const QString other =
+            QStringLiteral("D:/Temp/Bosun-Test/preview-mix/real-02.pdf");
+        if (QFileInfo::exists(fixture)) {
+            PdfRender *pdf = PdfRender::instance();
+            pdf->clearCaches();
+
+            const QVariantMap first = pdf->renderPageInfo(fixture, 0, 400);
+            check(first.value(QStringLiteral("ok")).toBool(),
+                  QStringLiteral("pdfRender: 首次渲染成功"));
+            check(!first.value(QStringLiteral("cached")).toBool(),
+                  QStringLiteral("pdfRender: 首次不是缓存命中"));
+            check(first.value(QStringLiteral("width")).toInt() == 400,
+                  QStringLiteral("pdfRender: 输出宽度等于请求宽度"));
+            check(first.value(QStringLiteral("docLoadMs")).toLongLong() > 0,
+                  QStringLiteral("pdfRender: 首次有文档加载耗时"));
+            qInfo().noquote() << "[pdf] 首次 ms=" << first.value(QStringLiteral("ms")).toLongLong()
+                              << "docLoadMs=" << first.value(QStringLiteral("docLoadMs")).toLongLong()
+                              << "pageRenderMs="
+                              << first.value(QStringLiteral("pageRenderMs")).toLongLong();
+
+            qint64 slowestHit = 0;
+            qint64 totalHit = 0;
+            for (int repeat = 0; repeat < 10; ++repeat) {
+                const QVariantMap hit = pdf->renderPageInfo(fixture, 0, 400);
+                const qint64 elapsed = hit.value(QStringLiteral("ms")).toLongLong();
+                slowestHit = qMax(slowestHit, elapsed);
+                totalHit += elapsed;
+                check(hit.value(QStringLiteral("cached")).toBool(),
+                      QStringLiteral("pdfRender: 第 %1 次命中页缓存").arg(repeat + 2));
+            }
+            check(slowestHit < 100, QStringLiteral("pdfRender: 命中耗时 < 100ms"));
+            qInfo().noquote() << "[pdf] 10 次命中 最慢(ms)=" << slowestHit
+                              << "平均(ms)=" << (totalHit / 10);
+
+            if (QFileInfo::exists(other)) {
+                pdf->renderPageInfo(other, 0, 400);
+                // 这条断言验证的是「文档缓存命中、页缓存未命中」这一组合：
+                //   - 先渲染 fixture 的第 1 页（400 宽）并缓存；
+                //   - 切到另一个文档（挤进文档缓存）；
+                //   - 再切回 fixture，但换成 480 宽 —— 文档应该命中缓存（docLoadMs == 0），
+                //     480 宽这一页没渲染过，所以必须重新渲染（cached == false 且 pageRenderMs > 0）。
+                // 不用 pageIndex 切换来测，是因为 real-01.pdf 只有 1 页，翻页会变成「页码越界」，
+                // 那验证的是错误路径而不是缓存语义。
+                const QVariantMap back = pdf->renderPageInfo(fixture, 0, 480);
+                check(back.value(QStringLiteral("docLoadMs")).toLongLong() == 0,
+                      QStringLiteral("pdfRender: 换文档再切回命中文档缓存"));
+                check(!back.value(QStringLiteral("cached")).toBool()
+                          && back.value(QStringLiteral("pageRenderMs")).toLongLong() > 0,
+                      QStringLiteral("pdfRender: 文档缓存命中下仍能渲染新页"));
+            }
+
+            const QStringList documents{
+                fixture,
+                other,
+                QStringLiteral("D:/Temp/Bosun-Test/preview-mix/real-03.pdf"),
+                QStringLiteral("D:/Temp/Bosun-Test/preview-media/a-problem.pdf"),
+                QStringLiteral("D:/Temp/Bosun-Test/preview-media/b-solution.pdf"),
+                QStringLiteral("D:/Temp/Bosun-Test/preview-media/c-extra.pdf"),
+            };
+            for (const QString &document : documents) {
+                if (QFileInfo::exists(document)) {
+                    pdf->renderPageInfo(document, 0, 300);
+                }
+            }
+            const QVariantMap stats = pdf->cacheStats();
+            check(stats.value(QStringLiteral("documentCount")).toInt() <= 4,
+                  QStringLiteral("pdfRender: 文档缓存 LRU 上限 4"));
+            check(stats.value(QStringLiteral("pageCount")).toInt() <= 32,
+                  QStringLiteral("pdfRender: 页缓存 LRU 上限 32"));
+            qInfo().noquote() << "[pdf] cache docs="
+                              << stats.value(QStringLiteral("documentCount")).toInt()
+                              << "pages=" << stats.value(QStringLiteral("pageCount")).toInt()
+                              << "pageBytes=" << stats.value(QStringLiteral("pageBytes")).toLongLong();
+
+            pdf->clearCaches();
+            const QVariantMap cleared = pdf->cacheStats();
+            check(cleared.value(QStringLiteral("documentCount")).toInt() == 0
+                      && cleared.value(QStringLiteral("pageCount")).toInt() == 0,
+                  QStringLiteral("pdfRender: clearCaches 清空两级缓存"));
+        } else {
+            qInfo().noquote() << "[SKIP] 缺少 PDF 夹具，跳过渲染断言:" << fixture;
+        }
+    }
+
     // 9. 清理
     runAndWait([&]() { ops.removePermanently({base}); });
     check(!QDir(base).exists(), QStringLiteral("removePermanently 清理临时目录"));
@@ -637,6 +726,11 @@ int main(int argc, char *argv[])
     // 原生预览池：QML 可以按需用 previewHostPool，debug 探针与 --self-test 共用同一个实例。
     engine.rootContext()->setContextProperty(QStringLiteral("previewHostPool"),
                                              PreviewHostPool::instance());
+    // PDF 页面渲染：image://pdfpage/<encodeURIComponent(path)>?page=N&width=W 交给 QML Image。
+    // 不用原生子窗口，滚动/旋转/镜像全部由 QML 的 Image + transform 完成。
+    engine.addImageProvider(QStringLiteral("pdfpage"),
+                            new PdfPageImageProvider(PdfRender::instance()));
+    engine.rootContext()->setContextProperty(QStringLiteral("pdfRender"), PdfRender::instance());
     engine.rootContext()->setContextProperty(QStringLiteral("settings"), &settings);
     engine.rootContext()->setContextProperty(QStringLiteral("qtVersion"),
                                             QString::fromLatin1(qVersion()));

@@ -226,6 +226,16 @@ ApplicationWindow {
                 }
                 return ({ "ok": false })
             }
+            // 工具栈探针：改某段高度 / 切换展开 / 图片旋转镜像（与按钮同一条函数）。
+            if (action === "toolResize") {
+                return sidebar.previewToolResize(String(key), Number(raw))
+            }
+            if (action === "toolExpand") {
+                return sidebar.previewToolExpand(String(key))
+            }
+            if (action === "imageTransform") {
+                return sidebar.previewImageTransform(String(key), raw)
+            }
             if (action === "settingsPage") {
                 settingsWindow.pageId = String(key)
                 return ({ "page": settingsWindow.pageId })
@@ -411,6 +421,12 @@ ApplicationWindow {
                 "previewNativeActive": sidebar.previewNativeActive,
                 "previewNativeFailed": sidebar.previewNativeFailed,
                 "previewNativeStatus": sidebar.previewNativeStatus,
+                // 工具栈：每段 {kind,height,expanded}、展开态、图片旋转/镜像（验收断言用）。
+                "previewTools": sidebar.previewTools,
+                "previewExpandedKind": sidebar.previewExpandedKind,
+                "previewImageRotation": sidebar.previewImageRotation,
+                "previewImageFlipH": sidebar.previewImageFlipH,
+                "previewImageFlipV": sidebar.previewImageFlipV,
                 "sidebarVisible": root.sidebarVisible,
                 "sidebarWidth": root.sidebarWidth,
                 "sidebarGeometry": [sidebar.x, sidebar.width],

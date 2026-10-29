@@ -39,6 +39,8 @@
 ///   {"cmd":"openSettings"}                                   DEV ONLY：打开设置窗口
 ///   {"cmd":"setSetting","key":"view.showHidden","value":true} DEV ONLY：写一项设置（与控件同一条路径）
 ///   {"cmd":"settingsPage","page":"scroll"}                   DEV ONLY：切换设置分类（出图用）
+///   {"cmd":"videoProbe","waitMs":1000}                       DEV ONLY：让 QML 起播当前视频，等 waitMs 后
+///                                                            采样 mediaStatus/playbackState/duration/position
 ///   {"cmd":"quit"}
 ///
 /// 坐标是窗口内逻辑像素；返回 {"ok":true,...} 或 {"ok":false,"error":"..."}。
@@ -98,6 +100,7 @@ public:
 
     /// DEV ONLY：框选探针处理器（bandSelect 命令）：按行号选中前 N 行并回报选中态。
     Q_INVOKABLE void setBandSelectHandler(const QJSValue &handler);
+
 
     /// 监听命名管道，返回实际使用的名字；失败返回空串。
     Q_INVOKABLE QString start(const QString &pipeName);

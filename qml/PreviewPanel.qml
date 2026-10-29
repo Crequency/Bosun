@@ -2,6 +2,8 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Window
+// 视频段用 MediaPlayer/VideoOutput（video-frame 的任务）。缺这行会报 "MediaPlayer is not a type"。
+import QtMultimedia
 
 /// 右侧预览面板：单文件属性 / 文本 / 图片查看器 / 多选聚合。
 ///
@@ -42,6 +44,14 @@ Pane {
     property bool allImages: false
     /// 多选汇总（数量 / 合计大小 / 类型分布 / 前几项名称），单选时为空对象。
     property var summary: ({})
+    /// 每段工具的自定义高度（kind → 像素）。拖拽段间把手后写入；会话级，不落盘。
+    property var toolHeights: ({})
+    /// 临时展开的工具 kind（空串 = 正常布局）：该段占满视口，其它段隐藏。
+    property string expandedKind: ""
+    /// 图片工具的旋转（0/90/180/270）与左右/上下镜像；切文件、换选择集时复位。
+    property int imageRotation: 0
+    property bool imageFlipH: false
+    property bool imageFlipV: false
 
     readonly property bool multiSelection: collection.length > 1
     /// 全图片即查看器模式；单张图片也走它，索引条按需出现，大图渲染只有一套。
@@ -428,9 +438,98 @@ Pane {
             return 156
         }
         if (kind === "video") {
-            return 150
+            // 控制条 28 + 画面：150 只剩 122，16:9 只能瞄一眼；200 给到 172 才够看。
+            return 200
         }
         return 120
+    }
+
+    /// 工具段的最小/最大高度：最大留 96 给其它段，避免一段把整块面板吃光。
+    function toolMinHeight() {
+        return 96
+    }
+
+    function toolMaxHeight() {
+        return Math.max(toolMinHeight(), preview.height - 96)
+    }
+
+    /// 工具段的实际正文高度：默认 sectionBodyHeight(kind)，拖拽过就用记忆值并夹取。
+    function toolHeight(kind) {
+        const stored = toolHeights[kind]
+        const base = stored === undefined ? sectionBodyHeight(kind) : Number(stored)
+        const wanted = isFinite(base) && base > 0 ? base : sectionBodyHeight(kind)
+        return Math.max(toolMinHeight(), Math.min(toolMaxHeight(), wanted))
+    }
+
+    /// 改某段高度的唯一入口（拖拽把手、toolResize 探针都走它）：next 是绝对像素值。
+    function applyToolHeight(kind, next) {
+        const name = String(kind || "")
+        if (name.length === 0) {
+            return ({ "ok": false })
+        }
+        const clampMin = toolMinHeight()
+        const clampMax = toolMaxHeight()
+        const value = Math.max(clampMin, Math.min(clampMax, Math.round(Number(next) || 0)))
+        const map = ({})
+        for (const key in toolHeights) {
+            map[key] = toolHeights[key]
+        }
+        map[name] = value
+        toolHeights = map
+        return ({ "kind": name, "height": value, "min": clampMin, "max": clampMax })
+    }
+
+    /// 相对当前高度增减（toolResize 探针用；与拖拽共用 applyToolHeight 的夹取）。
+    function resizeTool(kind, delta) {
+        return applyToolHeight(kind, toolHeight(kind) + Number(delta || 0))
+    }
+
+    /// 展开/还原某段：展开时该段占满视口、其它段隐藏；Esc 与标题行按钮都走这里。
+    function toggleToolExpand(kind) {
+        const target = String(kind || "")
+        expandedKind = expandedKind === target ? "" : target
+        return ({ "expandedKind": expandedKind })
+    }
+
+    /// 展开段的正文高度：视口减去标题行/间距/边距，段内滚动仍然可用。
+    function expandedBodyHeight() {
+        return Math.max(toolMinHeight(), sectionsFlick.height - 34)
+    }
+
+    /// 图片旋转/镜像的唯一入口：标题行按钮与 imageTransform 探针都走它。
+    function transformImage(op, value) {
+        const action = String(op || "")
+        if (action === "rotate") {
+            const step = Math.round(Number(value) || 90)
+            imageRotation = ((imageRotation + step) % 360 + 360) % 360
+        } else if (action === "flipH") {
+            imageFlipH = !imageFlipH
+        } else if (action === "flipV") {
+            imageFlipV = !imageFlipV
+        } else if (action === "reset") {
+            imageRotation = 0
+            imageFlipH = false
+            imageFlipV = false
+        }
+        return ({ "rotation": imageRotation, "flipH": imageFlipH, "flipV": imageFlipV })
+    }
+
+    function resetImageTransform() {
+        imageRotation = 0
+        imageFlipH = false
+        imageFlipV = false
+    }
+
+    /// 验收用：每段 { kind, height, expanded }（toolResize/toolExpand 的直接断言依据）。
+    readonly property var toolsState: {
+        const out = []
+        for (let i = 0; i < sections.length; ++i) {
+            const kind = sections[i].kind
+            out.push({ "kind": kind,
+                       "height": preview.toolHeight(kind),
+                       "expanded": preview.expandedKind === kind })
+        }
+        return out
     }
 
     /// DEV ONLY：把分组视图滚到底/顶（截图排查用，纯设置 contentY，不模拟输入事件）。
@@ -445,6 +544,10 @@ Pane {
 
     /// 切某一组的前后一项。**翻页按钮、左右键、DEV 探针都走这一个函数。**
     function stepSection(kind, delta) {
+        if (String(kind) === "image") {
+            // 组内翻页也是"换文件"：旋转/镜像复位，避免角度错位到下一张。
+            resetImageTransform()
+        }
         const size = sectionSize(kind)
         if (size <= 1) {
             return
@@ -505,6 +608,13 @@ Pane {
         sequence: "Right"
         enabled: preview.sectionKeysActive
         onActivated: preview.stepSection(preview.sectionFocus, 1)
+    }
+
+    /// 展开态的退出口：Esc 与标题行按钮走同一个 toggleToolExpand。
+    Shortcut {
+        sequence: "Escape"
+        enabled: preview.expandedKind.length > 0
+        onActivated: preview.toggleToolExpand(preview.expandedKind)
     }
 
     /// 点条目 = 选中该文件（同步主列表）；双击 = 系统默认程序打开。
@@ -670,6 +780,8 @@ Pane {
             sectionTextSnippet = ""
         }
         applyTarget(paths.length > 0 ? paths[index] : "")
+        // 换选择集就复位图片旋转/镜像：上一张的角度不该带到下一张。
+        resetImageTransform()
         refreshing = false
     }
 
@@ -944,27 +1056,19 @@ Pane {
                         width: propsFlick.width
                         spacing: 6
 
-                        /// 视频帧：provider 未注册或编码不受支持时 videoFrameFailed 置位，改给一行说明。
-                        Image {
+                        /// 视频：交给 VideoPreviewTool（自带 MediaPlayer + 控制条 + 失败降级）。
+                        /// 与分组视频段的 Loader 互斥 active：同一时刻只解一路视频。
+                        Item {
                             Layout.fillWidth: true
-                            Layout.preferredHeight: Math.min(180, details.width * 0.56)
-                            visible: preview.videoFile && !preview.videoFrameFailed && preview.videoFrameEnabled
-                            source: visible ? "image://videoframe/" + encodeURIComponent(preview.activePath) : ""
-                            fillMode: Image.PreserveAspectFit
-                            asynchronous: true
-                            cache: false
-                            onStatusChanged: if (status === Image.Error && preview.videoFile) {
-                                preview.videoFrameFailed = true
+                            Layout.preferredHeight: Math.min(260, details.width * 0.62)
+                            visible: preview.videoFile && !preview.sectionsMode
+                            Loader {
+                                anchors.fill: parent
+                                active: preview.videoFile && !preview.sectionsMode
+                                sourceComponent: Component {
+                                    VideoPreviewTool { currentPath: preview.activePath }
+                                }
                             }
-                        }
-
-                        Label {
-                            Layout.fillWidth: true
-                            visible: preview.videoFile && preview.videoFrameFailed
-                            text: qsTr("视频帧不可用（编码可能不受支持）")
-                            font.pixelSize: 10
-                            color: "#7f868c"
-                            wrapMode: Text.Wrap
                         }
 
                         /// —— 图标资源（.exe/.dll/.ico/.lnk/.msi）：按路径问 Shell 要 256 的大图标 ——
@@ -1166,6 +1270,9 @@ Pane {
                             readonly property bool needsNative: modelData.kind === "pdf"
                                                                  || modelData.kind === "office"
                             property int slotId: 0
+                            /// 展开某段时其它段整体隐藏（Column 里 invisible 不占位）。
+                            visible: preview.expandedKind.length === 0
+                                     || preview.expandedKind === modelData.kind
 
                             /// 把当前文件挂到本 section 的槽位上。
                             /// **首次创建时必须显式调一次**：currentPath 是初始值，不会发 onCurrentPathChanged，
@@ -1175,8 +1282,22 @@ Pane {
                                     return
                                 }
                                 // 等本帧布局跑完再挂：容器还是 0×0 时宿主会挂出一个空窗口。
+                                // 把要用的值先捕获下来：展开/隐藏段、换选择集都会销毁 delegate，
+                                // 延迟回调可能在那之后才跑，届时作用域链里的 preview/nativeSlot
+                                // 已失效（stderr 会刷 "preview is not defined"）。
+                                const owner = preview
+                                const slot = slotId
+                                const path = currentPath
+                                const container = nativeSlot
                                 Qt.callLater(function () {
-                                    preview.attachNative(slotId, nativeSlot, currentPath)
+                                    if (!owner || slot <= 0 || path.length === 0) {
+                                        return
+                                    }
+                                    try {
+                                        owner.attachNative(slot, container, path)
+                                    } catch (error) {
+                                        // delegate 已销毁：这次挂载作废，槽位随 onDestruction 释放。
+                                    }
                                 })
                             }
 
@@ -1268,6 +1389,60 @@ Pane {
                                         focusPolicy: Qt.NoFocus
                                         onClicked: preview.stepSection(sectionColumn.kind, 1)
                                     }
+                                    /// 图片段专属：旋转 90° / 左右镜像 / 上下镜像 / 复位。
+                                    /// 四个按钮与 imageTransform 探针走同一个 transformImage()。
+                                    IconButton {
+                                        visible: sectionColumn.kind === "image"
+                                        iconName: "refresh"
+                                        size: 20
+                                        iconSize: 11
+                                        iconFilled: false
+                                        toolTip: qsTr("旋转 90°")
+                                        focusPolicy: Qt.NoFocus
+                                        onClicked: preview.transformImage("rotate", 90)
+                                    }
+                                    IconButton {
+                                        visible: sectionColumn.kind === "image"
+                                        iconName: "chevron-left"
+                                        size: 20
+                                        iconSize: 11
+                                        iconFilled: false
+                                        toolTip: qsTr("左右镜像")
+                                        focusPolicy: Qt.NoFocus
+                                        onClicked: preview.transformImage("flipH", 0)
+                                    }
+                                    IconButton {
+                                        visible: sectionColumn.kind === "image"
+                                        iconName: "chevron-up"
+                                        size: 20
+                                        iconSize: 11
+                                        iconFilled: false
+                                        toolTip: qsTr("上下镜像")
+                                        focusPolicy: Qt.NoFocus
+                                        onClicked: preview.transformImage("flipV", 0)
+                                    }
+                                    IconButton {
+                                        visible: sectionColumn.kind === "image"
+                                        iconName: "dismiss"
+                                        size: 20
+                                        iconSize: 11
+                                        iconFilled: false
+                                        toolTip: qsTr("复位旋转/镜像")
+                                        focusPolicy: Qt.NoFocus
+                                        onClicked: preview.transformImage("reset", 0)
+                                    }
+                                    /// 展开/还原：该段占满视口，其它段隐藏（Esc 走同一个函数）。
+                                    IconButton {
+                                        iconName: preview.expandedKind === sectionColumn.kind
+                                                  ? "restore" : "maximize"
+                                        size: 20
+                                        iconSize: 11
+                                        iconFilled: false
+                                        toolTip: preview.expandedKind === sectionColumn.kind
+                                                 ? qsTr("还原（Esc）") : qsTr("展开占满")
+                                        focusPolicy: Qt.NoFocus
+                                        onClicked: preview.toggleToolExpand(sectionColumn.kind)
+                                    }
                                 }
 
                                 /// 聚焦热区：点标题行任意空白处，本组接管左右键。
@@ -1279,11 +1454,59 @@ Pane {
                                 }
                             }
 
+                            /// 段间分隔条：6 DIP 透明轨道 + 居中 28×4 圆角把手，配色与工作区分隔条一致。
+                            /// preventStealing 是关键：不加它，拖到一半事件会被外层 Flickable 抢走变成滚动。
+                            Item {
+                                width: parent.width
+                                height: 6
+                                visible: preview.expandedKind.length === 0
+
+                                Rectangle {
+                                    id: toolSplitHandle
+                                    anchors.centerIn: parent
+                                    width: 28
+                                    height: 4
+                                    radius: 2
+                                    color: toolSplitMouse.dragActive ? "#4c9aff"
+                                           : (toolSplitMouse.containsMouse ? "#5a5a5a" : "#3a3a3a")
+                                }
+
+                                MouseArea {
+                                    id: toolSplitMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    preventStealing: true
+                                    cursorShape: Qt.SplitVCursor
+
+                                    property bool dragActive: false
+                                    property real pressY: 0
+                                    property real startHeight: 0
+
+                                    onPressed: function (mouse) {
+                                        dragActive = true
+                                        pressY = mouse.y
+                                        startHeight = preview.toolHeight(sectionColumn.kind)
+                                    }
+                                    onPositionChanged: function (mouse) {
+                                        if (!dragActive) {
+                                            return
+                                        }
+                                        preview.applyToolHeight(sectionColumn.kind,
+                                                                startHeight + (mouse.y - pressY))
+                                    }
+                                    onReleased: dragActive = false
+                                    onCanceled: dragActive = false
+                                }
+                            }
+
                             /// 内容：每组只渲染当前那一个文件。
                             Item {
                                 id: sectionBody
                                 width: parent.width
-                                height: preview.sectionBodyHeight(sectionColumn.kind)
+                                /// 展开态：该段占满视口（其它段隐藏）；正常态：用拖拽后的高度。
+                                height: preview.expandedKind === sectionColumn.kind
+                                        ? preview.expandedBodyHeight()
+                                        : preview.toolHeight(sectionColumn.kind)
                                 /// 裁掉任何越界子项：宁可少画，也不许图标/文字跑到别的卡片上。
                                 clip: true
 
@@ -1364,43 +1587,56 @@ Pane {
                                     }
                                 }
 
-                                /// 图片：大图（复用查看器的渲染方式，直接按原图缩放）
-                                Image {
+                                /// 图片：大图 + 旋转/镜像。旋转 90/270 时把 Image 的宽高对调：
+                                /// Rotation 只改绘制不改布局，不对调的话旋转后的包围盒会超出卡片被裁掉。
+                                Item {
                                     anchors.fill: parent
                                     anchors.margins: 8
                                     visible: sectionColumn.kind === "image"
-                                    fillMode: Image.PreserveAspectFit
-                                    asynchronous: true
-                                    cache: false
-                                    sourceSize.width: 1024
-                                    sourceSize.height: 1024
-                                    source: sectionColumn.kind === "image" && sectionColumn.currentPath.length > 0
-                                            ? preview.fileUrl(sectionColumn.currentPath) : ""
-                                }
 
-                                /// 视频：首帧 + 名称
-                                Column {
-                                    anchors.centerIn: sectionBody
-                                    spacing: 4
-                                    visible: sectionColumn.kind === "video"
+                                    readonly property bool quarterTurn: preview.imageRotation === 90
+                                                                       || preview.imageRotation === 270
 
                                     Image {
-                                        anchors.horizontalCenter: parent.horizontalCenter
-                                        width: Math.min(240, sectionColumn.width - 24)
-                                        height: 120
+                                        id: imageView
+                                        anchors.centerIn: parent
+                                        width: parent.quarterTurn ? parent.height : parent.width
+                                        height: parent.quarterTurn ? parent.width : parent.height
                                         fillMode: Image.PreserveAspectFit
                                         asynchronous: true
                                         cache: false
-                                        sourceSize.width: 480
-                                        sourceSize.height: 240
-                                        source: preview.videoFrameEnabled
-                                                ? "image://videoframe/" + encodeURIComponent(sectionColumn.currentPath) : ""
+                                        sourceSize.width: 1024
+                                        sourceSize.height: 1024
+                                        source: sectionColumn.kind === "image" && sectionColumn.currentPath.length > 0
+                                                ? preview.fileUrl(sectionColumn.currentPath) : ""
+                                        transform: [
+                                            Rotation {
+                                                origin.x: imageView.width / 2
+                                                origin.y: imageView.height / 2
+                                                angle: preview.imageRotation
+                                            },
+                                            Scale {
+                                                origin.x: imageView.width / 2
+                                                origin.y: imageView.height / 2
+                                                xScale: preview.imageFlipH ? -1 : 1
+                                                yScale: preview.imageFlipV ? -1 : 1
+                                            }
+                                        ]
                                     }
-                                    Label {
-                                        anchors.horizontalCenter: parent.horizontalCenter
-                                        text: sectionColumn.currentName
-                                        font.pixelSize: 11
-                                        color: "#e6e6e6"
+                                }
+
+                                /// 视频：VideoPreviewTool 的第二个落点（分组模式下每个视频段一份实例）。
+                                /// 单文件属性区那个 Loader 带 !sectionsMode，两边互斥，不会同时解两路。
+                                Item {
+                                    anchors.fill: parent
+                                    anchors.margins: 6
+                                    visible: sectionColumn.kind === "video"
+                                    Loader {
+                                        anchors.fill: parent
+                                        active: sectionColumn.kind === "video"
+                                        sourceComponent: Component {
+                                            VideoPreviewTool { currentPath: sectionColumn.currentPath }
+                                        }
                                     }
                                 }
 

@@ -37,10 +37,20 @@ Pane {
     readonly property bool previewNativeActive: preview.nativeActive
     readonly property bool previewNativeFailed: preview.nativeFailed
     readonly property string previewNativeStatus: preview.nativeStatus
+    /// 工具栈：每段高度/展开态 + 图片旋转镜像（state 断言用）。
+    readonly property var previewTools: preview.toolsState
+    readonly property string previewExpandedKind: preview.expandedKind
+    readonly property int previewImageRotation: preview.imageRotation
+    readonly property bool previewImageFlipH: preview.imageFlipH
+    readonly property bool previewImageFlipV: preview.imageFlipV
     /// DEV ONLY：切某组前后项（与左右键同一条函数）。
     function previewStepSection(kind, delta) { preview.stepSection(String(kind), Number(delta)) }
     /// DEV ONLY：分组视图滚到底/顶（截图排查用），返回 contentY/max。
     function previewScrollSectionsTo(where) { return preview.devScrollSectionsTo(String(where)) }
+    /// 工具段：改高度 / 切换展开 / 图片变换（探针与按钮同一条函数）。
+    function previewToolResize(kind, delta) { return preview.resizeTool(String(kind), Number(delta)) }
+    function previewToolExpand(kind) { return preview.toggleToolExpand(String(kind)) }
+    function previewImageTransform(op, value) { return preview.transformImage(String(op), value) }
 
     signal previewSelectRequested(string path)
     signal previewOpenRequested(string path)

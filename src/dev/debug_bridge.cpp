@@ -5,6 +5,8 @@
 
 #include <QCoreApplication>
 #include <QElapsedTimer>
+#include <QEventLoop>
+#include <QTimer>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -96,6 +98,39 @@ TabbedDirectory *tabbedShowingPath(const QString &path)
 /// main.cpp 注入的运行期只读状态；只在 state 缺字段时补齐（QML 的 provider 优先）。
 QVariantMap g_runtimeState;
 
+/// 视频预览工具（qml/VideoPreviewTool.qml）在窗口树里的实例。
+/// 它自包含（播放器、控制条、状态都在里面），所以调试接口按 objectName 找它，
+/// 而不是让面板/主窗口层层转发——视频段归谁布局都不影响这条通路。
+/// 沿可视化子树找 objectName：Loader 创建的项挂在 Loader 的 item 树上，
+/// 但它的 QObject parent 未必是窗口的直接子对象，所以两条路都走一遍。
+QQuickItem *findItemByName(QQuickItem *root, const QString &name)
+{
+    if (root == nullptr) {
+        return nullptr;
+    }
+    if (root->objectName() == name) {
+        return root;
+    }
+    const QList<QQuickItem *> children = root->childItems();
+    for (QQuickItem *child : children) {
+        if (QQuickItem *hit = findItemByName(child, name)) {
+            return hit;
+        }
+    }
+    return nullptr;
+}
+
+QObject *findVideoTool(QQuickWindow *window)
+{
+    if (window == nullptr) {
+        return nullptr;
+    }
+    if (QObject *item = findItemByName(window->contentItem(), QStringLiteral("videoPreviewTool"))) {
+        return item;
+    }
+    return window->findChild<QObject *>(QStringLiteral("videoPreviewTool"));
+}
+
 } // namespace
 
 void DebugBridge::setRuntimeState(const QVariantMap &state)
@@ -174,6 +209,19 @@ QByteArray DebugBridge::Impl::dispatch(const QByteArray &line, DebugBridge *self
             if (!state.contains(it.key())) {
                 state.insert(it.key(), it.value());
             }
+        }
+        // 视频播放状态只有 VideoPreviewTool 自己知道（它是自包含组件，面板不转发）。
+        // 按 objectName 从窗口树里取，省得让 Main.qml 去穿透面板的私有子对象。
+        if (QObject *videoTool = findVideoTool(window)) {
+            state.insert(u"videoStatus"_s, videoTool->property("statusText"));
+            state.insert(u"videoPlaybackState"_s, videoTool->property("playbackStateText"));
+            state.insert(u"videoDurationMs"_s, videoTool->property("durationMs"));
+            state.insert(u"videoPositionMs"_s, videoTool->property("positionMs"));
+            state.insert(u"videoPlaying"_s, videoTool->property("playing"));
+            state.insert(u"videoPath"_s, videoTool->property("currentPath"));
+            state.insert(u"videoError"_s, videoTool->property("playbackError"));
+        } else {
+            state.insert(u"videoStatus"_s, QStringLiteral("noTool"));
         }
         reply.insert(u"ok"_s, true);
         reply.insert(u"state"_s, QJsonValue::fromVariant(state));
@@ -365,6 +413,38 @@ QByteArray DebugBridge::Impl::dispatch(const QByteArray &line, DebugBridge *self
         QJSValueList args;
         args << QJSValue(cmd);
         args << QJSValue(request.value(cmd == u"addTab"_s ? u"target"_s : u"mode"_s).toString());
+        const QVariantMap result = probeHandler.call(args).toVariant().toMap();
+        reply.insert(u"ok"_s, true);
+        reply.insert(u"result"_s, QJsonValue::fromVariant(result));
+        return QJsonDocument(reply).toJson(QJsonDocument::Compact);
+    }
+
+    if (cmd == u"toolResize"_s || cmd == u"toolExpand"_s || cmd == u"imageTransform"_s) {
+        // DEV ONLY：工具栈探针。toolResize {kind,delta}、toolExpand {kind}、
+        // imageTransform {rotate|flipH|flipV|reset} —— 都转给 QML 里按钮同一条函数。
+        if (!probeHandler.isCallable()) {
+            return fail(u"no probe handler"_s);
+        }
+        QJSValueList args;
+        args << QJSValue(cmd);
+        if (cmd == u"toolResize"_s) {
+            args << QJSValue(request.value(u"kind"_s).toString())
+                 << QJSValue(request.value(u"delta"_s).toInt());
+        } else if (cmd == u"toolExpand"_s) {
+            args << QJSValue(request.value(u"kind"_s).toString());
+        } else {
+            QString op = u"reset"_s;
+            int value = 0;
+            if (request.contains(u"rotate"_s)) {
+                op = u"rotate"_s;
+                value = request.value(u"rotate"_s).toInt();
+            } else if (request.contains(u"flipH"_s)) {
+                op = u"flipH"_s;
+            } else if (request.contains(u"flipV"_s)) {
+                op = u"flipV"_s;
+            }
+            args << QJSValue(op) << QJSValue(value);
+        }
         const QVariantMap result = probeHandler.call(args).toVariant().toMap();
         reply.insert(u"ok"_s, true);
         reply.insert(u"result"_s, QJsonValue::fromVariant(result));
@@ -621,6 +701,41 @@ QByteArray DebugBridge::Impl::dispatch(const QByteArray &line, DebugBridge *self
         return QJsonDocument(reply).toJson(QJsonDocument::Compact);
     }
 
+    if (cmd == u"videoProbe"_s) {
+        // DEV ONLY：视频探针。先让组件起播，再用嵌套事件循环真的等 1 秒——播放位置靠
+        // 解码线程 + 主线程回调推进，不转事件循环就永远是 0；最后采样一次返回。
+        QObject *videoTool = findVideoTool(window);
+        if (videoTool == nullptr) {
+            return fail(u"no VideoPreviewTool in window tree"_s);
+        }
+        const QString source = videoTool->property("sourceUrl").toString();
+        if (source.isEmpty()) {
+            reply.insert(u"ok"_s, false);
+            reply.insert(u"error"_s, u"no video selected"_s);
+            return QJsonDocument(reply).toJson(QJsonDocument::Compact);
+        }
+        // 属性变化驱动组件里的 play()：QML 声明的方法没有可靠的 QMetaObject 入口。
+        videoTool->setProperty("probePlayTick",
+                               videoTool->property("probePlayTick").toInt() + 1);
+
+        QEventLoop loop;
+        const int waitMs = qBound(200, request.value(u"waitMs"_s).toInt(1000), 5000);
+        QTimer::singleShot(waitMs, &loop, &QEventLoop::quit);
+        loop.exec();
+
+        const QString playbackError = videoTool->property("playbackError").toString();
+        reply.insert(u"ok"_s, playbackError.isEmpty());
+        reply.insert(u"source"_s, source);
+        reply.insert(u"path"_s, videoTool->property("currentPath").toString());
+        reply.insert(u"mediaStatus"_s, videoTool->property("statusText").toString());
+        reply.insert(u"playbackState"_s, videoTool->property("playbackStateText").toString());
+        reply.insert(u"duration"_s, videoTool->property("durationMs").toInt());
+        reply.insert(u"position"_s, videoTool->property("positionMs").toInt());
+        reply.insert(u"muted"_s, videoTool->property("muted").toBool());
+        reply.insert(u"error"_s, playbackError);
+        return QJsonDocument(reply).toJson(QJsonDocument::Compact);
+    }
+
     if (cmd == u"quit"_s) {
         reply.insert(u"ok"_s, true);
         QMetaObject::invokeMethod(self, []() { QCoreApplication::quit(); }, Qt::QueuedConnection);
@@ -695,6 +810,7 @@ void DebugBridge::setBandSelectHandler(const QJSValue &handler)
 {
     m_impl->bandSelectHandler = handler;
 }
+
 
 QString DebugBridge::start(const QString &pipeName)
 {

@@ -99,6 +99,48 @@ if ((Test-Path $qtDir) -and (Test-Path $qtCore)) {
     if (-not $installed) { throw 'Qt installation failed on all mirrors.' }
 }
 
+# ---------- 3b. Qt Multimedia ----------
+# 视频预览要 MediaPlayer + VideoOutput，这个模块不在 Qt 的默认安装集里，必须单独装。
+# 装到临时目录再"缺什么补什么"合并进现有 Qt：直接装进现有目录会连带重写已装的基础模块，
+# 一旦镜像给的是另一次构建，"一半 DLL 新、一半旧"是最难查的一类问题。
+$qtMultimediaDll = Join-Path $qtDir 'bin\Qt6Multimedia.dll'
+if (Test-Path $qtMultimediaDll) {
+    Write-Ok 'Qt Multimedia already present'
+} else {
+    Write-Step 'Qt Multimedia (qtmultimedia)'
+    $multimediaStage = Join-Path $qtOut '_multimedia_stage'
+    $multimediaInstalled = $false
+    foreach ($m in $mirrors) {
+        Write-Warn2 "trying $m"
+        Remove-Item $multimediaStage -Recurse -Force -ErrorAction SilentlyContinue
+        & $venvPy -m aqt install-qt windows desktop $QtVersion $QtArch -m qtmultimedia -O $multimediaStage -b $m --timeout 120
+        $stagedQt = Join-Path $multimediaStage (Join-Path $QtVersion 'mingw_64')
+        if ($LASTEXITCODE -eq 0 -and (Test-Path (Join-Path $stagedQt 'bin\Qt6Multimedia.dll'))) {
+            $addedFiles = 0
+            Get-ChildItem $stagedQt -Recurse -File | ForEach-Object {
+                $relativePath = $_.FullName.Substring($stagedQt.Length + 1)
+                $destination = Join-Path $qtDir $relativePath
+                $destinationDir = Split-Path $destination -Parent
+                if (-not (Test-Path $destinationDir)) {
+                    New-Item -ItemType Directory -Path $destinationDir -Force | Out-Null
+                }
+                if (-not (Test-Path $destination)) {
+                    Copy-Item $_.FullName $destination
+                    $addedFiles++
+                }
+            }
+            Remove-Item $multimediaStage -Recurse -Force -ErrorAction SilentlyContinue
+            if (Test-Path $qtMultimediaDll) {
+                Write-Ok "installed from $m (+$addedFiles files)"
+                $multimediaInstalled = $true
+                break
+            }
+        }
+        Write-Warn2 "failed from $m"
+    }
+    if (-not $multimediaInstalled) { throw 'Qt Multimedia installation failed on all mirrors.' }
+}
+
 # ---------- 4. MinGW ----------
 $gxx = Join-Path $mingwDir 'bin\g++.exe'
 if (Test-Path $gxx) {

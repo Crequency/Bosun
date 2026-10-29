@@ -166,6 +166,9 @@ function Assert-StageLayout {
         'imageformats\qico.dll',
         'qml\QtQuick\Controls\FluentWinUI3\qmldir',
         'qml\QtQuick\Controls\FluentWinUI3\qtquickcontrols2fluentwinui3styleplugin.dll',
+        'Qt6Multimedia.dll', 'Qt6MultimediaQuick.dll',
+        'multimedia\ffmpegmediaplugin.dll',
+        'qml\QtMultimedia\qmldir',
         'libgcc_s_seh-1.dll', 'libstdc++-6.dll', 'libwinpthread-1.dll'
     )
     $missing = @()
@@ -181,7 +184,21 @@ function Assert-StageLayout {
     if (-not (Test-Path (Join-Path $Stage 'imageformats\qjpeg.dll'))) {
         Write-Note '注意：imageformats\qjpeg.dll 不存在，JPEG 图片预览会退化成无图（不影响自检）'
     }
-    Write-Note 'Qt DLL / 插件 / QML 样式 / MinGW 运行时 齐全'
+    # FFmpeg 后端的 DLL 带版本号（avcodec-61 之类），文件名会随 Qt 升级变化，只能按通配断言。
+    # 这一条是视频预览的硬依赖：缺了它 MediaPlayer 能加载但解不了码，而 --self-test
+    # 根本不碰 QML，自检会照常通过——所以必须在这里单独拦。
+    $missingFfmpeg = @()
+    foreach ($pattern in @('avcodec-*.dll', 'avformat-*.dll', 'avutil-*.dll',
+                           'swresample-*.dll', 'swscale-*.dll')) {
+        if (@(Get-ChildItem $Stage -Filter $pattern -File -ErrorAction SilentlyContinue).Count -eq 0) {
+            $missingFfmpeg += $pattern
+        }
+    }
+    if ($missingFfmpeg.Count -gt 0) {
+        $detail = ($missingFfmpeg | ForEach-Object { '  ' + $_ }) -join [Environment]::NewLine
+        throw ('视频解码后端缺文件（windeployqt 没带上 FFmpeg）：' + [Environment]::NewLine + $detail)
+    }
+    Write-Note 'Qt DLL / 插件 / QML 样式 / Qt Multimedia + FFmpeg 后端 / MinGW 运行时 齐全'
 }
 
 function Test-PortableSelfTest {

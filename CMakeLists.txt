@@ -9,7 +9,9 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 # Test 只为调试接口里的事件注入（QTest::mouseClick/keyClick）而链接，不跑单元测试框架。
-find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Quick QuickControls2 Test)
+# Multimedia 提供视频播放（MediaPlayer + VideoOutput）；它不在 Qt 的默认安装集里，
+# 由 scripts/bootstrap.ps1 的 qtmultimedia 步骤装进项目工具链。
+find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Quick QuickControls2 Test Multimedia)
 
 qt_standard_project_setup()
 
@@ -44,6 +46,7 @@ qt_add_qml_module(Bosun
         qml/FilePane.qml
         qml/NavigationSidebar.qml
         qml/PreviewPanel.qml
+        qml/VideoPreviewTool.qml
         qml/RightSidebar.qml
         qml/PaneArea.qml
         qml/PaneHost.qml
@@ -92,10 +95,12 @@ target_link_libraries(Bosun PRIVATE
     Qt6::Gui
     Qt6::Quick
     Qt6::QuickControls2
+    Qt6::Multimedia
     Qt6::Test
     shell32
     ole32
     uuid
+    runtimeobject # WinRT 激活（RoInitialize/RoGetActivationFactory/RoActivateInstance）
 )
 
 if (MSVC)

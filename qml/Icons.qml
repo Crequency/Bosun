@@ -74,6 +74,11 @@ QtObject {
         // 注意 split_horizontal 是「被一条水平线切开」= 上下两半，split_vertical 才是左右两半。
         // 删除：上游 ic_fluent_delete_20_regular / _filled，工具栏的"删除到回收站"按钮用。
         "delete":           [0xE76D, 0xE76C],
+        // 视频播放控制：上游 play / pause / speaker_2 / speaker_mute 的 _20_ 版本。
+        "play":             [0xEE8D, 0xEE8C],
+        "pause":            [0xED5B, 0xED5A],
+        "volume":           [0xF109, 0xF108],
+        "mute":             [0xF113, 0xF112],
         "panel-right":      [0xED3F, 0xED3E],
         "split-horizontal": [0xF11F, 0xF11E],
         "split-vertical":   [0xF121, 0xF120],
