@@ -205,9 +205,8 @@ Pane {
     /// 纵向堆叠的 section：固定顺序、组内按文件名排序、记录 shown/overflow。
     readonly property var sections: {
         const entries = groupingEntries
-        if (entries.length < 2) {
-            return []
-        }
+        // 工具栈是**唯一**布局：没有选中时也走这里——内容段为空，只剩第一段「文件信息」
+        // （它的 count=0，正文由渲染层显示"未选中文件"）。
         const buckets = ({})
         for (let i = 0; i < entries.length; ++i) {
             const entry = entries[i]
@@ -223,10 +222,8 @@ Pane {
                 kinds.push(sectionKinds[k])
             }
         }
-        if (kinds.length < 2) {
-            // 只有一种类型：保持原来的单文件预览 / 图片查看器 / 聚合摘要（回归红线）。
-            return []
-        }
+        // 只有一种类型也照样出工具栈（图片工具内部仍是大图查看器 + 翻页），
+        // 不再退回"独立查看器 / 聚合摘要"三态。
         // 第一段固定是「文件信息」：只在**已经进入分组模式**时存在，
         // 所以不会把单类型多选也变成分组（图片查看器/聚合摘要的回归红线不动）。
         const infoItems = []
@@ -279,7 +276,8 @@ Pane {
     }
 
     /// 混选模式：多于一种预览类型时才纵向堆叠。
-    readonly property bool sectionsMode: sections.length > 1
+    /// 工具栈永远是预览侧的唯一布局（没有选中时由外层显示"未选中"）。
+    readonly property bool sectionsMode: true
 
     /// 验收用：每组 { kind, count, shown, overflow }。
     readonly property var sectionsState: {
