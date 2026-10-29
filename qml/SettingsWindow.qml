@@ -228,10 +228,10 @@ Dialog {
                   "title": qsTr("视频帧预览"),
                   "subtitle": qsTr("用 ffmpeg 抽一帧当缩略图；关掉后视频只显示图标。") },
                 { "prop": "previewBackend", "type": "combo",
-                  "options": ["native", "web"],
-                  "labels": [qsTr("原生（默认）"), qsTr("WebView2（实验性）")],
-                  "title": qsTr("预览后端（实验性）"),
-                  "subtitle": qsTr("实验性：可能影响系统浏览器，遇到异常请保持原生。原生＝内置工具栈；WebView2＝内嵌浏览器渲染，失败会自动回退原生。") }
+                  "options": ["web", "native"],
+                  "labels": [qsTr("WebView2（默认）"), qsTr("原生（回退）")],
+                  "title": qsTr("预览后端"),
+                  "subtitle": qsTr("默认使用内嵌 WebView2 渲染预览；遇到异常（如系统浏览器受影响）可切回原生工具栈，切换后需重开预览面板生效。") }
             ]
         },
         {
