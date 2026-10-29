@@ -493,6 +493,23 @@ QByteArray DebugBridge::Impl::dispatch(const QByteArray &line, DebugBridge *self
         return QJsonDocument(reply).toJson(QJsonDocument::Compact);
     }
 
+    if (cmd == u"webIdle"_s) {
+        // DEV ONLY：空闲销毁控制。action=force 立刻销毁（等效 5 分钟无活动）；
+        // action=status 只回状态（state/createCount/destroyCount/idleSinceMs/rssNow）。
+        WebSurface *surface = WebSurface::instance();
+        if (surface == nullptr) {
+            return fail(u"no web surface"_s);
+        }
+        const QString action = request.value(u"action"_s).toString();
+        if (action == u"force"_s) {
+            surface->forceIdleDestroy();
+        }
+        reply.insert(u"ok"_s, true);
+        reply.insert(u"result"_s,
+                     QJsonValue::fromVariant(surface->probeReport()));
+        return QJsonDocument(reply).toJson(QJsonDocument::Compact);
+    }
+
     if (cmd == u"webProbe"_s) {
         // DEV ONLY：WebSurface 的自检报告（state/bounds/requests/commandCount/acceleratorCount）。
         // requests 里能看到页面实际请求的 /file/... 路径，用它断言"内容确实渲染了"。

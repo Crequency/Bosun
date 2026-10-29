@@ -65,6 +65,12 @@ public:
     Q_INVOKABLE void navigatePreview();
     Q_INVOKABLE void destroySurface();
 
+    /// 空闲销毁（P2）：立刻走一次，忽略 5 分钟计时；探针/自测用。
+    /// 空闲判定常量（见 .cpp）：
+    ///   IdleDestroyMs = 5 分钟（无选择集/导航/页面消息，且面板可见）；
+    ///   HiddenDestroyMs = 1 分钟（容器 visible=false 或窗口最小化，比空闲更激进）。
+    Q_INVOKABLE void forceIdleDestroy();
+
     Q_INVOKABLE QVariantMap probeReport() const;
 
     /// 把 WebView 当前内容截成 PNG 写到 path（同步等待 CapturePreview，超时 3s）。

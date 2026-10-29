@@ -26,10 +26,14 @@
 
 #include <cstring>
 #include <functional>
+#include <vector>
 #include <memory>
 
 namespace {
 
+/// P2 空闲销毁：面板可见但 5 分钟无活动，或不可见 1 分钟，就整个拆掉 WebView2。
+constexpr qint64 kIdleDestroyMs = 5 * 60 * 1000;
+constexpr qint64 kHiddenDestroyMs = 60 * 1000;
 const GUID kIidController3 = {0xf9614724, 0x5d2b, 0x41dc, {0xae, 0xf7, 0x73, 0xd6, 0x2b, 0x51, 0x54, 0x3b}};
 
 QString fromWide(const wchar_t *text)
@@ -208,6 +212,8 @@ struct WebSurface::Private
     QRect hwndRect;         ///< WebView 子窗口屏幕矩形（物理像素）
     QRect expectedPhysical; ///< DIP bounds 换算出的期望物理矩形
     QSize lastCaptureSize;  ///< captureToFile 输出的 PNG 尺寸（物理像素）
+    QString lastCaptureError; ///< 最近一次 captureToFile 失败原因（超时/句柄/写盘）
+    bool pageReady = false;   ///< 页面发过 {type:"ready"} 消息
 
     QStringList allowedRoots;
     QVariantList selection;
@@ -228,19 +234,34 @@ struct WebSurface::Private
     qint64 rssBefore = 0;
     qint64 rssBlank = 0;
 
+    // ---- P2 空闲销毁 / 生命周期计数 ----
+    qint64 lastActivityMs = 0; ///< 最近一次「预览活动」时间（选择集/导航/页面消息）
+    qint64 hiddenSinceMs = 0;  ///< 面板开始不可见的时间点（0 = 当前可见）
+    int createCount = 0;       ///< 成功创建 controller 的次数
+    int destroyCount = 0;      ///< 销毁 controller 的次数
+    bool panelHidden = false;  ///< 面板当前是否不可见（用于 hidden→visible 跳变时的自动重建）
+    QTimer *idleTimer = nullptr;
+    QTimer *cleanupTimer = nullptr; ///< 异步重试删除 user data 目录（WebView2 子进程退出有延迟）
+
     QList<QMetaObject::Connection> geometryConnections;
-    std::unique_ptr<EnvironmentCompletedHandler> environmentHandler;
-    std::unique_ptr<ControllerCompletedHandler> controllerHandler;
-    std::unique_ptr<WebResourceRequestedHandler> resourceHandler;
-    std::unique_ptr<NavigationCompletedHandler> navigationHandler;
-    std::unique_ptr<AcceleratorKeyHandler> acceleratorHandler;
-    std::unique_ptr<WebMessageReceivedHandler> webMessageHandler;
+    // 注意：WebView2 在 destroy 之后仍可能持有 handler 的引用并异步 Invoke/Release，
+    // 所以 handler 不能用 unique_ptr 在 closeSurface 里 delete（会 UAF 崩溃）。
+    // 这里用「退休容器」保活：对象只 new 不 delete，进程生命周期内泄漏几十字节/次，可接受。
+    std::vector<void *> retiredHandlers;
+    EnvironmentCompletedHandler *environmentHandler = nullptr;
+    ControllerCompletedHandler *controllerHandler = nullptr;
+    WebResourceRequestedHandler *resourceHandler = nullptr;
+    NavigationCompletedHandler *navigationHandler = nullptr;
+    AcceleratorKeyHandler *acceleratorHandler = nullptr;
+    WebMessageReceivedHandler *webMessageHandler = nullptr;
 
     void attachContainer(QQuickItem *item);
     void scheduleGeometry();
     void updateGeometry();
     void applyBounds();
     void refreshWindowMetrics();
+    void touchActivity();
+    void maybeIdleDestroy();
     void ensureStarted();
     void startEnvironment();
     void onEnvironmentCreated(HRESULT result, ICoreWebView2Environment *created);
@@ -477,8 +498,20 @@ void WebSurface::Private::updateGeometry()
         rasterScale = window->effectiveDevicePixelRatio();
         applyBounds();
     }
-    const bool visible = window->isVisible() && container->isVisible()
+    const bool minimized = (window->windowState() & Qt::WindowMinimized) != 0;
+    const bool visible = window->isVisible() && !minimized && container->isVisible()
                          && container->width() >= 1 && container->height() >= 1;
+    if (!visible) {
+        panelHidden = true;
+    } else if (panelHidden) {
+        // 面板从不可见恢复：如果空闲销毁过且已有选择集，立刻重建并重放。
+        panelHidden = false;
+        if (!ready && loaderModule == nullptr && !selection.isEmpty()) {
+            pendingNavigate = true;
+            ensureStarted();
+            return;
+        }
+    }
     if (controller != nullptr) {
         controller->put_IsVisible(visible ? TRUE : FALSE);
     }
@@ -590,6 +623,37 @@ void WebSurface::Private::setState(const QString &state)
     emit owner->stateChanged();
 }
 
+void WebSurface::Private::touchActivity()
+{
+    lastActivityMs = QDateTime::currentMSecsSinceEpoch();
+}
+
+void WebSurface::Private::maybeIdleDestroy()
+{
+    if (!ready || controller == nullptr) {
+        return;
+    }
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    // 注意：Windows 上最小化时 isVisible() 仍为 true，必须同时看 windowState()。
+    const bool minimized = window != nullptr
+                           && (window->windowState() & Qt::WindowMinimized) != 0;
+    const bool hidden = window == nullptr || !window->isVisible() || minimized
+                        || container == nullptr || !container->isVisible();
+    if (hidden) {
+        if (hiddenSinceMs == 0) {
+            hiddenSinceMs = now;
+        }
+        if (now - hiddenSinceMs >= kHiddenDestroyMs) {
+            closeSurface(true);
+        }
+        return;
+    }
+    hiddenSinceMs = 0;
+    if (lastActivityMs > 0 && now - lastActivityMs >= kIdleDestroyMs) {
+        closeSurface(true);
+    }
+}
+
 void WebSurface::Private::ensureStarted()
 {
     if (controller != nullptr || loaderModule != nullptr) {
@@ -636,9 +700,9 @@ void WebSurface::Private::startEnvironment()
     QDir().mkpath(userDataDir);
 
     setState(QStringLiteral("loading"));
-    environmentHandler = std::make_unique<EnvironmentCompletedHandler>(this);
+    environmentHandler = new EnvironmentCompletedHandler(this);
     const HRESULT hr = createEnvironment(nullptr, toWide(userDataDir).c_str(), nullptr,
-                                         environmentHandler.get());
+                                         environmentHandler);
     if (FAILED(hr)) {
         setState(QStringLiteral("failed: CreateCoreWebView2EnvironmentWithOptions 0x%1")
                      .arg(static_cast<quint32>(hr), 8, 16, QLatin1Char('0')));
@@ -659,9 +723,9 @@ void WebSurface::Private::onEnvironmentCreated(HRESULT result, ICoreWebView2Envi
         setState(QStringLiteral("failed: 容器已失效"));
         return;
     }
-    controllerHandler = std::make_unique<ControllerCompletedHandler>(this);
+    controllerHandler = new ControllerCompletedHandler(this);
     const HRESULT hr = environment->CreateCoreWebView2Controller(
-        reinterpret_cast<HWND>(window->winId()), controllerHandler.get());
+        reinterpret_cast<HWND>(window->winId()), controllerHandler);
     if (FAILED(hr)) {
         setState(QStringLiteral("failed: CreateCoreWebView2Controller 0x%1")
                      .arg(static_cast<quint32>(hr), 8, 16, QLatin1Char('0')));
@@ -710,20 +774,23 @@ void WebSurface::Private::onControllerCreated(HRESULT result, ICoreWebView2Contr
         return;
     }
 
-    resourceHandler = std::make_unique<WebResourceRequestedHandler>(this);
-    navigationHandler = std::make_unique<NavigationCompletedHandler>(this);
-    acceleratorHandler = std::make_unique<AcceleratorKeyHandler>(this);
-    webMessageHandler = std::make_unique<WebMessageReceivedHandler>(this);
+    resourceHandler = new WebResourceRequestedHandler(this);
+    navigationHandler = new NavigationCompletedHandler(this);
+    acceleratorHandler = new AcceleratorKeyHandler(this);
+    webMessageHandler = new WebMessageReceivedHandler(this);
 
     webview->AddWebResourceRequestedFilter(L"https://bosun.local/*",
                                            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
-    webview->add_WebResourceRequested(resourceHandler.get(), &resourceToken);
-    webview->add_NavigationCompleted(navigationHandler.get(), &navigationToken);
-    webview->add_WebMessageReceived(webMessageHandler.get(), &webMessageToken);
-    controller->add_AcceleratorKeyPressed(acceleratorHandler.get(), &acceleratorToken);
+    webview->add_WebResourceRequested(resourceHandler, &resourceToken);
+    webview->add_NavigationCompleted(navigationHandler, &navigationToken);
+    webview->add_WebMessageReceived(webMessageHandler, &webMessageToken);
+    controller->add_AcceleratorKeyPressed(acceleratorHandler, &acceleratorToken);
 
     rssBlank = currentRss();
     ready = true;
+    ++createCount;
+    touchActivity();
+    hiddenSinceMs = 0;
     updateGeometry();
     setState(QStringLiteral("ready"));
 
@@ -742,6 +809,7 @@ void WebSurface::Private::onNavigationCompleted(ICoreWebView2NavigationCompleted
     if (args == nullptr) {
         return;
     }
+    touchActivity();
     navigationMs = QDateTime::currentMSecsSinceEpoch() - navigationStarted;
     BOOL success = FALSE;
     args->get_IsSuccess(&success);
@@ -834,6 +902,7 @@ void WebSurface::Private::onWebMessage(ICoreWebView2WebMessageReceivedEventArgs 
     if (args == nullptr) {
         return;
     }
+    touchActivity();
     LPWSTR jsonRaw = nullptr;
     QString json;
     if (SUCCEEDED(args->get_WebMessageAsJson(&jsonRaw)) && jsonRaw != nullptr) {
@@ -847,6 +916,7 @@ void WebSurface::Private::onWebMessage(ICoreWebView2WebMessageReceivedEventArgs 
     const QJsonObject message = document.object();
     const QString type = message.value(QStringLiteral("type")).toString();
     if (type == QStringLiteral("ready")) {
+        pageReady = true;
         setState(QStringLiteral("ready"));
         // 页面脚本已就绪：把当前选择集补发给它（首次 navigate 时可能还没挂监听器）。
         if (!selection.isEmpty()) {
@@ -1078,22 +1148,38 @@ void WebSurface::Private::closeSurface(bool removeUserData)
         FreeLibrary(loaderModule);
         loaderModule = nullptr;
     }
-    environmentHandler.reset();
-    controllerHandler.reset();
-    resourceHandler.reset();
-    navigationHandler.reset();
-    acceleratorHandler.reset();
-    webMessageHandler.reset();
+    const auto retire = [this](auto *&handler) {
+        if (handler != nullptr) {
+            retiredHandlers.push_back(static_cast<void *>(handler));
+            handler = nullptr;
+        }
+    };
+    retire(environmentHandler);
+    retire(controllerHandler);
+    retire(resourceHandler);
+    retire(navigationHandler);
+    retire(acceleratorHandler);
+    retire(webMessageHandler);
 
+    if (controller != nullptr || ready) {
+        ++destroyCount;
+    }
     ready = false;
     pendingNavigate = false;
     navigationMs = -1;
+    pageReady = false;
+    lastCaptureError.clear();
+    lastActivityMs = 0;
+    hiddenSinceMs = 0;
     if (removeUserData && !userDataDir.isEmpty()) {
         for (int attempt = 0; attempt < 5; ++attempt) {
             if (QDir(userDataDir).removeRecursively()) {
                 break;
             }
             Sleep(100);
+        }
+        if (!userDataDir.isEmpty() && QDir(userDataDir).exists() && cleanupTimer != nullptr) {
+            cleanupTimer->start();
         }
     }
     setState(QStringLiteral("idle"));
@@ -1112,6 +1198,24 @@ WebSurface::WebSurface(QObject *parent)
     connect(d->geometryTimer, &QTimer::timeout, this, [this]() { d->updateGeometry(); });
 
     // DPR / screen 变化没有统一信号：500ms 校验一次（只在已 attach 时有开销）。
+    // P2：每秒检查一次空闲/隐藏计时（5 分钟无活动 / 1 分钟不可见就销毁）。
+    d->idleTimer = new QTimer(this);
+    connect(d->idleTimer, &QTimer::timeout, this, [this]() { d->maybeIdleDestroy(); });
+    d->idleTimer->start(1000);
+
+    // WebView2 子进程退出/释放文件句柄是异步的：销毁时同步删不掉就每 300ms 重试，删掉即停。
+    d->cleanupTimer = new QTimer(this);
+    d->cleanupTimer->setInterval(300);
+    connect(d->cleanupTimer, &QTimer::timeout, this, [this]() {
+        if (d->userDataDir.isEmpty() || !QDir(d->userDataDir).exists()) {
+            d->cleanupTimer->stop();
+            return;
+        }
+        if (QDir(d->userDataDir).removeRecursively()) {
+            d->cleanupTimer->stop();
+        }
+    });
+
     auto *validation = new QTimer(this);
     validation->setInterval(500);
     connect(validation, &QTimer::timeout, this, [this]() {
@@ -1177,8 +1281,20 @@ bool WebSurface::isPathAllowed(const QString &absolutePath) const
 
 void WebSurface::setSelection(const QVariantList &items)
 {
+    // 同一份选择集被 QML 重复下发时不要无谓地重建 WebView2：P2 空闲销毁后如果 QML
+    // 只是把旧选择再推一遍，应当保持 idle；真正换选择（或面板重新可见）才重建。
+    const bool changed = d->selection != items;
     d->selection = items;
+    if (!changed) {
+        if (d->webview != nullptr) {
+            d->postSelection();
+        }
+        return;
+    }
+    d->touchActivity();
     if (d->webview == nullptr) {
+        // 重建时必须重新导航：否则 WebView 是空白的，postMessage 也没有页面监听器。
+        d->pendingNavigate = true;
         d->ensureStarted();
         return;
     }
@@ -1187,6 +1303,7 @@ void WebSurface::setSelection(const QVariantList &items)
 
 void WebSurface::navigatePreview()
 {
+    d->touchActivity();
     d->pendingNavigate = true;
     if (d->webview == nullptr) {
         d->ensureStarted();
@@ -1202,64 +1319,96 @@ void WebSurface::destroySurface()
     d->closeSurface(true);
 }
 
+void WebSurface::forceIdleDestroy()
+{
+    d->closeSurface(true);
+}
+
 bool WebSurface::captureToFile(const QString &path)
 {
     if (!d->webview) {
+        d->lastCaptureError = QStringLiteral("no-webview");
         qWarning() << "[web] captureToFile: 还没有创建 WebView";
         return false;
     }
-    IStream *stream = nullptr;
-    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) || stream == nullptr) {
-        qWarning() << "[web] captureToFile: 创建内存流失败";
-        return false;
-    }
-    HRESULT captureResult = E_FAIL;
-    bool finished = false;
-    auto *handler = new CapturePreviewHandler(&captureResult, &finished);
-    const HRESULT startResult = d->webview->CapturePreview(
-        COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, stream, handler);
-    handler->Release();
-    if (FAILED(startResult)) {
-        qWarning() << "[web] captureToFile: CapturePreview 启动失败" << Qt::hex << startResult;
-        stream->Release();
-        return false;
-    }
-    // CapturePreview 的回调也在 UI 线程：只能泵事件等它，不能用阻塞等待（否则回调永远不来）。
-    const qint64 deadline = QDateTime::currentMSecsSinceEpoch() + 3000;
-    while (!finished && QDateTime::currentMSecsSinceEpoch() < deadline) {
-        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 20);
-    }
-    bool ok = false;
-    if (finished && SUCCEEDED(captureResult)) {
-        STATSTG stat{};
-        if (SUCCEEDED(stream->Stat(&stat, STATFLAG_NONAME)) && stat.cbSize.QuadPart > 0) {
-            const auto size = static_cast<int>(stat.cbSize.QuadPart);
-            QByteArray data(size, Qt::Uninitialized);
-            LARGE_INTEGER begin{};
-            stream->Seek(begin, STREAM_SEEK_SET, nullptr);
-            ULONG read = 0;
-            if (SUCCEEDED(stream->Read(data.data(), static_cast<ULONG>(size), &read)) && read > 0) {
-                const QImage capture = QImage::fromData(data.left(static_cast<int>(read)));
-                if (!capture.isNull()) {
-                    d->lastCaptureSize = capture.size();
-                }
-                QFile file(path);
-                if (file.open(QIODevice::WriteOnly)) {
-                    file.write(data.constData(), static_cast<qint64>(read));
-                    file.close();
-                    ok = true;
+    // 隐藏窗口/合成器没出帧时 CapturePreview 可能一直不回调：重试 3 次 × 1s，
+    // 并把最后一次失败原因留在 lastCaptureError（自测输出能区分超时/句柄/写盘）。
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (attempt > 0) {
+            QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 20);
+            Sleep(1000);
+        }
+        IStream *stream = nullptr;
+        if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) || stream == nullptr) {
+            d->lastCaptureError = QStringLiteral("stream-create-failed");
+            qWarning() << "[web] captureToFile: 创建内存流失败";
+            continue;
+        }
+        HRESULT captureResult = E_FAIL;
+        bool finished = false;
+        auto *handler = new CapturePreviewHandler(&captureResult, &finished);
+        const HRESULT startResult = d->webview->CapturePreview(
+            COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, stream, handler);
+        if (FAILED(startResult)) {
+            handler->Release();
+            stream->Release();
+            d->lastCaptureError = QStringLiteral("start-failed:0x%1")
+                                     .arg(static_cast<quint32>(startResult), 8, 16,
+                                          QLatin1Char('0'));
+            qWarning() << "[web] captureToFile: CapturePreview 启动失败" << Qt::hex
+                       << startResult;
+            continue;
+        }
+        const qint64 deadline = QDateTime::currentMSecsSinceEpoch() + 2500;
+        while (!finished && QDateTime::currentMSecsSinceEpoch() < deadline) {
+            QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 20);
+        }
+        bool ok = false;
+        if (!finished) {
+            d->lastCaptureError = QStringLiteral("timeout");
+            qWarning() << "[web] captureToFile: 等待截图超时（attempt" << attempt << "）";
+        } else if (FAILED(captureResult)) {
+            d->lastCaptureError = QStringLiteral("callback-failed:0x%1")
+                                     .arg(static_cast<quint32>(captureResult), 8, 16,
+                                          QLatin1Char('0'));
+            qWarning() << "[web] captureToFile: 截图失败" << Qt::hex << captureResult;
+        } else {
+            STATSTG stat{};
+            if (SUCCEEDED(stream->Stat(&stat, STATFLAG_NONAME)) && stat.cbSize.QuadPart > 0) {
+                const auto size = static_cast<int>(stat.cbSize.QuadPart);
+                QByteArray data(size, Qt::Uninitialized);
+                LARGE_INTEGER begin{};
+                stream->Seek(begin, STREAM_SEEK_SET, nullptr);
+                ULONG read = 0;
+                if (SUCCEEDED(stream->Read(data.data(), static_cast<ULONG>(size), &read))
+                    && read > 0) {
+                    const QImage capture = QImage::fromData(data.left(static_cast<int>(read)));
+                    if (!capture.isNull()) {
+                        d->lastCaptureSize = capture.size();
+                    }
+                    QFile file(path);
+                    if (file.open(QIODevice::WriteOnly)) {
+                        file.write(data.constData(), static_cast<qint64>(read));
+                        file.close();
+                        d->lastCaptureError.clear();
+                        ok = true;
+                    } else {
+                        d->lastCaptureError = QStringLiteral("file-write-failed");
+                    }
                 } else {
-                    qWarning() << "[web] captureToFile: 无法写入" << path;
+                    d->lastCaptureError = QStringLiteral("stream-read-failed");
                 }
+            } else {
+                d->lastCaptureError = QStringLiteral("empty-stream");
             }
         }
-    } else if (!finished) {
-        qWarning() << "[web] captureToFile: 等待截图超时";
-    } else {
-        qWarning() << "[web] captureToFile: 截图失败" << Qt::hex << captureResult;
+        stream->Release();
+        handler->Release();
+        if (ok) {
+            return true;
+        }
     }
-    stream->Release();
-    return ok;
+    return false;
 }
 
 QVariantMap WebSurface::probeReport() const
@@ -1298,6 +1447,15 @@ QVariantMap WebSurface::probeReport() const
     report.insert(QStringLiteral("rssBefore"), d->rssBefore);
     report.insert(QStringLiteral("rssBlank"), d->rssBlank);
     report.insert(QStringLiteral("rssNow"), currentRss());
+    report.insert(QStringLiteral("pageReady"), d->pageReady);
+    report.insert(QStringLiteral("navigationCompleted"), d->navigationMs >= 0);
+    report.insert(QStringLiteral("lastCaptureError"), d->lastCaptureError);
+    report.insert(QStringLiteral("createCount"), d->createCount);
+    report.insert(QStringLiteral("destroyCount"), d->destroyCount);
+    report.insert(QStringLiteral("idleSinceMs"),
+                  d->ready && d->lastActivityMs > 0
+                      ? QDateTime::currentMSecsSinceEpoch() - d->lastActivityMs
+                      : -1);
     return report;
 }
 
