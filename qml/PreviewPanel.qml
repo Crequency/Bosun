@@ -435,6 +435,16 @@ Pane {
         return 120
     }
 
+    /// DEV ONLY：把分组视图滚到底/顶（截图排查用，纯设置 contentY，不模拟输入事件）。
+    function devScrollSectionsTo(where) {
+        if (!sectionsView.visible) {
+            return ({ "ok": false, "visible": false })
+        }
+        const max = Math.max(0, sectionsFlick.contentHeight - sectionsFlick.height)
+        sectionsFlick.contentY = String(where) === "bottom" ? max : 0
+        return ({ "ok": true, "contentY": sectionsFlick.contentY, "max": max })
+    }
+
     /// 切某一组的前后一项。**翻页按钮、左右键、DEV 探针都走这一个函数。**
     function stepSection(kind, delta) {
         const size = sectionSize(kind)
@@ -1470,7 +1480,12 @@ Pane {
                                 Column {
                                     anchors.centerIn: sectionBody
                                     spacing: 6
-                                    visible: sectionColumn.kind !== "image" && sectionColumn.kind !== "video"
+                                    /// 必须排除 "info"：信息组有自己的列表（上面那段 Column），
+                                    /// 这个通用占位只服务 info/image/video/text/pdf/office 之外的组。
+                                    /// 漏掉 info 时，它会用信息组的 currentName（列表第一项）在本卡片正中
+                                    /// 画一对图标+文件名——就是那条「PDF 图标 + photo-00.png」游离元素。
+                                    visible: sectionColumn.kind !== "info" && sectionColumn.kind !== "image"
+                                             && sectionColumn.kind !== "video"
                                              && sectionColumn.kind !== "text" && sectionColumn.kind !== "pdf"
                                              && sectionColumn.kind !== "office"
 

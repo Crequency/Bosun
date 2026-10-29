@@ -149,6 +149,19 @@ ApplicationWindow {
                 root.openSettings()
                 return ({ "open": true })
             }
+            // DEV ONLY：预览分组滚动（截图排查用）。借用 setSetting 通道一个保留 key，
+            // 不新增 debug 命令（debug_bridge 不在本次写作用域）。
+            if (action === "setSetting" && String(key) === "__previewScroll") {
+                let where = raw
+                if (typeof where === "string") {
+                    try {
+                        where = JSON.parse(where)
+                    } catch (error) {
+                        where = raw
+                    }
+                }
+                return sidebar.previewScrollSectionsTo(String(where))
+            }
             if (action === "setSetting") {
                 // raw 已经是原生 JS 值（C++ 侧用 QJSValue::fromVariant 传过来的）；
                 // 万一是字符串形态的 JSON，再兜一次解析。
@@ -390,10 +403,14 @@ ApplicationWindow {
                 "previewThumbStatus": sidebar.previewThumbStatus,
                 "previewThumbUrls": sidebar.previewThumbUrls,
                 // 分组模式（每组一个完整预览工具）：当前项/聚焦组/原生宿主状态。
-                "previewSections": sidebar.previewSectionsTool,
+                "previewSectionsTool": sidebar.previewSectionsTool,
                 "previewSectionFocus": sidebar.previewSectionFocus,
                 "previewPdfHostStatus": sidebar.previewPdfHostStatus,
                 "previewPdfHostStatusText": sidebar.previewPdfHostStatusText,
+                // 单文件原生预览（PDF/Office）状态：active=true 才是真的渲染出来了。
+                "previewNativeActive": sidebar.previewNativeActive,
+                "previewNativeFailed": sidebar.previewNativeFailed,
+                "previewNativeStatus": sidebar.previewNativeStatus,
                 "sidebarVisible": root.sidebarVisible,
                 "sidebarWidth": root.sidebarWidth,
                 "sidebarGeometry": [sidebar.x, sidebar.width],

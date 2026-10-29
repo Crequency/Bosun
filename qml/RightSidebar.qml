@@ -33,8 +33,14 @@ Pane {
     readonly property string previewSectionFocus: preview.sectionFocus
     readonly property string previewPdfHostStatus: preview.pdfHostStatus
     readonly property string previewPdfHostStatusText: preview.pdfHostStatusText
+    /// 单文件原生预览（PDF/Office）状态：ready 判定看 Active，失败原因看 statusText。
+    readonly property bool previewNativeActive: preview.nativeActive
+    readonly property bool previewNativeFailed: preview.nativeFailed
+    readonly property string previewNativeStatus: preview.nativeStatus
     /// DEV ONLY：切某组前后项（与左右键同一条函数）。
     function previewStepSection(kind, delta) { preview.stepSection(String(kind), Number(delta)) }
+    /// DEV ONLY：分组视图滚到底/顶（截图排查用），返回 contentY/max。
+    function previewScrollSectionsTo(where) { return preview.devScrollSectionsTo(String(where)) }
 
     signal previewSelectRequested(string path)
     signal previewOpenRequested(string path)
