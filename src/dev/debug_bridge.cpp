@@ -452,6 +452,40 @@ QByteArray DebugBridge::Impl::dispatch(const QByteArray &line, DebugBridge *self
         return QJsonDocument(reply).toJson(QJsonDocument::Compact);
     }
 
+    if (cmd == u"webProbe"_s) {
+        // DEV ONLY：WebSurface 的自检报告（state/bounds/requests/commandCount/acceleratorCount）。
+        // requests 里能看到页面实际请求的 /file/... 路径，用它断言"内容确实渲染了"。
+        if (WebSurface *surface = WebSurface::instance()) {
+            reply.insert(u"ok"_s, true);
+            reply.insert(u"result"_s, QJsonValue::fromVariant(surface->probeReport()));
+        } else {
+            reply.insert(u"ok"_s, false);
+            reply.insert(u"error"_s, QStringLiteral("no web surface"));
+        }
+        return QJsonDocument(reply).toJson(QJsonDocument::Compact);
+    }
+
+    if (cmd == u"webCommand"_s || cmd == u"webAccelerator"_s) {
+        // DEV ONLY：模拟页面 → 宿主回传。command 带 name+payload，accelerator 只有 name；
+        // 与真实 WebMessageReceived/AcceleratorKeyPressed 进同一条 QML 函数。
+        if (!probeHandler.isCallable()) {
+            return fail(u"no probe handler"_s);
+        }
+        const QString name = request.value(u"name"_s).toString();
+        QVariantMap payload;
+        if (cmd == u"webCommand"_s && request.contains(u"payload"_s)) {
+            payload = request.value(u"payload"_s).toObject().toVariantMap();
+        }
+        QJSValueList args;
+        args << QJSValue(cmd) << QJSValue(name)
+             << QJSValue(QString::fromUtf8(QJsonDocument::fromVariant(payload)
+                                           .toJson(QJsonDocument::Compact)));
+        const QVariantMap result = probeHandler.call(args).toVariant().toMap();
+        reply.insert(u"ok"_s, true);
+        reply.insert(u"result"_s, QJsonValue::fromVariant(result));
+        return QJsonDocument(reply).toJson(QJsonDocument::Compact);
+    }
+
     if (cmd == u"bandSynthetic"_s) {
         // DEV ONLY：绕过 Qt 事件，直接调 QML 里 MouseArea 会调的那三个函数
         // （bandPress → bandMove × N → bandRelease），用来把"事件层坏了"和

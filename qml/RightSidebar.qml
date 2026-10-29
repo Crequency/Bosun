@@ -55,9 +55,17 @@ Pane {
     function previewToolResize(kind, delta) { return preview.resizeTool(String(kind), Number(delta)) }
     function previewToolExpand(kind) { return preview.toggleToolExpand(String(kind)) }
     function previewImageTransform(op, value) { return preview.transformImage(String(op), value) }
+    /// Web 页面回传（command / accelerator）：探针与真实信号进同一条函数。
+    function previewWebCommand(name, payload) { return preview.handleWebCommand(String(name), payload) }
+    function previewWebAccelerator(name) { preview.handleWebAccelerator(String(name)) }
 
     signal previewSelectRequested(string path)
     signal previewOpenRequested(string path)
+    /// web 页面回传：复制路径 / 打开设置 / 快捷键 / 未知命令（由 Main 落地）。
+    signal previewCopyPathRequested(string path)
+    signal previewSettingsRequested()
+    signal previewAcceleratorRequested(string name)
+    signal previewWebCommandFailed(string name)
     /// 内容区是否展开。收起时整条边栏只剩右侧图标栏。
     property bool expanded: true
 
@@ -67,6 +75,15 @@ Pane {
 
     /// 图标栏宽度。收起状态下整条边栏就是这个宽度。
     readonly property int stripWidth: 36
+
+    /// 预览后端（web/native）与 Web 状态、命令计数（state 断言用）。
+    readonly property bool previewWebBackend: preview.webBackend
+    readonly property bool previewWebFallback: preview.webFallback
+    readonly property string previewWebState: preview.webState
+    readonly property var previewWebBounds: preview.webBounds
+    readonly property int previewWebCommandCount: preview.webCommandCount
+    /// 活动窗格当前目录（Web allowedRoots 的基准）。
+    property string previewRootDir: ""
 
     /// 预览面板当前真正在显示的文件，供调试接口断言（选中清空后它应为空）。
     readonly property string activePreviewPath: preview.activePath
@@ -93,8 +110,13 @@ Pane {
                 filePath: sidebar.previewPath
                 previewPaths: sidebar.previewPaths
                 previewEntries: sidebar.previewEntries
+                rootDir: sidebar.previewRootDir
                 onSelectPathRequested: function (path) { sidebar.previewSelectRequested(path) }
                 onOpenPathRequested: function (path) { sidebar.previewOpenRequested(path) }
+                onCopyPathRequested: function (path) { sidebar.previewCopyPathRequested(path) }
+                onSettingsRequested: sidebar.previewSettingsRequested()
+                onAcceleratorRequested: function (name) { sidebar.previewAcceleratorRequested(name) }
+                onWebCommandFailed: function (name) { sidebar.previewWebCommandFailed(name) }
             }
         }
 

@@ -98,6 +98,7 @@ Dialog {
         case "fadeDelay": return SettingsStore.fadeDelay
         case "sidebarWidth": return SettingsStore.sidebarWidth
         case "videoFrames": return SettingsStore.videoFrames
+        case "previewBackend": return SettingsStore.previewBackend
         case "confirmTrash": return SettingsStore.confirmTrash
         case "permanentDeleteConfirm": return SettingsStore.permanentDeleteConfirm
         case "searchResultLimit": return SettingsStore.searchResultLimit
@@ -128,6 +129,7 @@ Dialog {
         case "fadeDelay": SettingsStore.fadeDelay = Number(value); break
         case "sidebarWidth": SettingsStore.sidebarWidth = Number(value); break
         case "videoFrames": SettingsStore.videoFrames = value === true; break
+        case "previewBackend": SettingsStore.previewBackend = String(value); break
         case "confirmTrash": SettingsStore.confirmTrash = value === true; break
         case "permanentDeleteConfirm": SettingsStore.permanentDeleteConfirm = value === true; break
         case "searchResultLimit": SettingsStore.searchResultLimit = Number(value); break
@@ -224,7 +226,10 @@ Dialog {
                   "subtitle": qsTr("重启后恢复这个宽度。") },
                 { "prop": "videoFrames", "type": "switch",
                   "title": qsTr("视频帧预览"),
-                  "subtitle": qsTr("用 ffmpeg 抽一帧当缩略图；关掉后视频只显示图标。") }
+                  "subtitle": qsTr("用 ffmpeg 抽一帧当缩略图；关掉后视频只显示图标。") },
+                { "prop": "previewBackend", "type": "combo", "options": ["web", "native"],
+                  "title": qsTr("预览后端"),
+                  "subtitle": qsTr("web：内嵌 WebView2 渲染面（默认）；native：内置 QML 工具栈。失败会自动回退 native。") }
             ]
         },
         {

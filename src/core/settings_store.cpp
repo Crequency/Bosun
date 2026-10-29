@@ -38,6 +38,8 @@ const QVector<SettingsStore::Definition> &SettingsStore::definitions()
         {QStringLiteral("scroll.fadeDelay"), 1200},
         {QStringLiteral("sidebar.width"), 280},
         {QStringLiteral("preview.videoFrames"), true},
+        // 预览后端：默认 web（WebView2），native 是回退路径。
+        {QStringLiteral("preview.backend"), QStringLiteral("web")},
         {QStringLiteral("files.confirmTrash"), false},
         {QStringLiteral("files.permanentDeleteConfirm"), true},
         {QStringLiteral("search.resultLimit"), 300},
@@ -139,6 +141,11 @@ QVariant SettingsStore::normalize(const QString &key, const QVariant &raw)
         result = std::clamp(result.toInt(), 0, 10000);
     } else if (key == QLatin1String("sidebar.width")) {
         result = std::clamp(result.toInt(), 160, 800);
+    } else if (key == QLatin1String("preview.backend")) {
+        const QString backend = result.toString();
+        if (backend != QLatin1String("web") && backend != QLatin1String("native")) {
+            return fallback;
+        }
     } else if (key == QLatin1String("search.resultLimit")) {
         result = std::clamp(result.toInt(), 1, 10000);
     } else if (key == QLatin1String("advanced.logRetentionDays")) {
@@ -208,6 +215,8 @@ void SettingsStore::emitItemChanged(const QString &key)
         emit sidebarWidthChanged();
     } else if (key == QLatin1String("preview.videoFrames")) {
         emit videoFramesChanged();
+    } else if (key == QLatin1String("preview.backend")) {
+        emit previewBackendChanged();
     } else if (key == QLatin1String("files.confirmTrash")) {
         emit confirmTrashChanged();
     } else if (key == QLatin1String("files.permanentDeleteConfirm")) {
@@ -314,6 +323,11 @@ int SettingsStore::sidebarWidth() const
 bool SettingsStore::videoFrames() const
 {
     return value(QStringLiteral("preview.videoFrames")).toBool();
+}
+
+QString SettingsStore::previewBackend() const
+{
+    return value(QStringLiteral("preview.backend")).toString();
 }
 
 bool SettingsStore::confirmTrash() const
@@ -456,6 +470,11 @@ void SettingsStore::setSidebarWidth(int width)
 void SettingsStore::setVideoFrames(bool enabled)
 {
     commit(QStringLiteral("preview.videoFrames"), enabled);
+}
+
+void SettingsStore::setPreviewBackend(const QString &backend)
+{
+    commit(QStringLiteral("preview.backend"), backend);
 }
 
 void SettingsStore::setConfirmTrash(bool enabled)

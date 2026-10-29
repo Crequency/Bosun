@@ -52,6 +52,16 @@ Pane {
     property int imageRotation: 0
     property bool imageFlipH: false
     property bool imageFlipV: false
+    /// 预览后端：web（WebView2 渲染面）/ native（内置 QML 工具栈，回退路径）。
+    /// web 失败时 backendState 以 "failed:" 开头 → 自动回退 native，并记一条日志（不静默）。
+    readonly property bool webBackend: SettingsStore.previewBackend === "web"
+    property bool webFallback: false
+    readonly property bool webActive: preview.webBackend && !preview.webFallback
+    property string webState: ""
+    property int webCommandCount: 0
+    property var webBounds: []
+    /// 当前目录（allowedRoots 的基准）：RightSidebar 从活动窗格传下来。
+    property string rootDir: ""
 
     readonly property bool multiSelection: collection.length > 1
     /// 全图片即查看器模式；单张图片也走它，索引条按需出现，大图渲染只有一套。
@@ -703,6 +713,12 @@ Pane {
     /// 点条目 = 选中该文件（同步主列表）；双击 = 系统默认程序打开。
     signal selectPathRequested(string path)
     signal openPathRequested(string path)
+    /// web 页面回传的复制路径 / 打开设置页 / 快捷键 / 未知命令：
+    /// PreviewPanel 只发信号，剪贴板、设置窗口、窗口级动作都由 Main 落地。
+    signal copyPathRequested(string path)
+    signal settingsRequested()
+    signal acceleratorRequested(string name)
+    signal webCommandFailed(string name)
 
     FileInspector {
         id: inspector
@@ -899,6 +915,12 @@ Pane {
 
     function tryNative() {
         const target = activePath
+        // web 后端接管时原生宿主一律不挂：原生子窗口永远盖在 Qt 场景之上，会压住 webHost。
+        if (preview.webActive) {
+            nativeHost.detach()
+            nativePath = ""
+            return
+        }
         // sectionsMode（多类型混选）也一律不挂原生宿主：见文件头的"只有一个原生子窗口"说明。
         if (target.length === 0 || aggregateMode || sectionsMode || !wantsNative(target)) {
             nativeHost.detach()
@@ -918,6 +940,107 @@ Pane {
         }
         attachAttempts = 0
         nativePath = nativeHost.attach(nativeArea, target) ? target : ""
+    }
+
+    /// 选择集/目录变化后下发给 Web 后端。防抖：连续选多项/快速导航只发最后一次。
+    function queueWebSync() {
+        if (!preview.webActive) {
+            return
+        }
+        webSyncTimer.restart()
+    }
+
+    function syncWebSelection() {
+        if (!preview.webActive || typeof webSurface === "undefined" || !webSurface) {
+            return
+        }
+        const roots = []
+        if (preview.rootDir.length > 0) {
+            roots.push(preview.rootDir)
+        }
+        const items = []
+        const paths = preview.resolveTargets()
+        for (let i = 0; i < paths.length; ++i) {
+            const path = String(paths[i])
+            if (path.length === 0) {
+                continue
+            }
+            const info = inspector.info(path)
+            const isDir = info && info.isDir === true
+            items.push({ "path": path,
+                         "name": info && info.name !== undefined && String(info.name).length > 0
+                                 ? String(info.name) : preview.baseName(path),
+                         "size": info && info.size !== undefined ? Number(info.size) : 0,
+                         "kind": preview.previewKindOf(path, isDir) })
+            const cut = Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/"))
+            const dir = cut > 0 ? path.substring(0, cut) : ""
+            if (dir.length > 0 && roots.indexOf(dir) < 0) {
+                roots.push(dir)
+            }
+        }
+        webSurface.setAllowedRoots(roots)
+        webSurface.setSelection(items)
+        preview.refreshWebState()
+    }
+
+    /// Web 后端状态：failed: 开头就回退原生工具栈（记日志，不静默）。
+    function refreshWebState() {
+        if (typeof webSurface === "undefined" || !webSurface) {
+            return
+        }
+        preview.webState = String(webSurface.backendState)
+        const report = webSurface.probeReport()
+        if (report && report.bounds !== undefined) {
+            preview.webBounds = report.bounds
+        }
+        if (preview.webState === "ready") {
+            // 页面 ready 之前 post 过去的 selection 可能被丢：ready 后补发一次
+            // （setSelection 不触发导航/ready，不会自激）。
+            preview.queueWebSync()
+        }
+        if (preview.webState.indexOf("failed:") === 0 && !preview.webFallback) {
+            preview.webFallback = true
+            console.warn("[preview] web backend failed, falling back to native:", preview.webState)
+            webSurface.destroySurface()
+            preview.refresh()
+        }
+    }
+
+    /// 页面 → 宿主命令：映射到现有动作；未知命令记日志并回 ok=false（页面据此提示）。
+    function handleWebCommand(name, payload) {
+        preview.webCommandCount += 1
+        const path = payload && payload.path !== undefined && String(payload.path).length > 0
+                     ? String(payload.path) : String(preview.activePath)
+        if (name === "open") {
+            if (path.length > 0) {
+                preview.openPathRequested(path)
+                return true
+            }
+        } else if (name === "reveal") {
+            if (path.length > 0) {
+                preview.selectPathRequested(path)
+                return true
+            }
+        } else if (name === "copyPath") {
+            if (path.length > 0) {
+                preview.copyPathRequested(path)
+                return true
+            }
+        } else if (name === "openSettingsPage") {
+            preview.settingsRequested()
+            return true
+        }
+        console.warn("[preview] unknown web command:", name)
+        preview.webCommandFailed(String(name))
+        return false
+    }
+
+    /// 页面 → 宿主快捷键：复用窗口级同一套逻辑（Main 里 switch 到现有函数）。
+    function handleWebAccelerator(name) {
+        if (String(name).length === 0) {
+            return
+        }
+        preview.acceleratorRequested(String(name))
     }
 
     /// 在查看器里前后翻一项。只移动预览序号，绝不碰文件列表的选中集。
@@ -951,8 +1074,50 @@ Pane {
         onActivated: preview.step(1)
     }
 
+    /// Web 选择集下发防抖：连续多选/快速导航只发最后一次。
+    Timer {
+        id: webSyncTimer
+        interval: 90
+        repeat: false
+        onTriggered: preview.syncWebSelection()
+    }
+
+    /// Web 后端信号：页面命令 / 快捷键 / 状态（failed: 时回退 native）。
+    Connections {
+        target: typeof webSurface !== "undefined" ? webSurface : null
+        ignoreUnknownSignals: true
+        function onCommand(name, payload) {
+            preview.handleWebCommand(String(name), payload)
+        }
+        function onAccelerator(name) {
+            preview.handleWebAccelerator(String(name))
+        }
+        function onStateChanged() {
+            preview.refreshWebState()
+        }
+    }
+
+    /// 后端切换（设置里改 preview.backend）时：挂上/拆掉 Web 表面，并让 native 工具栈按新路径重建。
+    onWebActiveChanged: {
+        if (preview.webActive) {
+            if (typeof webSurface !== "undefined" && webSurface && webHost) {
+                webSurface.attach(webHost)
+                webSurface.navigatePreview()
+            }
+            preview.queueWebSync()
+        } else if (typeof webSurface !== "undefined" && webSurface) {
+            webSurface.destroySurface()
+            preview.refresh()
+        }
+    }
+
     onFilePathChanged: refresh()
-    onPreviewPathsChanged: refresh()
+    onPreviewPathsChanged: {
+        refresh()
+        preview.queueWebSync()
+    }
+    onPreviewEntriesChanged: preview.queueWebSync()
+    onRootDirChanged: preview.queueWebSync()
     onPreviewIndexChanged: refresh()
 
     onVisibleChanged: {
@@ -962,6 +1127,8 @@ Pane {
             nativePath = ""
         } else if (componentReady) {
             tryNative()
+            // 面板重新可见：把选择集补给页面（首次展示也走这里）。
+            preview.queueWebSync()
         }
     }
 
@@ -970,7 +1137,12 @@ Pane {
         refresh()
     }
 
-    Component.onDestruction: nativeHost.detach()
+    Component.onDestruction: {
+        nativeHost.detach()
+        if (typeof webSurface !== "undefined" && webSurface) {
+            webSurface.destroySurface()
+        }
+    }
 
     Timer {
         id: layoutRetry
@@ -999,6 +1171,21 @@ Pane {
             Layout.fillWidth: true
             Layout.fillHeight: true
 
+            /// Web 预览后端：WebView2 原生子窗口铺在这个 Item 上。几何/显隐由 C++ 跟随容器，
+            /// QML 不手算坐标；面板折叠/分栏变化都由 attach 内部处理。
+            Item {
+                id: webHost
+                anchors.fill: parent
+                visible: preview.webActive
+                Component.onCompleted: {
+                    if (preview.webBackend && typeof webSurface !== "undefined" && webSurface) {
+                        webSurface.attach(webHost)
+                        webSurface.navigatePreview()
+                        preview.queueWebSync()
+                    }
+                }
+            }
+
             // 原生预览的落点。预览处理器把子窗口塞进这个矩形，永远盖在 Qt 场景之上；
             // 所以它只覆盖内容区，绝不跨越面板标题，也不在这块区域上画任何 QML 浮层。
             Item {
@@ -1010,7 +1197,7 @@ Pane {
             Item {
                 id: fallback
                 anchors.fill: parent
-                visible: !preview.nativeActive
+                visible: !preview.nativeActive && !preview.webActive
 
                 /// —— 图片查看器：选择集里全是图片时的聚合视图 ——
                 Item {
@@ -1299,7 +1486,7 @@ Pane {
         id: sectionsView
         anchors.fill: parent
         z: 5
-        visible: preview.sectionsMode
+        visible: preview.sectionsMode && !preview.webActive
 
         Rectangle {
             anchors.fill: parent

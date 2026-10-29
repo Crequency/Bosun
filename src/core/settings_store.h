@@ -48,6 +48,8 @@ class SettingsStore : public QObject
     Q_PROPERTY(int fadeDelay READ fadeDelay WRITE setFadeDelay NOTIFY fadeDelayChanged)
     Q_PROPERTY(int sidebarWidth READ sidebarWidth WRITE setSidebarWidth NOTIFY sidebarWidthChanged)
     Q_PROPERTY(bool videoFrames READ videoFrames WRITE setVideoFrames NOTIFY videoFramesChanged)
+    /// 预览后端："web"（WebView2 渲染面，默认）/ "native"（内置 QML 工具栈回退）。
+    Q_PROPERTY(QString previewBackend READ previewBackend WRITE setPreviewBackend NOTIFY previewBackendChanged)
     Q_PROPERTY(bool confirmTrash READ confirmTrash WRITE setConfirmTrash NOTIFY confirmTrashChanged)
     Q_PROPERTY(bool permanentDeleteConfirm READ permanentDeleteConfirm WRITE setPermanentDeleteConfirm NOTIFY permanentDeleteConfirmChanged)
     Q_PROPERTY(int searchResultLimit READ searchResultLimit WRITE setSearchResultLimit NOTIFY searchResultLimitChanged)
@@ -89,6 +91,7 @@ public:
     int fadeDelay() const;
     int sidebarWidth() const;
     bool videoFrames() const;
+    QString previewBackend() const;
     bool confirmTrash() const;
     bool permanentDeleteConfirm() const;
     int searchResultLimit() const;
@@ -113,6 +116,7 @@ public:
     void setFadeDelay(int milliseconds);
     void setSidebarWidth(int width);
     void setVideoFrames(bool enabled);
+    void setPreviewBackend(const QString &backend);
     void setConfirmTrash(bool enabled);
     void setPermanentDeleteConfirm(bool enabled);
     void setSearchResultLimit(int limit);
@@ -162,6 +166,7 @@ signals:
     void fadeDelayChanged();
     void sidebarWidthChanged();
     void videoFramesChanged();
+    void previewBackendChanged();
     void confirmTrashChanged();
     void permanentDeleteConfirmChanged();
     void searchResultLimitChanged();

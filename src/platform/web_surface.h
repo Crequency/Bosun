@@ -21,6 +21,8 @@ class QTimer;
 ///  - destroySurface() 手动销毁（P2 再做空闲自动销毁），销毁后可以再次创建；
 ///  - 资源协议：https://bosun.local/app/* 走 QRC，https://bosun.local/file/<编码后的绝对路径>
 ///    走宿主白名单（setAllowedRoots），越权一律 403；
+///    QRC 前缀由 qt_add_qml_module 的 URI 决定，当前是 `:/qt/qml/Bosun/…`
+///    （见 build/<preset>/.qt/rcc/*.qrc 的 <qresource prefix>），改模块 URI 要同步改 .cpp；
 ///  - 快捷键白名单（Ctrl+F / Ctrl+A / Delete / F2 / Enter / Backspace / Alt+←→）命中后
 ///    Handled=true 并发 accelerator 信号，其余键放行；
 ///  - 页面 → 宿主消息走 WebMessageReceived，解析 {type:"ready"|"command"|"state"} 后转成信号。

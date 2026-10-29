@@ -105,6 +105,65 @@ ApplicationWindow {
         }
         Qt.openUrlExternally("file:///" + path.replace(/\\/g, "/"))
     }
+
+    /// Web 页面命中的白名单快捷键（find/selectAll/delete/rename/open/back/navBack/navForward）：
+    /// 复用窗口级同一套逻辑，与 Shortcut 一一对应，避免两套实现漂移。
+    function handlePreviewAccelerator(name) {
+        if (name === "find") {
+            searchField.forceActiveFocus()
+            return
+        }
+        if (name === "selectAll") {
+            if (root.activePane) {
+                root.activePane.selectAllRows()
+            }
+            return
+        }
+        if (name === "delete") {
+            root.deleteSelection()
+            return
+        }
+        if (name === "rename") {
+            root.beginRename()
+            return
+        }
+        if (name === "open") {
+            if (root.activePane && root.activePane.selectedIsDir()) {
+                root.activePane.navigate(root.activePane.selectedPath())
+            }
+            return
+        }
+        if (name === "back") {
+            if (root.activePane) {
+                root.activePane.goUp()
+            }
+            return
+        }
+        if (name === "navBack") {
+            if (root.activePane) {
+                root.activePane.goBack()
+            }
+            return
+        }
+        if (name === "navForward") {
+            if (root.activePane) {
+                root.activePane.goForward()
+            }
+            return
+        }
+        console.warn("[preview] unknown web accelerator:", name)
+    }
+
+    /// 复制一个路径到系统剪贴板：QML 没有 Clipboard API，借隐藏 TextEdit 的 copy()。
+    function copyPathToClipboard(path) {
+        if (!path || String(path).length === 0) {
+            return
+        }
+        clipboardHack.text = String(path)
+        clipboardHack.selectAll()
+        clipboardHack.copy()
+        root.toast(qsTr("路径已复制"), true)
+    }
     /// 首帧布局会把子项先摆到最小宽度再摆到 preferredWidth，期间 width 会跳变；
     /// 在那之前写回 sidebarWidth 会把"最小值"当成用户拖动结果，从此锁死在最窄。
     property bool sidebarWidthReady: false
@@ -225,6 +284,23 @@ ApplicationWindow {
                     return ({ "viewMode": String(key) })
                 }
                 return ({ "ok": false })
+            }
+            // DEV ONLY：模拟页面 → 宿主回传（command / accelerator），与真实信号同一条函数。
+            if (action === "webCommand") {
+                let payload = raw
+                if (typeof payload === "string") {
+                    try {
+                        payload = JSON.parse(payload)
+                    } catch (error) {
+                        payload = null
+                    }
+                }
+                sidebar.previewWebCommand(String(key), payload)
+                return ({ "ok": true, "count": sidebar.previewWebCommandCount })
+            }
+            if (action === "webAccelerator") {
+                sidebar.previewWebAccelerator(String(key))
+                return ({ "ok": true, "name": String(key) })
             }
             // DEV ONLY：框选合成探针——直接调 bandPress/bandMove/bandRelease（不注入鼠标事件）。
             // 能选中 = 事件层问题（MouseArea 没收到/被覆盖）；不能选 = bandPress 内部守卫问题。
@@ -475,6 +551,12 @@ ApplicationWindow {
                 "previewImageRotation": sidebar.previewImageRotation,
                 "previewImageFlipH": sidebar.previewImageFlipH,
                 "previewImageFlipV": sidebar.previewImageFlipV,
+                // 预览后端：web（WebView2）/ native；web 状态与命令计数用于断言。
+                "previewBackend": SettingsStore.previewBackend,
+                "previewWebFallback": sidebar.previewWebFallback,
+                "previewWebState": sidebar.previewWebState,
+                "previewWebBounds": sidebar.previewWebBounds,
+                "previewWebCommandCount": sidebar.previewWebCommandCount,
                 // PDF 工具：位图渲染状态 + 页数（PDF 已从原生子窗口改成 image://pdfpage）。
                 "previewPdfRenderStatus": sidebar.previewPdfRenderStatus,
                 "previewPdfRenderError": sidebar.previewPdfRenderError,
@@ -1657,6 +1739,14 @@ ApplicationWindow {
         newFolderField.selectAll()
     }
 
+    /// 剪贴板中间件：QML 没有 Clipboard API，复制路径借它完成（不可见、不参与布局）。
+    TextEdit {
+        id: clipboardHack
+        visible: false
+        width: 1
+        height: 1
+    }
+
     Timer {
         id: toastTimer
         interval: 2800
@@ -2006,8 +2096,15 @@ ApplicationWindow {
             previewPath: root.activePane ? root.activePane.selectionPath : ""
             previewPaths: root.activePane ? root.activePane.selectedPaths() : []
             previewEntries: root.previewEntries
+            previewRootDir: root.activePane ? root.activePane.currentPath : ""
             onPreviewSelectRequested: function (path) { root.selectPreviewPath(path) }
             onPreviewOpenRequested: function (path) { root.openPreviewPath(path) }
+            onPreviewCopyPathRequested: function (path) { root.copyPathToClipboard(path) }
+            onPreviewSettingsRequested: root.openSettings()
+            onPreviewAcceleratorRequested: function (name) { root.handlePreviewAccelerator(name) }
+            onPreviewWebCommandFailed: function (name) {
+                root.toast(qsTr("预览页面请求了未知操作：%1").arg(name), false)
+            }
             onActiveToolChanged: root.sidebarTool = activeTool
             onWidthChanged: {
                 const content = width - stripWidth

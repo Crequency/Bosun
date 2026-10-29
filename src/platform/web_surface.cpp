@@ -795,7 +795,7 @@ void WebSurface::Private::serveResource(ICoreWebView2WebResourceRequestedEventAr
 
     if (path == QStringLiteral("/app") || path == QStringLiteral("/app/")
         || path == QStringLiteral("/app/index.html")) {
-        QFile file(QStringLiteral(":/qt/qml/web/preview/index.html"));
+        QFile file(QStringLiteral(":/qt/qml/Bosun/web/preview/index.html"));
         if (file.open(QIODevice::ReadOnly)) {
             body = file.readAll();
             contentType = QStringLiteral("text/html; charset=utf-8");
@@ -806,7 +806,7 @@ void WebSurface::Private::serveResource(ICoreWebView2WebResourceRequestedEventAr
         }
     } else if (path.startsWith(QStringLiteral("/app/"))) {
         const QString relative = path.mid(5);
-        QFile file(QStringLiteral(":/qt/qml/web/preview/") + relative);
+        QFile file(QStringLiteral(":/qt/qml/Bosun/web/preview/") + relative);
         if (file.open(QIODevice::ReadOnly)) {
             body = file.readAll();
             contentType = contentTypeFor(relative);
