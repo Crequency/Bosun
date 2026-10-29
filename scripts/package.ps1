@@ -159,6 +159,7 @@ function Assert-StageLayout {
     $required = @(
         'Bosun.exe',
         'CrashHelper.exe',
+        'WebView2Loader.dll',
         'Qt6Core.dll', 'Qt6Gui.dll', 'Qt6Qml.dll', 'Qt6Quick.dll', 'Qt6QuickControls2.dll',
         'Qt6QuickControls2FluentWinUI3StyleImpl.dll',
         'Qt6Test.dll',
@@ -353,6 +354,15 @@ if (-not (Test-Path $releaseHelper)) {
 }
 Copy-Item $releaseHelper (Join-Path $stageDir 'CrashHelper.exe')
 Write-Note ("CrashHelper.exe  {0:N1} MB" -f ((Get-Item $releaseHelper).Length / 1MB))
+
+# WebView2Loader.dll 同样是运行时 LoadLibraryW 加载的（MinGW 用不了 MSVC import lib），
+# windeployqt 不认识它；CMake POST_BUILD 会把它复制到 release bin，这里再进 dist。
+$releaseLoader = Join-Path (Split-Path -Parent $releaseExe) 'WebView2Loader.dll'
+if (-not (Test-Path $releaseLoader)) {
+    throw "找不到 WebView2Loader.dll：$releaseLoader（确认 CMake 的 POST_BUILD 复制跑过）"
+}
+Copy-Item $releaseLoader (Join-Path $stageDir 'WebView2Loader.dll')
+Write-Note ("WebView2Loader.dll  {0:N0} KB" -f ((Get-Item $releaseLoader).Length / 1KB))
 
 Invoke-WindeployQt -Stage $stageDir
 Copy-MingwRuntime -Stage $stageDir

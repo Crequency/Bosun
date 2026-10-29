@@ -1,0 +1,218 @@
+/* Bosun 预览窗格：暗色主题变量与工具栈布局。全部用 CSS 像素，150% 缩放下不糊。 */
+:root {
+  --bg: #1b1b1b;
+  --panel: #202020;
+  --card: #262626;
+  --line: #2e2e2e;
+  --title: #d8dde2;
+  --muted: #a8aeb4;
+  --text: #d6d6d6;
+  --accent: #4C9AFF;
+  --warn: #e9a23b;
+  --danger: #e5484d;
+  --splitter: #3a3a3a;
+  --splitter-active: #4C9AFF;
+  --font: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.45 var(--font);
+  overflow: hidden;
+  user-select: none;
+}
+
+.stack {
+  height: 100vh;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 10px 10px 4px;
+  scrollbar-gutter: stable;
+  outline: none;
+}
+.stack::-webkit-scrollbar { width: 10px; }
+.stack::-webkit-scrollbar-thumb { background: #3a3a3a; border-radius: 5px; }
+.stack::-webkit-scrollbar-thumb:hover { background: #4a4a4a; }
+
+/* ---- 一个工具段 ---- */
+.tool {
+  border: 1px solid transparent;
+  border-radius: 6px;
+  margin-bottom: 4px;
+}
+.tool.focused {
+  border-color: var(--accent);
+  background: rgba(255, 255, 255, 0.02);
+}
+.tool.collapsed-body { opacity: 0.9; }
+
+.tool-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 2px;
+}
+.tool-title { color: var(--title); font-weight: 600; font-size: 12px; }
+.tool-count { color: var(--muted); font-size: 11px; }
+.tool-hint { color: var(--warn); font-size: 11px; }
+.tool-head .spacer { flex: 1 1 auto; }
+
+.pager {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.pager button {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 11px;
+  line-height: 1;
+}
+.pager button:hover:not(:disabled) { background: rgba(255, 255, 255, 0.08); color: var(--text); }
+.pager button:disabled { opacity: 0.35; cursor: default; }
+
+.icon-btn {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 11px;
+}
+.icon-btn:hover { background: rgba(255, 255, 255, 0.08); color: var(--text); }
+.icon-btn.active { background: rgba(76, 154, 255, 0.18); color: var(--accent); }
+
+/* ---- 内容区 ---- */
+.tool-body {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--card);
+  overflow: hidden;
+  position: relative;
+}
+.tool-body > * { max-width: 100%; }
+
+/* 图片：旋转/镜像用 CSS transform，缩放用 width 百分比 */
+.image-stage {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+.image-stage img {
+  max-width: 100%;
+  max-height: 100%;
+  transform-origin: center center;
+  transition: transform 120ms ease-out;
+  image-rendering: auto;
+}
+.image-zoom { color: var(--muted); font-size: 11px; }
+
+/* 视频 */
+.video-wrap { height: 100%; display: flex; flex-direction: column; background: #000; }
+.video-wrap video { flex: 1 1 auto; width: 100%; min-height: 0; background: #000; }
+.video-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 11px;
+}
+.video-bar input[type="range"] { flex: 1 1 auto; accent-color: var(--accent); }
+.video-bar button {
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  font-size: 11px;
+  padding: 2px 4px;
+  border-radius: 3px;
+}
+.video-bar button:hover { background: rgba(255, 255, 255, 0.08); }
+
+/* 文本 */
+.text-wrap { height: 100%; overflow: auto; padding: 6px 8px; font-family: Consolas, "Cascadia Mono", monospace; font-size: 11px; }
+.text-wrap .ln { color: #6f767d; display: inline-block; width: 28px; text-align: right; margin-right: 8px; user-select: none; }
+.text-wrap .code { color: var(--text); white-space: pre; }
+
+/* PDF / Office 占位 */
+.embed-wrap { height: 100%; }
+.embed-wrap embed, .embed-wrap iframe { width: 100%; height: 100%; border: 0; background: #141414; }
+.placeholder {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 11px;
+  text-align: center;
+  padding: 8px;
+}
+.placeholder .big { font-size: 24px; opacity: 0.85; }
+.placeholder .warn { color: var(--warn); }
+
+/* 信息段 */
+.info-wrap { height: 100%; overflow: auto; padding: 8px 10px; }
+.info-summary { color: var(--text); font-size: 12px; }
+.info-dist { color: var(--muted); font-size: 11px; margin-top: 2px; }
+.info-rows { margin-top: 6px; display: flex; flex-direction: column; gap: 2px; }
+.info-row { display: flex; align-items: center; gap: 6px; font-size: 11px; }
+.info-row .name { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.info-row .size { color: var(--muted); flex: 0 0 auto; }
+.info-more { color: var(--muted); font-size: 11px; margin-top: 4px; }
+.info-empty { color: var(--muted); font-size: 12px; }
+
+/* 图标/其他 */
+.icon-wrap {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 11px;
+}
+.icon-wrap .glyph { font-size: 26px; }
+
+/* 分隔条：6 DIP 轨道 + 中间把手 */
+.splitter {
+  height: 6px;
+  cursor: row-resize;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+}
+.splitter .handle {
+  width: 28px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--splitter);
+}
+.splitter:hover .handle, .splitter.dragging .handle { background: var(--splitter-active); }
+
+/* 展开态：其余工具隐藏 */
+.tool.hidden { display: none; }

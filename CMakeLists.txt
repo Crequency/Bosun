@@ -60,6 +60,11 @@ qt_add_qml_module(Bosun
         qml/NavTreeRow.qml
         qml/SmoothScrollBar.qml
     RESOURCES
+        # 预览窗格的新前端（ADR 0013）：先随 QRC 打包，等 WebView2 宿主接通再接线。
+        web/preview/index.html
+        web/preview/style.css
+        web/preview/app.js
+        web/preview/mock.js
         assets/fonts/FluentSystemIcons-Resizable.ttf
         assets/logo/bosun-64.png
         assets/logo/bosun-256.png
@@ -101,6 +106,7 @@ target_link_libraries(Bosun PRIVATE
     ole32
     uuid
     runtimeobject # WinRT 激活（RoInitialize/RoGetActivationFactory/RoActivateInstance）
+    shlwapi # WebView2 资源拦截里用 SHCreateMemStream 把内存字节包成 IStream
 )
 
 if (MSVC)
@@ -108,13 +114,26 @@ if (MSVC)
 else()
     target_compile_options(Bosun PRIVATE -Wall -Wextra)
 
-    # pdf_render.cpp 手写 WinRT ABI 接口（只有纯虚函数的 vtable）。GCC 13.1 (MinGW)
-    # 在 -O2/-O3 下会把这些「从 void* 转回来的接口指针」上的虚调用错误地去虚化，
-    # 直接调用纯虚槽位 —— debug/-O1 正常，release 一调 RoGetActivationFactory 出来的
-    # 工厂就 0xC0000005。只对这个文件关闭去虚化（实测 -O3 -fno-devirtualize 正常）。
+    # pdf_render.cpp / web_surface.cpp 都手写 COM/WinRT ABI 接口（只有纯虚函数的 vtable）。
+    # GCC 13.1 (MinGW) 在 -O2/-O3 下会把这些「从 void* 转回来的接口指针」上的虚调用错误地
+    # 去虚化，直接调用纯虚槽位 —— debug/-O1 正常，release 一调 RoGetActivationFactory 出来的
+    # 工厂就 0xC0000005。只对这两个文件关闭去虚化（实测 -O3 -fno-devirtualize 正常）。
     set_source_files_properties(
         "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/pdf_render.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/web_surface.cpp"
         PROPERTIES COMPILE_OPTIONS "-fno-devirtualize"
+    )
+endif()
+
+# ---- WebView2 Loader（运行时 LoadLibraryW 加载；MSVC 的 import lib 在 MinGW 用不了）----
+# 只复制 DLL，不链接 .lib；放在 exe 同目录，web_surface.cpp 里按 applicationDirPath 找。
+if (WIN32)
+    add_custom_command(
+        TARGET Bosun POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${CMAKE_CURRENT_SOURCE_DIR}/third_party/webview2/x64/WebView2Loader.dll"
+                "$<TARGET_FILE_DIR:Bosun>/WebView2Loader.dll"
+        COMMENT "Copying WebView2Loader.dll next to Bosun.exe"
     )
 endif()
 

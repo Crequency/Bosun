@@ -17,6 +17,9 @@
 #include <QTimer>
 
 #include <QElapsedTimer>
+#include <QJsonDocument>
+#include <memory>
+#include <QJsonObject>
 #include <QVariantMap>
 
 #include "core/app_paths.h"
@@ -28,6 +31,7 @@
 #include "platform/mica_effect.h"
 #include "platform/pdf_render.h"
 #include "platform/preview_host_pool.h"
+#include "platform/web_surface.h"
 #include "platform/wallpaper_tone.h"
 #include "platform/shell_icon_path_provider.h"
 #include "platform/shell_icons.h"
@@ -458,6 +462,73 @@ int runSelfTest()
     return g_failures == 0 ? 0 : 1;
 }
 
+/// P0 spike：把 WebView2 渲染面嵌进主窗口，跑一遍导航 + 资源拦截，打印 JSON 探针并退出。
+void runWebViewProbe(QQuickWindow *window, const QString &webRoot)
+{
+    auto surface = std::make_shared<WebSurface>();
+    surface->setWebRoot(webRoot);
+
+    // put_Bounds 在官方语义里是 DIP：容器矩形 = 客户区物理像素 / devicePixelRatio。
+    // RasterizationScale 保持物理 DPR，两者配合才是 150% 下不糊、不错位的写法。
+    const qreal ratio = window->devicePixelRatio();
+    RECT client{};
+    GetClientRect(reinterpret_cast<HWND>(window->winId()), &client);
+    const int clientWidth = client.right - client.left;
+    const int clientHeight = client.bottom - client.top;
+    const QRect bounds(qRound(40.0 / ratio), qRound(120.0 / ratio),
+                       qMax(300, qRound((clientWidth - 80) / ratio)),
+                       qMax(200, qRound((clientHeight - 180) / ratio)));
+
+    const auto finish = [surface](const QString &note) {
+        int nonBackground = -1;
+        const QImage image = surface->capture(&nonBackground);
+        if (!image.isNull()) {
+            image.save(QStringLiteral("D:/Temp/webview-probe.png"));
+        }
+        QJsonObject report = QJsonObject::fromVariantMap(surface->probeReport());
+        report.insert(QStringLiteral("pdfRendered"), nonBackground);
+        report.insert(QStringLiteral("usedScheme"), QStringLiteral("https"));
+        report.insert(QStringLiteral("note"), note);
+        report.insert(QStringLiteral("screenshot"), QStringLiteral("D:/Temp/webview-probe.png"));
+        qInfo().noquote() << "WEBVIEW_PROBE"
+                          << QString::fromUtf8(
+                                 QJsonDocument(report).toJson(QJsonDocument::Compact));
+        surface->shutdown(); // 先关控制器，避免 msedgewebview2 子进程滞留
+        QCoreApplication::quit();
+    };
+
+    surface->start(reinterpret_cast<HWND>(window->winId()), bounds, ratio,
+                   [surface, finish](bool ok, const QString &error) {
+                       if (!ok) {
+                           qInfo().noquote() << "WEBVIEW_PROBE start failed:" << error;
+                           finish(QStringLiteral("start-failed"));
+                           return;
+                       }
+                       // ADR 0013 P0 修正：不做自定义 scheme，统一走 https 虚拟主机 +
+                       // WebResourceRequested 拦截（Range/206 已验证）。
+                       surface->navigate(QStringLiteral("https://bosun.local/app/index.html"));
+                       auto *timer = new QTimer();
+                       timer->setInterval(200);
+                       auto attempts = std::make_shared<int>(0);
+                       QObject::connect(timer, &QTimer::timeout,
+                                        [surface, finish, timer, attempts]() {
+                                            if (!surface->navigationFinished()) {
+                                                if (++*attempts > 100) {
+                                                    timer->stop();
+                                                    finish(QStringLiteral("navigation-timeout"));
+                                                }
+                                                return;
+                                            }
+                                            timer->stop();
+                                            // 主框架完成后再给 iframe / PDF 阅读器一点时间。
+                                            QTimer::singleShot(2500, timer, [finish]() {
+                                                finish(QStringLiteral("done"));
+                                            });
+                                        });
+                       timer->start();
+                   });
+}
+
 /// 全盘搜索的命令行验证入口：不依赖窗口，把查询串原样交给 Everything 并打印命中，
 /// 用于开发期和 CI 里确认 IPC 链路与查询语法都通。
 int runSearch(const QStringList &roots, const QString &query, int limit)
@@ -588,6 +659,15 @@ int main(int argc, char *argv[])
         QStringLiteral("DEV ONLY: trigger a crash after ~1.5s to verify the crash reporter. "
                        "One of: access, terminate, fatal."),
         QStringLiteral("kind"));
+    QCommandLineOption webViewProbeOption(
+        QStringLiteral("webview-probe"),
+        QStringLiteral("DEV ONLY: embed one WebView2 surface, run the P0 spike probe, print JSON "
+                       "and quit."));
+    QCommandLineOption webRootOption(
+        QStringLiteral("web-root"),
+        QStringLiteral("Directory that bosun://file/... is allowed to read "
+                       "(default D:/Temp/Bosun-Test)."),
+        QStringLiteral("dir"));
     parser.addOption(shotOption);
     parser.addOption(selfTestOption);
     parser.addOption(viewOption);
@@ -605,6 +685,8 @@ int main(int argc, char *argv[])
     parser.addOption(nativeFrameOption);
     parser.addOption(noCrashHelperOption);
     parser.addOption(crashTestOption);
+    parser.addOption(webViewProbeOption);
+    parser.addOption(webRootOption);
     parser.process(app);
 
     // ---- 数据目录（--data-dir > 开发实例 ~/.dev/bosun > 安装版 ~/.bosun）----
@@ -835,6 +917,14 @@ int main(int argc, char *argv[])
     if (!engine.rootObjects().isEmpty()) {
         if (auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst())) {
             graphicsInfo->attach(window);
+            if (parser.isSet(webViewProbeOption)) {
+                const QString webRoot = parser.value(webRootOption).isEmpty()
+                                            ? QStringLiteral("D:/Temp/Bosun-Test")
+                                            : parser.value(webRootOption);
+                QTimer::singleShot(2500, window, [window, webRoot]() {
+                    runWebViewProbe(window, webRoot);
+                });
+            }
         }
     }
 
