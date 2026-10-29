@@ -303,7 +303,7 @@
     const prev = el("button", "", "‹");
     prev.disabled = tool.index <= 0;
     prev.addEventListener("click", function (event) { event.stopPropagation(); step(tool.kind, -1); });
-    const label = el("span", "", (tool.index + 1) + " / " + tool.count);
+    const label = el("span", "", pagerLabelText(tool.index, tool.count));
     const next = el("button", "", "›");
     next.disabled = tool.index >= tool.count - 1;
     next.addEventListener("click", function (event) { event.stopPropagation(); step(tool.kind, 1); });
@@ -329,7 +329,43 @@
     return wrap;
   }
 
+  /// 窄宽度分档（按 tool-head 的可用宽度）：260 隐藏「· Chromium 阅读器」后缀，
+  /// 220 把「‹ 1 / 3 ›」收成 1/3，180 只留展开按钮。类挂在 .stack 上，render 重建 head 也不用重打。
+  function applyWidthClasses() {
+    const width = stack.clientWidth || window.innerWidth;
+    stack.classList.toggle("narrow-hint", width < 260);
+    stack.classList.toggle("narrow-pager", width < 220);
+    stack.classList.toggle("narrow-expand", width < 180);
+    return width;
+  }
+
+  function pagerLabelText(index, count) {
+    const width = stack.clientWidth || window.innerWidth;
+    return width < 220 ? (index + 1) + "/" + count : (index + 1) + " / " + count;
+  }
+
+  function getLayout() {
+    const width = stack.clientWidth || window.innerWidth;
+    const head = document.querySelector(".tool .tool-head");
+    const pager = head ? head.querySelector(".pager") : null;
+    const pagerButtons = pager ? Array.from(pager.querySelectorAll("button")) : [];
+    const hint = head ? head.querySelector(".tool-hint") : null;
+    const expand = head ? head.querySelector(".icon-btn") : null;
+    return {
+      width: width,
+      headHeight: head ? Math.round(head.getBoundingClientRect().height) : 0,
+      headScrollHeight: head ? head.scrollHeight : 0,
+      hintVisible: !!(hint && hint.offsetParent !== null && hint.getBoundingClientRect().width > 0),
+      pagerVisible: !!(pager && pager.getBoundingClientRect().width > 0),
+      pagerButtonsVisible: pagerButtons.filter(function (button) { return button.offsetParent !== null; }).length,
+      expandVisible: !!(expand && expand.offsetParent !== null),
+      horizontalScroll: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+      classes: stack.className
+    };
+  }
+
   function render() {
+    applyWidthClasses();
     const list = tools();
     stack.innerHTML = "";
     list.forEach(function (tool, index) {
@@ -479,9 +515,15 @@
 
   window.__bosunTest = { getState: getState, step: step, resizeTool: resizeTool, expandTool: expandTool,
                          transform: transform, setSelection: setSelection,
-                         getRequestCount: getRequestCount, resetRequestCount: resetRequestCount };
+                         getRequestCount: getRequestCount, resetRequestCount: resetRequestCount,
+                         getLayout: getLayout };
 
   window.addEventListener("resize", function () { render(); });
+
+  /// 窗格宽度变化（不是窗口 resize）也要重排：宿主把 WebView2 拉窄时 window.resize 不一定发。
+  if (typeof ResizeObserver !== "undefined") {
+    new ResizeObserver(function () { applyWidthClasses(); render(); }).observe(stack);
+  }
 
   // ---- 宿主接线：WebView2 优先，其次 ?mock=1，最后空状态 ----
   function boot() {
