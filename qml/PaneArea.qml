@@ -310,6 +310,9 @@ Item {
 
     /// 按当前起点/终点/是否跨 split 重算矩形并分发选择。
     /// 每帧都从基线重算（而不是累加），所以松开 Alt 会立刻退回"只作用于起始窗格"。
+    /// DEV ONLY：最近一次 applyBand 的分发诊断（state 读它判断哪一步断）。
+    property var lastBandDebug: ({})
+
     function applyBand() {
         const sourceRect = area.bandRectBetween(area.bandOriginX, area.bandOriginViewY(),
                                                 area.bandLastX, area.bandLastY)
@@ -352,10 +355,31 @@ Item {
             const selectRect = isSource
                                ? Qt.rect(left, raw.y, Math.max(0, right - left), raw.height)
                                : area.intersect(raw, pane)
+            // 纯垂直拖动（鼠标只上下动、横向 0 像素）时宽度算出来是 0。列表的行选择只看
+            // 行区间（selectRowsInRect 的列表分支不用 x），宽度为 0 不该让整次框选作废——
+            // 那正是"鼠标拖框没反应"的真相：用户在空白处上下拖，width==0 被下面这行
+            // 当成"框空了"直接 applySelection(base) 清掉。源窗格按整行宽度兜底。
+            if (isSource && selectRect.width <= 0) {
+                selectRect.x = pane.x
+                selectRect.width = Math.max(1, pane.width)
+            }
             if (selectRect.width <= 0 || selectRect.height <= 0) {
+                area.lastBandDebug = ({ "paneId": id, "scraped": true,
+                                        "paneRect": [pane.x, pane.y, pane.width, pane.height],
+                                        "sourceRect": [sourceRect.x, sourceRect.y,
+                                                       sourceRect.width, sourceRect.height],
+                                        "selectRect": [selectRect.x, selectRect.y,
+                                                       selectRect.width, selectRect.height] })
                 paneHost.applySelection(base)
                 continue
             }
+            area.lastBandDebug = ({ "paneId": id, "scraped": false,
+                                    "paneRect": [pane.x, pane.y, pane.width, pane.height],
+                                    "sourceRect": [sourceRect.x, sourceRect.y,
+                                                   sourceRect.width, sourceRect.height],
+                                    "selectRect": [selectRect.x, selectRect.y,
+                                                   selectRect.width, selectRect.height],
+                                    "local": [selectRect.x - pane.x, selectRect.y - pane.y] })
             paneHost.selectRowsInPaneRect(selectRect.x - pane.x, selectRect.y - pane.y,
                                           selectRect.width, selectRect.height, base)
         }

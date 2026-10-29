@@ -226,6 +226,54 @@ ApplicationWindow {
                 }
                 return ({ "ok": false })
             }
+            // DEV ONLY：框选合成探针——直接调 bandPress/bandMove/bandRelease（不注入鼠标事件）。
+            // 能选中 = 事件层问题（MouseArea 没收到/被覆盖）；不能选 = bandPress 内部守卫问题。
+            if (action === "bandSynthetic") {
+                let spec = raw
+                if (typeof spec === "string") {
+                    try {
+                        spec = JSON.parse(spec)
+                    } catch (error) {
+                        spec = null
+                    }
+                }
+                const pane = root.activePane
+                const area = root.paneAreaRef
+                if (!pane || !pane.paneItem) {
+                    return ({ "ok": false, "reason": "no-pane" })
+                }
+                const host = pane.paneItem
+                if (!area) {
+                    return ({ "ok": false, "reason": "paneAreaRef-null" })
+                }
+                if (!host.bandController) {
+                    return ({ "ok": false, "reason": "bandController-null" })
+                }
+                const view = host.activeFileView()
+                if (!view) {
+                    return ({ "ok": false, "reason": "no-file-view" })
+                }
+                const from = spec && spec.from && spec.from.length >= 2 ? spec.from : [10, 10]
+                const to = spec && spec.to && spec.to.length >= 2 ? spec.to : [300, 300]
+                // 视口像素 → 工作区坐标（bandController 的本地坐标系）。
+                const p0 = view.mapToItem(area, Number(from[0]), Number(from[1]))
+                const p1 = view.mapToItem(area, Number(to[0]), Number(to[1]))
+                const steps = 12
+                host.bandActive = true
+                host.bandController.bandPress(host.bandPaneId, p0.x, p0.y, false, false)
+                for (let i = 1; i <= steps; ++i) {
+                    const t = i / steps
+                    host.bandController.bandMove(p0.x + (p1.x - p0.x) * t,
+                                                 p0.y + (p1.y - p0.y) * t)
+                }
+                host.bandController.bandRelease(p1.x, p1.y, false)
+                host.bandActive = false
+                return ({ "ok": true,
+                          "selectedCount": pane.selectedCount,
+                          "selectedRows": pane.selectedRowsList(),
+                          "accentBarRows": pane.accentBarRowsList(),
+                          "bandController": true })
+            }
             // 工具栈探针：改某段高度 / 切换展开 / 图片旋转镜像（与按钮同一条函数）。
             if (action === "toolResize") {
                 return sidebar.previewToolResize(String(key), Number(raw))
@@ -431,6 +479,22 @@ ApplicationWindow {
                 "previewPdfRenderStatus": sidebar.previewPdfRenderStatus,
                 "previewPdfRenderError": sidebar.previewPdfRenderError,
                 "previewPdfPageCount": sidebar.previewPdfPageCount,
+                // 框选链路诊断：bandController 是否接上（null 时鼠标框选会完全无作用）。
+                "bandControllerReady": pane && pane.paneItem ? pane.paneItem.bandController !== null : false,
+                // 框选事件链诊断：MouseArea 的 onPressed 有没有跑（bandActive）、
+                // FilePane 手里的 bandController 与当前 PaneArea 是否同一个实例。
+                "bandActive": pane && pane.paneItem ? pane.paneItem.bandActive : false,
+                "bandRowDragMode": pane && pane.paneItem ? pane.paneItem.rowDragMode : false,
+                "bandControllerSame": pane && pane.paneItem
+                                      ? pane.paneItem.bandController === root.paneAreaRef : false,
+                "bandMoved": root.paneAreaRef ? root.paneAreaRef.bandMoved : false,
+                "bandOriginY": root.paneAreaRef ? root.paneAreaRef.bandOriginY : 0,
+                "bandLastY": root.paneAreaRef ? root.paneAreaRef.bandLastY : 0,
+                "bandRect": root.paneAreaRef
+                            ? [root.paneAreaRef.bandRect.x, root.paneAreaRef.bandRect.y,
+                               root.paneAreaRef.bandRect.width, root.paneAreaRef.bandRect.height]
+                            : [],
+                "bandDebug": root.paneAreaRef ? root.paneAreaRef.lastBandDebug : ({}),
                 "sidebarVisible": root.sidebarVisible,
                 "sidebarWidth": root.sidebarWidth,
                 "sidebarGeometry": [sidebar.x, sidebar.width],

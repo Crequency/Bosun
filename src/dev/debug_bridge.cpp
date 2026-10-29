@@ -451,6 +451,26 @@ QByteArray DebugBridge::Impl::dispatch(const QByteArray &line, DebugBridge *self
         return QJsonDocument(reply).toJson(QJsonDocument::Compact);
     }
 
+    if (cmd == u"bandSynthetic"_s) {
+        // DEV ONLY：绕过 Qt 事件，直接调 QML 里 MouseArea 会调的那三个函数
+        // （bandPress → bandMove × N → bandRelease），用来把"事件层坏了"和
+        // "bandPress 内部守卫坏了"分开。from/to 是视口像素坐标。
+        if (!probeHandler.isCallable()) {
+            return fail(u"no probe handler"_s);
+        }
+        QVariantMap spec;
+        spec.insert(u"from"_s, request.value(u"from"_s).toVariant());
+        spec.insert(u"to"_s, request.value(u"to"_s).toVariant());
+        QJSValueList args;
+        args << QJSValue(cmd)
+             << QJSValue(QString::fromUtf8(QJsonDocument::fromVariant(spec)
+                                           .toJson(QJsonDocument::Compact)));
+        const QVariantMap result = probeHandler.call(args).toVariant().toMap();
+        reply.insert(u"ok"_s, true);
+        reply.insert(u"result"_s, QJsonValue::fromVariant(result));
+        return QJsonDocument(reply).toJson(QJsonDocument::Compact);
+    }
+
     if (cmd == u"clearRegion"_s || cmd == u"band"_s) {
         // DEV ONLY：转给 QML 注入的处理器，保证测到的是"空白单击 / 框选"那条真实路径。
         if (!probeHandler.isCallable()) {
