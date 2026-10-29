@@ -23,6 +23,43 @@
     image: { rotation: 0, flipH: false, flipV: false, zoom: 1 }
   };
 
+  /// 资源请求计数：我们自己"写 src"的次数（精确），外加浏览器资源条目数做交叉验证。
+  const requests = { srcSets: 0, pdfSrcSets: 0, log: [] };
+  /// 每个 kind 的媒体元素缓存：跨多次 render 复用同一个 DOM 节点，
+  /// 这样即使外层容器重建，<embed>/<img>/<video> 还是原来那个，Chromium 不会重新拉文件。
+  const media = {};
+
+  function itemKey(item) { return String(item.path || item.name || ""); }
+
+  /// 只在 URL 真的变了时才写 src（这是"不重复请求"的根本）。
+  function assignSrc(node, url, kind) {
+    if (!node || !url) { return false; }
+    if (node.getAttribute("data-src") === url) { return false; }
+    node.setAttribute("data-src", url);
+    node.setAttribute("src", url);
+    requests.srcSets += 1;
+    if (kind === "pdf") { requests.pdfSrcSets += 1; }
+    requests.log.push({ kind: kind, url: url });
+    if (requests.log.length > 100) { requests.log.shift(); }
+    return true;
+  }
+
+  function getRequestCount(filter) {
+    const entries = performance.getEntriesByType("resource").filter(function (entry) {
+      return entry.name.includes("/file/") || entry.name.indexOf(".pdf") >= 0;
+    });
+    return {
+      srcSets: requests.srcSets,
+      pdfSrcSets: requests.pdfSrcSets,
+      browser: entries.length,
+      browserPdf: entries.filter(function (entry) { return entry.name.indexOf(".pdf") >= 0; }).length,
+      filtered: filter ? entries.filter(function (entry) { return entry.name.indexOf(filter) >= 0; }).length : entries.length,
+      log: requests.log.slice(-10)
+    };
+  }
+
+  function resetRequestCount() { requests.srcSets = 0; requests.pdfSrcSets = 0; requests.log = []; }
+
   const stack = document.getElementById("stack");
 
   function isMock() { return new URLSearchParams(location.search).get("mock") === "1"; }
@@ -130,9 +167,17 @@
   function renderImageBody(tool) {
     const wrap = el("div", "image-stage");
     const item = tool.items[tool.index];
-    const img = el("img");
+    let img = media.image && media.image.node;
+    if (!img) {
+      img = el("img");
+      media.image = { node: img, path: "" };
+    }
     img.alt = item.name;
-    img.src = fileUrl(item);
+    const imageKey = itemKey(item);
+    if (media.image.path !== imageKey) {
+      media.image.path = imageKey;
+      assignSrc(img, fileUrl(item), "image");
+    }
     const rotation = state.image.rotation;
     const scaleX = state.image.flipH ? -1 : 1;
     const scaleY = state.image.flipV ? -1 : 1;
@@ -144,10 +189,18 @@
   function renderVideoBody(tool) {
     const item = tool.items[tool.index];
     const wrap = el("div", "video-wrap");
-    const video = el("video");
-    video.controls = true;
-    video.preload = "metadata";
-    video.src = fileUrl(item);
+    let video = media.video && media.video.node;
+    if (!video) {
+      video = el("video");
+      video.controls = true;
+      video.preload = "metadata";
+      media.video = { node: video, path: "" };
+    }
+    const videoKey = itemKey(item);
+    if (media.video.path !== videoKey) {
+      media.video.path = videoKey;
+      assignSrc(video, fileUrl(item), "video");
+    }
     wrap.appendChild(video);
     const bar = el("div", "video-bar");
     bar.appendChild(el("span", "", item.name));
@@ -168,16 +221,26 @@
     return wrap;
   }
 
+  /// PDF：复用同一个 <embed> 节点，只在当前文件真的换了的时候写 src。
+  /// 为什么：每次 render 新建 embed / 重设 src，Chromium 会把整份 PDF 重新拉一遍
+  /// （实测过选 3 个 pdf 被请求 60+ 次）。
   function renderPdfBody(tool) {
     const item = tool.items[tool.index];
-    // mock 模式下没有 bosun://，用占位说明代替；真实宿主会给出 src，走 <embed> 交给 Chromium。
     if (item.noEmbed) {
-      return renderPlaceholder("PDF 由 Chromium 内置阅读器渲染（需要 bosun:// 宿主）", "📕");
+      return renderPlaceholder("PDF 由 Chromium 内置阅读器渲染（需要宿主提供资源地址）", "📕");
+    }
+    let embed = media.pdf && media.pdf.node;
+    if (!embed) {
+      embed = document.createElement("embed");
+      embed.type = "application/pdf";
+      media.pdf = { node: embed, path: "" };
+    }
+    const key = itemKey(item);
+    if (media.pdf.path !== key) {
+      media.pdf.path = key;
+      assignSrc(embed, fileUrl(item), "pdf");
     }
     const wrap = el("div", "embed-wrap");
-    const embed = document.createElement("embed");
-    embed.type = "application/pdf";
-    embed.src = fileUrl(item);
     wrap.appendChild(embed);
     return wrap;
   }
@@ -375,7 +438,14 @@
   }
 
   function setSelection(items) {
-    state.items = Array.isArray(items) ? items.slice() : [];
+    const next = Array.isArray(items) ? items.slice() : [];
+    // 相同集合（逐项 path/name/size 一致）直接返回：不重建 DOM、不重设任何 src。
+    const same = next.length === state.items.length && next.every(function (item, index) {
+      const old = state.items[index];
+      return old && itemKey(old) === itemKey(item) && old.size === item.size;
+    });
+    if (same) { return state.items.length; }
+    state.items = next;
     state.indexes = {};
     if (state.expanded && !tools().some(function (tool) { return tool.kind === state.expanded; })) {
       state.expanded = "";
@@ -408,7 +478,8 @@
   });
 
   window.__bosunTest = { getState: getState, step: step, resizeTool: resizeTool, expandTool: expandTool,
-                         transform: transform, setSelection: setSelection };
+                         transform: transform, setSelection: setSelection,
+                         getRequestCount: getRequestCount, resetRequestCount: resetRequestCount };
 
   window.addEventListener("resize", function () { render(); });
 

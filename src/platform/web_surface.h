@@ -63,6 +63,11 @@ public:
 
     Q_INVOKABLE QVariantMap probeReport() const;
 
+    /// 把 WebView 当前内容截成 PNG 写到 path（同步等待 CapturePreview，超时 3s）。
+    /// WebView2 是独立子窗口：QML 的 grabWindow/shot 抓不到它，屏幕抓取又受前台限制，
+    /// 所以 Web 后端的视觉验收只能走这个入口。
+    Q_INVOKABLE bool captureToFile(const QString &path);
+
     /// 纯函数：白名单按键 → action 名（空串 = 放行）。自测用它覆盖 Handled 分支。
     Q_INVOKABLE QString acceleratorAction(int virtualKey, bool control, bool alt, bool shift) const;
 

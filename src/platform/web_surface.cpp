@@ -200,7 +200,9 @@ struct WebSurface::Private
 
     QStringList allowedRoots;
     QVariantList selection;
-    QStringList requestLog;
+    /// 网络请求日志：结构化记录（url/range/status/bytes/contentRange），
+    /// 以前的字符串拼接会把响应头塞进 URL（QString::arg 的 %N 二次替换）。
+    QJsonArray requestLog;
     QString userDataDir;
     QString backendState = QStringLiteral("idle");
     bool ready = false;
@@ -621,9 +623,17 @@ void WebSurface::Private::onNavigationCompleted(ICoreWebView2NavigationCompleted
     navigationMs = QDateTime::currentMSecsSinceEpoch() - navigationStarted;
     BOOL success = FALSE;
     args->get_IsSuccess(&success);
-    requestLog.append(QStringLiteral("navigation %1 ms success=%2")
-                          .arg(navigationMs)
-                          .arg(success != FALSE ? 1 : 0));
+    QJsonObject navEntry;
+    navEntry.insert(QStringLiteral("url"), QStringLiteral("(navigation)"));
+    navEntry.insert(QStringLiteral("range"), QString());
+    navEntry.insert(QStringLiteral("status"), 0);
+    navEntry.insert(QStringLiteral("bytes"), 0);
+    navEntry.insert(QStringLiteral("contentRange"), QString());
+    navEntry.insert(QStringLiteral("note"),
+                    QStringLiteral("navigation %1 ms success=%2")
+                        .arg(navigationMs)
+                        .arg(success != FALSE ? 1 : 0));
+    requestLog.append(navEntry);
     emit owner->stateChanged();
 }
 
@@ -855,6 +865,8 @@ void WebSurface::Private::serveResource(ICoreWebView2WebResourceRequestedEventAr
 
     QByteArray payload = body;
     QString extraHeaders;
+    qint64 rangeStart = -1;
+    qint64 rangeEnd = -1;
     if (statusCode == 200 && !rangeHeader.isEmpty()) {
         qint64 start = 0;
         qint64 end = 0;
@@ -862,6 +874,8 @@ void WebSurface::Private::serveResource(ICoreWebView2WebResourceRequestedEventAr
             payload = rangeSlice(body, start, end);
             statusCode = 206;
             reason = QStringLiteral("Partial Content");
+            rangeStart = start;
+            rangeEnd = end;
             extraHeaders = QStringLiteral(",\"Content-Range\":\"bytes %1-%2/%3\"")
                                .arg(start)
                                .arg(end)
@@ -892,13 +906,16 @@ void WebSurface::Private::serveResource(ICoreWebView2WebResourceRequestedEventAr
     stream->Release();
     request->Release();
 
-    requestLog.append(QStringLiteral("%1 %2 -> %3 bytes=%4%5")
-                          .arg(uri)
-                          .arg(rangeHeader.isEmpty() ? QStringLiteral("(no range)") : rangeHeader)
-                          .arg(statusCode)
-                          .arg(payload.size())
-                          .arg(extraHeaders.isEmpty() ? QString()
-                                                      : QStringLiteral(" %1").arg(extraHeaders)));
+    QJsonObject entry;
+    entry.insert(QStringLiteral("url"), uri);
+    entry.insert(QStringLiteral("range"), rangeHeader);
+    entry.insert(QStringLiteral("status"), statusCode);
+    entry.insert(QStringLiteral("bytes"), static_cast<int>(payload.size()));
+    entry.insert(QStringLiteral("contentRange"),
+                 rangeStart >= 0
+                     ? QStringLiteral("bytes %1-%2/%3").arg(rangeStart).arg(rangeEnd).arg(body.size())
+                     : QString());
+    requestLog.append(entry);
 }
 
 void WebSurface::Private::closeSurface(bool removeUserData)
@@ -1054,6 +1071,62 @@ void WebSurface::destroySurface()
     d->closeSurface(true);
 }
 
+bool WebSurface::captureToFile(const QString &path)
+{
+    if (!d->webview) {
+        qWarning() << "[web] captureToFile: 还没有创建 WebView";
+        return false;
+    }
+    IStream *stream = nullptr;
+    if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) || stream == nullptr) {
+        qWarning() << "[web] captureToFile: 创建内存流失败";
+        return false;
+    }
+    HRESULT captureResult = E_FAIL;
+    bool finished = false;
+    auto *handler = new CapturePreviewHandler(&captureResult, &finished);
+    const HRESULT startResult = d->webview->CapturePreview(
+        COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, stream, handler);
+    handler->Release();
+    if (FAILED(startResult)) {
+        qWarning() << "[web] captureToFile: CapturePreview 启动失败" << Qt::hex << startResult;
+        stream->Release();
+        return false;
+    }
+    // CapturePreview 的回调也在 UI 线程：只能泵事件等它，不能用阻塞等待（否则回调永远不来）。
+    const qint64 deadline = QDateTime::currentMSecsSinceEpoch() + 3000;
+    while (!finished && QDateTime::currentMSecsSinceEpoch() < deadline) {
+        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 20);
+    }
+    bool ok = false;
+    if (finished && SUCCEEDED(captureResult)) {
+        STATSTG stat{};
+        if (SUCCEEDED(stream->Stat(&stat, STATFLAG_NONAME)) && stat.cbSize.QuadPart > 0) {
+            const auto size = static_cast<int>(stat.cbSize.QuadPart);
+            QByteArray data(size, Qt::Uninitialized);
+            LARGE_INTEGER begin{};
+            stream->Seek(begin, STREAM_SEEK_SET, nullptr);
+            ULONG read = 0;
+            if (SUCCEEDED(stream->Read(data.data(), static_cast<ULONG>(size), &read)) && read > 0) {
+                QFile file(path);
+                if (file.open(QIODevice::WriteOnly)) {
+                    file.write(data.constData(), static_cast<qint64>(read));
+                    file.close();
+                    ok = true;
+                } else {
+                    qWarning() << "[web] captureToFile: 无法写入" << path;
+                }
+            }
+        }
+    } else if (!finished) {
+        qWarning() << "[web] captureToFile: 等待截图超时";
+    } else {
+        qWarning() << "[web] captureToFile: 截图失败" << Qt::hex << captureResult;
+    }
+    stream->Release();
+    return ok;
+}
+
 QVariantMap WebSurface::probeReport() const
 {
     QVariantMap report;
@@ -1064,7 +1137,7 @@ QVariantMap WebSurface::probeReport() const
                                d->boundsDip.height()});
     report.insert(QStringLiteral("rasterizationScale"), d->rasterScale);
     report.insert(QStringLiteral("allowedRoots"), d->allowedRoots);
-    report.insert(QStringLiteral("requests"), d->requestLog);
+    report.insert(QStringLiteral("requests"), d->requestLog.toVariantList());
     report.insert(QStringLiteral("commandCount"), d->commandCount);
     report.insert(QStringLiteral("acceleratorCount"), d->acceleratorCount);
     report.insert(QStringLiteral("envCreateMs"), d->envCreateMs);

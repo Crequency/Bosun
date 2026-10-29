@@ -452,6 +452,22 @@ QByteArray DebugBridge::Impl::dispatch(const QByteArray &line, DebugBridge *self
         return QJsonDocument(reply).toJson(QJsonDocument::Compact);
     }
 
+    if (cmd == u"webCapture"_s) {
+        // DEV ONLY：把 WebView 当前内容截成 PNG（WebView2 是子窗口，grabWindow 抓不到）。
+        const QString path = request.value(u"path"_s).toString();
+        if (path.isEmpty()) {
+            return fail(u"webCapture needs a path"_s);
+        }
+        WebSurface *surface = WebSurface::instance();
+        const bool ok = surface != nullptr && surface->captureToFile(path);
+        reply.insert(u"ok"_s, ok);
+        reply.insert(u"path"_s, path);
+        if (!ok) {
+            reply.insert(u"error"_s, QStringLiteral("capture failed (backend not ready?)"));
+        }
+        return QJsonDocument(reply).toJson(QJsonDocument::Compact);
+    }
+
     if (cmd == u"webProbe"_s) {
         // DEV ONLY：WebSurface 的自检报告（state/bounds/requests/commandCount/acceleratorCount）。
         // requests 里能看到页面实际请求的 /file/... 路径，用它断言"内容确实渲染了"。
