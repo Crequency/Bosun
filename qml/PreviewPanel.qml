@@ -227,7 +227,37 @@ Pane {
             // 只有一种类型：保持原来的单文件预览 / 图片查看器 / 聚合摘要（回归红线）。
             return []
         }
-        const out = []
+        // 第一段固定是「文件信息」：只在**已经进入分组模式**时存在，
+        // 所以不会把单类型多选也变成分组（图片查看器/聚合摘要的回归红线不动）。
+        const infoItems = []
+        const infoLimit = 12
+        for (let i = 0; i < entries.length && i < infoLimit; ++i) {
+            const entry = entries[i]
+            const info = inspector.info(entry.path)
+            infoItems.push({
+                "path": entry.path,
+                "name": entry.name,
+                "size": info && info.size !== undefined ? info.size : 0,
+                "isDir": entry.isDir === true
+            })
+        }
+        const distribution = []
+        for (let k = 0; k < kinds.length; ++k) {
+            distribution.push(sectionTitle(kinds[k]) + " × " + buckets[kinds[k]].length)
+        }
+        const out = [{
+            "kind": "info",
+            "title": qsTr("文件信息"),
+            "count": entries.length,
+            "shown": infoItems.length,
+            "overflow": Math.max(0, entries.length - infoItems.length),
+            "items": infoItems,
+            "nativeHint": false,
+            "paged": false,
+            "distribution": distribution.join(" · "),
+            "totalSize": summary && summary.totalSize !== undefined ? summary.totalSize : 0,
+            "kindCount": kinds.length
+        }]
         for (let k = 0; k < kinds.length; ++k) {
             const kind = kinds[k]
             const items = buckets[kind]
@@ -389,6 +419,9 @@ Pane {
 
     /// 内容区高度：图片/PDF/Office 给足（≥220），文本/文件夹/视频紧凑一些。
     function sectionBodyHeight(kind) {
+        if (kind === "info") {
+            return 260
+        }
         if (kind === "image" || kind === "pdf" || kind === "office") {
             return 220
         }
@@ -1075,8 +1108,8 @@ Pane {
 
         Rectangle {
             anchors.fill: parent
-            color: micaEnabled ? Qt.rgba(0.10588, 0.10588, 0.10588, Math.max(0.96, surfaceAlpha))
-                               : "#1b1b1b"
+            /// 完全不透明：否则下面的聚合摘要（N 项 / 类型分布 / 文件名列表）会透上来和分组标题叠字。
+            color: "#1b1b1b"
         }
 
         ColumnLayout {
@@ -1200,7 +1233,8 @@ Pane {
                                     anchors.right: parent.right
                                     anchors.verticalCenter: parent.verticalCenter
                                     spacing: 4
-                                    visible: sectionColumn.section.count > 1
+                                    visible: sectionColumn.section.paged !== false
+                                             && sectionColumn.section.count > 1
 
                                     IconButton {
                                         iconName: "chevron-left"
@@ -1239,8 +1273,11 @@ Pane {
 
                             /// 内容：每组只渲染当前那一个文件。
                             Item {
+                                id: sectionBody
                                 width: parent.width
                                 height: preview.sectionBodyHeight(sectionColumn.kind)
+                                /// 裁掉任何越界子项：宁可少画，也不许图标/文字跑到别的卡片上。
+                                clip: true
 
                                 Rectangle {
                                     anchors.fill: parent
@@ -1248,6 +1285,75 @@ Pane {
                                     color: sectionColumn.focused ? "#14FFFFFF" : "#0AFFFFFF"
                                     border.width: 1
                                     border.color: sectionColumn.focused ? "#4c9aff" : "#1AFFFFFF"
+                                }
+
+                                /// 「文件信息」：汇总 + 类型分布 + 前 12 行（图标 + 名称 + 大小）。这一段不翻页。
+                                Column {
+                                    anchors.fill: parent
+                                    anchors.margins: 10
+                                    spacing: 4
+                                    visible: sectionColumn.kind === "info"
+
+                                    Label {
+                                        width: parent.width
+                                        text: qsTr("%1 项 · %2 · %3 种类型")
+                                              .arg(sectionColumn.section.count)
+                                              .arg(preview.formatSize(sectionColumn.section.totalSize || 0))
+                                              .arg(sectionColumn.section.kindCount || 0)
+                                        font.pixelSize: 11
+                                        color: "#e6e6e6"
+                                    }
+                                    Label {
+                                        width: parent.width
+                                        text: sectionColumn.section.distribution || ""
+                                        font.pixelSize: 10
+                                        color: "#a8aeb4"
+                                        elide: Text.ElideRight
+                                    }
+
+                                    Repeater {
+                                        model: sectionColumn.section.items
+
+                                        Row {
+                                            required property var modelData
+                                            width: sectionColumn.width - 24
+                                            height: 17
+                                            spacing: 6
+
+                                            Image {
+                                                width: 14
+                                                height: 14
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                sourceSize.width: 32
+                                                sourceSize.height: 32
+                                                asynchronous: true
+                                                source: "image://shell-icon-path/" + encodeURIComponent(modelData.path)
+                                            }
+                                            Label {
+                                                width: parent.width - 150
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                text: modelData.name
+                                                font.pixelSize: 10
+                                                color: "#e6e6e6"
+                                                elide: Text.ElideMiddle
+                                            }
+                                            Label {
+                                                width: 80
+                                                horizontalAlignment: Text.AlignRight
+                                                anchors.verticalCenter: parent.verticalCenter
+                                                text: modelData.isDir ? "" : preview.formatSize(modelData.size || 0)
+                                                font.pixelSize: 10
+                                                color: "#a8aeb4"
+                                            }
+                                        }
+                                    }
+
+                                    Label {
+                                        visible: sectionColumn.section.overflow > 0
+                                        text: qsTr("还有 %1 项").arg(sectionColumn.section.overflow)
+                                        font.pixelSize: 10
+                                        color: "#a8aeb4"
+                                    }
                                 }
 
                                 /// 图片：大图（复用查看器的渲染方式，直接按原图缩放）
@@ -1266,7 +1372,7 @@ Pane {
 
                                 /// 视频：首帧 + 名称
                                 Column {
-                                    anchors.centerIn: parent
+                                    anchors.centerIn: sectionBody
                                     spacing: 4
                                     visible: sectionColumn.kind === "video"
 
@@ -1331,7 +1437,7 @@ Pane {
 
                                 /// 未就绪/失败时的占位：图标 + 名称 + 宿主给的人话状态
                                 Column {
-                                    anchors.centerIn: parent
+                                    anchors.centerIn: sectionBody
                                     spacing: 6
                                     visible: sectionColumn.needsNative && preview.pdfHostStatus !== "ready"
 
@@ -1362,7 +1468,7 @@ Pane {
 
                                 /// 文件夹 / 程序 / 其他：图标 + 名称
                                 Column {
-                                    anchors.centerIn: parent
+                                    anchors.centerIn: sectionBody
                                     spacing: 6
                                     visible: sectionColumn.kind !== "image" && sectionColumn.kind !== "video"
                                              && sectionColumn.kind !== "text" && sectionColumn.kind !== "pdf"

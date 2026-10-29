@@ -32,6 +32,7 @@ Pane {
     readonly property var previewSectionsTool: preview.sectionsToolState
     readonly property string previewSectionFocus: preview.sectionFocus
     readonly property string previewPdfHostStatus: preview.pdfHostStatus
+    readonly property string previewPdfHostStatusText: preview.pdfHostStatusText
     /// DEV ONLY：切某组前后项（与左右键同一条函数）。
     function previewStepSection(kind, delta) { preview.stepSection(String(kind), Number(delta)) }
 

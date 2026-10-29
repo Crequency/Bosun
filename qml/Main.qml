@@ -393,6 +393,7 @@ ApplicationWindow {
                 "previewSections": sidebar.previewSectionsTool,
                 "previewSectionFocus": sidebar.previewSectionFocus,
                 "previewPdfHostStatus": sidebar.previewPdfHostStatus,
+                "previewPdfHostStatusText": sidebar.previewPdfHostStatusText,
                 "sidebarVisible": root.sidebarVisible,
                 "sidebarWidth": root.sidebarWidth,
                 "sidebarGeometry": [sidebar.x, sidebar.width],
