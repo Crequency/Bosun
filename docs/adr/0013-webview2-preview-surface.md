@@ -61,7 +61,12 @@ QML 外壳（标题栏 / 文件列表 / 侧栏框架）   ← 不变
 
 | 通道 | 用途 | 约束 |
 |---|---|---|
-| 自定义 scheme `bosun://file/<id>?range=...`（`WebResourceRequested` 拦截） | 文件字节、缩略图、视频流 | 必须支持 Range（视频 seek 依赖）；路径必须经宿主白名单校验 |
+| 虚拟主机 `https://bosun.local/file/<id>?range=...`（`WebResourceRequested` 拦截） | 文件字节、缩略图、视频流 | 必须支持 Range（视频 seek 依赖）；路径必须经宿主白名单校验 |
+
+> **P0 修正（2026-10-29）**：原计划用自定义 scheme `bosun://`，实测未注册的 scheme 导航会被 WebView2 直接拒绝；
+> 注册它需要额外实现 `ICoreWebView2EnvironmentOptions4::SetCustomSchemeRegistrations` 与 `ICoreWebView2CustomSchemeRegistration`
+> 共 5–6 个私有 ABI 接口，而**「https 虚拟主机 + WebResourceRequested 拦截」实测完全等价**（Range 请求返回 `206 + Content-Range`），
+> 且 https 源天然是 secure context（更接近真实浏览器行为）。故改用 `https://bosun.local/*`，不再注册自定义 scheme。
 | `PostWebMessageAsJson` / `WebMessageReceived` | 选择集、文件信息、命令、状态回传 | 只传结构化小数据，不传二进制 |
 
 ### 3. 生命周期：按需创建 + 空闲销毁
