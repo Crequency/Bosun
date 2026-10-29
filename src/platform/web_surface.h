@@ -30,7 +30,11 @@ class QTimer;
 /// 几何约束（和 ADR 的结论一致）：
 ///  - QQuickItem 的 scene 坐标本来就是 DIP；put_Bounds 也吃 DIP，所以 bounds = mapRectToScene
 ///    （不要再乘 devicePixelRatio，那是 RasterizationScale 的事）；
-///  - put_RasterizationScale = window->effectiveDevicePixelRatio()，150% 下才清晰；
+///  - 坐标系组合固定为 **B：BoundsMode=USE_RAW_PIXELS + bounds 传物理像素（DIP×DPR）**。
+///    task-72 实测：默认 BoundsMode 是 RAW_PIXELS，传 DIP 会得到「尺寸小 1/3、位置偏左上」；
+///    组合 A（USE_RASTERIZATION_SCALE + DIP bounds）在本机 runtime 156.0.4314.50 上只缩放了
+///    尺寸、没缩放位置（0.67× 偏移），所以固定用 B：hwndRect 与 expectedPhysical 实测 0px 偏差。
+///    probeReport 会同时报告 requested/effective RasterizationScale 与读回的 BoundsMode；
 ///  - 容器/窗口不可见时 put_IsVisible(false)，省掉渲染与合成开销。
 class WebSurface : public QObject
 {

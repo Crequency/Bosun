@@ -493,8 +493,13 @@
       });
       host.postMessage({ type: "ready" });
     }
-    const mock = isMock() ? window.BOSUN_MOCK : null;
-    setSelection(mock ? mock.items : []);
+    // 只有 **非宿主**（mock / 直接打开页面）才用假数据初始化。
+    // 宿主模式绝不能在这里 setSelection([])：宿主可能在脚本执行时就已经把 selection 消息排队并送达，
+    // 这一行会把刚渲染好的选择集清空（页面显示 0 项，但 /file/ 请求已经发出去了）。
+    if (!host) {
+      const mock = isMock() ? window.BOSUN_MOCK : null;
+      setSelection(mock ? mock.items : []);
+    }
   }
 
   boot();

@@ -8,6 +8,7 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QImage>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -198,6 +199,16 @@ struct WebSurface::Private
     QRect boundsDip;
     double rasterScale = 1.0;
 
+    // ---- DPI 诊断（task-72）----
+    double rasterScaleRequested = 1.0; ///< 我方打算设置的 RasterizationScale
+    double rasterScaleEffective = 1.0; ///< WebView2 读回的实际值（put 被忽略时会是 1.0）
+    int boundsModeEffective = -1;      ///< COREWEBVIEW2_BOUNDS_MODE 读回值
+    QString boundsModeName;
+    HRESULT controller3QiResult = E_NOINTERFACE;
+    QRect hwndRect;         ///< WebView 子窗口屏幕矩形（物理像素）
+    QRect expectedPhysical; ///< DIP bounds 换算出的期望物理矩形
+    QSize lastCaptureSize;  ///< captureToFile 输出的 PNG 尺寸（物理像素）
+
     QStringList allowedRoots;
     QVariantList selection;
     /// 网络请求日志：结构化记录（url/range/status/bytes/contentRange），
@@ -229,6 +240,7 @@ struct WebSurface::Private
     void scheduleGeometry();
     void updateGeometry();
     void applyBounds();
+    void refreshWindowMetrics();
     void ensureStarted();
     void startEnvironment();
     void onEnvironmentCreated(HRESULT result, ICoreWebView2Environment *created);
@@ -477,11 +489,98 @@ void WebSurface::Private::applyBounds()
     if (controller == nullptr) {
         return;
     }
-    const RECT rect{boundsDip.left(), boundsDip.top(), boundsDip.right() + 1,
-                    boundsDip.bottom() + 1};
-    controller->put_Bounds(rect);
-    if (controller3 != nullptr) {
+    rasterScaleRequested = rasterScale;
+    if (controller3 != nullptr && boundsModeEffective == COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS) {
+        // 组合 B（本工程采用）：BoundsMode=USE_RAW_PIXELS，bounds 传物理像素（DIP×DPR）。
+        // RasterizationScale 只用于渲染清晰度，不参与 bounds 换算。
         controller3->put_RasterizationScale(rasterScale);
+        controller3->get_RasterizationScale(&rasterScaleEffective);
+        const double scale = rasterScale > 0 ? rasterScale : 1.0;
+        const RECT rect{qRound(boundsDip.left() * scale), qRound(boundsDip.top() * scale),
+                        qRound((boundsDip.right() + 1) * scale),
+                        qRound((boundsDip.bottom() + 1) * scale)};
+        controller->put_Bounds(rect);
+    } else if (controller3 != nullptr) {
+        // 组合 A（保留的备选，不混用）：mode=USE_RASTERIZATION_SCALE，bounds 传 DIP。
+        controller3->put_RasterizationScale(rasterScale);
+        controller3->get_RasterizationScale(&rasterScaleEffective);
+        const RECT rect{boundsDip.left(), boundsDip.top(), boundsDip.right() + 1,
+                        boundsDip.bottom() + 1};
+        controller->put_Bounds(rect);
+    } else {
+        // Controller3 缺失：只能按物理像素摆，渲染清晰度交给系统 DPI。
+        const double scale = rasterScale > 0 ? rasterScale : 1.0;
+        const RECT rect{qRound(boundsDip.left() * scale), qRound(boundsDip.top() * scale),
+                        qRound((boundsDip.right() + 1) * scale),
+                        qRound((boundsDip.bottom() + 1) * scale)};
+        controller->put_Bounds(rect);
+    }
+    refreshWindowMetrics();
+}
+
+namespace {
+struct ChildWindowSearch
+{
+    HWND parent = nullptr;
+    HWND direct = nullptr; ///< 直接挂在父窗口下的 Chrome_WidgetWin（controller 宿主）
+    HWND nested = nullptr; ///< 更深层的兜底候选
+    QString directClass;
+    QString nestedClass;
+};
+
+BOOL CALLBACK enumChildProc(HWND hwnd, LPARAM parameter)
+{
+    auto *search = reinterpret_cast<ChildWindowSearch *>(parameter);
+    wchar_t className[128] = {};
+    GetClassNameW(hwnd, className, 128);
+    const QString name = QString::fromWCharArray(className);
+    if (!name.contains(QStringLiteral("Chrome_WidgetWin"), Qt::CaseInsensitive)) {
+        return TRUE;
+    }
+    RECT rect{};
+    if (!GetWindowRect(hwnd, &rect) || rect.right <= rect.left) {
+        return TRUE;
+    }
+    // WebView2 的 controller 宿主是父窗口的直接子窗口；只认直接子窗口，避免把浏览器
+    // 进程里其它顶层/深层窗口（DevTools、渲染子窗口）当成渲染面。
+    if (GetParent(hwnd) == search->parent) {
+        if (search->direct == nullptr || name == QStringLiteral("Chrome_WidgetWin_1")) {
+            search->direct = hwnd;
+            search->directClass = name;
+        }
+    } else if (search->nested == nullptr) {
+        search->nested = hwnd;
+        search->nestedClass = name;
+    }
+    return TRUE;
+}
+} // namespace
+
+void WebSurface::Private::refreshWindowMetrics()
+{
+    hwndRect = QRect();
+    expectedPhysical = QRect();
+    if (window == nullptr) {
+        return;
+    }
+    const HWND parent = reinterpret_cast<HWND>(window->winId());
+    POINT origin{0, 0};
+    ClientToScreen(parent, &origin);
+    const double effective = rasterScaleEffective > 0.0 ? rasterScaleEffective : rasterScale;
+    expectedPhysical =
+        QRect(origin.x + qRound(boundsDip.x() * effective),
+              origin.y + qRound(boundsDip.y() * effective),
+              qRound(boundsDip.width() * effective), qRound(boundsDip.height() * effective));
+
+    ChildWindowSearch search;
+    search.parent = parent;
+    EnumChildWindows(parent, enumChildProc, reinterpret_cast<LPARAM>(&search));
+    const HWND candidate = search.direct != nullptr ? search.direct : search.nested;
+    if (candidate != nullptr) {
+        RECT rect{};
+        if (GetWindowRect(candidate, &rect)) {
+            hwndRect = QRect(rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top);
+        }
     }
 }
 
@@ -579,9 +678,32 @@ void WebSurface::Private::onControllerCreated(HRESULT result, ICoreWebView2Contr
     controller = created;
     controller->AddRef();
     ICoreWebView2Controller3 *controller3Interface = nullptr;
-    if (SUCCEEDED(controller->QueryInterface(kIidController3,
-                                             reinterpret_cast<void **>(&controller3Interface)))) {
+    controller3QiResult = controller->QueryInterface(kIidController3,
+                                                     reinterpret_cast<void **>(&controller3Interface));
+    if (SUCCEEDED(controller3QiResult)) {
         controller3 = controller3Interface;
+        // 组合 A：DIP bounds + RasterizationScale。先关掉自动检测（否则它会在显示器切换时
+        // 覆盖我们设的 scale），再显式设 USE_RASTERIZATION_SCALE，最后设 scale 并读回验证。
+        // 组合 B：BoundsMode=USE_RAW_PIXELS，bounds 直接传物理像素。
+        // task-72 实测：组合 A（USE_RASTERIZATION_SCALE + DIP bounds）在 WebView2 runtime
+        // 156.0.4314.50 上只把「尺寸」乘了 RasterizationScale，「位置」仍按 DIP 数值摆，
+        // 导致 150% 下子窗口位置偏左上（1139,81 而不是 1708,121）。所以固定用 B：
+        // hwndRect 与 expectedPhysical 实测 0px 偏差。
+        // RasterizationScale 在 B 里不影响 bounds 尺寸，但影响渲染位图清晰度，仍按 DPR 设置。
+        controller3->put_ShouldDetectMonitorScaleChanges(FALSE);
+        controller3->put_BoundsMode(COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS);
+        COREWEBVIEW2_BOUNDS_MODE mode = COREWEBVIEW2_BOUNDS_MODE_USE_RAW_PIXELS;
+        if (SUCCEEDED(controller3->get_BoundsMode(&mode))) {
+            boundsModeEffective = static_cast<int>(mode);
+            boundsModeName = mode == COREWEBVIEW2_BOUNDS_MODE_USE_RASTERIZATION_SCALE
+                                 ? QStringLiteral("USE_RASTERIZATION_SCALE")
+                                 : QStringLiteral("USE_RAW_PIXELS");
+        }
+        controller3->put_RasterizationScale(rasterScale);
+        double readBack = 0.0;
+        if (SUCCEEDED(controller3->get_RasterizationScale(&readBack))) {
+            rasterScaleEffective = readBack;
+        }
     }
     if (FAILED(controller->get_CoreWebView2(&webview)) || webview == nullptr) {
         setState(QStringLiteral("failed: get_CoreWebView2 失败"));
@@ -634,6 +756,11 @@ void WebSurface::Private::onNavigationCompleted(ICoreWebView2NavigationCompleted
                         .arg(navigationMs)
                         .arg(success != FALSE ? 1 : 0));
     requestLog.append(navEntry);
+    // 页面脚本的 message 监听器在 DOM ready 后才挂上：导航完成后再补发一次选择集，
+    // 否则首帧可能既没有选中文件、也没有 /file/... 请求（表现为 WebView 一片空白）。
+    if (!selection.isEmpty()) {
+        postSelection();
+    }
     emit owner->stateChanged();
 }
 
@@ -721,6 +848,10 @@ void WebSurface::Private::onWebMessage(ICoreWebView2WebMessageReceivedEventArgs 
     const QString type = message.value(QStringLiteral("type")).toString();
     if (type == QStringLiteral("ready")) {
         setState(QStringLiteral("ready"));
+        // 页面脚本已就绪：把当前选择集补发给它（首次 navigate 时可能还没挂监听器）。
+        if (!selection.isEmpty()) {
+            postSelection();
+        }
         return;
     }
     if (type == QStringLiteral("command")) {
@@ -1108,6 +1239,10 @@ bool WebSurface::captureToFile(const QString &path)
             stream->Seek(begin, STREAM_SEEK_SET, nullptr);
             ULONG read = 0;
             if (SUCCEEDED(stream->Read(data.data(), static_cast<ULONG>(size), &read)) && read > 0) {
+                const QImage capture = QImage::fromData(data.left(static_cast<int>(read)));
+                if (!capture.isNull()) {
+                    d->lastCaptureSize = capture.size();
+                }
                 QFile file(path);
                 if (file.open(QIODevice::WriteOnly)) {
                     file.write(data.constData(), static_cast<qint64>(read));
@@ -1136,6 +1271,24 @@ QVariantMap WebSurface::probeReport() const
                   QVariantList{d->boundsDip.x(), d->boundsDip.y(), d->boundsDip.width(),
                                d->boundsDip.height()});
     report.insert(QStringLiteral("rasterizationScale"), d->rasterScale);
+    report.insert(QStringLiteral("rasterizationScaleRequested"), d->rasterScaleRequested);
+    report.insert(QStringLiteral("rasterizationScaleEffective"), d->rasterScaleEffective);
+    report.insert(QStringLiteral("boundsMode"), d->boundsModeEffective);
+    report.insert(QStringLiteral("boundsModeName"), d->boundsModeName);
+    report.insert(QStringLiteral("controller3Qi"), static_cast<int>(d->controller3QiResult));
+    report.insert(QStringLiteral("hwndRect"),
+                  QVariantList{d->hwndRect.x(), d->hwndRect.y(), d->hwndRect.width(),
+                               d->hwndRect.height()});
+    report.insert(QStringLiteral("expectedPhysical"),
+                  QVariantList{d->expectedPhysical.x(), d->expectedPhysical.y(),
+                               d->expectedPhysical.width(), d->expectedPhysical.height()});
+    report.insert(QStringLiteral("hwndRectDelta"),
+                  QVariantList{d->hwndRect.x() - d->expectedPhysical.x(),
+                               d->hwndRect.y() - d->expectedPhysical.y(),
+                               d->hwndRect.width() - d->expectedPhysical.width(),
+                               d->hwndRect.height() - d->expectedPhysical.height()});
+    report.insert(QStringLiteral("captureSize"),
+                  QVariantList{d->lastCaptureSize.width(), d->lastCaptureSize.height()});
     report.insert(QStringLiteral("allowedRoots"), d->allowedRoots);
     report.insert(QStringLiteral("requests"), d->requestLog.toVariantList());
     report.insert(QStringLiteral("commandCount"), d->commandCount);

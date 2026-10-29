@@ -468,6 +468,31 @@ QByteArray DebugBridge::Impl::dispatch(const QByteArray &line, DebugBridge *self
         return QJsonDocument(reply).toJson(QJsonDocument::Compact);
     }
 
+    if (cmd == u"webSelection"_s) {
+        // DEV ONLY：把选择集直接推给 WebSurface（验证 /file/... 渲染与 150% 清晰度）。
+        WebSurface *surface = WebSurface::instance();
+        if (surface == nullptr) {
+            return fail(u"no web surface"_s);
+        }
+        QVariantList items;
+        const QJsonArray array = request.value(u"items"_s).toArray();
+        for (const QJsonValue &value : array) {
+            // 页面侧 app.js 期望 {path,name,size}（itemKey 用 path/name/size 去重），
+            // 这里把纯路径补成对象，方便验证 /file/... 渲染。
+            const QString path = value.toString();
+            const QFileInfo info(path);
+            QVariantMap item;
+            item.insert(QStringLiteral("path"), QDir::fromNativeSeparators(path));
+            item.insert(QStringLiteral("name"), info.fileName());
+            item.insert(QStringLiteral("size"), static_cast<qlonglong>(info.size()));
+            items.append(item);
+        }
+        surface->setSelection(items);
+        reply.insert(u"ok"_s, true);
+        reply.insert(u"count"_s, items.size());
+        return QJsonDocument(reply).toJson(QJsonDocument::Compact);
+    }
+
     if (cmd == u"webProbe"_s) {
         // DEV ONLY：WebSurface 的自检报告（state/bounds/requests/commandCount/acceleratorCount）。
         // requests 里能看到页面实际请求的 /file/... 路径，用它断言"内容确实渲染了"。

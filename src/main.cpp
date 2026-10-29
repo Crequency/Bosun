@@ -516,6 +516,47 @@ int runSelfTest()
                   QStringLiteral("webSurface: bounds 已跟随容器"));
             check(report.value(QStringLiteral("rasterizationScale")).toDouble() > 0.5,
                   QStringLiteral("webSurface: rasterizationScale 有效"));
+            // task-72：DPI 组合 A 的读回验证（BoundsMode / effective scale / 子窗口矩形）。
+            const double requestedScale =
+                report.value(QStringLiteral("rasterizationScaleRequested")).toDouble();
+            const double effectiveScale =
+                report.value(QStringLiteral("rasterizationScaleEffective")).toDouble();
+            check(qAbs(requestedScale - effectiveScale) < 0.01,
+                  QStringLiteral("webSurface: RasterizationScale 读回 == 设置值"));
+            check(report.value(QStringLiteral("boundsMode")).toInt() == 0,
+                  QStringLiteral("webSurface: BoundsMode == USE_RAW_PIXELS（组合 B）"));
+            const QVariantList hwndRect = report.value(QStringLiteral("hwndRect")).toList();
+            const QVariantList expected =
+                report.value(QStringLiteral("expectedPhysical")).toList();
+            if (hwndRect.size() == 4 && expected.size() == 4
+                && hwndRect.value(2).toInt() > 0) {
+                int maxDelta = 0;
+                for (int index = 0; index < 4; ++index) {
+                    maxDelta = qMax(maxDelta, qAbs(hwndRect.value(index).toInt()
+                                                   - expected.value(index).toInt()));
+                }
+                qInfo().noquote() << "[webSurface] hwndRect=" << hwndRect
+                                  << "expected=" << expected << "maxDelta=" << maxDelta
+                                  << "scale(requested/effective)=" << requestedScale << "/"
+                                  << effectiveScale;
+                check(maxDelta <= 2,
+                      QStringLiteral("webSurface: 子窗口矩形 == 期望物理矩形（≤2px）"));
+            }
+            // 截图尺寸必须是 bounds × DPR（物理像素），否则说明渲染缩放没生效。
+            const QString capturePath =
+                QDir::tempPath() + QStringLiteral("/bosun-webself-test.png");
+            if (surface->captureToFile(capturePath)) {
+                const QImage captured(capturePath);
+                const double deviceRatio = window.effectiveDevicePixelRatio();
+                const int expectedWidth = qRound(bounds.value(2).toInt() * deviceRatio);
+                const int expectedHeight = qRound(bounds.value(3).toInt() * deviceRatio);
+                qInfo().noquote() << "[webSurface] capture=" << captured.size()
+                                  << "expected=" << QSize(expectedWidth, expectedHeight);
+                check(qAbs(captured.width() - expectedWidth) <= 4
+                          && qAbs(captured.height() - expectedHeight) <= 4,
+                      QStringLiteral("webSurface: 截图尺寸 == bounds × DPR"));
+                QFile::remove(capturePath);
+            }
             qInfo().noquote() << "[webSurface] bounds=" << bounds
                               << "envCreateMs=" << report.value(QStringLiteral("envCreateMs")).toLongLong();
         }
