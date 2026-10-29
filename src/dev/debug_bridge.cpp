@@ -326,6 +326,19 @@ QByteArray DebugBridge::Impl::dispatch(const QByteArray &line, DebugBridge *self
         return QJsonDocument(reply).toJson(QJsonDocument::Compact);
     }
 
+    if (cmd == u"selectByExt"_s) {
+        // DEV ONLY：按扩展名批量选中，用于多类型混选预览的静默验收（不模拟鼠标框选）。
+        if (!probeHandler.isCallable()) {
+            return fail(u"no probe handler"_s);
+        }
+        QJSValueList args;
+        args << QJSValue(cmd) << QJSValue(request.value(u"ext"_s).toString());
+        const QVariantMap result = probeHandler.call(args).toVariant().toMap();
+        reply.insert(u"ok"_s, true);
+        reply.insert(u"result"_s, QJsonValue::fromVariant(result));
+        return QJsonDocument(reply).toJson(QJsonDocument::Compact);
+    }
+
     if (cmd == u"addTab"_s || cmd == u"viewMode"_s) {
         // DEV ONLY：页签与视图模式探针。布局恢复验收（两页签 + icons 视图）需要能造出这个状态，
         // 而禁止模拟鼠标，所以给两条转给 QML 的等价命令（QML 里调的就是按钮调的函数）。

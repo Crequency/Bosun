@@ -27,6 +27,7 @@
 ///   {"cmd":"moveWindow","x":200,"y":120}                        DEV ONLY：挪窗口位置（窗口几何持久化验收用）
 ///   {"cmd":"maximize"} / {"cmd":"restoreDown"}                   DEV ONLY：最大化/还原（会话里最大化状态验收用）
 ///   {"cmd":"shot","path":"D:/Temp/x.png"}                       窗口截图（不含原生子窗口）
+///   {"cmd":"selectByExt","ext":"png,txt,mp4"}                DEV ONLY：按扩展名批量选中（混选预览验收）
 ///   {"cmd":"addTab","target":"fs:D:/Temp"}                   DEV ONLY：在当前窗格新开页签（会话布局恢复验收）
 ///   {"cmd":"viewMode","mode":"details|icons"}                DEV ONLY：切换当前窗格视图模式（同上）
 ///   {"cmd":"clearRegion","region":"top|bottom"}              DEV ONLY：清一个分栏的选中（转给 QML 同一条函数）

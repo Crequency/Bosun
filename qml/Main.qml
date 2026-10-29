@@ -65,6 +65,46 @@ ApplicationWindow {
     /// 正在预览的那一项：由预览面板决定（图片查看器翻页会改它），反向下发给各窗格画
     /// gutter 小眼睛。它与选中集是两件事——翻页不改选择，所以这条回路必须独立于选择集。
     readonly property string previewingPath: sidebar.activePreviewPath
+    /// 选择集条目（path/name/isDir）：多类型混选分区预览用。
+    /// 只读模型内存（pathAt/nameAt/isDirAt），**不 stat**——1000 项混选时这是"秒开"的关键。
+    readonly property var previewEntries: {
+        const pane = root.activePane
+        const model = pane ? pane.paneItem ? pane.paneItem.fileModel : null : null
+        const selection = pane ? pane.selectionSnapshot() : ({})
+        const out = []
+        if (!model) {
+            return out
+        }
+        for (let i = 0; i < model.count; ++i) {
+            const path = model.pathAt(i)
+            if (selection[path] === true) {
+                out.push({ "path": path, "name": model.nameAt(i),
+                           "isDir": model.isDirAt(i), "size": 0 })
+            }
+        }
+        return out
+    }
+
+    /// 分区里点条目 = 选中该文件（同步主列表）；双击 = 系统默认程序打开。
+    function selectPreviewPath(path) {
+        const pane = root.activePane
+        if (!pane || !path || path.length === 0) {
+            return
+        }
+        const map = ({})
+        map[path] = true
+        pane.applySelection(map)
+        if (pane.paneItem) {
+            pane.paneItem.revealPath(path)
+        }
+    }
+
+    function openPreviewPath(path) {
+        if (!path || path.length === 0) {
+            return
+        }
+        Qt.openUrlExternally("file:///" + path.replace(/\\/g, "/"))
+    }
     /// 首帧布局会把子项先摆到最小宽度再摆到 preferredWidth，期间 width 会跳变；
     /// 在那之前写回 sidebarWidth 会把"最小值"当成用户拖动结果，从此锁死在最窄。
     property bool sidebarWidthReady: false
@@ -124,6 +164,32 @@ ApplicationWindow {
                 settingsWindow.setValue(String(key), value)
                 return ({ "key": String(key), "value": value,
                           "now": String(settingsWindow.valueOf(String(key))) })
+            }
+            if (action === "selectByExt") {
+                // DEV ONLY：按扩展名批量选中（多类型混选预览验收用）。全部走模型内存 + 现有
+                // applySelection，不改 FilePane 的选中逻辑。
+                const pane = root.activePane
+                const fileModel = pane && pane.paneItem ? pane.paneItem.fileModel : null
+                if (!fileModel) {
+                    return ({ "ok": false })
+                }
+                const wanted = String(key).toLowerCase().split(",")
+                const map = ({})
+                let matched = 0
+                for (let i = 0; i < fileModel.count; ++i) {
+                    const path = fileModel.pathAt(i)
+                    const name = fileModel.nameAt(i)
+                    const dot = name.lastIndexOf(".")
+                    const extension = dot > 0 ? name.substring(dot + 1).toLowerCase() : ""
+                    // "dir" 是目录专用记号：目录没有扩展名，只能按 isDir 判。
+                    const wantsDir = wanted.indexOf("dir") >= 0 && fileModel.isDirAt(i) === true
+                    if (wanted.indexOf(extension) >= 0 || wantsDir) {
+                        map[path] = true
+                        matched += 1
+                    }
+                }
+                pane.applySelection(map)
+                return ({ "matched": matched })
             }
             if (action === "addTab") {
                 if (root.activePane) {
@@ -310,6 +376,13 @@ ApplicationWindow {
                 "previewPath": sidebar.activePreviewPath,
                 "previewingPath": root.previewingPath,
                 "previewCount": sidebar.previewPaths.length,
+                // 多类型混选的分区与汇总（验收断言用）。
+                "previewSections": sidebar.previewSections,
+                "previewSummary": sidebar.previewSummary,
+                "previewSectionsMode": sidebar.previewSectionsMode,
+                // 图片组缩略图：Image.status（0 Null/1 Ready/2 Loading/3 Error）与前 3 条 URL。
+                "previewThumbStatus": sidebar.previewThumbStatus,
+                "previewThumbUrls": sidebar.previewThumbUrls,
                 "sidebarVisible": root.sidebarVisible,
                 "sidebarWidth": root.sidebarWidth,
                 "sidebarGeometry": [sidebar.x, sidebar.width],
@@ -1820,6 +1893,9 @@ ApplicationWindow {
             activeTool: root.sidebarTool
             previewPath: root.activePane ? root.activePane.selectionPath : ""
             previewPaths: root.activePane ? root.activePane.selectedPaths() : []
+            previewEntries: root.previewEntries
+            onPreviewSelectRequested: function (path) { root.selectPreviewPath(path) }
+            onPreviewOpenRequested: function (path) { root.openPreviewPath(path) }
             onActiveToolChanged: root.sidebarTool = activeTool
             onWidthChanged: {
                 const content = width - stripWidth

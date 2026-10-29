@@ -104,6 +104,227 @@ Pane {
     /// 窗口 frameless 后没有兜底底色，面板自己给；Mica 开启时带 20% alpha 让系统背景透出。
     background: Rectangle { color: micaEnabled ? Qt.rgba(0.10588, 0.10588, 0.10588, surfaceAlpha) : "#1b1b1b" }
 
+    // ---- 多类型混选：按"预览类型"纵向堆叠各类型的预览工具 ----------------
+    //
+    // 分组键是**预览类型**而不是扩展名：png/jpg/webp 都是 image，docx/xlsx 都是 office。
+    // 输入优先用 Main 传进来的 previewEntries（来自模型内存，带 isDir/size，**不 stat**），
+    // 缺失时才退回按扩展名推断——1000 项混选时这条区别就是"秒开"和"卡住"。
+    //
+    // **原生预览宿主（IPreviewHandler）在混选模式下整块不用。** 一个窗口只有一个原生子窗口，
+    // 把它塞进某一个 section 会让那个 section 的滚动/尺寸与其余 section 不一致，而且切换分组时
+    // 会出现原生窗口抢焦点的观感问题。所以混选里 pdf/office 一律退化为「图标 + 名称」，
+    // 并在标题行注明原因；单选/全同类型多选仍走原来的单文件预览与图片查看器（回归红线）。
+
+    /// Main 提供的选择集条目：{ path, name, isDir, size }。
+    property var previewEntries: []
+
+    /// 固定组顺序（也是堆叠顺序）。
+    readonly property var sectionKinds: ["image", "video", "text", "pdf", "office", "folder", "executable", "other"]
+
+    /// 每组最多渲染几项：缩略图要真的解码，所以图片 8、视频 4，其余按名称条 6。
+    readonly property var sectionLimits: ({ "image": 8, "video": 4, "text": 1, "pdf": 6,
+                                             "office": 6, "folder": 6, "executable": 6, "other": 6 })
+
+    readonly property var imageExtensions: ["png", "jpg", "jpeg", "bmp", "gif", "webp", "svg",
+                                            "tif", "tiff", "heic", "avif"]
+    readonly property var textExtensions: ["txt", "md", "markdown", "json", "xml", "yaml", "yml",
+                                           "ini", "log", "csv", "tsv", "c", "h", "cpp", "hpp",
+                                           "cs", "js", "ts", "py", "rs", "go", "java", "sh", "bat", "ps1"]
+    readonly property var pdfExtensions: ["pdf"]
+    readonly property var officeExtensions: ["doc", "docx", "xls", "xlsx", "ppt", "pptx", "rtf", "odt", "ods", "odp"]
+
+    /// 文本 section 的片段（≤10 行）：只在混选且存在文本组时读一次。
+    property string sectionTextSnippet: ""
+    property string sectionTextPath: ""
+
+    /// 纯函数：条目 → 预览类型。isDir 优先（文件夹没有扩展名语义）。
+    function previewKindOf(path, isDir) {
+        if (isDir === true) {
+            return "folder"
+        }
+        const extension = extensionOf(path)
+        if (imageExtensions.indexOf(extension) >= 0) {
+            return "image"
+        }
+        if (videoExtensions.indexOf(extension) >= 0) {
+            return "video"
+        }
+        if (textExtensions.indexOf(extension) >= 0) {
+            return "text"
+        }
+        if (pdfExtensions.indexOf(extension) >= 0) {
+            return "pdf"
+        }
+        if (officeExtensions.indexOf(extension) >= 0) {
+            return "office"
+        }
+        if (iconExtensions.indexOf(extension) >= 0) {
+            return "executable"
+        }
+        return "other"
+    }
+
+    function sectionTitle(kind) {
+        if (kind === "image") {
+            return qsTr("图片")
+        }
+        if (kind === "video") {
+            return qsTr("视频")
+        }
+        if (kind === "text") {
+            return qsTr("文本")
+        }
+        if (kind === "pdf") {
+            return qsTr("PDF")
+        }
+        if (kind === "office") {
+            return qsTr("Office 文档")
+        }
+        if (kind === "folder") {
+            return qsTr("文件夹")
+        }
+        if (kind === "executable") {
+            return qsTr("程序")
+        }
+        return qsTr("其他")
+    }
+
+    /// 分组用的条目：优先用 Main 给的（不 stat），否则按路径现推。
+    readonly property var groupingEntries: {
+        if (previewEntries && previewEntries.length > 0) {
+            return previewEntries
+        }
+        const out = []
+        for (let i = 0; i < collection.length; ++i) {
+            const path = collection[i]
+            out.push({ "path": path, "name": baseName(path), "isDir": false, "size": 0 })
+        }
+        return out
+    }
+
+    /// 纵向堆叠的 section：固定顺序、组内按文件名排序、记录 shown/overflow。
+    readonly property var sections: {
+        const entries = groupingEntries
+        if (entries.length < 2) {
+            return []
+        }
+        const buckets = ({})
+        for (let i = 0; i < entries.length; ++i) {
+            const entry = entries[i]
+            const kind = previewKindOf(entry.path, entry.isDir === true)
+            if (buckets[kind] === undefined) {
+                buckets[kind] = []
+            }
+            buckets[kind].push(entry)
+        }
+        const kinds = []
+        for (let k = 0; k < sectionKinds.length; ++k) {
+            if (buckets[sectionKinds[k]] !== undefined) {
+                kinds.push(sectionKinds[k])
+            }
+        }
+        if (kinds.length < 2) {
+            // 只有一种类型：保持原来的单文件预览 / 图片查看器 / 聚合摘要（回归红线）。
+            return []
+        }
+        const out = []
+        for (let k = 0; k < kinds.length; ++k) {
+            const kind = kinds[k]
+            const items = buckets[kind]
+            items.sort(function (left, right) {
+                return String(left.name).toLowerCase() < String(right.name).toLowerCase() ? -1 : 1
+            })
+            const limit = sectionLimits[kind] === undefined ? 6 : sectionLimits[kind]
+            out.push({
+                "kind": kind,
+                "title": sectionTitle(kind),
+                "count": items.length,
+                "shown": Math.min(items.length, limit),
+                "overflow": Math.max(0, items.length - limit),
+                "items": items.slice(0, limit),
+                "nativeHint": (kind === "pdf" || kind === "office")
+            })
+        }
+        return out
+    }
+
+    /// 混选模式：多于一种预览类型时才纵向堆叠。
+    readonly property bool sectionsMode: sections.length > 1
+
+    /// 验收用：每组 { kind, count, shown, overflow }。
+    readonly property var sectionsState: {
+        const out = []
+        for (let i = 0; i < sections.length; ++i) {
+            const section = sections[i]
+            out.push({ "kind": section.kind, "count": section.count,
+                       "shown": section.shown, "overflow": section.overflow })
+        }
+        return out
+    }
+
+    /// 验收用：顶部汇总 { total, totalSize, kindCount }。
+    readonly property var summaryState: {
+        const entries = groupingEntries
+        // 合计大小沿用既有的采样统计（summary.totalSize，最多 200 项）：为了这一行去 stat
+        // 1000 个文件不值得，宁可少而准。
+        let totalSize = summary && summary.totalSize !== undefined ? summary.totalSize : 0
+        const kinds = ({})
+        for (let i = 0; i < entries.length; ++i) {
+            const entry = entries[i]
+            if (totalSize === 0 && entry.size > 0) {
+                totalSize += entry.size
+            }
+            kinds[previewKindOf(entry.path, entry.isDir === true)] = true
+        }
+        let kindCount = 0
+        for (const key in kinds) {
+            kindCount += 1
+        }
+        return ({ "total": entries.length, "totalSize": totalSize, "kindCount": kindCount })
+    }
+
+    /// 图片组缩略图的 Image.status（0 Null / 1 Ready / 2 Loading / 3 Error）。
+    /// 缩略图走 image://thumbnail/<percent-encoded path>——这是 main.cpp 里注册的 provider 名，
+    /// 之前写成 shell-thumb-path 是空白的直接原因（provider 不存在，Image 永远拿不到图）。
+    property var thumbStatus: ({})
+    property var thumbUrls: []
+
+    function thumbUrl(path) {
+        return "image://thumbnail/" + encodeURIComponent(String(path || ""))
+    }
+
+    function reportThumbStatus(path, status) {
+        const next = ({})
+        for (const key in thumbStatus) {
+            next[key] = thumbStatus[key]
+        }
+        next[path] = status
+        thumbStatus = next
+    }
+
+    /// 验收用：图片组前 N 个缩略图的状态与 URL（顺序与组内一致）。
+    function imageThumbState(limit) {
+        const statuses = []
+        const urls = []
+        for (let i = 0; i < sections.length; ++i) {
+            if (sections[i].kind !== "image") {
+                continue
+            }
+            const items = sections[i].items
+            for (let k = 0; k < items.length && k < limit; ++k) {
+                const path = items[k].path
+                statuses.push(thumbStatus[path] === undefined ? 0 : thumbStatus[path])
+                urls.push(thumbUrl(path))
+            }
+            break
+        }
+        return { "statuses": statuses, "urls": urls }
+    }
+
+    /// 点条目 = 选中该文件（同步主列表）；双击 = 系统默认程序打开。
+    signal selectPathRequested(string path)
+    signal openPathRequested(string path)
+
     FileInspector {
         id: inspector
     }
@@ -220,6 +441,8 @@ Pane {
         return ({
             "count": paths.length,
             "scanned": scanned,
+            // 数值版合计：混选汇总行要用数字而不是"3.2 KB"这样的字符串。
+            "totalSize": totalSize,
             "sizeText": formatSize(totalSize),
             "typeText": parts.join("  ·  "),
             "names": names,
@@ -241,6 +464,25 @@ Pane {
         const index = (previewIndex >= 0 && previewIndex < paths.length) ? previewIndex : 0
         allImages = paths.length > 0 && paths.length <= viewerLimit && everyImage(paths)
         summary = multiSelection ? summarize(paths) : ({})
+        // 选择集变了就重挂缩略图：状态表清空，等新的 Image 各自回报。
+        thumbStatus = ({})
+        // 混选里的文本组只读第一个文本文件，且只读一次（sectionTextPath 不变就不重复读盘）。
+        if (sectionsMode) {
+            let firstText = ""
+            for (let i = 0; i < sections.length; ++i) {
+                if (sections[i].kind === "text" && sections[i].items.length > 0) {
+                    firstText = sections[i].items[0].path
+                    break
+                }
+            }
+            if (firstText !== sectionTextPath) {
+                sectionTextPath = firstText
+                sectionTextSnippet = firstText.length > 0 ? inspector.readTextPreview(firstText) : ""
+            }
+        } else if (sectionTextPath.length > 0) {
+            sectionTextPath = ""
+            sectionTextSnippet = ""
+        }
         applyTarget(paths.length > 0 ? paths[index] : "")
         refreshing = false
     }
@@ -276,7 +518,8 @@ Pane {
 
     function tryNative() {
         const target = activePath
-        if (target.length === 0 || aggregateMode || !wantsNative(target)) {
+        // sectionsMode（多类型混选）也一律不挂原生宿主：见文件头的"只有一个原生子窗口"说明。
+        if (target.length === 0 || aggregateMode || sectionsMode || !wantsNative(target)) {
             nativeHost.detach()
             nativePath = ""
             return
@@ -666,6 +909,276 @@ Pane {
                     font.pixelSize: 10
                     wrapMode: Text.Wrap
                 }
+            }
+        }
+    }
+    /// 多类型混选：纵向堆叠各类型的预览工具。
+    ///
+    /// 独立覆盖层而不是改造原内容区：原来的三种状态（单文件 / 图片查看器 / 聚合摘要）一行代码都不用动，
+    /// 混选时这层盖上去，退出混选自动消失，回归风险最小。
+    Item {
+        id: sectionsView
+        anchors.fill: parent
+        z: 5
+        visible: preview.sectionsMode
+
+        /// 这层是**替换**内容而不是叠加：底色必须几乎不透明，否则下面那份聚合摘要会透上来
+        /// 和分区标题叠字（Mica 的 surfaceAlpha 只有 0.4）。
+        Rectangle {
+            anchors.fill: parent
+            color: micaEnabled ? Qt.rgba(0.10588, 0.10588, 0.10588, Math.max(0.96, surfaceAlpha))
+                               : "#1b1b1b"
+        }
+
+        ColumnLayout {
+            anchors.fill: parent
+            anchors.margins: 10
+            spacing: 8
+
+            /// 顶部汇总：总项数 / 合计大小 / M 种类型。
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("%1 项 · %2 · %3 种类型")
+                      .arg(preview.summaryState.total)
+                      .arg(preview.formatSize(preview.summaryState.totalSize))
+                      .arg(preview.summaryState.kindCount)
+                font.pixelSize: 11
+                color: "#9aa0a6"
+                elide: Text.ElideRight
+            }
+
+            Flickable {
+                id: sectionsFlick
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                contentWidth: width
+                contentHeight: sectionsColumn.implicitHeight
+                boundsBehavior: Flickable.StopAtBounds
+
+                Column {
+                    id: sectionsColumn
+                    width: sectionsFlick.width
+                    spacing: 10
+
+                    Repeater {
+                        model: preview.sections
+
+                        Column {
+                            required property var modelData
+                            width: sectionsColumn.width
+                            spacing: 4
+
+                            /// 标题行：类型名 + N 项（次要色小字），被占用的原生预览在标题里说明。
+                            Row {
+                                spacing: 6
+
+                                Label {
+                                    text: modelData.title
+                                    font.pixelSize: 12
+                                    font.bold: true
+                                    color: "#d8dde2"
+                                }
+                                Label {
+                                    text: qsTr("%1 项").arg(modelData.count)
+                                    font.pixelSize: 10
+                                    color: "#a8aeb4"
+                                    anchors.verticalCenter: parent.verticalCenter
+                                }
+                                Label {
+                                    visible: modelData.nativeHint
+                                    text: qsTr("· 原生预览在混选模式下不可用")
+                                    font.pixelSize: 10
+                                    color: "#e9a23b"
+                                    anchors.verticalCenter: parent.verticalCenter
+                                }
+                            }
+
+                            /// 图片：缩略图（最多 8 个）
+                            Flow {
+                                width: parent.width
+                                /// 显式高度：Image 异步加载时隐式高度会先算成 0，
+                                /// 结果下一组的标题被压到这一组上面叠字。
+                                height: 74
+                                spacing: 6
+                                visible: modelData.kind === "image"
+
+                                Repeater {
+                                    model: modelData.kind === "image" ? modelData.items : []
+
+                                    Column {
+                                        required property var modelData
+                                        width: 76
+                                        spacing: 2
+
+                                        Image {
+                                            width: 64
+                                            height: 48
+                                            /// provider 名必须是 main.cpp 注册的 "thumbnail"；
+                                            /// sourceSize 决定 provider 生成多大的缩略图（不给会按原图解码大图）。
+                                            sourceSize.width: 128
+                                            sourceSize.height: 96
+                                            fillMode: Image.PreserveAspectCrop
+                                            asynchronous: true
+                                            cache: false
+                                            source: preview.thumbUrl(modelData.path)
+                                            onStatusChanged: preview.reportThumbStatus(modelData.path, status)
+                                        }
+                                        Label {
+                                            width: parent.width
+                                            text: modelData.name
+                                            font.pixelSize: 9
+                                            color: "#e6e6e6"
+                                            elide: Text.ElideMiddle
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            acceptedButtons: Qt.LeftButton
+                                            onClicked: preview.selectPathRequested(modelData.path)
+                                            onDoubleClicked: preview.openPathRequested(modelData.path)
+                                        }
+                                    }
+                                }
+                            }
+
+                            /// 视频：首帧（最多 4 个），关掉抽帧设置时退回图标
+                            Flow {
+                                width: parent.width
+                                height: 70
+                                spacing: 6
+                                visible: modelData.kind === "video"
+
+                                Repeater {
+                                    model: modelData.kind === "video" ? modelData.items : []
+
+                                    Column {
+                                        required property var modelData
+                                        width: 96
+                                        spacing: 2
+
+                                        Image {
+                                            width: 84
+                                            height: 52
+                                            sourceSize.width: 168
+                                            sourceSize.height: 104
+                                            fillMode: Image.PreserveAspectCrop
+                                            asynchronous: true
+                                            cache: false
+                                            source: preview.videoFrameEnabled
+                                                    ? "image://videoframe/" + encodeURIComponent(modelData.path) : ""
+                                        }
+                                        Label {
+                                            width: parent.width
+                                            text: modelData.name
+                                            font.pixelSize: 9
+                                            color: "#e6e6e6"
+                                            elide: Text.ElideMiddle
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            acceptedButtons: Qt.LeftButton
+                                            onClicked: preview.selectPathRequested(modelData.path)
+                                            onDoubleClicked: preview.openPathRequested(modelData.path)
+                                        }
+                                    }
+                                }
+                            }
+
+                            /// 文本：第一个文件的前 10 行
+                            Column {
+                                width: parent.width
+                                spacing: 2
+                                visible: modelData.kind === "text"
+
+                                Label {
+                                    width: parent.width
+                                    text: modelData.items.length > 0 ? modelData.items[0].name : ""
+                                    font.pixelSize: 10
+                                    color: "#a8aeb4"
+                                    elide: Text.ElideMiddle
+                                }
+                                Label {
+                                    width: parent.width
+                                    text: {
+                                        const lines = String(preview.sectionTextSnippet).split("\n")
+                                        return lines.slice(0, 10).join("\n")
+                                    }
+                                    font.family: "Consolas"
+                                    font.pixelSize: 10
+                                    color: "#d0d0d0"
+                                    wrapMode: Text.NoWrap
+                                    elide: Text.ElideRight
+                                    maximumLineCount: 10
+                                }
+                            }
+
+                            /// 其余（pdf / office / 文件夹 / 程序 / 其他）：图标 + 名称
+                            Column {
+                                width: parent.width
+                                spacing: 2
+                                visible: modelData.kind !== "image" && modelData.kind !== "video"
+                                         && modelData.kind !== "text"
+
+                                Repeater {
+                                    model: (modelData.kind === "image" || modelData.kind === "video"
+                                            || modelData.kind === "text") ? [] : modelData.items
+
+                                    Row {
+                                        required property var modelData
+                                        width: sectionsColumn.width
+                                        height: 20
+                                        spacing: 6
+
+                                        Image {
+                                            width: 16
+                                            height: 16
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            sourceSize.width: 32
+                                            sourceSize.height: 32
+                                            asynchronous: true
+                                            source: "image://shell-icon-path/" + encodeURIComponent(modelData.path)
+                                        }
+                                        Label {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            width: parent.width - 26
+                                            text: modelData.name
+                                            font.pixelSize: 11
+                                            color: "#e6e6e6"
+                                            elide: Text.ElideMiddle
+                                        }
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            acceptedButtons: Qt.LeftButton
+                                            onClicked: preview.selectPathRequested(modelData.path)
+                                            onDoubleClicked: preview.openPathRequested(modelData.path)
+                                        }
+                                    }
+                                }
+                            }
+
+                            Label {
+                                visible: modelData.overflow > 0
+                                text: qsTr("还有 %1 项").arg(modelData.overflow)
+                                font.pixelSize: 10
+                                color: "#a8aeb4"
+                            }
+                        }
+                    }
+                }
+            }
+
+            SmoothScrollBar {
+                target: sectionsFlick
+                Layout.preferredWidth: 8
+            }
+        }
+
+        WheelHandler {
+            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+            onWheel: function (event) {
+                sectionsFlick.contentY = Math.max(0, Math.min(sectionsFlick.contentHeight - sectionsFlick.height,
+                                                              sectionsFlick.contentY - event.angleDelta.y * 0.5))
+                event.accepted = true
             }
         }
     }

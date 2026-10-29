@@ -19,6 +19,18 @@ Pane {
     property string previewPath: ""
     /// 预览的对象集合（同一选中集，多选聚合与图片查看器要用）：单路径表达不了"已选 N 项"。
     property var previewPaths: []
+    /// 选择集条目（path/name/isDir/size）：多类型混选分区预览用，来自模型内存，不 stat。
+    property var previewEntries: []
+    /// 混选分区与汇总（验收断言用）。
+    readonly property var previewSections: preview.sectionsState
+    readonly property var previewSummary: preview.summaryState
+    readonly property bool previewSectionsMode: preview.sectionsMode
+    /// 图片组缩略图的加载状态与 URL（验收断言用）。
+    readonly property var previewThumbStatus: preview.imageThumbState(8).statuses
+    readonly property var previewThumbUrls: preview.imageThumbState(3).urls
+
+    signal previewSelectRequested(string path)
+    signal previewOpenRequested(string path)
     /// 内容区是否展开。收起时整条边栏只剩右侧图标栏。
     property bool expanded: true
 
@@ -53,6 +65,9 @@ Pane {
                 Layout.fillHeight: true
                 filePath: sidebar.previewPath
                 previewPaths: sidebar.previewPaths
+                previewEntries: sidebar.previewEntries
+                onSelectPathRequested: function (path) { sidebar.previewSelectRequested(path) }
+                onOpenPathRequested: function (path) { sidebar.previewOpenRequested(path) }
             }
         }
 
