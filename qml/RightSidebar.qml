@@ -43,6 +43,10 @@ Pane {
     readonly property int previewImageRotation: preview.imageRotation
     readonly property bool previewImageFlipH: preview.imageFlipH
     readonly property bool previewImageFlipV: preview.imageFlipV
+    /// PDF 工具：位图渲染状态（loading/ok/failed）与当前文件页数（验收断言用）。
+    readonly property string previewPdfRenderStatus: preview.pdfRenderStatus
+    readonly property string previewPdfRenderError: preview.pdfRenderError
+    readonly property int previewPdfPageCount: preview.pdfPageCount
     /// DEV ONLY：切某组前后项（与左右键同一条函数）。
     function previewStepSection(kind, delta) { preview.stepSection(String(kind), Number(delta)) }
     /// DEV ONLY：分组视图滚到底/顶（截图排查用），返回 contentY/max。

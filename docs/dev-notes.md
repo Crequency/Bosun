@@ -831,6 +831,107 @@ v0.3.2 起 `view.showHidden` 与 `sidebar.width` 以 `<dataDir>/settings.json` �
   只复制不移动（旧目录保留，可回退）；
 - 想让隐藏项恢复默认（false）之外的行为，改设置窗口「视图 → 显示隐藏文件」，所有窗格即时生效。
 
+## 25. 视频预览：Qt Multimedia 的接线、两个 Qt6 陷阱与打包（2026-10-29）
+
+用户第 6 条「视频预览不能播放」这一轮的结论。视频段现在不是抽一帧，而是真的播放：
+`qml/VideoPreviewTool.qml`（自包含：MediaPlayer + VideoOutput + 播放/暂停、可拖动 seek、
+时间、静音/音量、失败降级）。面板只负责把它塞进工具栈：
+
+```qml
+VideoPreviewTool { currentPath: <视频绝对路径> }
+```
+
+### 25.1 把 Qt Multimedia 装进项目工具链（不要污染系统 Qt）
+
+Qt 6.8.3 的 aqt 安装包里**没有** Multimedia 模块，必须单独装。`scripts/bootstrap.ps1` 的
+「3b. Qt Multimedia」就是这条：
+
+```powershell
+# 装到临时目录，再按「缺什么补什么」合并进 .toolchain/qt/6.8.3/mingw_64
+aqt install-qt windows desktop 6.8.3 win64_mingw -m qtmultimedia -O .toolchain/qt/_multimedia_stage -b <mirror>
+```
+
+- **为什么不直接 `-O .toolchain/qt`**：那会把整个基础 Qt 一起再解一遍，一旦镜像给的是另一次
+  构建，就会出现「一半 DLL 新、一半旧」。实测同版本基础模块 hash 一致，但把「按缺补」作为
+  约束写进脚本，就不必依赖这个巧合；
+- 装完关键文件：`lib/cmake/Qt6Multimedia`、`bin/Qt6Multimedia{Quick}.dll`、
+  `plugins/multimedia/ffmpegmediaplugin.dll`、`qml/QtMultimedia/`、
+  `bin/avcodec-61 / avformat-61 / avutil-59 / swresample-5 / swscale-8`（FFmpeg 后端随模块一起发）；
+- `CMakeLists.txt` 里是 `find_package(... Multimedia)` + `target_link_libraries(... Qt6::Multimedia)`。
+
+### 25.2 陷阱一：Qt6 的 `VideoOutput` 既没有 `source`，也不能写 `videoSink`
+
+Qt5 的写法是 `VideoOutput { source: player }`；照抄到 Qt6 会直接让实例加载失败：
+`Cannot assign to non-existent property "source"`。而另一种常见建议
+`VideoOutput { videoSink: player.videoSink }` **同样不行**——查
+`qml/QtMultimedia/plugins.qmltypes` 可以看到：
+
+```
+Property { name: "videoSink"; read: "videoSink"; isReadonly: true; isConstant: true }
+```
+
+正确方向是**播放器推给 VideoOutput**（`MediaPlayer.videoOutput` 是可写的）：
+
+```qml
+MediaPlayer { id: videoPlayer; videoOutput: videoOutput }
+VideoOutput { id: videoOutput; fillMode: VideoOutput.PreserveAspectFit }
+```
+
+验证方式：`videoProbe` 会起播并采样 position；另外 `shot`/`--screenshot` **能抓到画面**——
+VideoOutput 走 Qt Quick 场景图渲染，不是原生子窗口，所以 `grabWindow` 抓得到（原生预览宿主才抓不到）。
+
+### 25.3 陷阱二：`QMediaPlayer.muted` 在 QML 里是 undefined，静音走 `AudioOutput.muted`
+
+`readonly property bool muted: videoPlayer.muted` 会刷
+`Unable to assign [undefined] to bool`（Qt6 里静音状态归 AudioOutput 管）。
+整条链路统一用 `AudioOutput { id: videoAudio; volume: 0.8 }`：读写 `videoAudio.muted`、
+用 `videoAudio.volume` 做音量滑块。
+
+### 25.4 状态机要点（踩过的两个顺序坑）
+
+- **`autoPlay: true` 会被自己的 `onCurrentPathChanged` 顶掉**：一开始写成「路径一变就 pause」，
+  结果 source 刚设好就被 pause，自动播放永远不生效。正确做法是只在路径变**空**（取消选中）时 pause；
+  切到另一个视频交给 source 变化 + autoPlay；
+- **两个落点必须互斥**：单文件属性区与分组视频段各一个 `Loader { active: ... }`，同一时刻只实例化
+  一份 VideoPreviewTool（也就只有一个 MediaPlayer / VideoOutput）。「同一时间只允许一个视频在播」
+  因此是结构保证，不需要全局协调；组件 `visible == false` 时也会 pause（面板常驻侧栏，不这么做会后台出声）。
+
+### 25.5 测试夹具（可复现）
+
+`D:\Temp\Bosun-Test\preview-mix\clip-01.mp4`（5 s / 1280x720 / h264+aac）与 `clip-02.mp4`：
+
+```powershell
+ffmpeg -y -f lavfi -i testsrc=size=1280x720:rate=30 -f lavfi -i sine=frequency=440 -t 5 \
+       -c:v libx264 -pix_fmt yuv420p -c:a aac D:\Temp\Bosun-Test\preview-mix\clip-01.mp4
+ffmpeg -y -f lavfi -i testsrc2=size=640x360:rate=25 -f lavfi -i sine=frequency=660 -t 3 \
+       -c:v libx264 -pix_fmt yuv420p -c:a aac D:\Temp\Bosun-Test\preview-mix\clip-02.mp4
+```
+
+没有 libx264 时装 `mpeg4`（`-c:v mpeg4`）也能被 FFmpeg 后端解码。
+
+### 25.6 打包：windeployqt 的 multimedia 插件落在 dist 根下
+
+`windeployqt` 会把多媒体插件放在 **`dist\Bosun\multimedia\`**，不是 `plugins\multimedia\`
+（平台插件同理：`platforms\` 直接在根下）。`scripts/package.ps1` 的断言按实际路径写，并额外用通配
+断言 FFmpeg 后端 DLL（`avcodec-*.dll` 等，文件名带版本号会随 Qt 升级变化）：
+
+- `Qt6Multimedia.dll` / `Qt6MultimediaQuick.dll`
+- `multimedia\ffmpegmediaplugin.dll`
+- `qml\QtMultimedia\qmldir`
+- `avcodec-*.dll` / `avformat-*.dll` / `avutil-*.dll` / `swresample-*.dll` / `swscale-*.dll`
+
+多媒体的体积代价：dist 目录从 69.4 MB 涨到 **95.3 MB**（multimedia 相关 22.7 MB / 14 个文件，
+其中 `avcodec-61.dll` 一个就 15.2 MB）。这是「自包含、不要求用户装 ffmpeg」的代价，接受。
+
+### 25.7 静默验证：`videoProbe`
+
+`{"cmd":"videoProbe"}` 会先让组件起播，再用**嵌套事件循环真等 1 秒**（播放位置靠解码线程 + 主线程
+回调推进，不转事件循环永远是 0），最后采样返回 `mediaStatus / playbackState / duration / position`。
+state 里同时带 `videoStatus / videoPlaybackState / videoDurationMs / videoPositionMs / videoPlaying /
+videoPath / videoError`（由 debug_bridge 按 `objectName: "videoPreviewTool"` 从窗口树直接读，
+面板与 Main.qml 不需要转发）。
+
+
 
 
 

@@ -427,6 +427,10 @@ ApplicationWindow {
                 "previewImageRotation": sidebar.previewImageRotation,
                 "previewImageFlipH": sidebar.previewImageFlipH,
                 "previewImageFlipV": sidebar.previewImageFlipV,
+                // PDF 工具：位图渲染状态 + 页数（PDF 已从原生子窗口改成 image://pdfpage）。
+                "previewPdfRenderStatus": sidebar.previewPdfRenderStatus,
+                "previewPdfRenderError": sidebar.previewPdfRenderError,
+                "previewPdfPageCount": sidebar.previewPdfPageCount,
                 "sidebarVisible": root.sidebarVisible,
                 "sidebarWidth": root.sidebarWidth,
                 "sidebarGeometry": [sidebar.x, sidebar.width],

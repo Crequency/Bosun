@@ -360,16 +360,21 @@ int runSelfTest()
         pool->release(slotB);
         check(pool->slotCount() == 0, QStringLiteral("previewPool: 全部释放后没有残留槽位"));
     }
+    qInfo().noquote() << "[selftest] preview section left";
 
     // 11. PDF 渲染（WinRT）+ 两级缓存：命中、分项耗时、LRU 淘汰、clearCaches
     {
+        qInfo().noquote() << "[selftest] pdf section entered";
         const QString fixture =
             QStringLiteral("D:/Temp/Bosun-Test/preview-mix/real-01.pdf");
         const QString other =
             QStringLiteral("D:/Temp/Bosun-Test/preview-mix/real-02.pdf");
         if (QFileInfo::exists(fixture)) {
+            qInfo().noquote() << "[selftest] pdf instance";
             PdfRender *pdf = PdfRender::instance();
+            qInfo().noquote() << "[selftest] pdf clearCaches";
             pdf->clearCaches();
+            qInfo().noquote() << "[selftest] pdf first render";
 
             const QVariantMap first = pdf->renderPageInfo(fixture, 0, 400);
             check(first.value(QStringLiteral("ok")).toBool(),

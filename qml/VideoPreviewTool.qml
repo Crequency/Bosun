@@ -53,7 +53,9 @@ Item {
     readonly property bool paused: videoPlayer.playbackState === MediaPlayer.PausedState
     readonly property int durationMs: videoPlayer.duration
     readonly property int positionMs: videoPlayer.position
-    readonly property bool muted: videoPlayer.muted
+    // Qt 6 里静音状态归 AudioOutput 管（QMediaPlayer::muted 是 Qt5 的遗留，取值可能是
+    // undefined，绑定到 bool 会刷警告）。整条链路统一走 AudioOutput。
+    readonly property bool muted: videoAudio.muted
     readonly property string timeText: tool.formatTime(videoPlayer.position)
                                         + " / " + tool.formatTime(videoPlayer.duration)
 
@@ -145,7 +147,9 @@ Item {
 
     /// 隐藏即停：组件被切走、分段被折叠、面板收起都会走到这里。
     onVisibleChanged: if (!visible) videoPlayer.pause()
-    onCurrentPathChanged: videoPlayer.pause()
+    /// 换到空路径（取消选中）时停；换到另一个视频不需要手工暂停——
+    /// source 变了 autoPlay 会自己接着播，这里多一次 pause 会把自动播放顶掉。
+    onCurrentPathChanged: if (tool.currentPath.length === 0) videoPlayer.pause()
     onProbePlayTickChanged: if (probePlayTick > 0) tool.play()
 
     VideoOutput {
@@ -233,12 +237,12 @@ Item {
         }
 
         IconButton {
-            iconName: (videoPlayer.muted || videoAudio.volume <= 0) ? "mute" : "volume"
+            iconName: (videoAudio.muted || videoAudio.volume <= 0) ? "mute" : "volume"
             size: 22
             iconSize: 12
-            toolTip: videoPlayer.muted ? qsTr("取消静音") : qsTr("静音")
+            toolTip: videoAudio.muted ? qsTr("取消静音") : qsTr("静音")
             focusPolicy: Qt.NoFocus
-            onClicked: videoPlayer.muted = !videoPlayer.muted
+            onClicked: videoAudio.muted = !videoAudio.muted
         }
 
         Slider {
@@ -250,7 +254,7 @@ Item {
             onMoved: {
                 videoAudio.volume = value
                 if (value > 0) {
-                    videoPlayer.muted = false
+                    videoAudio.muted = false
                 }
             }
         }

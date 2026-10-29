@@ -369,6 +369,13 @@ Pane {
     property string pdfHostStatus: "pending"
     /// 宿主给的人话状态（文件不存在 / 没有该扩展的处理器 / 启动失败 0x…）。
     property string pdfHostStatusText: ""
+    /// PDF 工具：位图渲染状态（loading / ok / failed）与当前文件的页数。
+    /// 与 pdfHostStatus 不是一回事：PDF 已改成 PdfRender 位图（image://pdfpage），不再走宿主。
+    property string pdfRenderStatus: "loading"
+    property string pdfRenderError: ""
+    property int pdfPageCount: 0
+    /// path → 当前页（多页 PDF 的页内翻页；切文件重置到 0）。
+    property var pdfPages: ({})
 
     /// 把某个 PDF/Office section 的容器挂到宿主池槽位上。
     /// 槽位由 section 自己 acquire（每 section 一个 IPreviewHandler + 独立子窗口），
@@ -520,6 +527,64 @@ Pane {
         imageFlipV = false
     }
 
+    /// PDF 当前页（path → 页号）。
+    function pdfPageOf(path) {
+        const page = pdfPages[String(path)]
+        return page === undefined ? 0 : Number(page)
+    }
+
+    /// 设置某 PDF 的当前页（夹到 [0, pageCount-1]）。
+    function setPdfPage(path, page) {
+        const name = String(path)
+        if (name.length === 0) {
+            return 0
+        }
+        const total = Math.max(1, pdfPageCount)
+        const next = Math.max(0, Math.min(total - 1, Math.round(Number(page) || 0)))
+        const map = ({})
+        for (const key in pdfPages) {
+            map[key] = pdfPages[key]
+        }
+        map[name] = next
+        pdfPages = map
+        return next
+    }
+
+    /// PDF 位图状态入口：Image.status 变化时调用。
+    /// ok 时向 C++ 问一次 renderPageInfo 拿页数（缓存命中 0–2ms）；failed 时把 error 文案存下来。
+    function updatePdfRenderState(path, page, width, imageStatus) {
+        if (String(path).length === 0) {
+            pdfRenderStatus = "loading"
+            pdfRenderError = ""
+            pdfPageCount = 0
+            return
+        }
+        if (imageStatus === Image.Loading || imageStatus === Image.Null) {
+            pdfRenderStatus = "loading"
+            return
+        }
+        if (imageStatus === Image.Error) {
+            const failed = pdfRender.renderPageInfo(String(path), Number(page) || 0,
+                                                    Math.max(64, Math.round(Number(width) || 0)))
+            pdfRenderStatus = "failed"
+            pdfRenderError = failed && failed.error ? String(failed.error) : qsTr("PDF 渲染失败")
+            return
+        }
+        const info = pdfRender.renderPageInfo(String(path), Number(page) || 0,
+                                              Math.max(640, Math.round(Number(width) || 0)))
+        if (!info || info.ok !== true) {
+            pdfRenderStatus = "failed"
+            pdfRenderError = info && info.error ? String(info.error) : qsTr("PDF 渲染失败")
+            if (info && info.pageCount !== undefined) {
+                pdfPageCount = Number(info.pageCount) || 0
+            }
+            return
+        }
+        pdfRenderStatus = "ok"
+        pdfRenderError = ""
+        pdfPageCount = Number(info.pageCount) || 1
+    }
+
     /// 验收用：每段 { kind, height, expanded }（toolResize/toolExpand 的直接断言依据）。
     readonly property var toolsState: {
         const out = []
@@ -538,15 +603,33 @@ Pane {
             return ({ "ok": false, "visible": false })
         }
         const max = Math.max(0, sectionsFlick.contentHeight - sectionsFlick.height)
-        sectionsFlick.contentY = String(where) === "bottom" ? max : 0
+        const target = String(where) === "bottom" ? max
+                     : (String(where) === "mid" ? Math.round(max / 2) : 0)
+        sectionsFlick.contentY = target
         return ({ "ok": true, "contentY": sectionsFlick.contentY, "max": max })
     }
 
     /// 切某一组的前后一项。**翻页按钮、左右键、DEV 探针都走这一个函数。**
     function stepSection(kind, delta) {
-        if (String(kind) === "image") {
+        if (String(kind) === "image" || String(kind) === "pdf") {
             // 组内翻页也是"换文件"：旋转/镜像复位，避免角度错位到下一张。
             resetImageTransform()
+        }
+        // PDF 多页：左右键先在页内翻页，到首/末页再切文件（与阅读器语义一致）。
+        // 页数来自 renderPageInfo；单页 PDF 或未知页数时直接走"切文件"。
+        if (String(kind) === "pdf") {
+            const path = sectionCurrentPath("pdf")
+            const total = Math.max(1, pdfPageCount)
+            const current = pdfPageOf(path)
+            const target = current + Math.sign(delta)
+            if (path.length > 0 && total > 1 && target >= 0 && target < total) {
+                setPdfPage(path, target)
+                focusSection("pdf")
+                return
+            }
+            if (path.length > 0) {
+                setPdfPage(path, 0)
+            }
         }
         const size = sectionSize(kind)
         if (size <= 1) {
@@ -1266,9 +1349,9 @@ Pane {
                             readonly property string kind: modelData.kind
                             readonly property int index: preview.sectionIndexOf(modelData.kind)
                             readonly property bool focused: preview.sectionFocus === modelData.kind
-                            /// PDF/Office 用宿主池槽位：每个 section 一个，acquire 一次到销毁。
-                            readonly property bool needsNative: modelData.kind === "pdf"
-                                                                 || modelData.kind === "office"
+                            /// 只有 Office 还用宿主池槽位（PDF 改成 PdfRender 位图，滚动天然跟随，
+                            /// 不再 acquire 原生子窗口——那是"PDF 滚动不跟随"的根因）。
+                            readonly property bool needsNative: modelData.kind === "office"
                             property int slotId: 0
                             /// 展开某段时其它段整体隐藏（Column 里 invisible 不占位）。
                             visible: preview.expandedKind.length === 0
@@ -1349,10 +1432,21 @@ Pane {
                                     }
                                     Label {
                                         visible: sectionColumn.kind === "pdf" || sectionColumn.kind === "office"
-                                        text: preview.pdfHostStatus === "ready"
-                                              ? qsTr("· 原生预览") : qsTr("· 原生预览未就绪（占位）")
+                                        /// PDF 是位图渲染（pdfRenderStatus），Office 仍走原生宿主（pdfHostStatus）——
+                                        /// 两套状态别混：PDF 段再显示"原生预览未就绪"就和画面自相矛盾了。
+                                        text: sectionColumn.kind === "pdf"
+                                              ? (preview.pdfRenderStatus === "ok"
+                                                 ? qsTr("· 位图渲染")
+                                                 : (preview.pdfRenderStatus === "failed"
+                                                    ? qsTr("· 渲染失败")
+                                                    : qsTr("· 渲染中")))
+                                              : (preview.pdfHostStatus === "ready"
+                                                 ? qsTr("· 原生预览") : qsTr("· 原生预览未就绪（占位）"))
                                         font.pixelSize: 10
-                                        color: preview.pdfHostStatus === "ready" ? "#8a9096" : "#e9a23b"
+                                        color: (sectionColumn.kind === "pdf"
+                                                ? preview.pdfRenderStatus === "ok"
+                                                : preview.pdfHostStatus === "ready")
+                                               ? "#8a9096" : "#e9a23b"
                                         anchors.verticalCenter: parent.verticalCenter
                                     }
                                 }
@@ -1622,6 +1716,104 @@ Pane {
                                                 yScale: preview.imageFlipV ? -1 : 1
                                             }
                                         ]
+                                    }
+                                }
+
+                                /// PDF：PdfRender 把当前页渲染成位图，作为普通 QML Image 显示——
+                                /// 滚动天然跟随，不再挂原生子窗口（那是"PDF 滚动不跟随"的根因）。
+                                /// 旋转/镜像与图片工具共用 imageRotation/imageFlipH/imageFlipV；
+                                /// 90/270 时宽高对调，避免旋转后的包围盒超出卡片。
+                                Item {
+                                    id: pdfView
+                                    anchors.fill: parent
+                                    anchors.margins: 8
+                                    visible: sectionColumn.kind === "pdf"
+
+                                    readonly property bool quarterTurn: preview.imageRotation === 90
+                                                                       || preview.imageRotation === 270
+                                    /// 位图宽度：容器宽 × dpr，封顶 1600（再高只是白烧 CPU/内存）。
+                                    readonly property int targetWidth: Math.min(1600, Math.max(64,
+                                        Math.round((quarterTurn ? height : width)
+                                                   * (Screen.devicePixelRatio || 1))))
+                                    readonly property int pageIndex: preview.pdfPageOf(sectionColumn.currentPath)
+                                    /// 必须判 kind：Image 的 source 不受 visible 约束，不加判断时
+                                    /// info/image 段也会拿自己的 currentPath 去请求 image://pdfpage/，
+                                    /// 于是 photo-00.png 被当成 PDF 丢进 WinRT 渲染器直接崩溃。
+                                    readonly property string sourceUrl: sectionColumn.kind === "pdf"
+                                        && sectionColumn.currentPath.length > 0
+                                        ? "image://pdfpage/" + encodeURIComponent(sectionColumn.currentPath)
+                                          + "?page=" + pageIndex + "&width=" + targetWidth
+                                        : ""
+
+                                    Image {
+                                        id: pdfImage
+                                        anchors.centerIn: parent
+                                        width: pdfView.quarterTurn ? pdfView.height : pdfView.width
+                                        height: pdfView.quarterTurn ? pdfView.width : pdfView.height
+                                        fillMode: Image.PreserveAspectFit
+                                        asynchronous: true
+                                        cache: false
+                                        source: pdfView.sourceUrl
+                                        transform: [
+                                            Rotation {
+                                                origin.x: pdfImage.width / 2
+                                                origin.y: pdfImage.height / 2
+                                                angle: preview.imageRotation
+                                            },
+                                            Scale {
+                                                origin.x: pdfImage.width / 2
+                                                origin.y: pdfImage.height / 2
+                                                xScale: preview.imageFlipH ? -1 : 1
+                                                yScale: preview.imageFlipV ? -1 : 1
+                                            }
+                                        ]
+                                        onStatusChanged: preview.updatePdfRenderState(
+                                                            sectionColumn.currentPath,
+                                                            pdfView.pageIndex,
+                                                            pdfView.targetWidth,
+                                                            status)
+                                    }
+
+                                    /// 加载中：页号 + 一句人话（PDF 首渲染可能要几十 ms）。
+                                    Label {
+                                        anchors.centerIn: parent
+                                        visible: sectionColumn.kind === "pdf"
+                                                 && preview.pdfRenderStatus === "loading"
+                                        text: qsTr("正在渲染 PDF 第 %1 页…").arg(pdfView.pageIndex + 1)
+                                        font.pixelSize: 10
+                                        color: "#a8aeb4"
+                                    }
+
+                                    /// 失败：兜底图标 + renderPageInfo 给的 error 文案。
+                                    Column {
+                                        anchors.centerIn: parent
+                                        spacing: 6
+                                        width: parent.width - 24
+                                        visible: sectionColumn.kind === "pdf"
+                                                 && preview.pdfRenderStatus === "failed"
+
+                                        Image {
+                                            anchors.horizontalCenter: parent.horizontalCenter
+                                            width: 32
+                                            height: 32
+                                            sourceSize.width: 64
+                                            sourceSize.height: 64
+                                            asynchronous: true
+                                            source: "image://shell-icon-path/"
+                                                    + encodeURIComponent(sectionColumn.currentPath)
+                                        }
+                                        Label {
+                                            anchors.horizontalCenter: parent.horizontalCenter
+                                            width: parent.width
+                                            horizontalAlignment: Text.AlignHCenter
+                                            text: preview.pdfRenderError.length > 0
+                                                  ? preview.pdfRenderError : qsTr("PDF 渲染失败")
+                                            font.pixelSize: 10
+                                            color: "#e9a23b"
+                                            wrapMode: Text.Wrap
+                                            maximumLineCount: 3
+                                            elide: Text.ElideRight
+                                        }
                                     }
                                 }
 
