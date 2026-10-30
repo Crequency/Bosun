@@ -63,8 +63,12 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path .toolchain/qt | Out-Null
-          python -m aqt install-qt windows desktop $env:QT_VERSION $env:QT_ARCH --outputdir .toolchain/qt
+          # Qt Multimedia 必须显式指定：CMakeLists 里有 find_package(Qt6 ... Multimedia)（视频预览用），
+          # 少了这个模块 configure 会以 "Failed to find required Qt component Multimedia" 直接失败。
+          python -m aqt install-qt windows desktop $env:QT_VERSION $env:QT_ARCH --modules qtmultimedia --outputdir .toolchain/qt
           if ($LASTEXITCODE -ne 0) { throw "aqt install-qt 失败 ($LASTEXITCODE)" }
+          $mmCfg = ".toolchain/qt/$env:QT_VERSION/mingw_64/lib/cmake/Qt6Multimedia/Qt6MultimediaConfig.cmake"
+          if (-not (Test-Path $mmCfg)) { throw "Qt Multimedia 模块缺失：$mmCfg" }
           python -m aqt install-tool windows desktop $env:MINGW_TOOL --outputdir .toolchain/qt
           if ($LASTEXITCODE -ne 0) { throw "aqt install-tool 失败 ($LASTEXITCODE)" }
 
