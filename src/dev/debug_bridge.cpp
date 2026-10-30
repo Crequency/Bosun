@@ -510,6 +510,18 @@ QByteArray DebugBridge::Impl::dispatch(const QByteArray &line, DebugBridge *self
         return QJsonDocument(reply).toJson(QJsonDocument::Compact);
     }
 
+    if (cmd == u"pdfThumbProbe"_s) {
+        // DEV ONLY：PDF 封面渲染探针（首次/缓存命中两次耗时、PNG 字节数、页数）。
+        WebSurface *surface = WebSurface::instance();
+        if (surface == nullptr) {
+            return fail(u"no web surface"_s);
+        }
+        const QString path = request.value(u"path"_s).toString();
+        reply.insert(u"ok"_s, true);
+        reply.insert(u"result"_s, QJsonValue::fromVariant(surface->pdfThumbProbe(path)));
+        return QJsonDocument(reply).toJson(QJsonDocument::Compact);
+    }
+
     if (cmd == u"webProbe"_s) {
         // DEV ONLY：WebSurface 的自检报告（state/bounds/requests/commandCount/acceleratorCount）。
         // requests 里能看到页面实际请求的 /file/... 路径，用它断言"内容确实渲染了"。

@@ -78,6 +78,10 @@ public:
     /// 所以 Web 后端的视觉验收只能走这个入口。
     Q_INVOKABLE bool captureToFile(const QString &path);
 
+    /// 同步渲染一次 PDF 首页封面（DEV/验收用）：{ok,bytes,ms,pages,width,height,secondMs,error}。
+    /// HTTP 侧 /pdfthumb 走异步 + deferral，不会用这个入口阻塞 GUI。
+    Q_INVOKABLE QVariantMap pdfThumbProbe(const QString &path);
+
     /// 纯函数：白名单按键 → action 名（空串 = 放行）。自测用它覆盖 Handled 分支。
     Q_INVOKABLE QString acceleratorAction(int virtualKey, bool control, bool alt, bool shift) const;
 

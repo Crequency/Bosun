@@ -1,8 +1,10 @@
 #include "platform/web_surface.h"
 
+#include "platform/pdf_render.h"
 #include "platform/webview2_abi.h"
 
 #include <QCoreApplication>
+#include <QBuffer>
 #include <QDateTime>
 #include <QDir>
 #include <QEventLoop>
@@ -16,7 +18,9 @@
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QTimer>
+#include <QThread>
 #include <QUrl>
+#include <QUrlQuery>
 #include <QVariantList>
 #include <QVariantMap>
 
@@ -26,6 +30,7 @@
 
 #include <cstring>
 #include <functional>
+#include <thread>
 #include <vector>
 #include <memory>
 
@@ -270,6 +275,12 @@ struct WebSurface::Private
     void onAcceleratorKey(ICoreWebView2AcceleratorKeyPressedEventArgs *args);
     void onWebMessage(ICoreWebView2WebMessageReceivedEventArgs *args);
     void serveResource(ICoreWebView2WebResourceRequestedEventArgs *args);
+    void servePdfAsync(ICoreWebView2WebResourceRequestedEventArgs *args, const QString &path,
+                       const QString &kind, int page, int width);
+    void finishPdfResponse(ICoreWebView2WebResourceRequestedEventArgs *args,
+                           ICoreWebView2Deferral *deferral, const QString &kind,
+                           const QString &path, int page, int width, const QImage &image,
+                           const QString &error, qint64 elapsedMs, int pages);
     void postSelection();
     void closeSurface(bool removeUserData);
     void setState(const QString &state);
@@ -1027,6 +1038,38 @@ void WebSurface::Private::serveResource(ICoreWebView2WebResourceRequestedEventAr
             body = "not found";
             contentType = QStringLiteral("text/plain");
         }
+    } else if (path.startsWith(QStringLiteral("/pdfthumb/"))
+               || path.startsWith(QStringLiteral("/pdfinfo/"))) {
+        // PDF 封面/信息端点：和 /file/ 共用同一套白名单；渲染走 deferral + 后台线程，
+        // 资源回调立刻返回，不再阻塞 GUI（PdfRender 单页 600-1000ms）。
+        const bool isThumb = path.startsWith(QStringLiteral("/pdfthumb/"));
+        const QString encoded =
+            QUrl::fromPercentEncoding(path.mid(isThumb ? 10 : 9).toUtf8());
+        if (!isPathAllowedInternal(encoded)) {
+            statusCode = 403;
+            reason = QStringLiteral("Forbidden");
+            body = "403 path is not under an allowed root";
+            contentType = QStringLiteral("text/plain");
+        } else {
+            int pageIndex = 0;
+            int targetWidth = 360;
+            if (isThumb) {
+                const QUrlQuery query(url);
+                bool ok = false;
+                const int queryPage = query.queryItemValue(QStringLiteral("page")).toInt(&ok);
+                if (ok && queryPage >= 0) {
+                    pageIndex = queryPage;
+                }
+                const int queryWidth = query.queryItemValue(QStringLiteral("w")).toInt(&ok);
+                if (ok) {
+                    targetWidth = qBound(160, queryWidth, 1200);
+                }
+            }
+            servePdfAsync(args, encoded, isThumb ? QStringLiteral("thumb") : QStringLiteral("info"),
+                          pageIndex, targetWidth);
+            request->Release();
+            return;
+        }
     } else if (path.startsWith(QStringLiteral("/file/"))) {
         const QString decoded = QUrl::fromPercentEncoding(path.mid(6).toUtf8());
         if (!isPathAllowedInternal(decoded)) {
@@ -1117,6 +1160,147 @@ void WebSurface::Private::serveResource(ICoreWebView2WebResourceRequestedEventAr
                      ? QStringLiteral("bytes %1-%2/%3").arg(rangeStart).arg(rangeEnd).arg(body.size())
                      : QString());
     requestLog.append(entry);
+}
+
+void WebSurface::Private::servePdfAsync(
+    ICoreWebView2WebResourceRequestedEventArgs *args, const QString &path, const QString &kind,
+    int page, int width)
+{
+    if (args == nullptr) {
+        return;
+    }
+    // 用 deferral 把响应延后到后台渲染完成：资源回调必须尽快返回，否则 GUI 卡住。
+    ICoreWebView2Deferral *deferral = nullptr;
+    if (FAILED(args->GetDeferral(&deferral)) || deferral == nullptr) {
+        return;
+    }
+    args->AddRef();
+    const QString targetPath = path;
+    const QString targetKind = kind;
+    const int targetPage = page;
+    const int targetWidth = width;
+    std::thread([this, args, deferral, targetPath, targetKind, targetPage, targetWidth]() {
+        const qint64 started = QDateTime::currentMSecsSinceEpoch();
+        QString renderError;
+        QImage image;
+        if (targetKind == QStringLiteral("info")) {
+            // 首页原始尺寸（targetWidth 0 = 页面原始宽度，受 1600 上限保护）。
+            image = PdfRender::instance()->renderPage(targetPath, 0, 0, &renderError);
+        } else {
+            image = PdfRender::instance()->renderPage(targetPath, targetPage, targetWidth,
+                                                      &renderError);
+        }
+        const int pages = PdfRender::instance()->lastPageCount();
+        const qint64 elapsed = QDateTime::currentMSecsSinceEpoch() - started;
+        QMetaObject::invokeMethod(
+            owner,
+            [this, args, deferral, targetKind, targetPath, targetPage, targetWidth, image,
+             renderError, elapsed, pages]() {
+                finishPdfResponse(args, deferral, targetKind, targetPath, targetPage, targetWidth,
+                                  image, renderError, elapsed, pages);
+            },
+            Qt::QueuedConnection);
+    }).detach();
+}
+
+void WebSurface::Private::finishPdfResponse(
+    ICoreWebView2WebResourceRequestedEventArgs *args, ICoreWebView2Deferral *deferral,
+    const QString &kind, const QString &path, int page, int width, const QImage &image,
+    const QString &error, qint64 elapsedMs, int pages)
+{
+    if (args == nullptr) {
+        if (deferral != nullptr) {
+            deferral->Release();
+        }
+        return;
+    }
+
+    QByteArray body;
+    QString contentType = QStringLiteral("text/plain; charset=utf-8");
+    QString reason = QStringLiteral("OK");
+    int statusCode = 200;
+
+    const bool pageOutOfRange = image.isNull() && pages > 0 && page >= pages;
+    const bool timedOut = image.isNull() && elapsedMs > 5000;
+    if (!image.isNull()) {
+        if (kind == QStringLiteral("info")) {
+            QJsonObject info;
+            info.insert(QStringLiteral("ok"), true);
+            info.insert(QStringLiteral("pages"), pages);
+            info.insert(QStringLiteral("width"), image.width());
+            info.insert(QStringLiteral("height"), image.height());
+            body = QJsonDocument(info).toJson(QJsonDocument::Compact);
+            contentType = QStringLiteral("application/json");
+        } else {
+            QBuffer buffer(&body);
+            buffer.open(QIODevice::WriteOnly);
+            if (!image.save(&buffer, "PNG")) {
+                statusCode = 500;
+                reason = QStringLiteral("Internal Server Error");
+                body = "png encode failed";
+            } else {
+                contentType = QStringLiteral("image/png");
+            }
+        }
+    } else {
+        statusCode = pageOutOfRange ? 416 : (timedOut ? 504 : 500);
+        reason = pageOutOfRange ? QStringLiteral("Range Not Satisfiable")
+                                : (timedOut ? QStringLiteral("Gateway Timeout")
+                                            : QStringLiteral("Internal Server Error"));
+        if (kind == QStringLiteral("info")) {
+            QJsonObject info;
+            info.insert(QStringLiteral("ok"), false);
+            info.insert(QStringLiteral("status"), statusCode);
+            info.insert(QStringLiteral("error"), error.isEmpty() ? reason : error);
+            body = QJsonDocument(info).toJson(QJsonDocument::Compact);
+            contentType = QStringLiteral("application/json");
+        } else {
+            body = (error.isEmpty() ? reason : error).toUtf8();
+        }
+    }
+
+    const QString headersJson =
+        QStringLiteral("{\"Content-Type\":\"%1\",\"Cache-Control\":\"no-store\",\"Content-Length\":\"%2\"}")
+            .arg(jsonEscape(contentType))
+            .arg(body.size());
+    IStream *stream = SHCreateMemStream(reinterpret_cast<const BYTE *>(body.constData()),
+                                        static_cast<UINT>(body.size()));
+    if (stream != nullptr && environment != nullptr) {
+        ICoreWebView2WebResourceResponse *response = nullptr;
+        const HRESULT createResult = environment->CreateWebResourceResponse(
+            stream, statusCode, toWide(reason).c_str(), toWide(headersJson).c_str(), &response);
+        if (SUCCEEDED(createResult) && response != nullptr) {
+            args->put_Response(response);
+            response->Release();
+        }
+    }
+    if (stream != nullptr) {
+        stream->Release();
+    }
+
+    QJsonObject entry;
+    entry.insert(QStringLiteral("url"),
+                 QStringLiteral("https://bosun.local/%1/…").arg(kind == QStringLiteral("info")
+                                                                    ? QStringLiteral("pdfinfo")
+                                                                    : QStringLiteral("pdfthumb")));
+    entry.insert(QStringLiteral("range"), QString());
+    entry.insert(QStringLiteral("status"), statusCode);
+    entry.insert(QStringLiteral("bytes"), body.size());
+    entry.insert(QStringLiteral("contentRange"), QString());
+    entry.insert(QStringLiteral("note"),
+                 QStringLiteral("%1 page=%2 w=%3 ms=%4 pages=%5")
+                     .arg(path)
+                     .arg(page)
+                     .arg(width)
+                     .arg(elapsedMs)
+                     .arg(pages));
+    requestLog.append(entry);
+
+    if (deferral != nullptr) {
+        deferral->Complete();
+        deferral->Release();
+    }
+    args->Release();
 }
 
 void WebSurface::Private::closeSurface(bool removeUserData)
@@ -1457,6 +1641,45 @@ QVariantMap WebSurface::probeReport() const
                       ? QDateTime::currentMSecsSinceEpoch() - d->lastActivityMs
                       : -1);
     return report;
+}
+
+QVariantMap WebSurface::pdfThumbProbe(const QString &path)
+{
+    QVariantMap result;
+    if (!d->isPathAllowedInternal(path)) {
+        result.insert(QStringLiteral("ok"), false);
+        result.insert(QStringLiteral("status"), 403);
+        result.insert(QStringLiteral("error"), QStringLiteral("403 path is not under an allowed root"));
+        return result;
+    }
+    const qint64 firstStarted = QDateTime::currentMSecsSinceEpoch();
+    QString error;
+    const QImage first = PdfRender::instance()->renderPage(path, 0, 360, &error);
+    const qint64 firstMs = QDateTime::currentMSecsSinceEpoch() - firstStarted;
+    const int pages = PdfRender::instance()->lastPageCount();
+
+    QByteArray bytes;
+    QBuffer buffer(&bytes);
+    buffer.open(QIODevice::WriteOnly);
+    if (!first.isNull()) {
+        first.save(&buffer, "PNG");
+    }
+
+    // 第二次必须走页缓存（键含宽度 360，不会污染主预览尺寸）。
+    const qint64 secondStarted = QDateTime::currentMSecsSinceEpoch();
+    QString secondError;
+    PdfRender::instance()->renderPage(path, 0, 360, &secondError);
+    const qint64 secondMs = QDateTime::currentMSecsSinceEpoch() - secondStarted;
+
+    result.insert(QStringLiteral("ok"), !first.isNull());
+    result.insert(QStringLiteral("bytes"), bytes.size());
+    result.insert(QStringLiteral("ms"), firstMs);
+    result.insert(QStringLiteral("secondMs"), secondMs);
+    result.insert(QStringLiteral("pages"), pages);
+    result.insert(QStringLiteral("width"), first.width());
+    result.insert(QStringLiteral("height"), first.height());
+    result.insert(QStringLiteral("error"), first.isNull() ? error : QString());
+    return result;
 }
 
 QString WebSurface::acceleratorAction(int virtualKey, bool control, bool alt, bool shift) const
