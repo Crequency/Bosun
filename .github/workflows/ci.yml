@@ -1,5 +1,10 @@
-# Bosun 日常 CI：main 分支的提交与 PR 只做 configure + build + --self-test，
-# 不打包、不发 Release（发布走 release.yml，由 v*.*.* tag 触发）。
+# Bosun 手动 CI：只在需要时手动触发（Actions → CI → Run workflow）。
+#
+# 为什么不再跟随 push / PR 自动运行：日常推 main 的每次提交都会在 CI 里完整装一遍 Qt + MinGW
+# 再构建、自测，既慢又会往邮箱里塞一堆失败通知。现在约定：
+#   - 推送 v*.*.* tag → 由 release.yml 构建、自测、打包并发布（它内部已经跑 configure + build + --self-test）；
+#   - 其余情况（含推 main、开 PR）→ 不自动跑任何 workflow；
+#   - 需要临时验证流水线时 → 手动 Run workflow。
 #
 # 工具链安装方式与 release.yml 一致（aqt 装到 .toolchain/qt，复用仓库里的 CMakePresets.json
 # 和 scripts/env.ps1），两份 workflow 因此能共用同一份 Qt 缓存。
@@ -7,10 +12,6 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
