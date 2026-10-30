@@ -479,14 +479,30 @@ int runSelfTest()
               QStringLiteral("webSurface: 非白名单按键放行"));
 
         surface->setAllowedRoots({QStringLiteral("D:/Temp/Bosun-Test")});
-        check(surface->isPathAllowed(QStringLiteral("D:/Temp/Bosun-Test/preview-mix/real-01.pdf")),
-              QStringLiteral("webSurface: 白名单内路径允许"));
-        check(!surface->isPathAllowed(QStringLiteral("C:/Windows/win.ini")),
-              QStringLiteral("webSurface: 越权 1（C:/Windows）被拒"));
-        check(!surface->isPathAllowed(QStringLiteral("D:/Temp/Other/x.png")),
-              QStringLiteral("webSurface: 越权 2（非根目录）被拒"));
+        // task-78：白名单归一化 5 条断言。
+        // 1) 正/反斜杠必须一致（同一路径两种写法都允许）。
+        const bool forwardAllowed =
+            surface->isPathAllowed(QStringLiteral("D:/Temp/Bosun-Test/preview-mix/real-01.pdf"));
+        const bool backslashAllowed =
+            surface->isPathAllowed(QStringLiteral("D:\\Temp\\Bosun-Test\\preview-mix\\real-01.pdf"));
+        check(forwardAllowed && backslashAllowed,
+              QStringLiteral("webSurface: 正/反斜杠白名单结果一致"));
+        // 2) 大小写不敏感（Windows 路径）。
+        check(surface->isPathAllowed(
+                  QStringLiteral("d:/TEMP/bosun-test/PREVIEW-MIX/real-01.pdf")),
+              QStringLiteral("webSurface: 白名单大小写不敏感"));
+        // 3) .. 清理后仍在根内 → 允许；清到根外 → 拒绝。
+        check(surface->isPathAllowed(
+                  QStringLiteral("D:/Temp/Bosun-Test/preview-mix/../preview-mix/real-01.pdf")),
+              QStringLiteral("webSurface: .. 清理后仍在根内"));
         check(!surface->isPathAllowed(QStringLiteral("D:/Temp/Bosun-Test/../secret.txt")),
-              QStringLiteral("webSurface: 越权 3（.. 上跳）被拒"));
+              QStringLiteral("webSurface: .. 上跳出根被拒"));
+        // 4) 根匹配必须是「前缀 + 分隔符」：D:/Temp/Bosun-Test2 不能算在根内。
+        check(!surface->isPathAllowed(QStringLiteral("D:/Temp/Bosun-Test2/x.png")),
+              QStringLiteral("webSurface: D:/x2 同名前缀必须被拒"));
+        // 5) 完全越权路径仍然 403。
+        check(!surface->isPathAllowed(QStringLiteral("C:/Windows/win.ini")),
+              QStringLiteral("webSurface: 越权路径（C:/Windows）被拒"));
 
         QQuickWindow window;
         window.resize(800, 600);

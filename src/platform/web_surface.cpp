@@ -109,6 +109,19 @@ QString jsonEscape(const QString &text)
     return escaped;
 }
 
+/// 白名单比较用的路径归一化：**所有路径与白名单根都走这里**。
+/// cleanPath 之前先 fromNativeSeparators，保证正/反斜杠输入结果一致；
+/// 然后去掉尾部多余分隔符（盘符根 "D:/" 保留成 "D:"，匹配时靠「前缀 + '/'」）。
+QString normalizedPathForCompare(const QString &path)
+{
+    QString normalized = QDir::fromNativeSeparators(path.trimmed());
+    normalized = QDir::cleanPath(normalized);
+    while (normalized.size() > 2 && normalized.endsWith(QLatin1Char('/'))) {
+        normalized.chop(1);
+    }
+    return normalized;
+}
+
 bool parseRange(const QString &header, qint64 total, qint64 *start, qint64 *end)
 {
     static const QRegularExpression pattern(QStringLiteral("bytes=(\\d*)-(\\d*)"));
@@ -965,22 +978,27 @@ void WebSurface::Private::postSelection()
 
 bool WebSurface::Private::isPathAllowedInternal(const QString &absolutePath) const
 {
-    if (absolutePath.isEmpty()) {
+    if (absolutePath.trimmed().isEmpty()) {
         return false;
     }
-    const QString cleaned = QDir::cleanPath(QDir::fromNativeSeparators(absolutePath));
-    if (!QDir::isAbsolutePath(cleaned)) {
+    // 待校验路径与白名单集合都过同一个归一化函数，避免一边正斜杠一边反斜杠时
+    // 前缀比较失败（task-78 的 403 就是 /pdfthumb 传反斜杠路径触发的）。
+    const QString candidate = normalizedPathForCompare(absolutePath);
+    if (candidate.isEmpty() || !QDir::isAbsolutePath(candidate)) {
         return false;
     }
     for (const QString &root : allowedRoots) {
-        const QString cleanedRoot = QDir::cleanPath(QDir::fromNativeSeparators(root));
-        if (cleanedRoot.isEmpty()) {
+        const QString normalizedRoot = normalizedPathForCompare(root);
+        if (normalizedRoot.isEmpty()) {
             continue;
         }
-        if (cleaned.compare(cleanedRoot, Qt::CaseInsensitive) == 0) {
+        if (candidate.compare(normalizedRoot, Qt::CaseInsensitive) == 0) {
             return true;
         }
-        if (cleaned.startsWith(cleanedRoot + QLatin1Char('/'), Qt::CaseInsensitive)) {
+        // 根匹配必须是「前缀 + 分隔符」：D:/Temp/Bosun-Test 不能放行 D:/Temp/Bosun-Test2。
+        if (candidate.size() > normalizedRoot.size()
+            && candidate.startsWith(normalizedRoot, Qt::CaseInsensitive)
+            && candidate.at(normalizedRoot.size()) == QLatin1Char('/')) {
             return true;
         }
     }

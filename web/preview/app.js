@@ -20,7 +20,9 @@
     indexes: {},      // kind -> 当前第几项
     expanded: "",     // 展开的 kind；空串 = 无
     focused: "",      // 聚焦的 kind：←/→ 归它
-    image: { rotation: 0, flipH: false, flipV: false, zoom: 1 }
+    image: { rotation: 0, flipH: false, flipV: false, zoom: 1 },
+    /// PDF：fullscreen 是"预览窗格内覆盖层"，不是浏览器全屏；embed 只在打开时才创建。
+    pdf: { fullscreen: false, pages: 0 }
   };
 
   /// 资源请求计数：我们自己"写 src"的次数（精确），外加浏览器资源条目数做交叉验证。
@@ -62,6 +64,10 @@
 
   const stack = document.getElementById("stack");
 
+  /// kind → 工具节点缓存（含 PDF 覆盖层）。
+  /// 用 var：boot() 期间 setSelection 会先调到 closePdfFullscreen，const 的 TDZ 会抛 ReferenceError。
+  var nodes = {};
+
   function isMock() { return new URLSearchParams(location.search).get("mock") === "1"; }
 
   /// 资源基址。WebView2 宿主会注入 window.__bosunConfig.baseUrl（虚拟主机 https://bosun.local），
@@ -99,6 +105,20 @@
     let unit = 0;
     while (scaled >= 1024 && unit < units.length - 1) { scaled /= 1024; unit += 1; }
     return (scaled >= 100 ? scaled.toFixed(0) : scaled.toFixed(1)) + " " + units[unit];
+  }
+
+  /// PDF 封面图与页数端点（宿主提供；mock 下走本地占位）。
+  function coverUrl(item) {
+    if (item.coverSrc) { return item.coverSrc; }
+    const path = String(item.path || "");
+    const suffix = "/pdfthumb/" + encodeURIComponent(path) + "?page=0&w=360";
+    return BASE ? BASE + suffix : suffix;
+  }
+
+  function infoUrl(item) {
+    const path = String(item.path || "");
+    const suffix = "/pdfinfo/" + encodeURIComponent(path);
+    return BASE ? BASE + suffix : suffix;
   }
 
   function fileUrl(item) {
@@ -221,28 +241,170 @@
     return wrap;
   }
 
+  /// PDF 默认态：封面图 + 名称/大小/页数 + 右下「全屏预览」提示。
+  /// <embed> 默认**不创建**（省内存，也避免没点开就拉整份 PDF）。
+  function buildPdfCard(node, tool) {
+    const item = tool.items[tool.index];
+    const card = el("div", "pdf-card");
+    const cover = el("img", "pdf-cover");
+    cover.alt = item.name || "";
+    cover.addEventListener("error", function () { cover.classList.add("placeholder-cover"); });
+    card.appendChild(cover);
+
+    const meta = el("div", "pdf-meta");
+    const name = el("div", "name", item.name || "");
+    const sub = el("div", "sub", prettySize(item.size) + (item.pages ? " · " + item.pages + " 页" : ""));
+    meta.appendChild(name);
+    meta.appendChild(sub);
+    card.appendChild(meta);
+    card.appendChild(el("div", "pdf-hint", "全屏预览 ⤢"));
+
+    card.addEventListener("click", function () { openPdfFullscreen(); });
+    node.body.appendChild(card);
+
+    // 覆盖层：结构先建好，<embed> 等打开时才塞进去。
+    const overlay = el("div", "pdf-fs");
+    const bar = el("div", "pdf-fs-bar");
+    const barName = el("span", "name", item.name || "");
+    const pager = el("div", "pager");
+    const prev = el("button", "", "‹");
+    const label = el("span", "", "");
+    const next = el("button", "", "›");
+    prev.addEventListener("click", function (event) { event.stopPropagation(); step("pdf", -1); });
+    next.addEventListener("click", function (event) { event.stopPropagation(); step("pdf", 1); });
+    pager.appendChild(prev);
+    pager.appendChild(label);
+    pager.appendChild(next);
+    const closeBtn = el("button", "icon-btn", "✕");
+    closeBtn.title = "关闭全屏预览（Esc）";
+    closeBtn.addEventListener("click", function (event) { event.stopPropagation(); closePdfFullscreen(); });
+    bar.appendChild(barName);
+    bar.appendChild(pager);
+    bar.appendChild(closeBtn);
+    const fsBody = el("div", "pdf-fs-body");
+    overlay.appendChild(bar);
+    overlay.appendChild(fsBody);
+    node.body.appendChild(overlay);
+
+    node.pdf = { card: card, cover: cover, name: name, sub: sub, overlay: overlay,
+                 barName: barName, pagerLabel: label, prev: prev, next: next,
+                 fsBody: fsBody, embed: null, path: "" };
+    updatePdfCard(node, tool);
+    return card;
+  }
+
+  /// 更新封面卡片（只在当前文件变化时换 src / 文本）。
+  function updatePdfCard(node, tool) {
+    const item = tool.items[tool.index];
+    const pdf = node.pdf;
+    if (!pdf) { return; }
+    const key = itemKey(item);
+    if (pdf.path !== key) {
+      pdf.path = key;
+      assignSrc(pdf.cover, coverUrl(item), "pdf-cover");
+      pdf.name.textContent = item.name || "";
+      pdf.barName.textContent = item.name || "";
+    }
+    const pages = item.pages ? String(item.pages) + " 页" : (state.pdf.pages > 0 ? state.pdf.pages + " 页" : "");
+    const sub = prettySize(item.size) + (pages ? " · " + pages : "");
+    if (pdf.sub.textContent !== sub) { pdf.sub.textContent = sub; }
+    pdf.pagerLabel.textContent = (tool.index + 1) + " / " + tool.count;
+    pdf.prev.disabled = tool.index <= 0;
+    pdf.next.disabled = tool.index >= tool.count - 1;
+  }
+
+  /// 打开"窗格内全屏"：这时才创建 <embed> 交给 Chromium 阅读器。
+  function openPdfFullscreen() {
+    const node = nodes.pdf;
+    if (!node || !node.pdf) { return false; }
+    const tool = tools().find(function (entry) { return entry.kind === "pdf"; });
+    if (!tool) { return false; }
+    const item = tool.items[tool.index];
+    const pdf = node.pdf;
+    if (!pdf.embed) {
+      pdf.embed = document.createElement("embed");
+      pdf.embed.type = "application/pdf";
+      pdf.fsBody.appendChild(pdf.embed);
+    }
+    assignSrc(pdf.embed, fileUrl(item), "pdf");
+    pdf.overlay.classList.add("open");
+    state.pdf.fullscreen = true;
+    return true;
+  }
+
+  /// 关闭并**销毁** embed（释放 Chromium 阅读器占的内存）。
+  function closePdfFullscreen() {
+    const node = nodes.pdf;
+    state.pdf.fullscreen = false;
+    if (!node || !node.pdf) { return false; }
+    const pdf = node.pdf;
+    pdf.overlay.classList.remove("open");
+    if (pdf.embed) {
+      pdf.embed.removeAttribute("src");
+      if (pdf.embed.parentNode) { pdf.embed.parentNode.removeChild(pdf.embed); }
+      pdf.embed = null;
+    }
+    return true;
+  }
+
   /// PDF：复用同一个 <embed> 节点，只在当前文件真的换了的时候写 src。
   /// 为什么：每次 render 新建 embed / 重设 src，Chromium 会把整份 PDF 重新拉一遍
   /// （实测过选 3 个 pdf 被请求 60+ 次）。
+  /// PDF 默认态：封面图 + 名称/大小/页数 + 右下「全屏预览」提示。
+  /// <embed> 不在这里创建——只有点开窗格内全屏才创建，关掉立刻销毁。
+  /// 封面失败（宿主 /pdfthumb 对部分 PDF 会 0x80048207）时退化成占位卡片 + 琥珀提示，
+  /// 并且**不禁用全屏**（Chromium 往往仍能渲染）。
   function renderPdfBody(tool) {
     const item = tool.items[tool.index];
-    if (item.noEmbed) {
-      return renderPlaceholder("PDF 由 Chromium 内置阅读器渲染（需要宿主提供资源地址）", "📕");
-    }
-    let embed = media.pdf && media.pdf.node;
-    if (!embed) {
-      embed = document.createElement("embed");
-      embed.type = "application/pdf";
-      media.pdf = { node: embed, path: "" };
-    }
-    const key = itemKey(item);
-    if (media.pdf.path !== key) {
-      media.pdf.path = key;
-      assignSrc(embed, fileUrl(item), "pdf");
-    }
-    const wrap = el("div", "embed-wrap");
-    wrap.appendChild(embed);
-    return wrap;
+    const card = el("div", "pdf-card");
+
+    const cover = el("img", "pdf-cover");
+    cover.alt = item.name || "";
+    cover.addEventListener("load", function () { state.pdf.coverState = "ok"; });
+    cover.addEventListener("error", function () {
+      state.pdf.coverState = "failed";
+      cover.style.display = "none";
+      const ph = el("div", "pdf-cover placeholder-cover", "📕");
+      ph.style.width = "72px";
+      ph.style.height = "96px";
+      card.insertBefore(ph, cover.nextSibling);
+      if (!card.querySelector(".pdf-cover-warn")) {
+        card.appendChild(el("div", "pdf-cover-warn", "封面不可用，可点击全屏查看"));
+      }
+    });
+    cover.src = coverUrl(item);
+    card.appendChild(cover);
+    state.pdf.coverState = cover.complete ? (cover.naturalWidth > 0 ? "ok" : "failed") : "loading";
+
+    const meta = el("div", "pdf-meta");
+    meta.appendChild(el("div", "name", item.name || ""));
+    const pages = item.pages ? item.pages + " 页" : "—";
+    meta.appendChild(el("div", "sub", prettySize(item.size) + " · " + pages));
+    card.appendChild(meta);
+    card.appendChild(el("div", "pdf-hint", "全屏预览 ⤢"));
+    card.addEventListener("click", function () { openPdfFullscreen(item); });
+
+    const overlay = el("div", "pdf-fs");
+    const bar = el("div", "pdf-fs-bar");
+    const barName = el("span", "name", item.name || "");
+    const closeBtn = el("button", "icon-btn", "✕");
+    closeBtn.title = "关闭全屏预览（Esc）";
+    closeBtn.addEventListener("click", function (event) { event.stopPropagation(); closePdfFullscreen(); });
+    const prev = el("button", "icon-btn", "‹");
+    const next = el("button", "icon-btn", "›");
+    prev.addEventListener("click", function (event) { event.stopPropagation(); step("pdf", -1); });
+    next.addEventListener("click", function (event) { event.stopPropagation(); step("pdf", 1); });
+    bar.appendChild(barName);
+    bar.appendChild(prev);
+    bar.appendChild(next);
+    bar.appendChild(closeBtn);
+    const fsBody = el("div", "pdf-fs-body");
+    overlay.appendChild(bar);
+    overlay.appendChild(fsBody);
+    card.appendChild(overlay);
+
+    media.pdfCard = { card: card, overlay: overlay, body: fsBody, embed: null, path: "" };
+    return card;
   }
 
   function renderPlaceholder(text, glyph) {
@@ -481,6 +643,7 @@
       return old && itemKey(old) === itemKey(item) && old.size === item.size;
     });
     if (same) { return state.items.length; }
+    closePdfFullscreen();
     state.items = next;
     state.indexes = {};
     if (state.expanded && !tools().some(function (tool) { return tool.kind === state.expanded; })) {
@@ -506,6 +669,7 @@
   }
 
   document.addEventListener("keydown", function (event) {
+    if (event.key === "Escape" && state.pdf.fullscreen) { closePdfFullscreen(); event.preventDefault(); return; }
     if (event.key === "Escape" && state.expanded) { expandTool(state.expanded); event.preventDefault(); return; }
     if ((event.key === "ArrowLeft" || event.key === "ArrowRight") && state.focused) {
       const handled = step(state.focused, event.key === "ArrowRight" ? 1 : -1);
@@ -516,7 +680,8 @@
   window.__bosunTest = { getState: getState, step: step, resizeTool: resizeTool, expandTool: expandTool,
                          transform: transform, setSelection: setSelection,
                          getRequestCount: getRequestCount, resetRequestCount: resetRequestCount,
-                         getLayout: getLayout };
+                         getLayout: getLayout,
+                         openPdfFullscreen: openPdfFullscreen, closePdfFullscreen: closePdfFullscreen };
 
   window.addEventListener("resize", function () { render(); });
 
