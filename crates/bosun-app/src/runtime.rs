@@ -148,6 +148,8 @@ impl RuntimeState {
             .expect("runtime panel poisoned")
             .clone()
             .unwrap_or_default();
+        // 队列状态自己带锁，直接问它：state 与 fileOpState 于是不可能各说各话。
+        let io = bosun_win::file_ops::snapshot();
 
         json!({
             // --- 新线字段：探针协议按这些断言 ---
@@ -192,6 +194,27 @@ impl RuntimeState {
             "dropProbeCount": self.drop_probe_count.load(Ordering::Relaxed),
             "lastDropMs": self.last_drop_ms.load(Ordering::Relaxed),
             "dragThreshold": bosun_win::drag_drop::DRAG_THRESHOLD_PX as f64,
+            // --- M2b2b1 文件操作队列：计数 + 当前进度（与 fileOpState 同源） ---
+            "fileOps": {
+                "pending": io.pending,
+                "running": if io.running.is_some() { 1 } else { 0 },
+                "done": io.done,
+                "failed": io.failed,
+            },
+            "ioProgress": match &io.running {
+                Some(progress) => json!({
+                    "opId": progress.op_id,
+                    "kind": progress.kind,
+                    "currentName": progress.current_name,
+                    "currentIndex": progress.current_index,
+                    "totalItems": progress.total_items,
+                    "bytesDone": progress.bytes_done,
+                    "bytesTotal": progress.bytes_total,
+                    "failed": progress.failed,
+                    "phase": progress.phase,
+                }),
+                None => Value::Null,
+            },
             // --- 旧线同名字段，脚本与人工对照都还在用 ---
             "windowGeometry": window_geometry,
             "windowSize": window_size,

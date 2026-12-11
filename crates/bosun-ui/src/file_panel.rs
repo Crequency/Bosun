@@ -21,10 +21,12 @@ use bosun_core::{
     DirModel, Entry, EntryError, EntrySource, FsSource, Location, PaneState, SortKey, SortSpec,
     SESSION_SELECTION_LIMIT,
 };
-use bosun_win::drag_drop::{self, DragOutcome, DropEffect, DropReport};
+use bosun_win::drag_drop::{self, DragOutcome, DropEffect};
+use bosun_win::file_ops::{self, OpResult, Progress};
 use bosun_win::shell_icons::{CacheStats, IconVariant};
 use gpui::{
-    canvas, div, point, px, uniform_list, AnyElement, Bounds, ClickEvent, Context, ExternalPaths,
+    canvas, div, point, px, relative, uniform_list, AnyElement, Bounds, ClickEvent, Context,
+    ExternalPaths,
     FileDropEvent, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, ScrollStrategy,
     SharedString, StatefulInteractiveElement, Styled, UniformListScrollHandle, Window,
@@ -274,6 +276,12 @@ pub struct FilePanel {
     status_message: Option<String>,
     /// 拖出时的条目数，只用于状态栏文案。
     drag_item_count: usize,
+    /// 当前文件操作的进度（来自 bosun_win::file_ops 的快照）；None = 队列空闲，浮层隐藏。
+    io_progress: Option<Progress>,
+    /// 上次看到的队列版本号：变了才重建浮层与状态栏文案。
+    io_version: u64,
+    /// 已经写进状态栏的结果 opId，避免同一条结果被重复播报。
+    io_seen_result: u64,
     pub dirty: bool,
 }
 
@@ -319,6 +327,9 @@ impl FilePanel {
             suppress_click_row: None,
             status_message: None,
             drag_item_count: 0,
+            io_progress: None,
+            io_version: 0,
+            io_seen_result: 0,
             dirty: false,
         };
 
@@ -1148,8 +1159,11 @@ impl FilePanel {
         cx.notify();
     }
 
-    /// 外部文件落在列表上（GPUI 的 on_drop 入口）。**这里与 dropTargetProbe 共用
-    /// drag_drop::apply_drop**，落盘、重名改名、错误收集只有一份实现。
+    /// 外部文件落在列表上（GPUI 的 on_drop 入口）。
+    ///
+    /// M2b2b1 起**不再在 UI 线程同步落盘**：交给 bosun_win 的 IFileOperation 队列
+    /// （专用 STA 线程），大文件复制不会冻界面，还能取消。进度与结果由
+    /// `poll_file_ops` 回到浮层/状态栏；同步的 `drag_drop::apply_drop` 只留给探针做兜底。
     pub(crate) fn external_drop(&mut self, paths: &ExternalPaths, cx: &mut Context<RootView>) {
         self.drop_hover = None;
         self.drag_press = None;
@@ -1165,16 +1179,49 @@ impl FilePanel {
             .collect();
         let modifiers = drag_drop::current_modifiers();
         let effect = drag_drop::resolve_effect(&sources, &target, modifiers);
-        match drag_drop::apply_drop(&sources, &target, effect) {
-            Ok(report) => {
-                self.status_message = Some(drop_status(&report));
-                if report.completed() > 0 {
-                    self.refresh_from_shell(cx);
+        let count = sources.len();
+        let verb = match effect {
+            DropEffect::Copy => "复制",
+            DropEffect::Move => "移动",
+        };
+        let op = match effect {
+            DropEffect::Copy => file_ops::Op::copy(sources, target),
+            DropEffect::Move => file_ops::Op::move_to(sources, target),
+        };
+        self.status_message = Some(match file_ops::submit(op) {
+            Ok(_) => format!("{verb} {count} 项已加入队列"),
+            Err(err) => format!("拖入失败：{err}"),
+        });
+        cx.notify();
+    }
+
+    /// 轮询 IFileOperation 队列：更新浮层进度，并在结果落地时写一句状态栏。
+    /// 返回"队列还忙不忙"，主循环据此把刷新间隔从 200ms 提到 15ms。
+    pub fn poll_file_ops(&mut self, cx: &mut Context<RootView>) -> bool {
+        let snapshot = file_ops::snapshot();
+        if snapshot.version != self.io_version {
+            self.io_version = snapshot.version;
+            self.io_progress = snapshot.running.clone();
+            if let Some(result) = snapshot.recent.last() {
+                if result.op_id > self.io_seen_result {
+                    self.io_seen_result = result.op_id;
+                    self.status_message = Some(file_op_status(result));
+                    // 只有真的动了当前目录才重新枚举：10 万项目录的枚举不该被无关操作触发。
+                    if self.target_is_current(&result.folder)
+                        && (result.completed > 0 || result.cancelled)
+                    {
+                        self.refresh_from_shell(cx);
+                    }
                 }
             }
-            Err(err) => self.status_message = Some(format!("拖入失败：{err}")),
+            cx.notify();
         }
-        cx.notify();
+        !snapshot.idle()
+    }
+
+    /// 队列里还有活（含排队未开始的），主循环用它决定轮询频率。
+    pub fn file_ops_busy(&self) -> bool {
+        file_ops::is_busy()
     }
 
     pub(crate) fn path_text(&self) -> Option<String> {
@@ -1507,23 +1554,28 @@ impl FilePanel {
     }
 }
 
-/// 状态栏文案：复制/移动了多少、多少项因重名改了名、多少项失败。
-fn drop_status(report: &DropReport) -> String {
-    let verb = match report.effect {
-        DropEffect::Copy => "复制",
-        DropEffect::Move => "移动",
-    };
-    let mut text = format!("已{verb} {} 项", report.completed());
-    if !report.renamed.is_empty() {
-        text.push_str(&format!(
-            "（{} 项重名，已加 \" - 副本\"）",
-            report.renamed.len()
-        ));
+/// 状态栏文案：IFileOperation 一条操作的结果（成功/取消/失败 + 耗时 + 真实落成的名字）。
+fn file_op_status(result: &OpResult) -> String {
+    let verb = file_ops::OpKind::parse(&result.kind)
+        .map(|kind| kind.verb_cn())
+        .unwrap_or("操作");
+    if result.cancelled {
+        return format!("{verb}已取消（完成 {} 项）", result.completed);
     }
-    if !report.failed.is_empty() {
-        text.push_str(&format!("，{} 项失败", report.failed.len()));
+    if result.ok {
+        let mut text = format!("已{verb} {} 项 · {} ms", result.completed, result.elapsed_ms);
+        // 删除的 created 是回收站里的内部名（$RZxxxx.txt），播报出来只会让人困惑。
+        if !result.created.is_empty() && result.kind != "delete" {
+            let shown = result.created.iter().take(3).cloned().collect::<Vec<_>>();
+            text.push_str("：");
+            text.push_str(&shown.join("、"));
+        }
+        return text;
     }
-    text
+    match &result.error {
+        Some(error) => format!("{verb}失败：{error}"),
+        None => format!("{verb}失败（{} 项未完成）", result.failed),
+    }
 }
 
 fn band_rect(band: &BandDrag) -> (f32, f32, f32, f32) {
@@ -1809,6 +1861,13 @@ pub fn render(root: &mut RootView, window: &mut Window, cx: &mut Context<RootVie
         )
     });
 
+    // 进度浮层：只在 IFileOperation 队列有活时出现，绝对定位在列表底部，不占布局高度。
+    let io_overlay = root
+        .panel
+        .io_progress
+        .clone()
+        .map(|progress| file_op_overlay(&progress, mica, cx));
+
     let bounds_canvas = canvas(
         move |bounds, _window, _cx| {
             bounds_handle.set(Some(bounds));
@@ -1884,7 +1943,130 @@ pub fn render(root: &mut RootView, window: &mut Window, cx: &mut Context<RootVie
                 .child(list)
                 .children(band_overlay)
                 .children(drop_overlay)
+                .children(io_overlay)
                 .child(bounds_canvas),
+        )
+        .into_any_element()
+}
+
+/// 进度浮层：动词 + 当前文件名 + 条目序号 + 进度条 + 取消按钮 + 错误计数。
+///
+/// 只读 io_progress（由 poll_file_ops 从队列快照写入），渲染里不改任何状态；
+/// 取消按钮只置队列的取消请求，真正的取消发生在下一次 sink 回调（见 bosun_win::file_ops）。
+fn file_op_overlay(progress: &Progress, mica: bool, cx: &mut Context<RootView>) -> AnyElement {
+    let verb = file_ops::OpKind::parse(&progress.kind)
+        .map(|kind| kind.verb_cn())
+        .unwrap_or("操作");
+    let total = progress.total_items.max(1);
+    let index = progress.current_index.min(total);
+    // 字节进度优先（复制/移动有字节，删除/重命名没有）；没有字节时退回条目比例。
+    let ratio = if progress.bytes_total > 0 {
+        (progress.bytes_done as f32 / progress.bytes_total as f32).clamp(0.0, 1.0)
+    } else {
+        index as f32 / total as f32
+    };
+    let percent = (ratio * 100.0).round() as u32;
+    let name = if progress.current_name.is_empty() {
+        "准备中…".to_string()
+    } else {
+        progress.current_name.clone()
+    };
+    let mut detail = format!("{index}/{total} · {percent}%");
+    if progress.bytes_total > 0 {
+        detail.push_str(&format!(
+            " · {} / {}",
+            bosun_core::entry::format_size(progress.bytes_done),
+            bosun_core::entry::format_size(progress.bytes_total)
+        ));
+    }
+    if progress.failed > 0 {
+        detail.push_str(&format!(" · {} 项失败", progress.failed));
+    }
+
+    div()
+        .id("file-op-progress")
+        .absolute()
+        .left(px(0.0))
+        .bottom(px(0.0))
+        .w_full()
+        .flex()
+        .flex_col()
+        .bg(theme::chrome_background(mica))
+        // 顶部 1px 分隔线就是"浮层与列表的分界"，比整圈边框更贴近系统进度条观感。
+        .child(div().h(px(1.0)).w_full().bg(theme::divider()))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px(px(12.0))
+                .py(px(7.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(12.0))
+                                .text_color(theme::text_primary())
+                                .child(SharedString::from(format!("{verb}中 · {name}"))),
+                        )
+                        .child(
+                            div()
+                                .id("file-op-cancel")
+                                .h(px(22.0))
+                                .px(px(10.0))
+                                .flex()
+                                .items_center()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(theme::accent())
+                                .text_size(px(12.0))
+                                .text_color(theme::accent())
+                                .on_click(cx.listener(|root, _event: &ClickEvent, _window, cx| {
+                                    file_ops::request_abort();
+                                    root.panel.status_message = Some("正在取消…".to_string());
+                                    cx.notify();
+                                }))
+                                .child(SharedString::from("取消")),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .h(px(4.0))
+                                .rounded_md()
+                                .bg(theme::divider())
+                                .child(
+                                    div()
+                                        .h(px(4.0))
+                                        .w(relative(ratio))
+                                        .rounded_md()
+                                        .bg(theme::accent()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .whitespace_nowrap()
+                                .text_size(px(11.0))
+                                .text_color(theme::text_secondary())
+                                .child(SharedString::from(detail)),
+                        ),
+                ),
         )
         .into_any_element()
 }

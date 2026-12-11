@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use serde_json::json;
 use windows::core::PCWSTR;
@@ -695,6 +696,124 @@ fn collect(data_dir: &str) -> Vec<Check> {
                     .collect::<Vec<_>>()
             ),
             Err(err) => err.clone(),
+        },
+    ));
+
+    // 30. IFileOperation 队列：连续提交 3 个复制，串行执行、按提交顺序出结果、文件真的到齐。
+    //     队列是单 STA 线程 + 自有消息泵，"串行"在这里是结构保证，但必须用观测证明。
+    let ops_root = TempDir::new("file-ops");
+    let ops_src = ops_root.path.join("src");
+    let ops_dst = ops_root.path.join("dst");
+    let _ = std::fs::create_dir_all(&ops_src);
+    let ops_target = ops_dst.to_string_lossy().into_owned();
+    let mut submitted: Vec<u64> = Vec::new();
+    let mut submit_error = String::new();
+    for index in 0..3 {
+        let path = ops_src.join(format!("serial-{index}.txt"));
+        let _ = std::fs::write(&path, format!("payload-{index}"));
+        match bosun_win::file_ops::submit(bosun_win::file_ops::Op::copy(
+            vec![path.to_string_lossy().into_owned()],
+            &ops_target,
+        )) {
+            Ok(op_id) => submitted.push(op_id),
+            Err(err) => submit_error = err,
+        }
+    }
+    let queue_idle = bosun_win::file_ops::wait_idle(Duration::from_secs(30));
+    let serial_files = (0..3)
+        .all(|index| ops_dst.join(format!("serial-{index}.txt")).is_file());
+    // 顺序：队列里只可能有一条 STA 线程，所以结果的 opId 必须严格递增且包含这 3 条。
+    let queue_ordered = queue_idle
+        .recent
+        .windows(2)
+        .all(|pair| pair[0].op_id < pair[1].op_id);
+    let queue_matched: Vec<u64> = queue_idle
+        .recent
+        .iter()
+        .map(|result| result.op_id)
+        .filter(|op_id| submitted.contains(op_id))
+        .collect();
+    let serial_ok = submit_error.is_empty()
+        && submitted.len() == 3
+        && queue_idle.idle()
+        && serial_files
+        && queue_ordered
+        && queue_matched == submitted
+        && queue_idle.recent.iter().all(|result| result.ok);
+    checks.push(check(
+        "fileOp: 队列串行执行 3 个复制",
+        serial_ok,
+        format!(
+            "submitted={submitted:?} matched={queue_matched:?} ordered={queue_ordered}              files={serial_files} idle={} submitError={submit_error:?}",
+            queue_idle.idle()
+        ),
+    ));
+
+    // 31. 冲突策略：rename 生成 " - 副本" 且原文件不动；overwrite 真的替换内容。
+    let conflict_src = ops_src.join("conflict.txt");
+    let _ = std::fs::write(&conflict_src, b"v1");
+    let conflict_dst = ops_dst.join("conflict.txt");
+    let _ = std::fs::write(&conflict_dst, b"old");
+    let conflict_item = vec![conflict_src.to_string_lossy().into_owned()];
+    let rename_request = bosun_win::file_ops::Op::copy(conflict_item.clone(), &ops_target)
+        .with_collision(bosun_win::file_ops::Collision::Rename);
+    let _ = bosun_win::file_ops::submit(rename_request);
+    let _ = bosun_win::file_ops::wait_idle(Duration::from_secs(30));
+    let copy_name = ops_dst.join("conflict - 副本.txt");
+    let rename_kept = std::fs::read(&conflict_dst)
+        .map(|bytes| bytes == b"old")
+        .unwrap_or(false)
+        && copy_name.is_file();
+    let overwrite_request = bosun_win::file_ops::Op::copy(conflict_item, &ops_target)
+        .with_collision(bosun_win::file_ops::Collision::Overwrite);
+    let _ = bosun_win::file_ops::submit(overwrite_request);
+    let overwrite_idle = bosun_win::file_ops::wait_idle(Duration::from_secs(30));
+    let overwritten = std::fs::read(&conflict_dst)
+        .map(|bytes| bytes == b"v1")
+        .unwrap_or(false)
+        && overwrite_idle.recent.last().map(|result| result.ok).unwrap_or(false);
+    checks.push(check(
+        "fileOp: 冲突策略 rename/overwrite",
+        rename_kept && overwritten,
+        format!(
+            "rename 未覆盖={rename_kept}（副本 {}）overwrite 覆盖={overwritten}",
+            copy_name.display()
+        ),
+    ));
+
+    // 32. 取消：预置取消请求后提交，操作必须在起点中止，且不留半个文件。
+    //     真实的"复制中途取消"只能人手点（或 200MB 探针），自检要的是**确定性**。
+    let cancel_src = ops_src.join("cancel.bin");
+    let _ = std::fs::write(&cancel_src, vec![7u8; 8192]);
+    let cancel_dst = ops_root.path.join("cancel-dst");
+    let _ = std::fs::create_dir_all(&cancel_dst);
+    bosun_win::file_ops::request_abort();
+    let cancel_id = bosun_win::file_ops::submit(bosun_win::file_ops::Op::copy(
+        vec![cancel_src.to_string_lossy().into_owned()],
+        cancel_dst.to_string_lossy().into_owned(),
+    ));
+    let cancel_idle = bosun_win::file_ops::wait_idle(Duration::from_secs(30));
+    let expected_cancel_id = *cancel_id.as_ref().unwrap_or(&0);
+    let cancelled = cancel_idle
+        .recent
+        .iter()
+        .rev()
+        .find(|result| result.op_id == expected_cancel_id);
+    let cancel_ok = matches!(&cancelled, Some(result) if result.cancelled && !result.ok)
+        && !cancel_dst.join("cancel.bin").exists()
+        && cancel_idle.idle();
+    checks.push(check(
+        "fileOp: 取消（预置请求 → 起点中止）",
+        cancel_ok,
+        match (&cancelled, &cancel_id) {
+            (Some(result), Ok(op_id)) => format!(
+                "opId={op_id} cancelled={} ok={} 残留={}",
+                result.cancelled,
+                result.ok,
+                cancel_dst.join("cancel.bin").exists()
+            ),
+            (_, Err(err)) => format!("提交失败: {err}"),
+            (None, Ok(op_id)) => format!("opId={op_id} 结果缺失"),
         },
     ));
 

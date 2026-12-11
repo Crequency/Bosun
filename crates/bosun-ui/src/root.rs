@@ -48,7 +48,9 @@ impl RootView {
         // 15ms 轮询一次，拿到就 notify；枚举和图标都闲下来时降到 200ms，避免空转。
         cx.spawn(async move |this, cx| loop {
             let busy = match this.update(cx, |root, _| {
-                root.panel.is_loading() || root.panel.icons_busy()
+                root.panel.is_loading()
+                    || root.panel.icons_busy()
+                    || root.panel.file_ops_busy()
             }) {
                 Ok(busy) => busy,
                 Err(_) => break,
@@ -61,6 +63,7 @@ impl RootView {
                 .update(cx, |root, cx| {
                     root.panel.poll_loader(cx);
                     root.panel.poll_icons(cx);
+                    root.panel.poll_file_ops(cx);
                 })
                 .is_err()
             {

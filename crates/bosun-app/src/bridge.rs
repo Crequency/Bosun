@@ -28,7 +28,16 @@
 //!   {"cmd":"dropTargetProbe","paths":[...],"target":"D:/Temp/x","effect":"copy|move"}
 //!                                                 -> {"ok":true,"result":{copied,moved,renamed,...}}
 //!   {"cmd":"dropHover","row":0,"effect":"copy"}   -> {"ok":true,"result":{...}}（截图高亮）
+//!   {"cmd":"fileOp","action":"copy|move|delete|rename|createFolder","items":[...],
+//!    "target":"...","collision":"rename|overwrite|ask","permanent":false}
+//!                                                 -> {"ok":true,"opId":N}
+//!   {"cmd":"fileOpState"}                         -> {"ok":true,"result":{pending,running,done,...,recent}}
+//!   {"cmd":"fileOpWait","timeoutMs":30000}        -> {"ok":true,"result":{idle,timedOut,last,recent,...}}
+//!   {"cmd":"fileOpAbort"}                         -> {"ok":true,"result":{requested,running}}
 //!   {"cmd":"quit"}                                -> {"ok":true} 然后退出
+//!
+//! fileOp* 四条命令**不走主线程**：队列有自己的 STA 工作线程，管道线程直接问它，
+//! 所以 fileOpWait 可以等满 timeoutMs，也不会和 UI 的 10s 响应超时打架。
 //!
 //! 三条实现约束：
 //! 1. **非法命令不能让管道断开**：任何反序列化失败都回 {"ok":false,"error":...} 后继续读下一行；
@@ -57,6 +66,7 @@ use windows::Win32::System::Pipes::{
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 
+use bosun_win::file_ops::{Collision, Op, OpKind, OpResult, Progress, QueueSnapshot};
 use bosun_ui::file_panel::MenuTarget;
 use bosun_ui::RootView;
 
@@ -258,6 +268,33 @@ pub enum Request {
         #[serde(default)]
         effect: Option<String>,
     },
+    /// IFileOperation 队列操作（拷贝/移动/删除/重命名/新建文件夹）。
+    #[serde(rename = "fileOp")]
+    FileOp {
+        action: String,
+        #[serde(default)]
+        items: Vec<String>,
+        #[serde(default)]
+        target: Option<String>,
+        /// rename|overwrite|ask；省略时按 rename（自动化安全）。
+        #[serde(default)]
+        collision: Option<String>,
+        /// 只对 delete 生效：true = 永久删除，不进回收站。
+        #[serde(default)]
+        permanent: bool,
+    },
+    /// 队列与当前操作进度。
+    #[serde(rename = "fileOpState")]
+    FileOpState,
+    /// 等到队列空闲；timeoutMs 省略时 30s。
+    #[serde(rename = "fileOpWait")]
+    FileOpWait {
+        #[serde(rename = "timeoutMs", default = "default_wait_timeout")]
+        timeout_ms: u64,
+    },
+    /// 取消当前操作（或预置取消，见 file_ops 的消费语义）。
+    #[serde(rename = "fileOpAbort")]
+    FileOpAbort,
     Quit,
 }
 
@@ -593,6 +630,45 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 |respond| UiCommand::DropHover { row, effect, respond },
                 commands,
             )
+        }
+        Request::FileOp {
+            action,
+            items,
+            target,
+            collision,
+            permanent,
+        } => match build_file_op(&action, items, target, collision, permanent) {
+            Ok(op) => match bosun_win::file_ops::submit(op) {
+                Ok(op_id) => json!({ "ok": true, "opId": op_id }).to_string(),
+                Err(err) => error_json(err),
+            },
+            Err(err) => error_json(err),
+        },
+        Request::FileOpState => result_json(file_op_state_json()),
+        Request::FileOpWait { timeout_ms } => {
+            // 上限 5 分钟：探针再久也没有意义，卡死的管道比超时更难查。
+            let timeout = Duration::from_millis(timeout_ms.min(300_000));
+            let started = Instant::now();
+            let snapshot = bosun_win::file_ops::wait_idle(timeout);
+            result_json(json!({
+                "idle": snapshot.idle(),
+                "timedOut": !snapshot.idle(),
+                "waitedMs": started.elapsed().as_millis() as u64,
+                "pending": snapshot.pending,
+                "running": snapshot.running.is_some(),
+                "done": snapshot.done,
+                "failed": snapshot.failed,
+                "cancelled": snapshot.cancelled,
+                "last": snapshot.recent.last().map(op_result_json),
+                "recent": snapshot.recent.iter().map(op_result_json).collect::<Vec<_>>(),
+            }))
+        }
+        Request::FileOpAbort => {
+            let requested = bosun_win::file_ops::request_abort();
+            result_json(json!({
+                "requested": requested,
+                "running": bosun_win::file_ops::snapshot().running.is_some(),
+            }))
         }
         Request::Quit => dispatch(|respond| UiCommand::Quit { respond }, commands),
     }
@@ -1108,6 +1184,111 @@ fn hwnd_of(window: &gpui::Window) -> Option<isize> {
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// fileOpWait 的缺省等待时长。
+fn default_wait_timeout() -> u64 {
+    30_000
+}
+
+/// 探针参数 → 队列操作。参数不成形就当场拒绝，别让它变成一条"失败记录"。
+///
+/// createFolder 允许两种形态（与 file_ops::Op 的文档一致）：给 target 名 + 父目录，
+/// 或 items 直接给完整新路径（此时 target 省略）。
+fn build_file_op(
+    action: &str,
+    items: Vec<String>,
+    target: Option<String>,
+    collision: Option<String>,
+    permanent: bool,
+) -> Result<Op, String> {
+    let kind = OpKind::parse(action)?;
+    let collision = Collision::parse(collision.as_deref().unwrap_or(""))?;
+    let target = target
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let require_target = || {
+        target
+            .clone()
+            .ok_or_else(|| format!("{}: 需要 target", kind.as_str()))
+    };
+    let op = match kind {
+        OpKind::Copy => Op::copy(items, require_target()?),
+        OpKind::Move => Op::move_to(items, require_target()?),
+        OpKind::Delete => Op::delete(items, permanent),
+        OpKind::Rename => {
+            if items.len() != 1 {
+                return Err("rename: items 只能是 1 条".to_string());
+            }
+            Op::rename(items[0].clone(), require_target()?)
+        }
+        OpKind::CreateFolder => Op {
+            kind,
+            items,
+            target,
+            collision,
+            permanent,
+        },
+    };
+    let op = op.with_collision(collision);
+    op.validate()?;
+    Ok(op)
+}
+
+fn progress_json(progress: &Progress) -> Value {
+    json!({
+        "opId": progress.op_id,
+        "kind": progress.kind,
+        "currentName": progress.current_name,
+        "currentIndex": progress.current_index,
+        "totalItems": progress.total_items,
+        "bytesDone": progress.bytes_done,
+        "bytesTotal": progress.bytes_total,
+        "failed": progress.failed,
+        "phase": progress.phase,
+    })
+}
+
+fn op_result_json(result: &OpResult) -> Value {
+    json!({
+        "opId": result.op_id,
+        "kind": result.kind,
+        "ok": result.ok,
+        "cancelled": result.cancelled,
+        "completed": result.completed,
+        "failed": result.failed,
+        "bytes": result.bytes,
+        "elapsedMs": result.elapsed_ms,
+        "error": result.error,
+        "target": result.target,
+        "folder": result.folder,
+        "items": result.items,
+        "created": result.created,
+    })
+}
+
+/// fileOpState 的 result：队列计数 + 当前操作进度（扁平，空闲时各项为 null）+ 最近结果。
+fn file_op_state_json() -> Value {
+    let snapshot: QueueSnapshot = bosun_win::file_ops::snapshot();
+    let progress = snapshot.running.as_ref();
+    json!({
+        "pending": snapshot.pending,
+        "running": if progress.is_some() { 1 } else { 0 },
+        "done": snapshot.done,
+        "failed": snapshot.failed,
+        "cancelled": snapshot.cancelled,
+        "opId": progress.map(|progress| progress.op_id),
+        "kind": progress.map(|progress| progress.kind.clone()),
+        "currentName": progress.map(|progress| progress.current_name.clone()),
+        "currentIndex": progress.map(|progress| progress.current_index),
+        "totalItems": progress.map(|progress| progress.total_items),
+        "bytesDone": progress.map(|progress| progress.bytes_done),
+        "bytesTotal": progress.map(|progress| progress.bytes_total),
+        "failedItems": progress.map(|progress| progress.failed),
+        "phase": progress.map(|progress| progress.phase.clone()),
+        "progress": progress.map(progress_json),
+        "recent": snapshot.recent.iter().map(op_result_json).collect::<Vec<_>>(),
+    })
 }
 
 /// self-test 用：请求解析与响应编码都在这里，往返断言必须走同一套代码。

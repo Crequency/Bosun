@@ -498,3 +498,223 @@ Win11 的经典菜单本来就含"打开方式/发送到"，`CMF_EXTENDEDVERBS` 
 - `crates/bosun-ui/src/file_panel.rs`（拖入/拖出/高亮/状态提示）、`crates/bosun-ui/src/root.rs`（探针与点击抑制）、`crates/bosun-ui/src/status_bar.rs`（一行状态提示 —— 任务清单里没列这个文件，但状态栏提示必须改这里）；
 - `crates/bosun-app/src/{bridge,runtime,selftest}.rs`。
 
+## 16. M2b2b1：IFileOperation 文件操作队列 + 进度浮层（2026-12-11）
+
+### 16.1 落地范围
+
+| 层 | 文件 | 内容 |
+|---|---|---|
+| Win32 | `crates/bosun-win/src/file_ops.rs`（新，约 1500 行） | 进程内唯一队列：专用 **STA 线程 + 自有消息泵**；`IFileOperationProgressSink` 进度水槽；`IOperationsProgressDialog` 记账（字节）；取消；`snapshot()` 给 UI 与探针共用 |
+| 视图 | `crates/bosun-ui/src/file_panel.rs` | 底部进度浮层（文件名 / 序号 / 字节 / 进度条 / 取消 / 错误计数）、队列轮询、状态栏一句话结果；**拖入改走队列** |
+| 视图 | `crates/bosun-ui/src/root.rs` | 主循环接上 `poll_file_ops`（有活 15ms、空闲 200ms） |
+| 应用 | `crates/bosun-app/src/bridge.rs` | 命令 `fileOp / fileOpState / fileOpWait / fileOpAbort`（**不走主线程**，管道线程直接问队列） |
+| 应用 | `crates/bosun-app/src/runtime.rs` | `state` 追加 `fileOps{pending,running,done,failed}` 与 `ioProgress`（空闲 null） |
+| 应用 | `crates/bosun-app/src/selftest.rs` | 29 → **32** 项 |
+| 构建 | `Cargo.toml` | windows 特性 +`Win32_UI_Shell_PropertiesSystem`（`PDOPSTATUS` 与 `IOperationsProgressDialog` 的 _Impl 生成条件） |
+
+### 16.2 三条不能绕过的接口事实（读 SDK 头文件确认，不是猜）
+
+1. **`IFileOperation` 没有 `Abort()`**。`ShObjIdl_core.h` 里的方法表是
+   `Advise/Unadvise/SetOperationFlags/SetProgressMessage/SetProgressDialog/SetProperties/
+   SetOwnerWindow/ApplyPropertiesToItem(s)/RenameItem(s)/MoveItem(s)/CopyItem(s)/
+   DeleteItem(s)/NewItem/PerformOperations/GetAnyOperationsAborted` —— 没有 Abort，
+   windows-rs 生成的 `impl IFileOperation` 也没有。
+   **文档给出的取消语义是"回调返回错误值"**（`PreCopyItem` 的 Return value：
+   "In the case of an error value, the copy operation **and all subsequent operations**
+   pending from the call to IFileOperation are canceled"）。所以取消 = 在 sink 回调里
+   返回 `E_ABORT`：`StartOperations` / `Pre*Item` / `Post*Item` / `UpdateProgress` 四处都查，
+   命中就一直返回错误值。
+2. **`IFileOperationProgressSink` 没有字节计数**。`PostCopyItem` 只有 `hrCopy`，
+   没有 `ulSizeTransferred`。想拿字节只能走 `IFileOperation::SetProgressDialog` 装一个
+   自己实现的 `IOperationsProgressDialog`，读 `UpdateProgress(sizeNow, sizeTotal, ...)`。
+3. **"看目标文件多大"不是进度**：NTFS 会预分配，目标文件一创建就是完整长度
+   （实测 2GB 复制到 0.19s 时文件已是 2048MB）。所以按文件大小采样只作为
+   `UpdateProgress` 完全不来的兜底，一旦 Shell 报过字节就自动让位
+   （`Shared::transfer_reported`）。
+
+### 16.3 线程模型
+
+- 队列线程 `bosun-file-ops`：启动时 `CoInitializeEx(APARTMENTTHREADED)`，
+  **不** `CoUninitialize`（与 `context_menu` / `shell_icons` 同一条规矩），优先级 BelowNormal。
+- **自有消息泵**：空闲时每 50ms 一轮 `PeekMessageW(PM_REMOVE) + TranslateMessage +
+  DispatchMessageW`。为什么需要：STA 线程在等别的 apartment 投递调用时必须泵消息，
+  否则对方一直等在门口。`PerformOperations` 是同步阻塞的，所以 sink 回调入口也补泵一次
+  —— 但**只在回调确实落在本线程时泵**（`owner_thread` 比对），否则等于替 Shell 的复制
+  引擎线程取走它自己的消息。
+- 串行是结构保证：一条线程、一个 mpsc 队列、一个 `IFileOperation` 一次。
+- **`pending→running` 之间不能有空窗**：worker 从通道取走 job 后立刻 `begin(占位进度)`
+  再 `dequeue()`。否则 `fileOpWait` 有机会看到"既不在跑也没排队"而误判空闲
+  （第一次实测就是这么假成功的）。
+
+### 16.4 探针实测（`--debug-pipe bosun-m2f`，Windows 11 26200 / NVMe）
+
+**200MB 复制（`fsutil file createnew` 造的真 0 填充文件）**
+
+~~~
+{"cmd":"fileOp","action":"copy","items":["D:/Temp/Bosun-Test/m2f/src/big200.bin"],
+ "target":"D:/Temp/Bosun-Test/m2f/dst-a"}
+-> {"ok":true,"opId":1}
+~~~
+
+复制期间每 25ms 抽一次 `ping` + `fileOpState`：
+
+| t(s) | ping | state | phase | bytesDone |
+|---|---|---|---|---|
+| 0.01 | 0.4ms | 3.3ms | start | 0 |
+| 0.05 | 0.4ms | 0.6ms | start | 0 |
+| 0.08 | 0.4ms | 0.5ms | progress | 42 MB |
+| 0.11 | 0.4ms | 0.5ms | progress | 144 MB |
+| 0.14 | 0.4ms | 0.6ms | finish | 200 MB |
+| 0.18 | 0.4ms | 0.7ms | — | 0 |
+
+结果：`elapsedMs:151`、`bytes:209715200`、`created:["big200.bin"]`。
+**UI 完全不冻**：整段复制期间 `ping` 恒定 0.4ms、`state` 0.5–0.7ms（首帧 3.3ms 是管道
+冷启动）。**200MB 只要 151ms**，25ms 一档只抓到两档非零字节 —— 要看清进度条得用 2GB（下表）。
+
+**2GB 复制（进度可见）**：`elapsedMs` 1116 / 911 / 759（多次），期间 `ping` 0.3–0.7ms、
+`state` 0.2–0.5ms；字节进度 119 → 226 → 385 → 542 → … → 2048 MB 单调推进，
+来源是 `UpdateProgress` 的 `(sizeNow, sizeTotal)`。截图时 `986 MB / 2.00 GB（48%）`。
+
+截图：`D:/Temp/Bosun-Test/m2f/m2f-progress.png`（WGC 1924×1202）—— 列表底部出现
+`复制中 · big2g.bin` / 蓝色进度条 48% / `0/1 · 48% · 986 MB / 2.00 GB` / 右侧「取消」按钮；
+状态栏同时给出上一条操作的结论（`复制已取消（完成 0 项）`）。
+
+**冲突策略（两文件同名）**
+
+| 策略 | 结果 |
+|---|---|
+| `collision:"rename"` | `created:["alpha - 副本.txt","beta - 副本.txt"]`，原文件内容不变（`alpha-v1`）。命名由 Shell 自己起（`FOF_RENAMEONCOLLISION`），与 `drag_drop` 里那份" - 副本"规则一致 |
+| `collision:"overwrite"` | 目标里 `over.txt` 的 `old-content` → `new-content-1234`，`Length 16`，没有多出副本 |
+| `collision:"ask"`（默认系统对话框） | **没有自动测**：要弹模态框，自动化会卡死；只人工验（见 16.8） |
+
+**移动**：同盘 `D:→D:` 源消失、目标出现；跨盘 `D:→C:\Temp\bosun-m2f-cross` 同样源消失、
+目标 12 字节内容一致（Shell 内部走复制 + 删除）。
+
+**删除 → 回收站**：`action:"delete"`（`permanent:false` → `FOF_ALLOWUNDO`）后源文件消失，
+Shell 回收站里能查到 `recycle-me-m2f.txt`；`created` 如实报出回收站内部名 `$RZ5WHNC.txt`
+（UI 不在状态栏播报它 —— 那是干扰信息）。**永久删除（`permanent:true`）没有自动测**。
+
+**rename / createFolder**：`renameme.txt → renamed-m2f.txt` 内容不变；`新文件夹-m2f` 真建出来；
+`elapsedMs` 8–13ms（不经过复制引擎，所以没有那 ~150ms 的初装成本）。
+
+**3 个操作连提（串行）**：提交后立刻读 `fileOpState`：
+
+~~~
+submit pending running opId phase
+    10       0       1   10 start
+    11       1       1   10 finish
+    12       2       1   10 finish
+~~~
+
+即"10 在跑，11/12 排队"，最终 `done:12`，三个文件都到齐。
+
+**取消（2GB 复制中途）**：
+
+~~~
+{"cmd":"fileOpAbort"} -> {"ok":true,"result":{"requested":true,"running":true}}
+... 等待 ...
+{"opId":13,"kind":"copy","ok":false,"cancelled":true,"completed":0,"failed":0,
+ "bytes":499122176,"elapsedMs":303,"error":null}
+~~~
+
+取消点读到 453MB，结果里 `bytes:476MB`（取消请求落下时用户看到的数值），`dst-abort` 里
+**没有残留文件**（Shell 自己清掉了半成品）。`error` 为空：取消不是错误。
+
+### 16.5 坑（按踩到的顺序）
+
+1. **`SHCreateItemFromParsingName` 不认正斜杠**：`"D:/Temp/x"` 直接回 `0x80070057`（参数错误）。
+   探针允许写正斜杠，所以在 `shell_item()` 里统一换成分隔符反斜杠。
+   （同一台机器上 `std::fs` 与 `create_dir_all` 都吃正斜杠，只有 Shell 命名空间挑。）
+2. **`IFileOperation::Abort()` 根本不存在**（见 16.2.1）：第一版按任务描述写了 Abort 调用，
+   编译期就找不到方法。改成"回调返回 `E_ABORT`"，行为一样（`GetAnyOperationsAborted` 为真、
+   半成品被清掉），而且这是文档给的正路。
+3. **字节进度不能看文件大小**：NTFS 预分配让目标文件一开始就是最终长度，第一次实测
+   2GB 复制在 0.19s 就报"2048 MB / 2048 MB"。改用 `IOperationsProgressDialog::UpdateProgress`。
+4. **`pending` 与 `running` 之间有空窗**：worker 先 `dequeue()` 再准备，`fileOpWait` 撞进这几
+   毫秒就会看到"空闲"、返回的 `last` 还是上一条。顺序改成"先 begin 占位、再 dequeue"。
+5. **取消请求会跨操作泄漏**：`abort_requests` 是计数，操作只在开始 `swap(0)` 消费一次，
+   取消后计数还在 → 下一条排队操作一上来就被打掉。改成操作结束也清账。
+6. **取消时 Shell 补发 100% 回调**：`counters.bytes` 在取消后会被刷成完整大小，拿它当结果
+   会谎报"复制完了"。改成记录 `request_abort()` 那一刻的 `bytes_done`。
+7. **取消那一条既不该记成功也不该记失败**：`PostCopyItem` 的 HRESULT 就是"用户取消"，
+   记成功会写"完成 1 项"、记失败会写"1 项失败"。现在命中取消标志时两个计数都不动。
+8. **小文件 copy 固定 ~151ms**：`PerformOperations` 首次拉起复制引擎的固定成本
+   （rename/createFolder 只要 8–13ms）。这是系统行为，不是我们的轮询延迟。
+
+### 16.6 探针、状态与自检
+
+~~~
+{"cmd":"fileOp","action":"copy|move|delete|rename|createFolder","items":[...],
+ "target":"...","collision":"rename|overwrite|ask","permanent":false}
+-> {"ok":true,"opId":N}
+
+{"cmd":"fileOpState"}
+-> {"ok":true,"result":{"pending":0,"running":1,"done":12,"failed":1,"cancelled":1,
+    "opId":13,"kind":"copy","currentName":"big2g.bin","currentIndex":0,"totalItems":1,
+    "bytesDone":499122176,"bytesTotal":2147483648,"failedItems":0,"phase":"progress",
+    "progress":{...},"recent":[{"opId":...,"ok":...,"cancelled":...,"completed":...,
+    "failed":...,"bytes":...,"elapsedMs":...,"error":...,"target":...,"folder":...,
+    "items":...,"created":[...]}]}}
+
+{"cmd":"fileOpWait","timeoutMs":30000}
+-> {"ok":true,"result":{"idle":true,"timedOut":false,"waitedMs":163,"pending":0,
+    "running":false,"done":...,"failed":...,"cancelled":...,"last":{...},"recent":[...]}}
+
+{"cmd":"fileOpAbort"}
+-> {"ok":true,"result":{"requested":true,"running":true}}
+~~~
+
+`state` 追加 `fileOps{pending,running,done,failed}` 与 `ioProgress`（空闲为 `null`，
+运行中就是上面那组扁平字段）。`fileOpState` / `fileOpWait` 的 `recent` 只留最近 5 条
+（`RECENT_LIMIT`）。
+
+自检 **32/32**，新增：
+
+30. `fileOp: 队列串行执行 3 个复制` —— 提交 3 条，断言 `opId` 严格递增且与提交顺序一致、
+    3 个文件到齐、队列回到空闲；
+31. `fileOp: 冲突策略 rename/overwrite` —— 先 `rename`（原文件不动、出现 " - 副本"），
+    再 `overwrite`（内容真的被替换）；
+32. `fileOp: 取消（预置请求 → 起点中止）` —— 先 `request_abort()` 再提交，断言
+    `cancelled:true`、`ok:false`、目标目录里没有残留。
+
+`crates/bosun-win` 的 3 个单测覆盖" - 副本"命名、`Op::validate()` 的各种畸形参数、
+`Collision/OpKind` 的解析往返。
+
+### 16.7 已知限制 / 没能自动验证的部分（如实）
+
+1. **`collision:"ask"` 没有自动测**：它是"默认系统对话框"那一档，自动化一碰就是模态框。
+   人工验证步骤见 16.8 第 4 条。
+2. **永久删除（`permanent:true`）没有自动测**：会真的丢数据，只保留代码路径
+   （`FOF_NOCONFIRMATION | FOF_NO_UI`、不加 `FOF_ALLOWUNDO`）。验收只测了回收站路径。
+3. **浮层「取消」按钮没有自动点**（禁止注入键鼠）：按钮与探针 `fileOpAbort` 调的是同一个
+   `file_ops::request_abort()`，属于代码级共用；视觉上见 `m2f-progress.png`。
+4. **拖入走队列这一段没有自动化证据**：拖放要真人拖（AGENTS `2 禁止注入键鼠）。
+   代码上 `external_drop` 已改成 `file_ops::submit`，状态栏先写"已加入队列"，完成后由
+   `poll_file_ops` 覆盖成结果；`dropTargetProbe` 仍走同步 `apply_drop` 作为兜底
+   （自检 27/28/29 依赖它）。
+5. **进度浮层没有"预计剩余时间"**：`GetMilliseconds` 我们没实现（Shell 只在有真实进度
+   对话框时才问），要做得自己算速率。
+6. **目录复制/删除的字节进度**：`prepare()` 清点目录字节有 5 万条目预算，超出部分不计入
+   `bytesTotal`（进度条会提前到 100%，然后停在 finish 等 Shell 收尾）。
+7. **没有撤销栈**：`FOF_ALLOWUNDO` 只保证"删到回收站"，撤销/重做是下一个任务。
+
+### 16.8 手工验收（当前实例）
+
+`target\debug\bosun.exe --path D:\Temp\Bosun-Test --debug-pipe bosun-dev`，导航到
+`D:\Temp\Bosun-Test\m2f`。
+
+1. **大文件**：把 `src\big2g.bin`（或任意大文件）拖到 `dst-b` —— 列表底部出现进度浮层，
+   字节数与百分比单调走；同时在列表里滚动、点选，界面不卡。
+2. **取消**：同一个复制进行中点浮层右侧「取消」—— 浮层消失，状态栏写"复制已取消"，
+   目标目录里没有半成品。
+3. **冲突**：再复制一次同名文件 → 出现 `xxx - 副本.txt`；只有 `collision:"overwrite"`
+   的探针才会覆盖。
+4. **ask 策略人工验证**（唯一没自动测的冲突档）：
+
+   ~~~
+   .\scripts\ui.ps1 -Pipe bosun-dev -Command '{"cmd":"fileOp","action":"copy","items":["D:\Temp\Bosun-Test\m2f\src\alpha.txt"],"target":"D:\Temp\Bosun-Test\m2f\dst-a","collision":"ask"}'
+   ~~~
+
+   目标里已有 `alpha.txt` 时应弹出系统"是否替换"对话框（Win11 上是 `#32770`）。
+   注意：这一档**故意不加 `FOF_NO_UI`**，所以对话框会等用户点；不点就一直挂着队列。
+5. **删除到回收站**：删一个文件后到回收站里找得到它。
