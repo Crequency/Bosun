@@ -234,6 +234,171 @@ Shell 的缩略图是预乘 alpha，GPUI 要直通 alpha；不反预乘的话半
 
 ## 13. 下一里程碑
 
-- M2b：右键菜单（`IContextMenu`）、拖放、文件操作（`IFileOperation`）；
+- ~~M2b：右键菜单（`IContextMenu`）~~ → 见 §14（M2b1 已落地）；
+- M2b2：拖放、文件操作（`IFileOperation`）、撤销栈；
 - M3：文件夹内容缩略图（目录级 preview）、目录大小；
 - 之后：图标叠加角标、主题感知图标、`thispc:` 的盘符图标。
+
+## 14. M2b1：右键菜单改用 Windows 原生 IContextMenu（2026-12-11）
+
+### 14.1 落地范围
+
+| 层 | 文件 | 内容 |
+|---|---|---|
+| Win32 | `crates/bosun-win/src/context_menu.rs`（新，约 700 行） | `SHParseDisplayName` + `SHBindToParent`/`SHBindToObject` → `IShellFolder` → `GetUIObjectOf`/`CreateViewObject(IID_IContextMenu)`；`QueryContextMenu` 读条目；`TrackPopupMenuEx` 弹出；`InvokeCommand` 执行；宿主窗口 WndProc 把 owner-draw 消息转给 `IContextMenu3/2` |
+| Win32 | `crates/bosun-win/src/lib.rs` | 挂模块 |
+| 视图 | `crates/bosun-ui/src/file_panel.rs` | 右键按下定选中集、松开弹菜单（延迟一帧、在 App 借用之外）；**执行了命令**才重新枚举（取消菜单不动列表）；探针入口 |
+| 应用 | `crates/bosun-app/src/bridge.rs` | 命令 `contextMenu`（query/show/invoke/verb）；退出前释放菜单对象 |
+| 应用 | `crates/bosun-app/src/runtime.rs` | `state` 追加 `contextMenuItems` / `lastInvokeMs` |
+| 应用 | `crates/bosun-app/src/selftest.rs` | 24 → 26 项 |
+| 构建 | `Cargo.toml` | windows 特性 +`Win32_UI_Shell_Common`（ITEMIDLIST / SHParseDisplayName / SHBindToParent）、+`Win32_System_LibraryLoader`（宿主窗口要 `GetModuleHandleW`） |
+
+拖放、文件操作队列不在本次范围。
+
+### 14.2 为什么这么拆（线程与借用）
+
+- 所有 COM 调用都只能发生在 **UI 主线程**：`TrackPopupMenuEx` 的模态循环必须跑在拥有菜单宿主
+  窗口的线程上。GPUI 的主线程本来就是 STA——`gpui_platform_windows` 的 `WindowsPlatform::new`
+  里调了 `OleInitialize`（等价 `CoInitializeEx(APARTMENTTHREADED)`）。`context_menu` 仍然
+  自己调一次 `CoInitializeEx` 并**保持到进程结束**（不 `CoUninitialize`），探针回报
+  `apartment: "sta"`。
+- **弹出必须晚一帧**：`request_menu` 只把目标记下来，靠 `cx.spawn` 在 GPUI 前台执行器上等 1ms
+  再真弹。原因：弹出会跑模态消息循环，如果就在 mouse_up 监听里调用，AppCell 还处于借用中，
+  GPUI 自己的窗口消息（`WindowHandle::update` 用 `try_borrow_mut`）会被直接丢掉。
+  同理，探针的 query/show/invoke 在 `bosun-app` 里也拆成"借用内取数据 → 借用外调 Shell → 借用内刷新"。
+- **右键在 mouse_up 弹**：`WM_RBUTTONDOWN` 就弹的话，紧随的按键松开会被菜单当成"在第一项上松开"
+  从而执行默认项（Qt 线踩过）。Explorer 的 `WM_CONTEXTMENU` 也是松开时触发。
+- **宿主窗口**：`TrackPopupMenuEx` 要求 owner 是前台窗口，否则点菜单外面收不起来。这里自建
+  隐藏的 `BosunShellMenuHost`（`WS_POPUP` + `WS_EX_TOOLWINDOW`，屏幕外 0×0），弹之前
+  `SetForegroundWindow`。**不用 GPUI 的 HWND**：owner-draw 消息只送到菜单 owner 的窗口过程，
+  用 GPUI 的窗口就得在弹出期间 subclass 它的 WndProc，风险远高于一个空壳窗口。
+
+### 14.3 实测菜单项（本机 Windows 11 26200，zh-CN）
+
+**文件行（`preview-media` 里选了 a-problem.pdf，普通菜单，36 项）**：
+
+```
+打开(&O) / 询问 Copilot / WinRAR / Bandizip (&B) / 在沙箱中运行(&X) /
+移动(&M)到 OneDrive - NimbusDigit / 移动(&O)到 OneDrive - 个人版 /
+使用 File Locksmith 解锁 / 在记事本中编辑 / 通过 Code 打开 / 通过 Z&ed 打开 /
+使用 PowerRename 重命名 / 设置强制在沙箱中运行 / 在沙箱中打开目录 /
+Edit with BowPad / 挂载为 ImDisk 虚拟磁盘 / &Open with Sublime Text /
+添加到收藏夹(&F) / 使用 ToDesk 快传文件 / 使用 Microsoft Defender扫描... /
+File Converter / Sign and encrypt / More GpgEX options / 打开方式(&H) /
+复制文件地址(&A) / 共享(&S) / 还原以前的版本(&V) / 发送到(&N) /
+剪切(&T) / 复制(&C) / 创建快捷方式(&S) / 删除(&D) / 属性(&R)
+```
+
+第三方扩展（Copilot / WinRAR / Bandizip / OneDrive / PowerRename / BowPad / ImDisk / Sublime /
+ToDesk / Defender / GpgEX / File Locksmith / Everything 之类）**全部在内**——这正是 ADR 0003
+要的东西。`handler: "IContextMenu3"`、`apartment: "sta"`、quoteMs 首次 595ms、之后 20-60ms。
+
+**目录空白（`D:\Temp\Bosun-Test` 与 `preview-media` 完全相同，19 项）**：
+
+```
+新建文件夹(&N) / 在沙箱中运行(&X) / AMD Software: Adrenalin Edition /
+在终端中打开(&T) / 在终端预览中打开(&P) / 通过 Code 打开 / 通过 Z&ed 打开 /
+使用 PowerRename 重命名 / 使用 Visual Studio 打开(&V) / Open Folder with BowPad /
+Open Git &GUI here / Open Git Ba&sh here / &PowerShell 7 / &搜索 Everything... /
+使用 PowerRename 重命名(&E) / 授予访问权限(&G) / 新建(&W) / 属性(&R)
+```
+
+**Shift 菜单（同一目录背景）**：多出两项——`在此处打开 Powershell 窗口(&S)` 与
+`在此处打开 Linux shell(&L)`（19 → 21）。**文件菜单的 Shift 档在本机与普通档逐项相同**：
+Win11 的经典菜单本来就含"打开方式/发送到"，`CMF_EXTENDEDVERBS` 只剩目录背景那一档有差异。
+
+**"查看/排序/刷新"不在背景菜单里**：它们属于 Explorer 的 DefView（视图窗口），
+`IShellFolder::CreateViewObject(IID_IContextMenu)` 拿不到。要补齐得自己建 `IShellView`
+并实现 `IShellBrowser`，属于后续任务，不是本次没接。`粘贴` 同理：剪贴板里没有文件时 Shell
+本来就不插这一项（本次测试剪贴板是文本）。
+
+### 14.4 InvokeCommand 实测
+
+映射先验证再执行：`GetCommandString(GCS_VERBW, id - idCmdFirst)` 对得上
+（20→`properties`、26→`copy`、81→`copyaspath`、124→`open`、131→`pintohomefile`），
+所以 `InvokeCommand` 的 `lpVerb = id - idCmdFirst` 是正确的。
+
+| 测试项 | 结果 |
+|---|---|
+| `复制文件地址(&A)`（id 81 / copyaspath） | **成功**：剪贴板变成 `"D:\Temp\Bosun-Test\preview-media\a-problem.pdf"`，`ms=1`；测试后原剪贴板文本已还原 |
+| `属性(&R)`（id 20 / properties） | **成功**：进程里出现 `#32770` 窗口 `a-problem.pdf 属性`，`InvokeCommand` 立刻返回（`ms=0`，属性表是非模态的）；用 `WM_CLOSE` 关掉 |
+
+没有执行删除/移动/压缩类。`打开` 会拉起外部程序，也没自动化执行。
+
+### 14.5 坑（按踩到的顺序）
+
+1. **进程内第一次 QueryContextMenu 少 11 项**：同一份选中集，第一次 25 项、第二次起稳定 36 项
+   （少的是 Copilot/WinRAR/OneDrive/Code/Zed/记事本/PowerRename 这一批"现代动词"桥接项）。
+   原因是这些扩展的注册/加载发生在首调之后。探针与自检都按"首调可能不全"处理（Shift 断言先热身
+   一次再比），**不改代码去预热**：预热要 595ms，会让第一次右键更慢，而首调已经有 25 项（含第三方）。
+2. **不释放 IContextMenu 会让进程退不掉**：`--self-test` 打印完全部结果后 45s 仍不退出
+   （`ExitProcess` 卡在 Shell 扩展的 DLL 收尾/RPC 清理上）。修法：`context_menu::close()`
+   在 self-test 结束与 app 退出（`App::on_app_quit`，覆盖用户点关闭按钮）时显式 Release 菜单对象
+   并 `DestroyWindow` 宿主窗口；退出回到 **1.6s / 148ms**。
+   *这个坑连带的后果*：两次挂住的 self-test 进程成了"终止中但映像仍映射"的僵尸，
+   锁住 `target\debug\bosun.exe`（cargo 报 os error 5），只能改名旧产物让 cargo 写新文件。
+3. **`CMIC_MASK_UNICODE` windows crate 没生成**（0x00004000，在 shlobj_core.h）：本地定义。
+   不设它，扩展会按 ANSI 解释 verb。
+4. **`ITEMIDLIST` / `SHParseDisplayName` / `SHBindToParent` 在 `Win32_UI_Shell_Common`**，
+   `GetModuleHandleW` 在 `Win32_System_LibraryLoader`：两个 feature 都要显式打开，否则整个
+   `Shell::Common` 模块不存在。
+5. **第三方扩展会用自己的一套 id**：Bandizip 每次查询给的是随机绝对 id（实测
+   `118764755`、`1286547181`），超出 `1..=0x6FFF` 段，按 `id - idCmdFirst` 执行一定是错的。
+   所以 `invoke` 只对 Shell 自己的顺序 id 可信；Bandizip 这类"自带 id"的项要靠它自己的 UI。
+   （探针返回 id 时如实透传，不掩盖。）
+6. **`GetCommandString` 有崩溃风险**：Qt 线就是因为它在第三方扩展上崩过才改成文本匹配。这里
+   只在探针的 `verb` 动作里对**单条**调用，列表路径永不调用。
+7. **`SetForegroundWindow` 的隐藏 owner**：宿主窗口不 `ShowWindow`（屏幕外 0×0），
+   弹菜单前 `SetForegroundWindow`，弹完 `PostMessage(WM_NULL)` 收尾——这是托盘图标的经典写法。
+8. **`SHParseDisplayName` 比 `ILCreateFromPathW` 稳**：前者走 Shell 命名空间（UNC / 长路径），
+   后者只认文件系统形态。父目录用 `SHBindToParent` 直接拿，不绕 `SHGetDesktopFolder`
+   （桌面文件夹的 `ParseDisplayName` 不保证解析 DOS 路径）。
+
+### 14.6 已知限制 / 没能自动验证的部分
+
+1. **`show`（真弹出 `TrackPopupMenuEx`）与 owner-draw 消息转发没有自动化**：系统菜单是独立的
+   `#32768` 窗口，窗口截屏抓不到、也不允许注入键鼠。只能人眼点：`右键文件行 / 右键空白 /
+   Shift+右键`，看菜单是否在光标处弹出、点外面是否收起、带图标的第三方项（PowerRename、
+   ToDesk、BowPad）是否正常绘制。`HandleMenuMsg2` 的降级链（V3 → V2 → DefWindowProc）
+   同样只能在那一刻生效。
+2. **Shift 对文件菜单无差异**（本机 Win11），差异只在目录背景（+2 项）。要"文件也走扩展动词"
+   得等 Win11 那套 `IExplorerCommand` 宿主，不是 `CMF_EXTENDEDVERBS` 能给的。
+3. **查看/排序/刷新/粘贴**见 §14.3 末。
+4. **多选跨目录**不支持：`GetUIObjectOf` 要求所有子 PIDL 同属一个 `IShellFolder`，当前 UI
+   的多选本来就只在当前目录内。
+5. **菜单期间主窗口会失去激活**（原生菜单必然是独立窗口），Mica 可能短暂变平——与 ADR 0003
+   接受过的代价一致，本次没做规避（不抢焦点就没法让菜单正常收起）。
+
+### 14.7 探针与自检
+
+```json
+{"cmd":"contextMenu","action":"query","target":"selection|background","shift":false}
+-> {"ok":true,"result":{"target":"selection","shift":false,"extended":false,"count":36,
+    "items":[{"id":124,"text":"打开(&O)","image":false,"default":true,"enabled":true,
+              "submenu":false,"checked":false}, ...],
+    "apartment":"sta","handler":"IContextMenu3","queryMs":48,"ms":49}}
+
+{"cmd":"contextMenu","action":"show","target":"selection"}          -> {"shown":true,"command":null,"ms":...}
+{"cmd":"contextMenu","action":"invoke","id":81}                    -> {"invoked":81,"ms":1}
+{"cmd":"contextMenu","action":"verb","id":81}                      -> {"id":81,"verb":"copyaspath"}
+```
+
+- `query` **只 `QueryContextMenu` 到 HMENU 里读文本/状态，不 `TrackPopupMenu`**：不弹、不抢焦点，
+  查完把菜单留在 thread_local 里，`invoke` 回到同一个 `IContextMenu` 上执行。
+- `show` 阻塞到菜单关闭（模态循环），人点的路径；管道这条命令可能超过 10s 响应超时，属正常。
+- `state` 追加 `contextMenuItems`（最近一次 query 的项数）与 `lastInvokeMs`（最近一次 invoke 耗时，
+  属性表这类非模态命令是 0）。
+- 自检 24 → **26/26**：新增"原生菜单项查询非空（STA）"（25 项、含 `打开`、
+  `apartment=sta`、`IContextMenu3`）与"Shift 菜单项多于普通菜单"（目录背景 19 → 21，
+  多出 `在此处打开 Powershell 窗口` / `在此处打开 Linux shell`）。自检跑完 **1.6s 退出**。
+
+### 14.8 手工验收
+
+1. 进程：`target\debug\bosun.exe --path D:\Temp\Bosun-Test --debug-pipe bosun-dev`；
+2. 导航到 `D:\Temp\Bosun-Test\preview-media`，**右键 a-problem.pdf**：应弹出系统菜单，
+   第一项"打开"加粗、带图标项（PowerRename/ToDesk/BowPad）显示自己的图标、点子菜单能展开；
+3. **右键空白处**：新建(&W)/新建文件夹/属性 + 目录背景扩展；
+4. **Shift+右键空白处**：多出"在此处打开 Powershell 窗口 / 在此处打开 Linux shell"；
+5. 点菜单外面或按 Esc：菜单收起，焦点回到主窗口；
+6. 用「新建 → 文件夹」或「属性」之后：列表应自动重新枚举（新建的文件夹立刻出现）。
+

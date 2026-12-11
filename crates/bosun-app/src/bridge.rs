@@ -18,6 +18,12 @@
 //!   {"cmd":"filter","text":"png"}                 -> {"ok":true,"result":{modelCount}}
 //!   {"cmd":"iconProbe","path":"D:/x.pdf","size":96}
 //!                                                 -> {"ok":true,"result":{ok,width,height,kind,ms}}
+//!   {"cmd":"contextMenu","action":"query","target":"selection|background","shift":false}
+//!                                                 -> {"ok":true,"result":{items:[{id,text,...}],...}}
+//!   {"cmd":"contextMenu","action":"show","target":"selection|background"}
+//!                                                 -> {"ok":true,"result":{shown,command,ms}}
+//!   {"cmd":"contextMenu","action":"invoke","id":3}-> {"ok":true,"result":{invoked,ms}}
+//!   {"cmd":"contextMenu","action":"verb","id":3}  -> {"ok":true,"result":{id,verb}}（核对 id→verb）
 //!   {"cmd":"quit"}                                -> {"ok":true} 然后退出
 //!
 //! 三条实现约束：
@@ -47,6 +53,7 @@ use windows::Win32::System::Pipes::{
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
 
+use bosun_ui::file_panel::MenuTarget;
 use bosun_ui::RootView;
 
 use crate::runtime::{RectLogical, RectPx, RuntimeState};
@@ -116,6 +123,16 @@ pub enum UiCommand {
         path: String,
         /// 目标物理像素；省略时按当前 DPI 的 64 逻辑像素算。
         size: Option<u32>,
+        respond: Responder,
+    },
+    ContextMenu {
+        /// query（只读菜单项）/ show（真弹出）/ invoke（执行上次 query 的一项）。
+        action: String,
+        /// selection | background
+        target: String,
+        shift: bool,
+        /// invoke 的菜单项 id（query 返回的 id）。
+        id: Option<u32>,
         respond: Responder,
     },
     Quit {
@@ -190,6 +207,19 @@ pub enum Request {
         path: String,
         #[serde(default)]
         size: Option<u32>,
+    },
+    /// 原生 Shell 右键菜单。query 只读菜单项（不弹、不抢焦点），
+    /// show 真弹出（给人验收），invoke 执行上次 query 里的某一项。
+    #[serde(rename = "contextMenu")]
+    ContextMenu {
+        action: String,
+        /// selection（默认）| background
+        #[serde(default)]
+        target: String,
+        #[serde(default)]
+        shift: bool,
+        #[serde(default)]
+        id: Option<u32>,
     },
     Quit,
 }
@@ -435,6 +465,54 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 commands,
             )
         }
+        Request::ContextMenu {
+            action,
+            target,
+            shift,
+            id,
+        } => {
+            // 省略 target 时取默认值；显式给了非法值就拒绝（别让脚本以为在查目录背景）。
+            let target = if target.trim().is_empty() {
+                "selection".to_string()
+            } else {
+                target
+            };
+            match action.as_str() {
+                "query" | "show" => {
+                    if target != "selection" && target != "background" {
+                        return error_json("contextMenu target must be selection|background");
+                    }
+                    dispatch(
+                        |respond| UiCommand::ContextMenu {
+                            action,
+                            target,
+                            shift,
+                            id,
+                            respond,
+                        },
+                        commands,
+                    )
+                }
+                "invoke" | "verb" => {
+                    if id.is_none() {
+                        return error_json(format!("contextMenu {action} needs id"));
+                    }
+                    dispatch(
+                        |respond| UiCommand::ContextMenu {
+                            action,
+                            target,
+                            shift,
+                            id,
+                            respond,
+                        },
+                        commands,
+                    )
+                }
+                other => error_json(format!(
+                    "contextMenu action must be query|show|invoke|verb, got {other}"
+                )),
+            }
+        }
         Request::Quit => dispatch(|respond| UiCommand::Quit { respond }, commands),
     }
 }
@@ -467,6 +545,15 @@ pub async fn pump(
 
     apply_background(cx, window, &runtime);
     refresh_metrics(cx, window, &runtime);
+
+    // 用户点窗口关闭按钮时不走 quit 命令，所以收尾挂在这里：右键菜单的 COM 对象与宿主
+    // 窗口必须在进程退出前释放 —— 第三方 IContextMenu 在退出路径上 Release 会阻塞
+    // 几十秒（self-test 实测 45s 不退出）。Subscription 要一直活着，卸载即失效。
+    let _menu_cleanup = cx.update(|app| {
+        app.on_app_quit(|_| async {
+            bosun_win::context_menu::close();
+        })
+    });
 
     while let Some(command) = commands.next().await {
         match command {
@@ -640,9 +727,22 @@ pub async fn pump(
                 };
                 let _ = respond.send(reply);
             }
+            UiCommand::ContextMenu {
+                action,
+                target,
+                shift,
+                id,
+                respond,
+            } => {
+                let reply = context_menu_command(cx, window, &action, &target, shift, id, &runtime);
+                let _ = respond.send(reply);
+            }
             UiCommand::Quit { respond } => {
                 // quit 前最后落一次会话：探针 quit 是自动化里唯一的优雅退出路径。
                 let _ = run_root(cx, window, |root, _window, _cx| root.save_session());
+                // 右键菜单的 COM 对象与宿主窗口要在退出前显式收回：第三方 IContextMenu 在
+                // 进程退出路径上 Release 会阻塞（self-test 实测超过 45s 不退出）。
+                bosun_win::context_menu::close();
                 let _ = respond.send(ok_json());
                 cx.update(|app| app.quit());
                 break;
@@ -697,6 +797,129 @@ fn capture(
         .to_string(),
         Ok(Err(err)) => error_json(format!("capture failed: {err}")),
         Err(err) => error_json(format!("window is gone: {err}")),
+    }
+}
+
+/// 右键菜单命令（原生 IContextMenu）。
+///
+/// 分成三段：**取数据**（App 借用内）→ **调 Shell**（借用外）→ **回写刷新**（借用内）。
+/// 中间的 TrackPopupMenuEx / InvokeCommand 会跑消息循环（属性对话框甚至有自己的模态循环），
+/// 调用期间不能还握着 AppCell 的借用：那样 GPUI 自己的窗口消息会被直接丢掉。
+fn context_menu_command(
+    cx: &mut AsyncApp,
+    window: AnyWindowHandle,
+    action: &str,
+    target: &str,
+    shift: bool,
+    id: Option<u32>,
+    runtime: &RuntimeState,
+) -> String {
+    match action {
+        "query" => {
+            let request = match run_root(cx, window, |root, _window, _cx| {
+                root.probe_menu_request(target, shift)
+            }) {
+                Ok(Ok(request)) => request,
+                Ok(Err(err)) | Err(err) => return error_json(err),
+            };
+            let started = Instant::now();
+            let summary = match &request.target {
+                MenuTarget::Selection(paths) => {
+                    bosun_win::context_menu::query_selection(paths, request.shift)
+                }
+                MenuTarget::Background(dir) => {
+                    bosun_win::context_menu::query_background(dir, request.shift)
+                }
+            };
+            let summary = match summary {
+                Ok(summary) => summary,
+                Err(err) => return error_json(err),
+            };
+            runtime.set_context_menu_items(summary.items.len());
+            let items: Vec<Value> = summary
+                .items
+                .iter()
+                .map(|item| {
+                    json!({
+                        "id": item.id,
+                        "text": item.text,
+                        "image": item.image,
+                        "default": item.default,
+                        "enabled": item.enabled,
+                        "submenu": item.submenu,
+                        "checked": item.checked,
+                    })
+                })
+                .collect();
+            result_json(json!({
+                "target": target,
+                "shift": request.shift,
+                "extended": summary.extended,
+                "count": summary.items.len(),
+                "items": items,
+                // 探针用来证明菜单真的跑在 STA，并且拿到的是哪一级 IContextMenu。
+                "apartment": summary.apartment.as_str(),
+                "handler": summary.level.as_str(),
+                "queryMs": summary.ms,
+                "ms": started.elapsed().as_millis() as u64,
+            }))
+        }
+        "show" => {
+            let request = match run_root(cx, window, |root, _window, _cx| {
+                root.probe_menu_request(target, shift)
+            }) {
+                Ok(Ok(request)) => request,
+                Ok(Err(err)) | Err(err) => return error_json(err),
+            };
+            let started = Instant::now();
+            let outcome = match &request.target {
+                MenuTarget::Selection(paths) => {
+                    bosun_win::context_menu::show_selection(paths, request.shift, None)
+                }
+                MenuTarget::Background(dir) => {
+                    bosun_win::context_menu::show_background(dir, request.shift, None)
+                }
+            };
+            let command = match outcome {
+                Ok(command) => command,
+                Err(err) => return error_json(err),
+            };
+            // 真的执行了命令才重新枚举：取消菜单时文件系统没动。
+            if command.is_some() {
+                let _ = run_root(cx, window, |root, _window, cx| root.after_menu(cx));
+            }
+            result_json(json!({
+                "target": target,
+                "shown": true,
+                "command": command,
+                "ms": started.elapsed().as_millis() as u64,
+            }))
+        }
+        "invoke" => {
+            let Some(id) = id else {
+                return error_json("contextMenu invoke needs id");
+            };
+            let started = Instant::now();
+            if let Err(err) = bosun_win::context_menu::invoke_queried(id) {
+                return error_json(err);
+            }
+            let _ = run_root(cx, window, |root, _window, cx| root.after_menu(cx));
+            let ms = started.elapsed().as_millis() as u64;
+            runtime.set_last_invoke_ms(ms);
+            result_json(json!({ "invoked": id, "ms": ms }))
+        }
+        "verb" => {
+            let Some(id) = id else {
+                return error_json("contextMenu verb needs id");
+            };
+            match bosun_win::context_menu::item_verb(id) {
+                Ok(verb) => result_json(json!({ "id": id, "verb": verb })),
+                Err(err) => error_json(err),
+            }
+        }
+        other => error_json(format!(
+            "contextMenu action must be query|show|invoke|verb, got {other}"
+        )),
     }
 }
 

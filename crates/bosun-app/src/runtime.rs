@@ -3,7 +3,7 @@
 //! 为什么要有它：窗口几何、DPI、Mica 生效值分散在 GPUI 与 DWM 两边，`state` 必须在
 //! 同一时刻给出"同一份真相"。所有值都由主线程在窗口操作后写入，管道线程只读快照。
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use serde_json::{json, Value};
@@ -46,6 +46,10 @@ pub struct RuntimeState {
     logical_rect: Mutex<Option<RectLogical>>,
     pane_count: AtomicUsize,
     panel: Mutex<Option<PanelMetrics>>,
+    /// 最近一次 contextMenu query 的菜单项数（探针断言"菜单非空"）。
+    context_menu_items: AtomicUsize,
+    /// 最近一次 contextMenu invoke 的耗时（Shell 命令执行可能拉起对话框，单独计时）。
+    last_invoke_ms: AtomicU64,
 }
 
 impl RuntimeState {
@@ -59,6 +63,8 @@ impl RuntimeState {
             logical_rect: Mutex::new(None),
             pane_count: AtomicUsize::new(1),
             panel: Mutex::new(None),
+            context_menu_items: AtomicUsize::new(0),
+            last_invoke_ms: AtomicU64::new(0),
         }
     }
 
@@ -89,6 +95,14 @@ impl RuntimeState {
     /// 文件面板的快照在 `state` 命令里现取（主线程），这里只做一次交接口。
     pub fn set_panel(&self, metrics: PanelMetrics) {
         *self.panel.lock().expect("runtime panel poisoned") = Some(metrics);
+    }
+
+    pub fn set_context_menu_items(&self, count: usize) {
+        self.context_menu_items.store(count, Ordering::Relaxed);
+    }
+
+    pub fn set_last_invoke_ms(&self, ms: u64) {
+        self.last_invoke_ms.store(ms, Ordering::Relaxed);
     }
 
     /// 探针 `state` 的 `state` 字段。
@@ -160,6 +174,9 @@ impl RuntimeState {
                 "inflight": panel.icon_cache.inflight,
             },
             "thumbsEnabled": panel.thumbs_enabled,
+            // --- M2b1 右键菜单：菜单项数与最近一次 InvokeCommand 耗时 ---
+            "contextMenuItems": self.context_menu_items.load(Ordering::Relaxed),
+            "lastInvokeMs": self.last_invoke_ms.load(Ordering::Relaxed),
             // --- 旧线同名字段，脚本与人工对照都还在用 ---
             "windowGeometry": window_geometry,
             "windowSize": window_size,

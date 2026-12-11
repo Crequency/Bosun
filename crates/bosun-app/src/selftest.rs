@@ -530,6 +530,82 @@ fn collect(data_dir: &str) -> Vec<Check> {
     };
     checks.push(check("icon: 视频缩略图（GetImage）", thumb_ok, thumb_detail));
 
+    // 25. 原生右键菜单：真的向 Shell 要一次文件菜单（只 QueryContextMenu，不弹出）。
+    //     系统弹出菜单是独立窗口，窗口截屏抓不到；这条断言证明"能拿到非空菜单"。
+    let menu_fixture = Path::new("D:\\Temp\\Bosun-Test\\preview-media\\a-problem.pdf");
+    let (menu_ok, menu_detail) = if menu_fixture.exists() {
+        let paths = vec![menu_fixture.to_string_lossy().into_owned()];
+        match bosun_win::context_menu::query_selection(&paths, false) {
+            Ok(summary) => (
+                // 至少要有"打开"这一档的数量；同时确认 Shell 对象跑在 STA 上。
+                summary.items.len() >= 3
+                    && summary.items.iter().any(|item| !item.text.is_empty())
+                    && summary.apartment == bosun_win::context_menu::Apartment::Sta,
+                format!(
+                    "items={} apartment={} handler={} first={:?}",
+                    summary.items.len(),
+                    summary.apartment.as_str(),
+                    summary.level.as_str(),
+                    summary
+                        .items
+                        .iter()
+                        .take(3)
+                        .map(|item| item.text.as_str())
+                        .collect::<Vec<_>>()
+                ),
+            ),
+            Err(err) => (false, err),
+        }
+    } else {
+        (true, "夹具缺失（D:/Temp/Bosun-Test/preview-media）——跳过".to_string())
+    };
+    checks.push(check("contextMenu: 原生菜单项查询非空（STA）", menu_ok, menu_detail));
+
+    // 26. Shift 走 CMF_EXTENDEDVERBS：目录背景菜单实测多出"在此处打开 PowerShell 窗口"
+    //     与"在此处打开 Linux shell"两项。文件菜单在本机 Win11 上两档相同（经典菜单
+    //     本来就含"打开方式/发送到"），所以拿目录背景做断言。
+    let bg_dir = Path::new("D:\\Temp\\Bosun-Test");
+    let (shift_ok, shift_detail) = if bg_dir.is_dir() {
+        let dir = bg_dir.to_string_lossy().into_owned();
+        // 进程内第一次 QueryContextMenu 会漏掉一部分延迟注册的扩展（实测 25 项 → 之后 36 项），
+        // 先热身一次再把两档放在同一条起跑线上比较。
+        let _ = bosun_win::context_menu::query_background(&dir, false);
+        let normal = bosun_win::context_menu::query_background(&dir, false);
+        let extended = bosun_win::context_menu::query_background(&dir, true);
+        match (normal, extended) {
+            (Ok(normal), Ok(extended)) => {
+                let normal_texts: Vec<String> =
+                    normal.items.iter().map(|item| item.text.clone()).collect();
+                let extended_texts: Vec<String> =
+                    extended.items.iter().map(|item| item.text.clone()).collect();
+                let extra: Vec<&String> = extended_texts
+                    .iter()
+                    .filter(|text| !normal_texts.contains(text))
+                    .collect();
+                (
+                    extended_texts != normal_texts && extended.items.len() > normal.items.len(),
+                    format!(
+                        "normal={} shift={} extra={:?}",
+                        normal.items.len(),
+                        extended.items.len(),
+                        extra
+                    ),
+                )
+            }
+            (normal, extended) => (
+                false,
+                format!("normal={:?} shift={:?}", normal.err(), extended.err()),
+            ),
+        }
+    } else {
+        (true, "夹具缺失（D:/Temp/Bosun-Test）——跳过".to_string())
+    };
+    checks.push(check("contextMenu: Shift 菜单项多于普通菜单", shift_ok, shift_detail));
+
+    // 菜单对象与宿主窗口必须在退出前收掉：第三方 IContextMenu 在进程退出路径上
+    // Release 会阻塞（自检实测 45s 仍未退出），显式释放后退出是即时的。
+    bosun_win::context_menu::close();
+
     checks
 }
 

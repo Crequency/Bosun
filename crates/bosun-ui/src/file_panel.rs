@@ -15,7 +15,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bosun_core::{
     DirModel, Entry, EntryError, EntrySource, FsSource, Location, PaneState, SortKey, SortSpec,
@@ -182,6 +182,32 @@ struct BandDrag {
     moved: bool,
 }
 
+/// 一次右键菜单请求的目标。
+///
+/// 之所以和"什么时候弹"分开：TrackPopupMenuEx 自带模态消息循环，不能就在 GPUI 的
+/// mouse_up 监听里调用——那时 AppCell 还处于借用中，模态循环里到达的消息会被丢掉。
+#[derive(Debug, Clone)]
+pub struct MenuRequest {
+    pub target: MenuTarget,
+    /// Shift + 右键 = 经典"打开方式/发送到"（Shell 的 CMF_EXTENDEDVERBS）。
+    pub shift: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum MenuTarget {
+    /// 右键落在选中行上：Shell 用多选 PIDL 一次性构造菜单。
+    Selection(Vec<String>),
+    /// 右键落在空白处：当前目录的背景菜单（新建/属性 + 目录背景扩展项）。
+    /// 注意"查看/排序/刷新"属于 Explorer 的 DefView，`CreateViewObject` 拿不到。
+    Background(String),
+}
+
+struct PendingMenu {
+    request: MenuRequest,
+    /// 点击那一刻的屏幕物理坐标（弹出比点击晚一帧，那时再问 GetCursorPos 会偏）。
+    at: Option<(i32, i32)>,
+}
+
 /// 文件面板状态。
 pub struct FilePanel {
     pub model: DirModel,
@@ -212,6 +238,8 @@ pub struct FilePanel {
     icon_scale: f32,
     /// 图标与缩略图（后台线程 + LRU）；行只请求视口内的条目。
     pub(crate) icons: IconState,
+    /// 右键菜单请求：真正弹菜单要等这一次事件派发结束（见 request_menu）。
+    pending_menu: Option<PendingMenu>,
     pub dirty: bool,
 }
 
@@ -249,6 +277,7 @@ impl FilePanel {
             icon_cell_width: theme::ICON_CELL_WIDTH,
             icon_scale: 1.0,
             icons: IconState::new(),
+            pending_menu: None,
             dirty: false,
         };
 
@@ -937,6 +966,151 @@ impl FilePanel {
         cx.notify();
     }
 
+    // ---- 右键菜单（原生 IContextMenu，ADR 0003） ----
+
+    /// 组装菜单目标。探针与鼠标共用：selection 取当前选中集，background 取当前目录。
+    pub fn menu_request(&self, target: &str, shift: bool) -> Result<MenuRequest, String> {
+        match target {
+            "selection" => {
+                let paths = self.model.selected_paths(usize::MAX);
+                if paths.is_empty() {
+                    return Err("contextMenu: 没有选中的项目（先用 select 选中一行）".to_string());
+                }
+                Ok(MenuRequest {
+                    target: MenuTarget::Selection(paths),
+                    shift,
+                })
+            }
+            "background" => {
+                let Some(path) = self.path.as_ref() else {
+                    return Err("contextMenu: 当前面板不是文件系统目录".to_string());
+                };
+                Ok(MenuRequest {
+                    target: MenuTarget::Background(path.to_string_lossy().into_owned()),
+                    shift,
+                })
+            }
+            other => Err(format!(
+                "contextMenu: target must be selection|background, got {other}"
+            )),
+        }
+    }
+
+    /// 右键按下：只定选中集（与 Explorer 一致），菜单等松开再弹。
+    fn list_right_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<RootView>,
+    ) {
+        window.focus(&self.list_focus, cx);
+        let Some(local) = self.local_point(event.position) else {
+            return;
+        };
+        match self.hit_test(local) {
+            Some(row) => {
+                // 落在已选中的行上时保留多选：菜单要作用于整个选中集。
+                if !self.model.is_selected_row(row) {
+                    self.model.select_only(row);
+                    self.dirty = true;
+                }
+            }
+            None => {
+                self.model.clear_selection();
+                self.dirty = true;
+            }
+        }
+        cx.notify();
+    }
+
+    /// 右键松开：弹原生菜单。
+    ///
+    /// 用 mouse_up 而不是 mouse_down：菜单的模态循环会先吃掉紧随的按键松开事件，
+    /// 那一下会被当成"在菜单第一项上松开"从而误执行默认项（Qt 线踩过这个坑）。
+    fn list_right_mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<RootView>) {
+        let target = if self.model.selected_count() > 0 {
+            "selection"
+        } else {
+            "background"
+        };
+        let request = match self.menu_request(target, event.modifiers.shift) {
+            Ok(request) => request,
+            Err(err) => {
+                eprintln!("[bosun] {err}");
+                return;
+            }
+        };
+        let at = bosun_win::context_menu::cursor_screen_position();
+        self.request_menu(request, at, cx);
+    }
+
+    /// 排队弹菜单，并在"App 没被借用"的时刻真正调用 TrackPopupMenuEx。
+    fn request_menu(
+        &mut self,
+        request: MenuRequest,
+        at: Option<(i32, i32)>,
+        cx: &mut Context<RootView>,
+    ) {
+        self.pending_menu = Some(PendingMenu { request, at });
+        // 等一帧再弹：让 mouse_up 的派发彻底结束。Task 由 GPUI 在前台执行器上跑，
+        // 那时 AppCell 的借用已经释放，模态循环里给自己的窗口发消息才不会被丢掉。
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1))
+                .await;
+            let Some(pending) = this
+                .update(cx, |root, _| root.panel.pending_menu.take())
+                .ok()
+                .flatten()
+            else {
+                return;
+            };
+            let outcome = match &pending.request.target {
+                MenuTarget::Selection(paths) => bosun_win::context_menu::show_selection(
+                    paths,
+                    pending.request.shift,
+                    pending.at,
+                ),
+                MenuTarget::Background(dir) => bosun_win::context_menu::show_background(
+                    dir,
+                    pending.request.shift,
+                    pending.at,
+                ),
+            };
+            match outcome {
+                // 只有真的执行了命令才重新枚举：取消菜单时文件系统没动，
+                // 十万项目录不该为一次"点开又关掉"付 270ms 的枚举。
+                Ok(Some(_)) => {
+                    let _ = this.update(cx, |root, cx| root.panel.refresh_from_shell(cx));
+                }
+                Ok(None) => {}
+                Err(err) => eprintln!("[bosun] context menu failed: {err}"),
+            }
+        })
+        .detach();
+    }
+
+    /// 重新枚举当前目录。
+    ///
+    /// 为什么整个重来而不是增量：Shell 的菜单命令（新建/重命名/删除/解压）不会通知我们，
+    /// 没有 ReadDirectoryChangesW，而菜单关闭后这一帧本来就要重绘。选中集按路径恢复，
+    /// 被改名的条目自然落空，不会留下错位的选中。
+    pub fn refresh_from_shell(&mut self, cx: &mut Context<RootView>) {
+        let Ok(location) = parse_fs_location(&self.location) else {
+            return;
+        };
+        let selected = self.model.selected_paths(SESSION_SELECTION_LIMIT);
+        let scroll = self.scroll_offset();
+        let filter = self.filter_text.clone();
+        self.begin_load(&location);
+        // begin_load 会清空过滤并重置模型；批次到达时 append 只认模型自己的 filter。
+        self.filter_text = filter.clone();
+        self.model.set_filter(&filter);
+        self.restore_selection = selected;
+        self.restore_scroll = (scroll > 0.0).then_some(scroll);
+        cx.notify();
+    }
+
     /// 探针 `band`：走与鼠标完全相同的 `apply_band` 路径，只是矩形由参数生成。
     pub fn probe_band(&mut self, region: &str, cx: &mut Context<RootView>) -> Result<(usize, usize, (f32, f32, f32, f32)), String> {
         if region != "top" && region != "bottom" {
@@ -1325,6 +1499,19 @@ pub fn render(root: &mut RootView, window: &mut Window, cx: &mut Context<RootVie
                         root.panel.list_mouse_up(event, cx);
                     }),
                 )
+                // 右键分两段：按下只改选中集，松开才弹原生菜单（见 list_right_mouse_up）。
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|root, event: &MouseDownEvent, window, cx| {
+                        root.panel.list_right_mouse_down(event, window, cx);
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Right,
+                    cx.listener(|root, event: &MouseUpEvent, _window, cx| {
+                        root.panel.list_right_mouse_up(event, cx);
+                    }),
+                )
                 .child(list)
                 .children(band_overlay)
                 .child(bounds_canvas),
@@ -1677,5 +1864,21 @@ fn display_location(location: &str) -> String {
         rest.to_string()
     } else {
         location.to_string()
+    }
+}
+
+// ---- 探针入口 ----
+//
+// 探针的 COM 调用由 bosun-app 在 App 借用之外执行：这里只做"取数据"和"改完刷新"，
+// 因为 TrackPopupMenuEx / InvokeCommand 会跑消息循环，借用期间 GPUI 收不到自己的消息。
+impl RootView {
+    /// contextMenu 的目标数据（选中集路径 / 当前目录）。
+    pub fn probe_menu_request(&mut self, target: &str, shift: bool) -> Result<MenuRequest, String> {
+        self.panel.menu_request(target, shift)
+    }
+
+    /// 菜单关闭或命令执行后刷新当前目录（Shell 可能已经改了文件系统）。
+    pub fn after_menu(&mut self, cx: &mut Context<Self>) {
+        self.panel.refresh_from_shell(cx);
     }
 }
