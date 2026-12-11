@@ -16,6 +16,8 @@
 //!   {"cmd":"key","key":"Key_Return","modifier":""}-> {"ok":true,"result":{handled,...}}
 //!   {"cmd":"sort","key":"name","descending":false}-> {"ok":true,"result":{sortKey,sortMs}}
 //!   {"cmd":"filter","text":"png"}                 -> {"ok":true,"result":{modelCount}}
+//!   {"cmd":"iconProbe","path":"D:/x.pdf","size":96}
+//!                                                 -> {"ok":true,"result":{ok,width,height,kind,ms}}
 //!   {"cmd":"quit"}                                -> {"ok":true} 然后退出
 //!
 //! 三条实现约束：
@@ -110,6 +112,12 @@ pub enum UiCommand {
         text: String,
         respond: Responder,
     },
+    IconProbe {
+        path: String,
+        /// 目标物理像素；省略时按当前 DPI 的 64 逻辑像素算。
+        size: Option<u32>,
+        respond: Responder,
+    },
     Quit {
         respond: Responder,
     },
@@ -174,6 +182,14 @@ pub enum Request {
     Filter {
         #[serde(default, alias = "text")]
         text: String,
+    },
+    /// 同步加载单个路径的图标/缩略图。用于单测与无人验收：不问 UI 视口，
+    /// 直接回答"这个文件 Shell 到底能不能给出图"。
+    #[serde(rename = "iconProbe")]
+    IconProbe {
+        path: String,
+        #[serde(default)]
+        size: Option<u32>,
     },
     Quit,
 }
@@ -400,6 +416,25 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
         Request::Filter { text } => {
             dispatch(|respond| UiCommand::Filter { text, respond }, commands)
         }
+        Request::IconProbe { path, size } => {
+            if path.trim().is_empty() {
+                return error_json("iconProbe needs a non-empty path");
+            }
+            if let Some(size) = size {
+                // 单张图的物理尺寸：小于 1 或大得离谱的请求直接拒绝，别让 16k 纹理拖垮进程。
+                if size == 0 || size > 1024 {
+                    return error_json("iconProbe size must be 1..=1024");
+                }
+            }
+            dispatch(
+                |respond| UiCommand::IconProbe {
+                    path,
+                    size,
+                    respond,
+                },
+                commands,
+            )
+        }
         Request::Quit => dispatch(|respond| UiCommand::Quit { respond }, commands),
     }
 }
@@ -568,6 +603,40 @@ pub async fn pump(
                 }) {
                     Ok(Ok(value)) => result_json(value),
                     Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::IconProbe {
+                path,
+                size,
+                respond,
+            } => {
+                // 这里同步等一次 Shell（单张图约 10–50 ms）。探针本身就是"同步问一句"，
+                // 放进后台线程反而要把结果再绕一圈回主线程；列表路径走的是异步线程池。
+                let started = Instant::now();
+                let pixels = size.unwrap_or_else(|| {
+                    let scale = runtime.dpi_scale();
+                    ((64.0 * scale).round().max(1.0)) as u32
+                });
+                let reply = match bosun_win::shell_icons::probe_path(&path, pixels) {
+                    Ok(bitmap) => result_json(json!({
+                        "ok": true,
+                        "path": path,
+                        "width": bitmap.width,
+                        "height": bitmap.height,
+                        "kind": bitmap.kind.as_str(),
+                        "bytes": bitmap.bytes(),
+                        "pixels": pixels,
+                        "ms": started.elapsed().as_millis() as u64,
+                    })),
+                    Err(err) => json!({
+                        "ok": false,
+                        "path": path,
+                        "error": err,
+                        "pixels": pixels,
+                        "ms": started.elapsed().as_millis() as u64,
+                    })
+                    .to_string(),
                 };
                 let _ = respond.send(reply);
             }

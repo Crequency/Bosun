@@ -1,11 +1,12 @@
 //! GPUI 视图层。
 //!
 //! 约定：
-//! - 这里不碰 Win32 句柄（DPI / Mica 由 `bosun-app` 在窗口创建后调 `bosun-win`），
-//!   这样 view 可以独立于平台细节演进；
+//! - 这里不碰 Win32 句柄与 COM（DPI / Mica / 图标 / 缩略图都在 `bosun-win` 里，
+//!   跨过来的只有普通 RGBA 位图），这样 view 可以独立于平台细节演进；
 //! - 每个面板一个文件；M1a 的文件面板（详情/大图标、选中、框选）在 `file_panel.rs`。
 
 pub mod file_panel;
+pub mod icons;
 pub mod root;
 pub mod status_bar;
 pub mod theme;

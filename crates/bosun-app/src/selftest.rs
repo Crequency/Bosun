@@ -18,6 +18,7 @@ use bosun_core::{
     extended_path, sort, DirModel, Entry, EntryError, EntryKind, EntrySource, FileAttrs, FsSource,
     Location, LocationError, Session, Settings, SortKey, SortSpec,
 };
+use bosun_win::shell_icons::{key_for, IconKey, IconVariant, LruCache};
 
 use crate::args::AppArgs;
 use crate::bridge::{decode_request, decode_response, Request};
@@ -175,6 +176,7 @@ fn collect(data_dir: &str) -> Vec<Check> {
     let band = decode_request(r#"{"cmd":"band","region":"top"}"#);
     let scroll = decode_request(r#"{"cmd":"scroll","angle":-120}"#);
     let key = decode_request(r#"{"cmd":"key","key":"Key_Return"}"#);
+    let icon_probe = decode_request(r#"{"cmd":"iconProbe","path":"D:/Temp/Bosun-Test/preview-media/a.pdf","size":96}"#);
     checks.push(check(
         "protocol: M0/M1 命令解析",
         matches!(ping, Ok(Request::Ping))
@@ -187,7 +189,8 @@ fn collect(data_dir: &str) -> Vec<Check> {
             && matches!(&view, Ok(Request::ViewMode { mode }) if mode == "icons")
             && matches!(&band, Ok(Request::Band { region }) if region == "top")
             && matches!(&scroll, Ok(Request::Scroll { angle, rows }) if *angle == -120 && rows.is_none())
-            && matches!(&key, Ok(Request::Key { key, modifier }) if key == "Key_Return" && modifier.is_empty()),
+            && matches!(&key, Ok(Request::Key { key, modifier }) if key == "Key_Return" && modifier.is_empty())
+            && matches!(&icon_probe, Ok(Request::IconProbe { path, size }) if path.ends_with("a.pdf") && *size == Some(96)),
         format!(
             "navigate={} select={} ext={} view={} band={} scroll={} key={}",
             navigate.is_ok(),
@@ -468,6 +471,64 @@ fn collect(data_dir: &str) -> Vec<Check> {
             && matches!(not_dir, Err(EntryError::NotDirectory)),
         format!("missing={missing:?} notDir={not_dir:?}"),
     ));
+
+
+    // 21. 图标缓存键：普通文件按扩展名共享，缩略图/可执行文件按 路径+mtime+size。
+    let class_a = key_for(IconVariant::Small, "C:\\a\\x.txt", false, "txt", 1, 2, 24);
+    let class_b = key_for(IconVariant::Small, "C:\\b\\y.txt", false, "txt", 9, 8, 24);
+    let touched = key_for(IconVariant::Thumb, "C:\\a\\x.png", false, "png", 10, 20, 96);
+    let retouched = key_for(IconVariant::Thumb, "C:\\a\\x.png", false, "png", 11, 20, 96);
+    let exe = key_for(IconVariant::Small, "C:\\a\\x.exe", false, "exe", 1, 2, 24);
+    checks.push(check(
+        "icon: 缓存键（扩展名类 / 逐文件 + mtime）",
+        class_a == class_b
+            && matches!(class_a, IconKey::Class { .. })
+            && touched != retouched
+            && matches!(touched, IconKey::File { .. })
+            && matches!(exe, IconKey::File { .. }),
+        format!("classShared={} thumbInvalidated={}", class_a == class_b, touched != retouched),
+    ));
+
+    // 22. 图标缓存 LRU：容量 2 放 3 个，最久未用的被淘汰；命中会把条目挪到最近使用。
+    let mut lru: LruCache<&str, u32> = LruCache::new(2);
+    lru.insert("a", 1);
+    lru.insert("b", 2);
+    let refreshed = lru.get(&"a").copied() == Some(1);
+    lru.insert("c", 3);
+    checks.push(check(
+        "icon: LRU 淘汰（容量 2，命中保活）",
+        refreshed && lru.len() == 2 && lru.get(&"b").is_none() && lru.get(&"c") == Some(&3),
+        format!("len={} refreshed={refreshed}", lru.len()),
+    ));
+
+    // 23. 缩略图回退：没有缩略图处理器的文件（.txt）必须回落到普通图标而不是 None。
+    let icon_dir = TempDir::new("icon");
+    let icon_file = icon_dir.path.join("bosun-icon-probe.txt");
+    let _ = std::fs::write(&icon_file, b"icon probe");
+    let fallback = bosun_win::shell_icons::probe_path(&icon_file.to_string_lossy(), 96);
+    checks.push(check(
+        "icon: 无缩略图时回退普通图标",
+        matches!(&fallback, Ok(bitmap) if bitmap.kind.as_str() == "icon" && bitmap.width > 0 && bitmap.height > 0),
+        format!(
+            "{:?}",
+            fallback.as_ref().map(|bitmap| (bitmap.kind.as_str(), bitmap.width, bitmap.height))
+        ),
+    ));
+
+    // 24. 真缩略图：验收夹具里的视频必须能拿到缩略图（没有夹具时如实标注跳过）。
+    let media = Path::new("D:\\Temp\\Bosun-Test\\preview-media\\e-clip.mp4");
+    let (thumb_ok, thumb_detail) = if media.exists() {
+        match bosun_win::shell_icons::probe_path(&media.to_string_lossy(), 96) {
+            Ok(bitmap) => (
+                bitmap.kind.as_str() == "thumb" && bitmap.width > 0 && bitmap.height > 0,
+                format!("kind={} {}x{}", bitmap.kind.as_str(), bitmap.width, bitmap.height),
+            ),
+            Err(err) => (false, err),
+        }
+    } else {
+        (true, "夹具缺失（D:/Temp/Bosun-Test/preview-media）——跳过".to_string())
+    };
+    checks.push(check("icon: 视频缩略图（GetImage）", thumb_ok, thumb_detail));
 
     checks
 }

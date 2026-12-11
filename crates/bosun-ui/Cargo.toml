@@ -8,4 +8,9 @@ publish = false
 [dependencies]
 gpui = { workspace = true }
 serde_json = { workspace = true }
+# gpui 的 RenderImage 要 image::Frame，**必须**用 workspace 里的同一份 image：
+# 两个 image 版本会得到不兼容的 Frame 类型。
+image = { workspace = true }
 bosun-core = { workspace = true }
+# Win32 包装只经 bosun-win 暴露：图标/缩略图到这里是普通 RGBA 位图，没有句柄。
+bosun-win = { workspace = true }

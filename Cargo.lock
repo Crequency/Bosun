@@ -512,7 +512,9 @@ name = "bosun-ui"
 version = "0.1.0"
 dependencies = [
  "bosun-core",
+ "bosun-win",
  "gpui",
+ "image",
  "serde_json",
 ]
 

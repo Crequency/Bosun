@@ -21,6 +21,7 @@ use bosun_core::{
     DirModel, Entry, EntryError, EntrySource, FsSource, Location, PaneState, SortKey, SortSpec,
     SESSION_SELECTION_LIMIT,
 };
+use bosun_win::shell_icons::{CacheStats, IconVariant};
 use gpui::{
     canvas, div, point, px, uniform_list, AnyElement, Bounds, ClickEvent, Context, FocusHandle,
     InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
@@ -28,6 +29,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, UniformListScrollHandle, Window,
 };
 
+use crate::icons::{self, IconSpec, IconState};
 use crate::root::RootView;
 use crate::theme;
 
@@ -85,6 +87,10 @@ pub struct PanelMetrics {
     pub loading: bool,
     pub error: Option<String>,
     pub filter: String,
+    /// 图标缓存统计（`state.iconCache`）。
+    pub icon_cache: CacheStats,
+    /// 缩略图是否启用（`state.thumbsEnabled`）。
+    pub thumbs_enabled: bool,
 }
 
 impl Default for PanelMetrics {
@@ -104,6 +110,8 @@ impl Default for PanelMetrics {
             loading: false,
             error: None,
             filter: String::new(),
+            icon_cache: CacheStats::default(),
+            thumbs_enabled: true,
         }
     }
 }
@@ -200,6 +208,10 @@ pub struct FilePanel {
     band: Option<BandDrag>,
     icon_cols: usize,
     icon_cell_width: f32,
+    /// 最近一帧的 DPI 缩放比：图标/缩略图按它换算物理像素，行渲染里拿不到 Window。
+    icon_scale: f32,
+    /// 图标与缩略图（后台线程 + LRU）；行只请求视口内的条目。
+    pub(crate) icons: IconState,
     pub dirty: bool,
 }
 
@@ -235,6 +247,8 @@ impl FilePanel {
             band: None,
             icon_cols: 1,
             icon_cell_width: theme::ICON_CELL_WIDTH,
+            icon_scale: 1.0,
+            icons: IconState::new(),
             dirty: false,
         };
 
@@ -283,6 +297,8 @@ impl FilePanel {
         self.restore_scroll = None;
         self.pending_scroll_apply = None;
         self.band = None;
+        // 旧目录的图标还在排队时结果已经没有意义；作废掉，别让它们占住 4 个线程。
+        self.icons.abandon();
         self.loader = Some(spawn_loader(path.clone()));
         self.dirty = true;
     }
@@ -354,6 +370,21 @@ impl FilePanel {
         self.loader.is_some()
     }
 
+    /// 主线程收图标结果。返回是否应该重绘。
+    pub fn poll_icons(&mut self, cx: &mut Context<RootView>) -> bool {
+        let accepted = self.icons.poll();
+        if accepted > 0 {
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    /// 还有图标在加载：轮询间隔据此从 200ms 降到 15ms。
+    pub fn icons_busy(&self) -> bool {
+        self.icons.is_busy()
+    }
+
     // ---- 查询 ----
 
     pub fn metrics(&self) -> PanelMetrics {
@@ -378,6 +409,8 @@ impl FilePanel {
             loading: self.loader.is_some(),
             error: self.error.clone(),
             filter: self.filter_text.clone(),
+            icon_cache: self.icons.stats(),
+            thumbs_enabled: self.icons.thumbs_enabled(),
         }
     }
 
@@ -1077,6 +1110,9 @@ pub fn render(root: &mut RootView, window: &mut Window, cx: &mut Context<RootVie
         state.base_handle.set_offset(point(px(0.0), px(-offset)));
     }
 
+    // 行/格子的渲染函数拿不到 Window：DPI 缩放比在这里抄一份，图标按它换算物理像素。
+    root.panel.icon_scale = window.scale_factor();
+
     // 图标列数按窗口宽度算：M1a 没有侧栏，面板就是整窗宽。
     let viewport_width = f32::from(window.viewport_size().width);
     let usable = (viewport_width - 16.0).max(theme::ICON_CELL_WIDTH);
@@ -1417,6 +1453,9 @@ fn render_details_row(root: &mut RootView, row: usize, cx: &mut Context<RootView
     } else {
         theme::text_primary()
     };
+    // 图标：命中缓存就画真图，没有则先画占位方块（后台线程回来后的那一帧替换）。
+    // 只在这一行真的要画的时候才请求 —— uniform_list 只调可见行，这就是「只请求视口」。
+    let icon = row_icon(root, &IconSpec::from_entry(entry), is_dir);
 
     let mut element = div()
         .id(("file-row", row))
@@ -1446,7 +1485,7 @@ fn render_details_row(root: &mut RootView, row: usize, cx: &mut Context<RootView
                     gpui::rgba(0x00000000)
                 }),
         )
-        .child(icon_block(is_dir, 16.0))
+        .child(icon)
         .child(
             div()
                 .flex_1()
@@ -1547,6 +1586,7 @@ fn render_icon_cell(root: &mut RootView, index: usize, width: f32, cx: &mut Cont
     } else {
         theme::text_primary()
     };
+    let icon = icon_cell_icon(root, &IconSpec::from_entry(entry), is_dir);
     let mut cell = div()
         .id(("file-cell", index))
         .w(px(width))
@@ -1565,7 +1605,7 @@ fn render_icon_cell(root: &mut RootView, index: usize, width: f32, cx: &mut Cont
         .on_click(cx.listener(move |root, event: &ClickEvent, window, cx| {
             root.row_clicked(index, event, window, cx);
         }))
-        .child(icon_block(is_dir, 40.0))
+        .child(icon)
         .child(
             div()
                 .mt(px(6.0))
@@ -1582,6 +1622,37 @@ fn render_icon_cell(root: &mut RootView, index: usize, width: f32, cx: &mut Cont
         cell = cell.hover(|style| style.bg(theme::row_hover_background()));
     }
     cell.into_any_element()
+}
+
+/// 详情视图行首图标：16 逻辑像素，与占位方块共用同一套外边距，换图时行不跳。
+fn row_icon(root: &mut RootView, spec: &IconSpec, is_dir: bool) -> AnyElement {
+    let scale = root.panel.icon_scale;
+    match root.panel.icons.request(IconVariant::Small, spec, scale) {
+        Some(image) => div()
+            .w(px(16.0))
+            .h(px(16.0))
+            .flex_shrink_0()
+            .ml(px(4.0))
+            .mr(px(4.0))
+            .child(icons::icon_element(image, 16.0))
+            .into_any_element(),
+        None => icon_block(is_dir, 16.0),
+    }
+}
+
+/// 大图标视图的格子图标：64 逻辑像素（目录和无缩略图的文件是大尺寸图标）。
+/// 加载期间仍是 M1 的 40 像素占位方块，不改变格子高度。
+fn icon_cell_icon(root: &mut RootView, spec: &IconSpec, is_dir: bool) -> AnyElement {
+    let scale = root.panel.icon_scale;
+    match root.panel.icons.request(IconVariant::Thumb, spec, scale) {
+        Some(image) => div()
+            .w(px(64.0))
+            .h(px(64.0))
+            .flex_shrink_0()
+            .child(icons::icon_element(image, 64.0))
+            .into_any_element(),
+        None => icon_block(is_dir, 40.0),
+    }
 }
 
 fn icon_block(is_dir: bool, size: f32) -> AnyElement {

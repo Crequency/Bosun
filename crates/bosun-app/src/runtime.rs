@@ -151,6 +151,15 @@ impl RuntimeState {
             "loading": panel.loading,
             "panelError": panel.error,
             "filter": panel.filter,
+            // --- M2a 图标/缩略图：命中率与在途数量是"10 万项不卡死"的判据 ---
+            "iconCache": {
+                "hits": panel.icon_cache.hits,
+                "misses": panel.icon_cache.misses,
+                "size": panel.icon_cache.size,
+                "bytes": panel.icon_cache.bytes,
+                "inflight": panel.icon_cache.inflight,
+            },
+            "thumbsEnabled": panel.thumbs_enabled,
             // --- 旧线同名字段，脚本与人工对照都还在用 ---
             "windowGeometry": window_geometry,
             "windowSize": window_size,

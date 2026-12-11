@@ -44,19 +44,24 @@ impl RootView {
     ) -> Self {
         let panel = FilePanel::new(init, cx);
 
-        // 后台枚举的批次要在主线程落进模型：GPUI 空闲帧约 33ms，这里载入期间 15ms
-        // 轮询一次，拿到首块就 notify；没在载入时降到 200ms，避免空转。
+        // 后台枚举的批次与图标结果都要在主线程落地：GPUI 空闲帧约 33ms，这里在有活干时
+        // 15ms 轮询一次，拿到就 notify；枚举和图标都闲下来时降到 200ms，避免空转。
         cx.spawn(async move |this, cx| loop {
-            let loading = match this.update(cx, |root, _| root.panel.is_loading()) {
-                Ok(loading) => loading,
+            let busy = match this.update(cx, |root, _| {
+                root.panel.is_loading() || root.panel.icons_busy()
+            }) {
+                Ok(busy) => busy,
                 Err(_) => break,
             };
-            let delay = if loading { 15 } else { 200 };
+            let delay = if busy { 15 } else { 200 };
             cx.background_executor()
                 .timer(Duration::from_millis(delay))
                 .await;
             if this
-                .update(cx, |root, cx| root.panel.poll_loader(cx))
+                .update(cx, |root, cx| {
+                    root.panel.poll_loader(cx);
+                    root.panel.poll_icons(cx);
+                })
                 .is_err()
             {
                 break;
@@ -223,6 +228,9 @@ impl RootView {
         rows: Option<usize>,
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
+        // 计时口径：从进入面板的滚动处理到 scroll handle 与模型同步完成，不含管道往返。
+        // 十万行滚到第 5 万行如果要靠"每行重建图标"才慢得下来，这里会立刻看到。
+        let started = Instant::now();
         match rows {
             Some(row) => {
                 if row >= self.panel.model.row_count() {
@@ -237,11 +245,19 @@ impl RootView {
                 self.panel.scroll_by_angle(angle, cx);
             }
         }
+        let scroll_ms = started.elapsed().as_secs_f64() * 1000.0;
         self.persist_after_action();
         let metrics = self.panel.metrics();
         Ok(json!({
             "scrollOffset": metrics.scroll_offset,
             "scrollRow": metrics.scroll_row,
+            "scrollMs": scroll_ms,
+            "iconCache": {
+                "hits": metrics.icon_cache.hits,
+                "misses": metrics.icon_cache.misses,
+                "size": metrics.icon_cache.size,
+                "inflight": metrics.icon_cache.inflight,
+            },
         }))
     }
 
