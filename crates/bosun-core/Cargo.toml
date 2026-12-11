@@ -2,9 +2,11 @@
 name = "bosun-core"
 version.workspace = true
 edition.workspace = true
-description = "Bosun 纯逻辑层：Location URI、路径规范化、设置与会话结构体"
+description = "Bosun 纯逻辑层：Location URI、路径规范化、目录枚举与模型、设置与会话"
 publish = false
 
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+# 目录枚举直接走 Win32（FindFirstFileExW + LARGE_FETCH），见 src/entry.rs 的说明。
+windows = { workspace = true }

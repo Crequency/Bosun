@@ -1,28 +1,38 @@
-//! `--debug-pipe` 调试接口：命名管道 + 一行一个 JSON 的请求/响应。
+//! --debug-pipe 调试接口：命名管道 + 一行一个 JSON 的请求/响应。
 //!
-//! 协议与旧线 `src/dev/debug_bridge.h` 同构（只做 M0 的 5 条命令，其余命令按里程碑加）：
+//! 协议与旧线 src/dev/debug_bridge.h 同构，命令名保持 1:1（M1a 落地的部分）：
 //!   {"cmd":"ping"}                                -> {"ok":true}
 //!   {"cmd":"state"}                               -> {"ok":true,"state":{...}}
 //!   {"cmd":"resize","width":1400,"height":900}    -> {"ok":true,...}（逻辑像素）
 //!   {"cmd":"shot","path":"D:/Temp/x.png","alpha":false}
 //!                                                 -> {"ok":true,"source":"wgc"|"printwindow",...}
-//!                                                    （alpha 省略 = 合成到不透明深色底；true 保留原始透明）
+//!   {"cmd":"navigate","target":"fs:D:/Temp/x"}    -> {"ok":true,"result":{location,navigateMs,...}}
+//!   {"cmd":"select","index":0}                    -> {"ok":true,"result":{selectedCount,...}}
+//!   {"cmd":"selectByExt","ext":"png,txt"}         -> {"ok":true,"result":{...}}
+//!   {"cmd":"viewMode","mode":"details|icons"}     -> {"ok":true,"result":{viewMode}}
+//!   {"cmd":"band","region":"top|bottom"}          -> {"ok":true,"result":{hits,selectedRows,...}}
+//!   {"cmd":"clearRegion","region":"top|bottom"}   -> {"ok":true,"result":{selectedCount:0}}
+//!   {"cmd":"scroll","angle":-120,"rows":50000}    -> {"ok":true,"result":{scrollOffset,scrollRow}}
+//!   {"cmd":"key","key":"Key_Return","modifier":""}-> {"ok":true,"result":{handled,...}}
+//!   {"cmd":"sort","key":"name","descending":false}-> {"ok":true,"result":{sortKey,sortMs}}
+//!   {"cmd":"filter","text":"png"}                 -> {"ok":true,"result":{modelCount}}
 //!   {"cmd":"quit"}                                -> {"ok":true} 然后退出
 //!
 //! 三条实现约束：
-//! 1. **非法命令不能让管道断开**：任何反序列化失败都回 `{"ok":false,"error":...}` 后继续读下一行；
+//! 1. **非法命令不能让管道断开**：任何反序列化失败都回 {"ok":false,"error":...} 后继续读下一行；
 //! 2. **事件不在读线程处理**：窗口几何、DPI、GPUI 的 resize 都只能在主线程碰，
 //!    读线程只负责 IO，通过 futures mpsc 把命令投给主线程；
-//! 3. **一个连接内可连续多条命令**（`ui.ps1 -Command @(...)` 就是这么用的），
-//!    客户端断开后重新 `CreateNamedPipe` 等下一个连接。
+//! 3. **一个连接内可连续多条命令**（ui.ps1 -Command @(...) 就是这么用的），
+//!    客户端断开后重新 CreateNamedPipe 等下一个连接。每条命令都有 10s 响应超时，
+//!    主线程卡死时只失败这一条，连接继续可用。
 
 use std::path::PathBuf;
 use std::sync::mpsc::{sync_channel, SyncSender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedSender;
 use futures::StreamExt;
-use gpui::{px, size, AnyWindowHandle, AppContext, AsyncApp, WindowHandle};
+use gpui::{px, size, AnyWindowHandle, AppContext, AsyncApp, Context, Window, WindowHandle};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use windows::core::PCWSTR;
@@ -39,29 +49,131 @@ use bosun_ui::RootView;
 
 use crate::runtime::{RectLogical, RectPx, RuntimeState};
 
-/// 主线程回写的通道类型。`sync_channel(1)` 足够：一个命令一个响应。
+/// 主线程回写的通道类型。sync_channel(1) 足够：一个命令一个响应。
 pub type Responder = SyncSender<String>;
 
 /// 需要主线程执行的命令。
 pub enum UiCommand {
-    State { respond: Responder },
-    Resize { width: f32, height: f32, respond: Responder },
-    Shot { path: PathBuf, alpha: bool, respond: Responder },
-    Quit { respond: Responder },
+    State {
+        respond: Responder,
+    },
+    Resize {
+        width: f32,
+        height: f32,
+        respond: Responder,
+    },
+    Shot {
+        path: PathBuf,
+        alpha: bool,
+        respond: Responder,
+    },
+    Navigate {
+        target: String,
+        respond: Responder,
+    },
+    Select {
+        index: i64,
+        respond: Responder,
+    },
+    SelectByExt {
+        ext: String,
+        respond: Responder,
+    },
+    ViewMode {
+        mode: String,
+        respond: Responder,
+    },
+    Band {
+        region: String,
+        respond: Responder,
+    },
+    ClearRegion {
+        region: String,
+        respond: Responder,
+    },
+    Scroll {
+        angle: i32,
+        rows: Option<usize>,
+        respond: Responder,
+    },
+    Key {
+        key: String,
+        modifier: String,
+        respond: Responder,
+    },
+    Sort {
+        key: String,
+        descending: Option<bool>,
+        respond: Responder,
+    },
+    Filter {
+        text: String,
+        respond: Responder,
+    },
+    Quit {
+        respond: Responder,
+    },
 }
 
-/// 协议请求。未知 `cmd` 或字段缺失都会在反序列化阶段被拒。
+/// 协议请求。未知 cmd 或字段缺失都会在反序列化阶段被拒。
 #[derive(Debug, Deserialize)]
 #[serde(tag = "cmd", rename_all = "lowercase")]
 pub enum Request {
     Ping,
     State,
-    Resize { width: f32, height: f32 },
+    Resize {
+        width: f32,
+        height: f32,
+    },
     Shot {
         path: String,
         /// 省略时为 false：输出不透明合成图；true 保留 WGC 原始 alpha。
         #[serde(default)]
         alpha: bool,
+    },
+    Navigate {
+        target: String,
+    },
+    Select {
+        index: i64,
+    },
+    #[serde(rename = "selectByExt")]
+    SelectByExt {
+        ext: String,
+    },
+    #[serde(rename = "viewMode")]
+    ViewMode {
+        mode: String,
+    },
+    Band {
+        region: String,
+    },
+    #[serde(rename = "clearRegion")]
+    ClearRegion {
+        region: String,
+    },
+    Scroll {
+        /// 滚轮刻度（向上正、向下负，一格 120）。与 rows 至少给一个。
+        #[serde(default)]
+        angle: i32,
+        /// 可选：直接定位到某一行。验收要滚到第 5 万行，滚轮刻度（一格 120 约 3 行）
+        /// 要发上千次命令，所以真实滚轮路径之外另给一个"定位"参数，走同一个 scroll handle。
+        #[serde(default)]
+        rows: Option<usize>,
+    },
+    Key {
+        key: String,
+        #[serde(default)]
+        modifier: String,
+    },
+    Sort {
+        key: String,
+        #[serde(default)]
+        descending: Option<bool>,
+    },
+    Filter {
+        #[serde(default, alias = "text")]
+        text: String,
     },
     Quit,
 }
@@ -72,6 +184,10 @@ fn ok_json() -> String {
 
 fn error_json(message: impl Into<String>) -> String {
     json!({ "ok": false, "error": message.into() }).to_string()
+}
+
+fn result_json(result: Value) -> String {
+    json!({ "ok": true, "result": result }).to_string()
 }
 
 /// 启动管道服务线程，返回 JoinHandle（调用方自己决定是否等待；进程退出会带走它）。
@@ -85,9 +201,9 @@ pub fn start(
         .spawn(move || serve(&full_name, &commands))
 }
 
-// 为什么没有"唤醒主线程"的回调：`AsyncApp` 与 `ForegroundExecutor` 都含 `Weak<AppCell>` / `Rc`，
-// 是 `!Send + !Sync` 的，不能从管道线程持有一份。GPUI 的窗口在空闲时仍按
-// `inactive_frame_interval`（约 33ms）出帧，主线程 task 因此会被周期性 poll，
+// 为什么没有"唤醒主线程"的回调：AsyncApp 与 ForegroundExecutor 都含 Weak<AppCell> / Rc，
+// 是 !Send + !Sync 的，不能从管道线程持有一份。GPUI 的窗口在空闲时仍按
+// inactive_frame_interval（约 33ms）出帧，主线程 task 因此会被周期性 poll，
 // 命令延迟上限就是一帧，不需要额外唤醒。
 
 /// 管道主循环：创建实例 → 等连接 → 循环读行 → 断开 → 再看下一个。
@@ -154,7 +270,7 @@ fn write_reply(handle: HANDLE, reply: &str) {
     let _ = unsafe { WriteFile(handle, Some(&payload), Some(&mut written), None) };
 }
 
-/// 处理一行请求。**任何分支都不能返回 `Err` 逃出去**，否则管道就断了。
+/// 处理一行请求。**任何分支都不能返回 Err 逃出去**，否则管道就断了。
 fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
     let request: Request = match serde_json::from_str(line) {
         Ok(request) => request,
@@ -191,6 +307,99 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 commands,
             )
         }
+        Request::Navigate { target } => {
+            if target.trim().is_empty() {
+                return error_json("navigate needs a non-empty target");
+            }
+            dispatch(
+                |respond| UiCommand::Navigate { target, respond },
+                commands,
+            )
+        }
+        Request::Select { index } => {
+            if index < 0 {
+                return error_json("select needs index >= 0");
+            }
+            dispatch(
+                |respond| UiCommand::Select { index, respond },
+                commands,
+            )
+        }
+        Request::SelectByExt { ext } => {
+            if ext.split(',').all(|part| part.trim().is_empty()) {
+                return error_json("selectByExt needs ext like \"png,txt\"");
+            }
+            dispatch(
+                |respond| UiCommand::SelectByExt { ext, respond },
+                commands,
+            )
+        }
+        Request::ViewMode { mode } => {
+            if mode != "details" && mode != "icons" {
+                return error_json("viewMode must be details|icons");
+            }
+            dispatch(
+                |respond| UiCommand::ViewMode { mode, respond },
+                commands,
+            )
+        }
+        Request::Band { region } => {
+            if region != "top" && region != "bottom" {
+                return error_json("region must be top|bottom");
+            }
+            dispatch(|respond| UiCommand::Band { region, respond }, commands)
+        }
+        Request::ClearRegion { region } => {
+            if region != "top" && region != "bottom" {
+                return error_json("region must be top|bottom");
+            }
+            dispatch(
+                |respond| UiCommand::ClearRegion { region, respond },
+                commands,
+            )
+        }
+        Request::Scroll { angle, rows } => {
+            if angle == 0 && rows.is_none() {
+                return error_json("scroll needs a non-zero angle or rows");
+            }
+            dispatch(
+                |respond| UiCommand::Scroll {
+                    angle,
+                    rows,
+                    respond,
+                },
+                commands,
+            )
+        }
+        Request::Key { key, modifier } => {
+            if key.trim().is_empty() {
+                return error_json("key is required");
+            }
+            dispatch(
+                |respond| UiCommand::Key {
+                    key,
+                    modifier,
+                    respond,
+                },
+                commands,
+            )
+        }
+        Request::Sort { key, descending } => {
+            if key.trim().is_empty() {
+                return error_json("sort needs key");
+            }
+            dispatch(
+                |respond| UiCommand::Sort {
+                    key,
+                    descending,
+                    respond,
+                },
+                commands,
+            )
+        }
+        Request::Filter { text } => {
+            dispatch(|respond| UiCommand::Filter { text, respond }, commands)
+        }
         Request::Quit => dispatch(|respond| UiCommand::Quit { respond }, commands),
     }
 }
@@ -212,7 +421,7 @@ fn dispatch(
 
 /// 主线程侧：处理来自管道的命令，直到 quit 或窗口关闭。
 ///
-/// 必须作为 GPUI task 跑（`cx.spawn`），因为 `Window::resize` / DWM 调用都要求主线程。
+/// 必须作为 GPUI task 跑（cx.spawn），因为 Window::resize / DWM 调用都要求主线程。
 pub async fn pump(
     cx: &mut AsyncApp,
     window: WindowHandle<RootView>,
@@ -228,9 +437,11 @@ pub async fn pump(
         match command {
             UiCommand::State { respond } => {
                 refresh_metrics(cx, window, &runtime);
-                let _ = respond.send(
-                    json!({ "ok": true, "state": runtime.snapshot() }).to_string(),
-                );
+                if let Ok(metrics) = run_root(cx, window, |root, _window, _cx| root.panel_metrics()) {
+                    runtime.set_panel(metrics);
+                }
+                let _ =
+                    respond.send(json!({ "ok": true, "state": runtime.snapshot() }).to_string());
             }
             UiCommand::Resize {
                 width,
@@ -242,9 +453,8 @@ pub async fn pump(
                 });
                 // SetWindowPos 由 GPUI 在 executor 上异步执行；这里只回报请求值，
                 // 真实几何由随后的 state 命令读（脚本本来也是 resize 后立刻 state）。
-                let _ = respond.send(
-                    json!({ "ok": true, "width": width, "height": height }).to_string(),
-                );
+                let _ = respond
+                    .send(json!({ "ok": true, "width": width, "height": height }).to_string());
             }
             UiCommand::Shot {
                 path,
@@ -254,12 +464,142 @@ pub async fn pump(
                 let reply = capture(cx, window, &path, alpha);
                 let _ = respond.send(reply);
             }
+            UiCommand::Navigate { target, respond } => {
+                let started = Instant::now();
+                let reply =
+                    match run_root(cx, window, |root, _window, cx| root.probe_navigate(&target, cx))
+                    {
+                        Ok(Ok(mut value)) => {
+                            value["navigateRoundtripMs"] =
+                                json!(started.elapsed().as_millis() as u64);
+                            result_json(value)
+                        }
+                        Ok(Err(err)) | Err(err) => error_json(err),
+                    };
+                let _ = respond.send(reply);
+            }
+            UiCommand::Select { index, respond } => {
+                let reply = match run_root(cx, window, |root, _window, cx| {
+                    root.probe_select(index, cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::SelectByExt { ext, respond } => {
+                let reply = match run_root(cx, window, |root, _window, cx| {
+                    root.probe_select_by_ext(&ext, cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::ViewMode { mode, respond } => {
+                let reply = match run_root(cx, window, |root, _window, cx| {
+                    root.probe_view_mode(&mode, cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::Band { region, respond } => {
+                let reply = match run_root(cx, window, |root, _window, cx| {
+                    root.probe_band(&region, cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::ClearRegion { region, respond } => {
+                let reply = match run_root(cx, window, |root, _window, cx| {
+                    root.probe_clear_region(&region, cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::Scroll {
+                angle,
+                rows,
+                respond,
+            } => {
+                let reply = match run_root(cx, window, |root, _window, cx| {
+                    root.probe_scroll(angle, rows, cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::Key {
+                key,
+                modifier,
+                respond,
+            } => {
+                let reply = match run_root(cx, window, |root, _window, cx| {
+                    root.probe_key(&key, &modifier, cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::Sort {
+                key,
+                descending,
+                respond,
+            } => {
+                let reply = match run_root(cx, window, |root, _window, cx| {
+                    root.probe_sort(&key, descending, cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::Filter { text, respond } => {
+                let reply = match run_root(cx, window, |root, _window, cx| {
+                    root.probe_filter(&text, cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
             UiCommand::Quit { respond } => {
+                // quit 前最后落一次会话：探针 quit 是自动化里唯一的优雅退出路径。
+                let _ = run_root(cx, window, |root, _window, _cx| root.save_session());
                 let _ = respond.send(ok_json());
                 cx.update(|app| app.quit());
                 break;
             }
         }
+    }
+}
+
+/// 在窗口的 RootView 上跑一段主线程代码。
+///
+/// 三层错误都收敛成 String：窗口没了 / 视图类型不对 / 业务错误，
+/// 调用方只需要把它原样作为 {"ok":false,"error":...} 回给探针。
+fn run_root<R>(
+    cx: &mut AsyncApp,
+    window: AnyWindowHandle,
+    f: impl FnOnce(&mut RootView, &mut Window, &mut Context<RootView>) -> R,
+) -> Result<R, String> {
+    match cx.update_window(window, |view, window, app| {
+        let Ok(root) = view.downcast::<RootView>() else {
+            return Err("root view is gone".to_string());
+        };
+        Ok(root.update(app, |root, cx| f(root, window, cx)))
+    }) {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(err)) => Err(err),
+        Err(err) => Err(format!("window is gone: {err}")),
     }
 }
 
@@ -293,13 +633,9 @@ fn capture(
 
 /// DWM Mica + 让 GPUI 的标题栏/面板切成透明底色。
 ///
-/// 顺序不能反：先让 DWM 接受（`micaEnabled` 报生效值），再切 UI 底色；
+/// 顺序不能反：先让 DWM 接受（micaEnabled 报生效值），再切 UI 底色；
 /// 失败时保持不透明深色，至少不会出现"黑字配黑底"。
-fn apply_background(
-    cx: &mut AsyncApp,
-    window: AnyWindowHandle,
-    runtime: &RuntimeState,
-) {
+fn apply_background(cx: &mut AsyncApp, window: AnyWindowHandle, runtime: &RuntimeState) {
     let hwnd = cx
         .update_window(window, |_, window, _| hwnd_of(window))
         .ok()
@@ -318,7 +654,7 @@ fn apply_background(
     });
 }
 
-/// 刷新 `state` 依赖的几何：逻辑像素来自 GPUI，物理像素来自 GetWindowRect。
+/// 刷新 state 依赖的几何：逻辑像素来自 GPUI，物理像素来自 GetWindowRect。
 fn refresh_metrics(cx: &mut AsyncApp, window: AnyWindowHandle, runtime: &RuntimeState) {
     let _ = cx.update_window(window, |_, window, _| {
         runtime.set_dpi_scale(window.scale_factor());
@@ -332,19 +668,21 @@ fn refresh_metrics(cx: &mut AsyncApp, window: AnyWindowHandle, runtime: &Runtime
             maximized: window.is_maximized(),
         }));
 
-        let rect = hwnd_of(window).and_then(bosun_win::gdi::window_rect).map(|rect| RectPx {
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
-        });
+        let rect = hwnd_of(window)
+            .and_then(bosun_win::gdi::window_rect)
+            .map(|rect| RectPx {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+            });
         runtime.set_window_rect(rect);
     });
 }
 
 /// 从 GPUI 的 raw window handle 里拿出 HWND。
 ///
-/// `Window::window_handle()` 的名字被 GPUI 自己的 `AnyWindowHandle` 占用了，
+/// Window::window_handle() 的名字被 GPUI 自己的 AnyWindowHandle 占用了，
 /// 所以这里必须用 trait 的 UFCS 形式调用。
 fn hwnd_of(window: &gpui::Window) -> Option<isize> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -365,7 +703,7 @@ pub fn decode_request(line: &str) -> Result<Request, String> {
     serde_json::from_str(line).map_err(|err| err.to_string())
 }
 
-/// self-test 用：构造错误响应，断言 `ok:false` 与 `error` 字段存在。
+/// self-test 用：构造错误响应，断言 ok:false 与 error 字段存在。
 pub fn decode_response(line: &str) -> Result<Value, String> {
     serde_json::from_str(line).map_err(|err| err.to_string())
 }

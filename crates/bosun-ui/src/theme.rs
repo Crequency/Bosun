@@ -1,7 +1,7 @@
 //! 颜色与尺寸常量。
 //!
-//! 数值直接取自旧线 QML（`#1b1b1b` / `#151515` 等），目的是 M0 截图与旧基线能直接对比；
-//! 等 M5 做设置窗口时再抽成主题表。
+//! 数值直接取自旧线 QML（`#1b1b1b` / `#151515` / `#2f4d76` / `#4c9aff` 等），
+//! 目的是新线截图能与旧基线直接对比；等 M5 做设置窗口时再抽成主题表。
 
 use gpui::{px, rgb, rgba, Pixels, Rgba};
 
@@ -11,6 +11,17 @@ pub const TITLEBAR_HEIGHT: f32 = 48.0;
 pub const CAPTION_BUTTON_WIDTH: f32 = 46.0;
 /// 状态栏高度。
 pub const STATUS_BAR_HEIGHT: f32 = 26.0;
+/// 文件面板顶部工具条（路径 + 过滤框）。
+pub const TOOLBAR_HEIGHT: f32 = 40.0;
+/// 详情视图的列标题行。
+pub const HEADER_HEIGHT: f32 = 26.0;
+/// 固定行高。旧线是 30；M1 的验收要求 24–28，取 28 兼顾可读性与一屏行数。
+pub const ROW_HEIGHT: f32 = 28.0;
+/// 大图标网格的单元格尺寸（宽 × 高）。
+pub const ICON_CELL_WIDTH: f32 = 104.0;
+pub const ICON_CELL_HEIGHT: f32 = 92.0;
+/// 选中行左侧强调条宽度（与 Qt 版一致）。
+pub const ACCENT_BAR_WIDTH: f32 = 3.0;
 
 pub fn titlebar_height() -> Pixels {
     px(TITLEBAR_HEIGHT)
@@ -22,6 +33,30 @@ pub fn caption_button_width() -> Pixels {
 
 pub fn status_bar_height() -> Pixels {
     px(STATUS_BAR_HEIGHT)
+}
+
+pub fn toolbar_height() -> Pixels {
+    px(TOOLBAR_HEIGHT)
+}
+
+pub fn header_height() -> Pixels {
+    px(HEADER_HEIGHT)
+}
+
+pub fn row_height() -> Pixels {
+    px(ROW_HEIGHT)
+}
+
+pub fn icon_cell_width() -> Pixels {
+    px(ICON_CELL_WIDTH)
+}
+
+pub fn icon_cell_height() -> Pixels {
+    px(ICON_CELL_HEIGHT)
+}
+
+pub fn accent_bar_width() -> Pixels {
+    px(ACCENT_BAR_WIDTH)
 }
 
 /// 标题栏底色：开着 Mica 时必须透明，否则系统 backdrop 被盖住。
@@ -55,14 +90,88 @@ pub fn status_bar_background(mica: bool) -> Rgba {
     }
 }
 
+/// 工具条/列标题的底色：比面板略亮一档，用来分隔内容。
+pub fn chrome_background(mica: bool) -> Rgba {
+    if mica {
+        rgba(0x242424b3)
+    } else {
+        rgb(0x232323)
+    }
+}
+
 /// 主文字色。
 pub fn text_primary() -> Rgba {
     rgb(0xe8e8e8)
 }
 
-/// 次要文字色（状态栏、占位提示）。
+/// 次要文字色（状态栏、列标题、大小/时间列）。
 pub fn text_secondary() -> Rgba {
     rgb(0x9a9a9a)
+}
+
+/// 第三级文字（类型列、图标名）。
+pub fn text_tertiary() -> Rgba {
+    rgb(0x7f868c)
+}
+
+/// 隐藏项灰显色（与 Qt 的 #8a8a8a 一致）。
+pub fn text_hidden() -> Rgba {
+    rgb(0x8a8a8a)
+}
+
+/// 选中行底色（Qt 活动窗格的 #2f4d76）。
+pub fn row_selected_background() -> Rgba {
+    rgb(0x2f4d76)
+}
+
+/// 行悬停底色。
+pub fn row_hover_background() -> Rgba {
+    rgba(0xffffff12)
+}
+
+/// 选中/强调色（左侧竖条、框选边框、过滤框焦点）。
+pub fn accent() -> Rgba {
+    rgb(0x4c9aff)
+}
+
+/// 分隔线。
+pub fn divider() -> Rgba {
+    rgba(0xffffff1f)
+}
+
+/// 输入框边框。
+pub fn input_border() -> Rgba {
+    rgb(0x3a3a3a)
+}
+
+/// 框选矩形的填充色（低透明度强调色）。
+pub fn band_fill() -> Rgba {
+    rgba(0x4c9aff33)
+}
+
+/// 视图切换按钮的选中底色。
+pub fn view_mode_active_background() -> Rgba {
+    rgba(0x4c9aff2e)
+}
+
+/// 错误横幅文字色。
+pub fn danger() -> Rgba {
+    rgb(0xff8a80)
+}
+
+/// 错误横幅底色。
+pub fn danger_background() -> Rgba {
+    rgba(0x5a1f1f66)
+}
+
+/// 文件夹占位图标色（M2 换成 Shell 图标）。
+pub fn folder_icon() -> Rgba {
+    rgb(0xe0b45c)
+}
+
+/// 文件占位图标色。
+pub fn file_icon() -> Rgba {
+    rgb(0x6a737d)
 }
 
 /// 悬停高亮（caption 按钮）。

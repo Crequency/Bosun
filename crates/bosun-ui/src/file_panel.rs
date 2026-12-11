@@ -1,26 +1,1610 @@
-//! 文件面板占位。
+//! 文件列表：详情视图（`uniform_list` 四列）与大图标网格，以及选中/框选/键盘。
 //!
-//! M1 会把它换成 `uniform_list` + `bosun-core` 的目录模型；现在放一块能看出布局的可视占位，
-//! 这样 M0 截图能证明"标题栏 / 内容 / 状态栏"三段式真的落地了。
+//! 关键约束（10 万项目录）：
+//! - 行/格子的构建只在可视区间内发生，`uniform_list` 负责虚拟化；
+//! - 选中集存在 `bosun-core::DirModel` 里（按 `entries` 下标），本文件只做几何换算；
+//! - 框选起手必须落在空白处：落在行上时由行自己的点击处理负责，父容器的命中区
+//!   只在"空白区"启动拖框，避免"点一下行顺带清空选中"；
+//! - 框选矩形的**宽度不参与详情视图的命中判断**：纯垂直拖动（start.x == current.x）
+//!   也必须能选中整行。Qt 版踩过 `selectRect.width == 0` 导致拖不出选中的坑。
 
-use gpui::{div, px, AnyElement, InteractiveElement, IntoElement, ParentElement, Styled};
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::Arc;
+use std::time::Instant;
 
+use bosun_core::{
+    DirModel, Entry, EntryError, EntrySource, FsSource, Location, PaneState, SortKey, SortSpec,
+    SESSION_SELECTION_LIMIT,
+};
+use gpui::{
+    canvas, div, point, px, uniform_list, AnyElement, Bounds, ClickEvent, Context, FocusHandle,
+    InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, ScrollStrategy, SharedString,
+    StatefulInteractiveElement, Styled, UniformListScrollHandle, Window,
+};
+
+use crate::root::RootView;
 use crate::theme;
 
-pub fn render(mica: bool) -> AnyElement {
+/// 会话恢复/初始化的输入。
+#[derive(Debug, Clone)]
+pub struct PanelInit {
+    pub location: String,
+    pub view_mode: String,
+    pub scroll_offset: f32,
+    pub selected: Vec<String>,
+    pub sort: SortSpec,
+    pub show_hidden: bool,
+}
+
+impl Default for PanelInit {
+    fn default() -> Self {
+        Self {
+            location: String::new(),
+            view_mode: "details".to_string(),
+            scroll_offset: 0.0,
+            selected: Vec::new(),
+            sort: SortSpec::default(),
+            show_hidden: false,
+        }
+    }
+}
+
+impl PanelInit {
+    pub fn from_pane(pane: &PaneState) -> Self {
+        Self {
+            location: pane.location.clone(),
+            view_mode: pane.view_mode().to_string(),
+            scroll_offset: pane.scroll_offset.max(0.0) as f32,
+            selected: pane.selected.clone(),
+            sort: pane.sort_spec(),
+            show_hidden: false,
+        }
+    }
+}
+
+/// `state` 探针读的面板快照。
+#[derive(Debug, Clone)]
+pub struct PanelMetrics {
+    pub location: String,
+    pub entry_count: usize,
+    pub model_count: usize,
+    pub selected_count: usize,
+    pub selected_bytes: u64,
+    pub view_mode: String,
+    pub scroll_offset: f32,
+    pub scroll_row: usize,
+    pub load_ms: u64,
+    pub first_batch_ms: u64,
+    pub sort_ms: u64,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub filter: String,
+}
+
+impl Default for PanelMetrics {
+    fn default() -> Self {
+        Self {
+            location: String::new(),
+            entry_count: 0,
+            model_count: 0,
+            selected_count: 0,
+            selected_bytes: 0,
+            view_mode: "details".to_string(),
+            scroll_offset: 0.0,
+            scroll_row: 0,
+            load_ms: 0,
+            first_batch_ms: 0,
+            sort_ms: 0,
+            loading: false,
+            error: None,
+            filter: String::new(),
+        }
+    }
+}
+
+enum LoadMsg {
+    Batch(Vec<Entry>),
+    Done(Result<(), EntryError>),
+}
+
+/// 后台枚举线程与主线程之间的通道。
+struct Loader {
+    rx: Receiver<LoadMsg>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for Loader {
+    fn drop(&mut self) {
+        // 连续导航时旧线程必须尽快停手，否则两个 10 万项目录会互相抢 IO。
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+fn spawn_loader(path: PathBuf) -> Loader {
+    let (tx, rx) = channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let thread_tx = tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("bosun-enum".to_string())
+        .spawn(move || {
+            let mut first_chunk = true;
+            let mut pending: Vec<Entry> = Vec::with_capacity(2048);
+            let source = FsSource;
+            let result = source.enumerate(
+                &path,
+                &mut |entry| {
+                    pending.push(entry);
+                    // 首块 512（首帧更快上屏），之后 2048：10 万项约 50 次投递，
+                    // 与旧线 FsSource 的 flush 口径一致。
+                    let limit = if first_chunk { 512 } else { 2048 };
+                    if pending.len() >= limit {
+                        first_chunk = false;
+                        let batch = std::mem::replace(&mut pending, Vec::with_capacity(limit));
+                        let _ = thread_tx.send(LoadMsg::Batch(batch));
+                    }
+                },
+                &flag,
+            );
+            if !pending.is_empty() {
+                let _ = thread_tx.send(LoadMsg::Batch(pending));
+            }
+            let _ = thread_tx.send(LoadMsg::Done(result.map(|_| ())));
+        })
+        .is_ok();
+    if !spawned {
+        // 线程起不来时让接收端立刻断开，poll 会把它当作失败而不是永远"载入中"。
+        drop(tx);
+    }
+    Loader { rx, cancel }
+}
+
+struct BandDrag {
+    start: Point<Pixels>,
+    current: Point<Pixels>,
+    base: HashSet<u32>,
+    prev: Option<(usize, usize)>,
+    additive: bool,
+    moved: bool,
+}
+
+/// 文件面板状态。
+pub struct FilePanel {
+    pub model: DirModel,
+    pub scroll: UniformListScrollHandle,
+    pub list_focus: FocusHandle,
+    pub filter_focus: FocusHandle,
+    filter_text: String,
+    view_mode: &'static str,
+    location: String,
+    path: Option<PathBuf>,
+    loader: Option<Loader>,
+    load_started: Instant,
+    first_batch_seen: bool,
+    first_batch_ms: u64,
+    load_ms: u64,
+    error: Option<String>,
+    /// 载入完成后要恢复的选中路径（会话恢复）。
+    restore_selection: Vec<String>,
+    /// 载入完成后要恢复的滚动位置（逻辑像素）。
+    restore_scroll: Option<f32>,
+    /// 已经在 render 里排好队、等列表按全量行数布局后再设置一次的滚动位置。
+    pending_scroll_apply: Option<f32>,
+    list_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    band: Option<BandDrag>,
+    icon_cols: usize,
+    icon_cell_width: f32,
+    pub dirty: bool,
+}
+
+impl FilePanel {
+    pub fn new(init: PanelInit, cx: &mut Context<RootView>) -> Self {
+        // begin_load 会清空恢复队列（换目录等于放弃旧恢复）；初始这一次要在它之后把
+        // 会话里的选中/滚动补回去。
+        let restore_selection = init.selected.clone();
+        let restore_scroll = init.scroll_offset;
+        let mut panel = Self {
+            model: DirModel::new(init.show_hidden, init.sort),
+            scroll: UniformListScrollHandle::new(),
+            list_focus: cx.focus_handle(),
+            filter_focus: cx.focus_handle(),
+            filter_text: String::new(),
+            view_mode: if init.view_mode == "icons" { "icons" } else { "details" },
+            location: String::new(),
+            path: None,
+            loader: None,
+            load_started: Instant::now(),
+            first_batch_seen: false,
+            first_batch_ms: 0,
+            load_ms: 0,
+            error: None,
+            restore_selection: init.selected,
+            restore_scroll: if init.scroll_offset > 0.0 {
+                Some(init.scroll_offset)
+            } else {
+                None
+            },
+            pending_scroll_apply: None,
+            list_bounds: Rc::new(Cell::new(None)),
+            band: None,
+            icon_cols: 1,
+            icon_cell_width: theme::ICON_CELL_WIDTH,
+            dirty: false,
+        };
+
+        if !init.location.trim().is_empty() {
+            match parse_fs_location(&init.location) {
+                Ok(location) => panel.begin_load(&location),
+                Err(message) => {
+                    panel.error = Some(message);
+                    panel.location = init.location;
+                }
+            }
+        }
+        panel.restore_selection = restore_selection;
+        panel.restore_scroll = if restore_scroll > 0.0 {
+            Some(restore_scroll)
+        } else {
+            None
+        };
+        // 初始载入不是"用户动作"：不置 dirty，否则首帧会把还没恢复的选中/滚动
+        // （都是 0）写回会话，进程被强杀时就把用户的会话冲掉了。
+        panel.dirty = false;
+        panel
+    }
+
+    // ---- 载入 ----
+
+    fn begin_load(&mut self, location: &Location) {
+        let Location::Fs(path) = location else {
+            self.location = location.to_uri();
+            self.path = None;
+            self.error = Some("M1a 只支持文件系统目录".to_string());
+            self.model.reset();
+            self.loader = None;
+            return;
+        };
+        self.location = location.to_uri();
+        self.path = Some(path.clone());
+        self.model.reset();
+        self.filter_text.clear();
+        self.error = None;
+        self.load_started = Instant::now();
+        self.first_batch_seen = false;
+        self.first_batch_ms = 0;
+        self.load_ms = 0;
+        self.restore_selection.clear();
+        self.restore_scroll = None;
+        self.pending_scroll_apply = None;
+        self.band = None;
+        self.loader = Some(spawn_loader(path.clone()));
+        self.dirty = true;
+    }
+
+    /// 主线程收批次。返回是否应该重绘。
+    pub fn poll_loader(&mut self, cx: &mut Context<RootView>) -> bool {
+        let Some(loader) = self.loader.take() else {
+            return false;
+        };
+
+        let mut changed = false;
+        let mut done: Option<Result<(), EntryError>> = None;
+        let mut drained = 0usize;
+        loop {
+            match loader.rx.try_recv() {
+                Ok(LoadMsg::Batch(batch)) => {
+                    if !batch.is_empty() && !self.first_batch_seen {
+                        self.first_batch_seen = true;
+                        self.first_batch_ms = self.load_started.elapsed().as_millis() as u64;
+                    }
+                    self.model.append(batch);
+                    changed = true;
+                    drained += 1;
+                    // 一帧最多搬 8 块（≈1.6 万项），避免单帧被十万项的反序列化/搬移卡住。
+                    if drained >= 8 {
+                        break;
+                    }
+                }
+                Ok(LoadMsg::Done(result)) => {
+                    done = Some(result);
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    done = Some(Err(EntryError::Win32(0)));
+                    break;
+                }
+            }
+        }
+
+        if let Some(result) = done {
+            self.load_ms = self.load_started.elapsed().as_millis() as u64;
+            self.model.finish_load();
+            match result {
+                Ok(()) => self.error = None,
+                Err(err) => self.error = Some(err.message()),
+            }
+            if !self.restore_selection.is_empty() {
+                self.model.select_paths(&self.restore_selection);
+                self.restore_selection.clear();
+            }
+            if let Some(offset) = self.restore_scroll.take() {
+                // 这里只排队；真正 set_offset 放在下一帧 render 里——那一帧列表已经
+                // 按全量行数布局，prepaint 的 max_offset 才是对的，否则会被夹成 0。
+                self.pending_scroll_apply = Some(offset);
+            }
+            changed = true;
+        } else {
+            self.loader = Some(loader);
+        }
+
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.loader.is_some()
+    }
+
+    // ---- 查询 ----
+
+    pub fn metrics(&self) -> PanelMetrics {
+        let offset = self.scroll_offset();
+        let row_height = if self.view_mode == "icons" {
+            theme::ICON_CELL_HEIGHT
+        } else {
+            theme::ROW_HEIGHT
+        };
+        PanelMetrics {
+            location: self.location.clone(),
+            entry_count: self.model.entry_count(),
+            model_count: self.model.row_count(),
+            selected_count: self.model.selected_count(),
+            selected_bytes: self.model.selected_bytes(),
+            view_mode: self.view_mode.to_string(),
+            scroll_offset: offset,
+            scroll_row: (offset / row_height).floor().max(0.0) as usize,
+            load_ms: self.load_ms,
+            first_batch_ms: self.first_batch_ms,
+            sort_ms: self.model.sort_ms(),
+            loading: self.loader.is_some(),
+            error: self.error.clone(),
+            filter: self.filter_text.clone(),
+        }
+    }
+
+    pub fn view_mode(&self) -> &'static str {
+        self.view_mode
+    }
+
+    pub fn location(&self) -> &str {
+        &self.location
+    }
+
+    pub fn filter_text(&self) -> &str {
+        &self.filter_text
+    }
+
+    pub fn scroll_offset(&self) -> f32 {
+        let state = self.scroll.0.borrow();
+        let value = -f32::from(state.base_handle.offset().y);
+        // 顶端时 offset 是 -0.0，直接透出去会在 JSON 里变成 -0，断言读起来别扭。
+        if value == 0.0 {
+            0.0
+        } else {
+            value
+        }
+    }
+
+    /// 把模型行号换算成 uniform_list 的条目下标（图标视图一行是多个格子）。
+    fn list_item_for_row(&self, row: usize) -> usize {
+        if self.view_mode == "icons" {
+            row / self.icon_cols.max(1)
+        } else {
+            row
+        }
+    }
+
+    fn scroll_to_model_row(&self, row: usize) {
+        self.scroll
+            .scroll_to_item(self.list_item_for_row(row), ScrollStrategy::Nearest);
+    }
+
+    /// 把模型行精确滚到视口顶部（探针定位用）。直接算像素偏移，保证命令返回时
+    /// state 读到的就是最终值。
+    fn scroll_to_model_row_top(&mut self, row: usize) {
+        let offset = if self.view_mode == "icons" {
+            ((row / self.icon_cols.max(1)) as f32) * theme::ICON_CELL_HEIGHT
+        } else {
+            row as f32 * theme::ROW_HEIGHT
+        };
+        self.set_scroll_offset(offset);
+    }
+
+    pub fn to_pane_state(&self) -> PaneState {
+        let spec = self.model.sort_spec();
+        PaneState {
+            id: "p1".to_string(),
+            location: self.location.clone(),
+            view_mode: self.view_mode.to_string(),
+            scroll_offset: self.scroll_offset().max(0.0) as f64,
+            selected: self
+                .model
+                .selection_for_session(SESSION_SELECTION_LIMIT)
+                .unwrap_or_default(),
+            sort_key: spec.key.as_str().to_string(),
+            sort_descending: spec.descending,
+        }
+    }
+
+    fn list_height(&self) -> f32 {
+        self.list_bounds
+            .get()
+            .map(|bounds| f32::from(bounds.size.height))
+            .unwrap_or(0.0)
+    }
+
+    fn visible_rows(&self) -> usize {
+        let rows = (self.list_height() / theme::ROW_HEIGHT).floor() as usize;
+        rows.max(1)
+    }
+
+    fn icon_rows(&self) -> usize {
+        let count = self.model.row_count();
+        if count == 0 {
+            return 0;
+        }
+        count.div_ceil(self.icon_cols.max(1))
+    }
+
+    // ---- 导航 ----
+
+    /// 探针/键盘共用的导航入口。
+    pub fn navigate(&mut self, target: &str, cx: &mut Context<RootView>) -> Result<String, String> {
+        let parsed = parse_fs_location(target)?;
+        let uri = parsed.to_uri();
+        if uri == self.location && self.error.is_none() {
+            // 同一位置不重新枚举：与旧线 `applyLocation` 的提前返回一致。
+            return Ok(uri);
+        }
+        self.begin_load(&parsed);
+        cx.notify();
+        Ok(uri)
+    }
+
+    pub fn go_up(&mut self, cx: &mut Context<RootView>) -> bool {
+        let Some(path) = self.path.as_ref() else {
+            return false;
+        };
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        let parent = parent.to_path_buf();
+        if parent.as_os_str().is_empty() {
+            return false;
+        }
+        let location = Location::Fs(parent);
+        self.begin_load(&location);
+        cx.notify();
+        true
+    }
+
+    pub fn open_row(&mut self, row: usize, cx: &mut Context<RootView>) -> bool {
+        let Some(entry) = self.model.entry_at(row) else {
+            return false;
+        };
+        if !entry.is_dir() {
+            return false;
+        }
+        let location = Location::Fs(PathBuf::from(entry.path.as_ref()));
+        self.begin_load(&location);
+        cx.notify();
+        true
+    }
+
+    pub fn enter_current(&mut self, cx: &mut Context<RootView>) -> bool {
+        let Some((path, is_dir)) = self.model.enter_target() else {
+            return false;
+        };
+        if !is_dir {
+            return false;
+        }
+        let location = Location::Fs(PathBuf::from(path));
+        self.begin_load(&location);
+        cx.notify();
+        true
+    }
+
+    // ---- 视图 / 排序 / 过滤 ----
+
+    pub fn set_view_mode(&mut self, mode: &str, cx: &mut Context<RootView>) -> Result<(), String> {
+        let mode = match mode {
+            "details" => "details",
+            "icons" => "icons",
+            other => return Err(format!("unknown viewMode: {other}")),
+        };
+        if self.view_mode == mode {
+            return Ok(());
+        }
+        // 切换视图时把"当前行"保留在可视区顶部：像素偏移在两个视图之间没有可比性。
+        let top_row = self.model.current_row().unwrap_or_else(|| {
+            if self.view_mode == "icons" {
+                ((self.scroll_offset() / theme::ICON_CELL_HEIGHT).floor() as usize)
+                    * self.icon_cols.max(1)
+            } else {
+                (self.scroll_offset() / theme::ROW_HEIGHT).floor() as usize
+            }
+        });
+        self.view_mode = mode;
+        // 直接算像素偏移而不是用 deferred 的 scroll_to_item：切视图与随后的滚轮
+        // 命令可能落在同一帧里，deferred 会晚一帧生效，把滚轮的结果又顶回顶部。
+        let offset = if self.view_mode == "icons" {
+            ((top_row / self.icon_cols.max(1)) as f32) * theme::ICON_CELL_HEIGHT
+        } else {
+            top_row as f32 * theme::ROW_HEIGHT
+        };
+        self.set_scroll_offset(offset);
+        self.dirty = true;
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn header_sort(&mut self, key: SortKey, cx: &mut Context<RootView>) {
+        let current = self.model.sort_spec();
+        let descending = if current.key == key {
+            !current.descending
+        } else {
+            key.default_descending()
+        };
+        self.model.set_sort(key, descending);
+        self.dirty = true;
+        cx.notify();
+    }
+
+    pub fn set_sort(&mut self, key: &str, descending: Option<bool>, cx: &mut Context<RootView>) -> Result<SortSpec, String> {
+        let Some(key) = SortKey::parse(key) else {
+            return Err(format!("unknown sort key: {key}"));
+        };
+        let current = self.model.sort_spec();
+        let descending = descending.unwrap_or(if current.key == key {
+            current.descending
+        } else {
+            key.default_descending()
+        });
+        self.model.set_sort(key, descending);
+        self.set_scroll_offset(0.0);
+        self.dirty = true;
+        cx.notify();
+        Ok(self.model.sort_spec())
+    }
+
+    pub fn set_filter(&mut self, text: &str, cx: &mut Context<RootView>) {
+        self.filter_text = text.to_string();
+        self.model.set_filter(text);
+        self.set_scroll_offset(0.0);
+        cx.notify();
+    }
+
+    // ---- 选中 ----
+
+    pub fn select_row(&mut self, row: usize, cx: &mut Context<RootView>) -> Result<(), String> {
+        if row >= self.model.row_count() {
+            return Err(format!(
+                "index out of range: {row} (modelCount={})",
+                self.model.row_count()
+            ));
+        }
+        self.model.select_only(row);
+        self.scroll_to_model_row(row);
+        self.dirty = true;
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn select_by_ext(&mut self, ext: &str, cx: &mut Context<RootView>) -> usize {
+        let count = self.model.select_by_ext(ext);
+        if let Some(row) = self.model.current_row() {
+            self.scroll_to_model_row(row);
+        }
+        self.dirty = true;
+        cx.notify();
+        count
+    }
+
+    pub fn clear_selection(&mut self, cx: &mut Context<RootView>) {
+        self.model.clear_selection();
+        self.dirty = true;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_row(&mut self, row: usize, cx: &mut Context<RootView>) {
+        self.model.toggle_row(row);
+        self.dirty = true;
+        cx.notify();
+    }
+
+    pub(crate) fn select_range(&mut self, row: usize, additive: bool, cx: &mut Context<RootView>) {
+        self.model.select_range_to(row, additive);
+        self.dirty = true;
+        cx.notify();
+    }
+
+    pub(crate) fn select_only(&mut self, row: usize, cx: &mut Context<RootView>) {
+        self.model.select_only(row);
+        self.dirty = true;
+        cx.notify();
+    }
+
+    // ---- 滚动 ----
+
+    /// 滚轮：`angle` 是 Windows 的 wheel delta（一格 120，向上为正）。
+    pub fn scroll_by_angle(&mut self, angle: i32, cx: &mut Context<RootView>) -> f32 {
+        const ROWS_PER_NOTCH: f32 = 3.0;
+        let delta_rows = -(angle as f32 / 120.0) * ROWS_PER_NOTCH;
+        let delta = delta_rows * theme::ROW_HEIGHT;
+        let current = self.scroll_offset();
+        let target = (current + delta).max(0.0);
+        self.set_scroll_offset(target);
+        self.dirty = true;
+        cx.notify();
+        self.scroll_offset()
+    }
+
+    pub fn scroll_to_row(&mut self, row: usize, cx: &mut Context<RootView>) {
+        self.scroll_to_model_row_top(row);
+        self.dirty = true;
+        cx.notify();
+    }
+
+    fn set_scroll_offset(&mut self, offset: f32) {
+        let mut state = self.scroll.0.borrow_mut();
+        // 取消还没落到下一帧的 scroll_to_item：否则它会在滚轮之后才生效，把结果顶回去。
+        state.deferred_scroll_to_item = None;
+        state
+            .base_handle
+            .set_offset(point(px(0.0), px(-offset)));
+    }
+
+    // ---- 几何 ----
+
+    fn local_point(&self, window_point: Point<Pixels>) -> Option<Point<f32>> {
+        let bounds = self.list_bounds.get()?;
+        Some(Point {
+            x: f32::from(window_point.x - bounds.origin.x),
+            y: f32::from(window_point.y - bounds.origin.y),
+        })
+    }
+
+    /// 命中测试：返回模型行号；`None` 表示空白（框选起手区）。
+    fn hit_test(&self, local: Point<f32>) -> Option<usize> {
+        let scroll = self.scroll_offset();
+        let count = self.model.row_count();
+        if count == 0 {
+            return None;
+        }
+        if self.view_mode == "icons" {
+            if local.y < 0.0 || local.x < 0.0 {
+                return None;
+            }
+            let row = ((local.y + scroll) / theme::ICON_CELL_HEIGHT).floor();
+            let col = (local.x / self.icon_cell_width.max(1.0)).floor();
+            if row < 0.0 || col < 0.0 {
+                return None;
+            }
+            let index = row as usize * self.icon_cols.max(1) + col as usize;
+            if index < count {
+                Some(index)
+            } else {
+                None
+            }
+        } else {
+            let content_y = local.y + scroll;
+            if content_y < 0.0 {
+                return None;
+            }
+            let row = (content_y / theme::ROW_HEIGHT).floor() as usize;
+            if row < count {
+                Some(row)
+            } else {
+                None
+            }
+        }
+    }
+
+    fn band_row_range(&self, rect: (f32, f32, f32, f32)) -> (usize, usize) {
+        let count = self.model.row_count();
+        if count == 0 {
+            return (0, 0);
+        }
+        let scroll = self.scroll_offset();
+        let (top, height) = if self.view_mode == "icons" {
+            (rect.1 + scroll, rect.3)
+        } else {
+            (rect.1 + scroll, rect.3)
+        };
+        let row_height = if self.view_mode == "icons" {
+            theme::ICON_CELL_HEIGHT
+        } else {
+            theme::ROW_HEIGHT
+        };
+        let first = (top / row_height).floor().max(0.0) as usize;
+        let last_raw: isize = if height <= 0.0 {
+            first as isize
+        } else {
+            ((top + height) / row_height).ceil() as isize - 1
+        };
+        let first = first.min(count - 1);
+        let last = (last_raw.max(first as isize) as usize).min(count - 1);
+        (first, last)
+    }
+
+    /// 图标视图的框选把矩形覆盖的格子逐个落成下标；详情视图按行区间（宽度无关）。
+    fn band_cells(&self, rect: (f32, f32, f32, f32)) -> Vec<u32> {
+        let count = self.model.row_count();
+        if count == 0 {
+            return Vec::new();
+        }
+        if self.view_mode != "icons" {
+            return Vec::new();
+        }
+        let scroll = self.scroll_offset();
+        let cols = self.icon_cols.max(1);
+        let row_height = theme::ICON_CELL_HEIGHT;
+        let cell_width = self.icon_cell_width.max(1.0);
+        let width = self
+            .list_bounds
+            .get()
+            .map(|bounds| f32::from(bounds.size.width))
+            .unwrap_or(0.0);
+        // 纯垂直拖动（width == 0）在网格里按"整行宽"处理：这正是 Qt 版踩过的坑。
+        let (x0, x1) = if rect.2 <= 0.0 {
+            (0.0, width.max(cell_width))
+        } else {
+            (rect.0, rect.0 + rect.2)
+        };
+        let row0 = ((rect.1 + scroll) / row_height).floor().max(0.0) as usize;
+        let row1 = (((rect.1 + rect.3 + scroll) / row_height).ceil() as isize - 1).max(0) as usize;
+        let col0 = (x0 / cell_width).floor().max(0.0) as usize;
+        let col1 = (x1 / cell_width).ceil() as usize;
+        let mut cells = Vec::new();
+        for row in row0..=row1.min(self.icon_rows().saturating_sub(1)) {
+            for col in col0..=col1.min(cols - 1) {
+                let index = row * cols + col;
+                if index < count {
+                    cells.push(index as u32);
+                }
+            }
+        }
+        cells
+    }
+
+    fn apply_band(&mut self, rect: (f32, f32, f32, f32), prev: Option<(usize, usize)>, base: &HashSet<u32>) {
+        // 空白区起手往下拖时，矩形可能整个落在最后一行之下；按行号钳制会把
+        // "什么都没框到"变成"选中最后一行"。先判断与内容有无交集。
+        if self.view_mode != "icons" {
+            let count = self.model.row_count();
+            let content_top = rect.1 + self.scroll_offset();
+            let content_height = count as f32 * theme::ROW_HEIGHT;
+            let no_overlap = count == 0
+                || rect.3 <= 0.0
+                || content_top >= content_height
+                || content_top + rect.3 <= 0.0;
+            if no_overlap {
+                self.model.set_selection_base(base);
+                return;
+            }
+        }
+
+        if self.view_mode == "icons" {
+            let mut indices = self.band_cells(rect);
+            let mut model_indices = Vec::with_capacity(indices.len());
+            for index in indices.drain(..) {
+                if let Some(model_index) = self.model.entry_index_at(index as usize) {
+                    model_indices.push(model_index);
+                }
+            }
+            self.model.select_band_indices(&model_indices, base);
+        } else {
+            let (first, last) = self.band_row_range(rect);
+            self.model.apply_band_range(first, last, base, prev);
+        }
+    }
+
+    // ---- 鼠标 / 键盘事件 ----
+
+    fn list_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<RootView>) {
+        window.focus(&self.list_focus, cx);
+        if event.button != MouseButton::Left {
+            return;
+        }
+        let Some(local) = self.local_point(event.position) else {
+            return;
+        };
+        // 落在行/格子上：交给行自己的 on_click，不在这里启动框选。
+        if self.hit_test(local).is_some() {
+            return;
+        }
+        self.band = Some(BandDrag {
+            start: point(px(local.x), px(local.y)),
+            current: point(px(local.x), px(local.y)),
+            base: self.model.selection_snapshot(),
+            prev: None,
+            additive: event.modifiers.control,
+            moved: false,
+        });
+        cx.notify();
+    }
+
+    fn list_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<RootView>) {
+        if self.band.is_none() {
+            return;
+        }
+        if event.pressed_button != Some(MouseButton::Left) {
+            // 在容器外松手时收不到 mouse_up；这里兜底结束拖框。
+            self.finish_band(false, cx);
+            return;
+        }
+        let Some(local) = self.local_point(event.position) else {
+            return;
+        };
+        let (rect, base, prev) = {
+            let Some(band) = self.band.as_mut() else {
+                return;
+            };
+            band.current = point(px(local.x), px(local.y));
+            band.moved = true;
+            (band_rect(band), band.base.clone(), band.prev)
+        };
+        self.apply_band(rect, prev, &base);
+        let (first, last) = self.band_row_range(rect);
+        if let Some(band) = self.band.as_mut() {
+            band.prev = Some((first, last));
+        }
+        cx.notify();
+    }
+
+    fn list_mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<RootView>) {
+        if self.band.is_none() {
+            return;
+        }
+        if let Some(local) = self.local_point(event.position) {
+            if let Some(band) = self.band.as_mut() {
+                band.current = point(px(local.x), px(local.y));
+            }
+        }
+        let moved = self.band.as_ref().map(|band| band.moved).unwrap_or(false);
+        if moved {
+            let (rect, base, prev) = {
+                let Some(band) = self.band.as_ref() else {
+                    return;
+                };
+                (band_rect(band), band.base.clone(), band.prev)
+            };
+            self.apply_band(rect, prev, &base);
+        }
+        // 没拖动 = 在空白处单击：清空选中（Ctrl 按下时保留）。
+        self.finish_band(!moved, cx);
+    }
+
+    fn finish_band(&mut self, blank_click: bool, cx: &mut Context<RootView>) {
+        let additive = self.band.as_ref().map(|band| band.additive).unwrap_or(false);
+        self.band = None;
+        if blank_click && !additive {
+            self.model.clear_selection();
+            self.dirty = true;
+        }
+        cx.notify();
+    }
+
+    /// 探针 `band`：走与鼠标完全相同的 `apply_band` 路径，只是矩形由参数生成。
+    pub fn probe_band(&mut self, region: &str, cx: &mut Context<RootView>) -> Result<(usize, usize, (f32, f32, f32, f32)), String> {
+        if region != "top" && region != "bottom" {
+            return Err("region must be top|bottom".to_string());
+        }
+        let height = self.list_height().max(theme::ROW_HEIGHT * 8.0);
+        let span = (height * 0.55).min(theme::ROW_HEIGHT * 12.0).max(theme::ROW_HEIGHT);
+        let y = if region == "top" { 0.0 } else { (height - span).max(0.0) };
+        // 宽度刻意给 0：验收要求"纯垂直拖动也能选中整行"，这就是那个场景。
+        let rect = (0.0, y, 0.0, span);
+        let base = self.model.selection_snapshot();
+        self.apply_band(rect, None, &base);
+        let (first, last) = self.band_row_range(rect);
+        self.dirty = true;
+        cx.notify();
+        Ok((first, last, rect))
+    }
+
+    fn filter_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<RootView>) {
+        let mut handled = true;
+        match event.keystroke.key.as_str() {
+            "backspace" => {
+                self.filter_text.pop();
+                self.apply_filter_now(cx);
+            }
+            "escape" => {
+                self.filter_text.clear();
+                self.apply_filter_now(cx);
+                window.focus(&self.list_focus, cx);
+            }
+            "enter" => {
+                window.focus(&self.list_focus, cx);
+            }
+            _ => {
+                let modifiers = event.keystroke.modifiers;
+                match event.keystroke.key_char.as_ref() {
+                    Some(text) if !modifiers.control && !modifiers.alt && text != "\u{7f}" => {
+                        self.filter_text.push_str(text);
+                        self.apply_filter_now(cx);
+                    }
+                    _ => handled = false,
+                }
+            }
+        }
+        if handled {
+            cx.stop_propagation();
+        }
+    }
+
+    fn apply_filter_now(&mut self, cx: &mut Context<RootView>) {
+        let text = self.filter_text.clone();
+        self.model.set_filter(&text);
+        self.set_scroll_offset(0.0);
+        cx.notify();
+    }
+
+    /// 列表上的键盘。返回是否消费了按键。
+    pub fn key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<RootView>) -> bool {
+        let key = event.keystroke.key.to_ascii_lowercase();
+        let modifiers = event.keystroke.modifiers;
+        let handled = self.handle_key(&key, modifiers, cx);
+        if handled {
+            cx.stop_propagation();
+        }
+        handled
+    }
+
+    /// 探针 `key` 与真实按键共用的实现。`key` 可以是 GPUI 键名（"enter"）或
+    /// Qt 风格的 "Key_Return"。
+    pub fn handle_key(
+        &mut self,
+        raw_key: &str,
+        modifiers: Modifiers,
+        cx: &mut Context<RootView>,
+    ) -> bool {
+        let key = normalize_key(raw_key);
+        let extend = modifiers.shift;
+        let count = self.model.row_count();
+        match key.as_str() {
+            "up" => self.model.move_current(-1, extend),
+            "down" => self.model.move_current(1, extend),
+            "home" => self.model.move_to(0, extend),
+            "end" => self.model.move_to(count.saturating_sub(1), extend),
+            "pageup" => {
+                let step = self.visible_rows() as isize;
+                self.model.move_current(-step, extend);
+            }
+            "pagedown" => {
+                let step = self.visible_rows() as isize;
+                self.model.move_current(step, extend);
+            }
+            "enter" => return self.enter_current(cx),
+            "backspace" => return self.go_up(cx),
+            "escape" => {
+                self.model.clear_selection();
+                self.dirty = true;
+            }
+            "a" if modifiers.control => self.model.select_all(),
+            "space" if modifiers.control => self.model.toggle_row(
+                self.model.current_row().unwrap_or(0),
+            ),
+            other => {
+                let mut chars = other.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(ch), None) if ch.is_alphabetic() => {
+                        self.model.jump_to_letter(ch);
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        if let Some(row) = self.model.current_row() {
+            self.scroll_to_model_row(row);
+        }
+        self.dirty = true;
+        cx.notify();
+        true
+    }
+}
+
+fn band_rect(band: &BandDrag) -> (f32, f32, f32, f32) {
+    let x0 = f32::from(band.start.x);
+    let y0 = f32::from(band.start.y);
+    let x1 = f32::from(band.current.x);
+    let y1 = f32::from(band.current.y);
+    (x0.min(x1), y0.min(y1), (x1 - x0).abs(), (y1 - y0).abs())
+}
+
+fn normalize_key(raw: &str) -> String {
+    let text = raw.trim();
+    let stripped = text
+        .strip_prefix("Key_")
+        .or_else(|| text.strip_prefix("key_"))
+        .unwrap_or(text);
+    let lower = stripped.to_ascii_lowercase();
+    match lower.as_str() {
+        "return" | "enter" => "enter".to_string(),
+        "backspace" | "back" => "backspace".to_string(),
+        "up" | "down" | "home" | "end" | "pageup" | "pagedown" | "escape" | "space" => lower,
+        other => other.to_string(),
+    }
+}
+
+fn parse_fs_location(target: &str) -> Result<Location, String> {
+    let text = target.trim();
+    if text.is_empty() {
+        return Err("target is empty".to_string());
+    }
+    let raw = if text.contains(':') && !text.starts_with("\\\\") && text.as_bytes().get(1) != Some(&b':') {
+        text.to_string()
+    } else {
+        format!("fs:{text}")
+    };
+    match Location::parse(&raw) {
+        Ok(location @ Location::Fs(_)) => Ok(location),
+        Ok(other) => Err(format!("M1a 只支持文件系统位置，收到 {}", other.scheme())),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+// ---- 渲染 ----
+
+/// 整个文件面板（工具条 + 列标题 + 列表 + 框选层）。
+pub fn render(root: &mut RootView, window: &mut Window, cx: &mut Context<RootView>) -> AnyElement {
+    let mica = root.mica();
+    let bounds_handle = root.panel.list_bounds.clone();
+
+    // 会话恢复的滚动位置必须等到列表按全量行数布局后的第一帧才设置。
+    if let Some(offset) = root.panel.pending_scroll_apply.take() {
+        let state = root.panel.scroll.0.borrow();
+        state.base_handle.set_offset(point(px(0.0), px(-offset)));
+    }
+
+    // 图标列数按窗口宽度算：M1a 没有侧栏，面板就是整窗宽。
+    let viewport_width = f32::from(window.viewport_size().width);
+    let usable = (viewport_width - 16.0).max(theme::ICON_CELL_WIDTH);
+    root.panel.icon_cols = (usable / theme::ICON_CELL_WIDTH).floor().max(1.0) as usize;
+    root.panel.icon_cell_width = usable / root.panel.icon_cols as f32;
+
+    let view_mode = root.panel.view_mode;
+    let filter_text = SharedString::from(root.panel.filter_text.clone());
+    let filter_focused = root.panel.filter_focus.is_focused(window);
+    let location_text = root.panel.location.clone();
+    let error = root.panel.error.clone();
+    let sort_spec = root.panel.model.sort_spec();
+    let row_count = root.panel.model.row_count();
+
+    let toolbar = div()
+        .id("file-toolbar")
+        .h(theme::toolbar_height())
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px(px(12.0))
+        .bg(theme::chrome_background(mica))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(12.0))
+                .text_color(theme::text_secondary())
+                .child(display_location(&location_text)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap_1()
+                .child(view_mode_button("详情", "details", view_mode, cx))
+                .child(view_mode_button("大图标", "icons", view_mode, cx)),
+        )
+        .child(
+            div()
+                .id("filter-box")
+                .w(px(260.0))
+                .h(px(26.0))
+                .flex()
+                .items_center()
+                .px(px(8.0))
+                .rounded_md()
+                .border_1()
+                .border_color(if filter_focused {
+                    theme::accent()
+                } else {
+                    theme::input_border()
+                })
+                .text_size(px(12.0))
+                .text_color(if filter_text.is_empty() {
+                    theme::text_tertiary()
+                } else {
+                    theme::text_primary()
+                })
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .track_focus(&root.panel.filter_focus)
+                .on_key_down(cx.listener(|root, event: &KeyDownEvent, window, cx| {
+                    root.panel.filter_key_down(event, window, cx);
+                }))
+                .on_click(cx.listener(|root, _event: &ClickEvent, window, cx| {
+                    window.focus(&root.panel.filter_focus, cx);
+                    cx.notify();
+                }))
+                .child(if filter_text.is_empty() {
+                    SharedString::from("过滤（输入即筛选）")
+                } else {
+                    filter_text
+                }),
+        );
+
+    let header = if view_mode == "details" {
+        render_header(sort_spec, mica, cx)
+    } else {
+        div().h(px(0.0)).into_any_element()
+    };
+
+    let error_banner = match &error {
+        Some(message) => div()
+            .id("file-error")
+            .h(px(24.0))
+            .flex()
+            .items_center()
+            .px(px(12.0))
+            .text_size(px(12.0))
+            .text_color(theme::danger())
+            .bg(theme::danger_background())
+            .child(SharedString::from(format!("打开失败：{message}")))
+            .into_any_element(),
+        None => div().h(px(0.0)).into_any_element(),
+    };
+
+    let list = if row_count == 0 {
+        div()
+            .flex_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(theme::text_secondary())
+            .text_size(px(13.0))
+            .child(if root.panel.is_loading() {
+                SharedString::from("正在载入…")
+            } else {
+                SharedString::from("此目录没有项目")
+            })
+            .into_any_element()
+    } else if view_mode == "icons" {
+        let cols = root.panel.icon_cols;
+        let rows = root.panel.icon_rows();
+        uniform_list(
+            "file-icons",
+            rows,
+            cx.processor(move |root, range: std::ops::Range<usize>, _window, cx| {
+                let mut items = Vec::with_capacity(range.len());
+                for grid_row in range {
+                    items.push(render_icon_row(root, grid_row, cols, cx));
+                }
+                items
+            }),
+        )
+        .track_scroll(&root.panel.scroll)
+        .h_full()
+        .into_any_element()
+    } else {
+        uniform_list(
+            "file-rows",
+            row_count,
+            cx.processor(|root, range: std::ops::Range<usize>, _window, cx| {
+                let mut items = Vec::with_capacity(range.len());
+                for row in range {
+                    items.push(render_details_row(root, row, cx));
+                }
+                items
+            }),
+        )
+        .track_scroll(&root.panel.scroll)
+        .h_full()
+        .into_any_element()
+    };
+
+    let band_overlay = root.panel.band.as_ref().map(|band| {
+        let (x, y, width, height) = band_rect(band);
+        div()
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(width.max(1.0)))
+            .h(px(height.max(1.0)))
+            .bg(theme::band_fill())
+            .border_1()
+            .border_color(theme::accent())
+    });
+
+    let bounds_canvas = canvas(
+        move |bounds, _window, _cx| {
+            bounds_handle.set(Some(bounds));
+        },
+        |_bounds, _state, _window, _cx| {},
+    )
+    .absolute()
+    .top(px(0.0))
+    .left(px(0.0))
+    .size_full();
+
     div()
-        .id("file-panel-placeholder")
+        .id("file-panel")
         .flex_1()
+        .min_h(px(0.0))
+        .flex()
+        .flex_col()
+        .bg(theme::panel_background(mica))
+        .child(toolbar)
+        .child(header)
+        .child(error_banner)
+        .child(
+            div()
+                .id("file-list-area")
+                .relative()
+                .flex_1()
+                .min_h(px(0.0))
+                .flex()
+                .flex_col()
+                .track_focus(&root.panel.list_focus)
+                .on_key_down(cx.listener(|root, event: &KeyDownEvent, _window, cx| {
+                    root.panel.key_down(event, cx);
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|root, event: &MouseDownEvent, window, cx| {
+                        root.panel.list_mouse_down(event, window, cx);
+                    }),
+                )
+                .on_mouse_move(cx.listener(|root, event: &MouseMoveEvent, _window, cx| {
+                    root.panel.list_mouse_move(event, cx);
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|root, event: &MouseUpEvent, _window, cx| {
+                        root.panel.list_mouse_up(event, cx);
+                    }),
+                )
+                .child(list)
+                .children(band_overlay)
+                .child(bounds_canvas),
+        )
+        .into_any_element()
+}
+
+/// 视图切换按钮（详情 / 大图标）。没有它就只能靠探针切视图。
+fn view_mode_button(
+    label: &'static str,
+    mode: &'static str,
+    current: &'static str,
+    cx: &mut Context<RootView>,
+) -> AnyElement {
+    let active = current == mode;
+    div()
+        .id(match mode {
+            "icons" => "view-mode-icons",
+            _ => "view-mode-details",
+        })
+        .h(px(24.0))
+        .px(px(10.0))
+        .flex()
+        .items_center()
+        .rounded_md()
+        .bg(if active {
+            theme::view_mode_active_background()
+        } else {
+            gpui::rgba(0x00000000)
+        })
+        .text_size(px(11.5))
+        .text_color(if active {
+            theme::accent()
+        } else {
+            theme::text_secondary()
+        })
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::row_hover_background()))
+        .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
+            root.panel.set_view_mode(mode, cx).ok();
+            root.save_session();
+        }))
+        .child(label)
+        .into_any_element()
+}
+
+fn render_header(sort_spec: SortSpec, mica: bool, cx: &mut Context<RootView>) -> AnyElement {
+    let column = |label: &'static str,
+                  key: SortKey,
+                  width: Option<f32>,
+                  right: bool,
+                  cx: &mut Context<RootView>| {
+        let active = sort_spec.key == key;
+        let arrow = if active {
+            if sort_spec.descending {
+                " ↓"
+            } else {
+                " ↑"
+            }
+        } else {
+            ""
+        };
+        let mut cell = div()
+            .id(SharedString::from(format!("sort-{}", key.as_str())))
+            .flex()
+            .items_center()
+            .h_full()
+            .text_size(px(11.5))
+            .text_color(if active {
+                theme::text_primary()
+            } else {
+                theme::text_secondary()
+            })
+            .whitespace_nowrap()
+            .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
+                root.panel.header_sort(key, cx);
+            }))
+            .child(SharedString::from(format!("{label}{arrow}")));
+        if right {
+            cell = cell.justify_end();
+        }
+        if let Some(width) = width {
+            cell = cell.w(px(width)).flex_shrink_0();
+        } else {
+            cell = cell.flex_1().min_w(px(0.0));
+        }
+        cell
+    };
+
+    div()
+        .id("file-header")
+        .h(theme::header_height())
+        .flex()
+        .flex_row()
+        .items_center()
+        .pl(px(15.0))
+        .pr(px(12.0))
+        .bg(theme::chrome_background(mica))
+        .child(
+            div()
+                .h_full()
+                .w(px(19.0))
+                .flex_shrink_0(),
+        )
+        .child(column("名称", SortKey::Name, None, false, cx))
+        .child(column("修改日期", SortKey::Modified, Some(150.0), false, cx))
+        .child(column("类型", SortKey::Type, Some(100.0), false, cx))
+        .child(column("大小", SortKey::Size, Some(90.0), true, cx))
+        .into_any_element()
+}
+
+fn render_details_row(root: &mut RootView, row: usize, cx: &mut Context<RootView>) -> AnyElement {
+    let Some(entry) = root.panel.model.entry_at(row) else {
+        return div().into_any_element();
+    };
+    let panel = &root.panel;
+    let selected = panel.model.is_selected_row(row);
+    let hidden = entry.attrs.hidden;
+    let is_dir = entry.is_dir();
+    let name = SharedString::from(entry.name.to_string());
+    let modified = SharedString::from(entry.modified_text());
+    let type_text = SharedString::from(entry.type_text());
+    let size_text = SharedString::from(entry.size_text());
+    let name_color = if hidden {
+        theme::text_hidden()
+    } else {
+        theme::text_primary()
+    };
+
+    let mut element = div()
+        .id(("file-row", row))
+        .h(theme::row_height())
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .pl(px(12.0))
+        .bg(if selected {
+            theme::row_selected_background()
+        } else {
+            gpui::rgba(0x00000000)
+        })
+        .cursor_pointer()
+        .on_click(cx.listener(move |root, event: &ClickEvent, window, cx| {
+            root.row_clicked(row, event, window, cx);
+        }))
+        .child(
+            div()
+                .w(theme::accent_bar_width())
+                .h_full()
+                .flex_shrink_0()
+                .bg(if selected {
+                    theme::accent()
+                } else {
+                    gpui::rgba(0x00000000)
+                }),
+        )
+        .child(icon_block(is_dir, 16.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .pl(px(6.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(12.5))
+                .text_color(name_color)
+                .child(name),
+        )
+        .child(
+            div()
+                .w(px(150.0))
+                .flex_shrink_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(12.0))
+                .text_color(if hidden {
+                    theme::text_hidden()
+                } else {
+                    theme::text_secondary()
+                })
+                .child(modified),
+        )
+        .child(
+            div()
+                .w(px(100.0))
+                .flex_shrink_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(12.0))
+                .text_color(if hidden {
+                    theme::text_hidden()
+                } else {
+                    theme::text_tertiary()
+                })
+                .child(type_text),
+        )
+        .child(
+            div()
+                .w(px(90.0))
+                .pr(px(12.0))
+                .flex_shrink_0()
+                .flex()
+                .justify_end()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(12.0))
+                .text_color(if hidden {
+                    theme::text_hidden()
+                } else {
+                    theme::text_secondary()
+                })
+                .child(size_text),
+        );
+
+    if !selected {
+        element = element.hover(|style| style.bg(theme::row_hover_background()));
+    }
+    element.into_any_element()
+}
+
+fn render_icon_row(root: &mut RootView, grid_row: usize, cols: usize, cx: &mut Context<RootView>) -> AnyElement {
+    let cell_width = root.panel.icon_cell_width;
+    let count = root.panel.model.row_count();
+    let first = grid_row * cols;
+    let mut row = div()
+        .h(theme::icon_cell_height())
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center();
+    for col in 0..cols {
+        let index = first + col;
+        if index >= count {
+            break;
+        }
+        row = row.child(render_icon_cell(root, index, cell_width, cx));
+    }
+    row.into_any_element()
+}
+
+fn render_icon_cell(root: &mut RootView, index: usize, width: f32, cx: &mut Context<RootView>) -> AnyElement {
+    let Some(entry) = root.panel.model.entry_at(index) else {
+        return div().into_any_element();
+    };
+    let selected = root.panel.model.is_selected_row(index);
+    let hidden = entry.attrs.hidden;
+    let is_dir = entry.is_dir();
+    let name = SharedString::from(entry.name.to_string());
+    let name_color = if hidden {
+        theme::text_hidden()
+    } else {
+        theme::text_primary()
+    };
+    let mut cell = div()
+        .id(("file-cell", index))
+        .w(px(width))
+        .h_full()
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
-        .bg(theme::panel_background(mica))
+        .rounded_md()
+        .cursor_pointer()
+        .bg(if selected {
+            theme::row_selected_background()
+        } else {
+            gpui::rgba(0x00000000)
+        })
+        .on_click(cx.listener(move |root, event: &ClickEvent, window, cx| {
+            root.row_clicked(index, event, window, cx);
+        }))
+        .child(icon_block(is_dir, 40.0))
         .child(
             div()
-                .text_color(theme::text_secondary())
-                .text_size(px(14.0))
-                .child("File list lands in M1 / 文件列表在 M1 落地"),
-        )
+                .mt(px(6.0))
+                .w(px(width - 12.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(11.5))
+                .text_color(name_color)
+                .text_center()
+                .child(name),
+        );
+    if !selected {
+        cell = cell.hover(|style| style.bg(theme::row_hover_background()));
+    }
+    cell.into_any_element()
+}
+
+fn icon_block(is_dir: bool, size: f32) -> AnyElement {
+    let color = if is_dir {
+        theme::folder_icon()
+    } else {
+        theme::file_icon()
+    };
+    div()
+        .w(px(size))
+        .h(px(size))
+        .flex_shrink_0()
+        .ml(px(4.0))
+        .mr(px(4.0))
+        .rounded_sm()
+        .bg(color)
         .into_any_element()
+}
+
+fn display_location(location: &str) -> String {
+    if let Some(rest) = location.strip_prefix("fs:") {
+        rest.to_string()
+    } else {
+        location.to_string()
+    }
 }

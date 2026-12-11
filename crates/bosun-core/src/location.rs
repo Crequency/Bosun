@@ -81,9 +81,13 @@ impl Location {
     }
 
     /// 与兼容旧线的 `fs:...` 形式互转；`parse`/`to_uri` 往返稳定是 session 恢复的前提。
+    ///
+    /// 文件系统路径按 URI 习惯输出正斜杠：旧线（Qt）的 `locationUri` 就是
+    /// `fs:D:/Temp/...`，会话互读与探针对照都依赖同一个字形。`parse` 会把
+    /// 正/反斜杠都归一回 Windows 形式，所以往返仍然稳定。
     pub fn to_uri(&self) -> String {
         match self {
-            Location::Fs(path) => format!("fs:{}", path.to_string_lossy()),
+            Location::Fs(path) => format!("fs:{}", path.to_string_lossy().replace('\\', "/")),
             Location::ThisPc => "thispc:".to_string(),
             Location::RecycleBin => "recycle:".to_string(),
             Location::Search(keyword) => format!("search:{keyword}"),

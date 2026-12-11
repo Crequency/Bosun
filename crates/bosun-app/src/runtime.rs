@@ -8,6 +8,8 @@ use std::sync::Mutex;
 
 use serde_json::{json, Value};
 
+use bosun_ui::PanelMetrics;
+
 use crate::args::AppArgs;
 
 /// `state.uiBackend`：探针用它断言"跑的是新线还是旧线"。
@@ -43,6 +45,7 @@ pub struct RuntimeState {
     window_rect: Mutex<Option<RectPx>>,
     logical_rect: Mutex<Option<RectLogical>>,
     pane_count: AtomicUsize,
+    panel: Mutex<Option<PanelMetrics>>,
 }
 
 impl RuntimeState {
@@ -55,6 +58,7 @@ impl RuntimeState {
             window_rect: Mutex::new(None),
             logical_rect: Mutex::new(None),
             pane_count: AtomicUsize::new(1),
+            panel: Mutex::new(None),
         }
     }
 
@@ -80,6 +84,11 @@ impl RuntimeState {
 
     pub fn set_logical_rect(&self, rect: Option<RectLogical>) {
         *self.logical_rect.lock().expect("runtime logical_rect poisoned") = rect;
+    }
+
+    /// 文件面板的快照在 `state` 命令里现取（主线程），这里只做一次交接口。
+    pub fn set_panel(&self, metrics: PanelMetrics) {
+        *self.panel.lock().expect("runtime panel poisoned") = Some(metrics);
     }
 
     /// 探针 `state` 的 `state` 字段。
@@ -108,6 +117,12 @@ impl RuntimeState {
             Some(r) => json!([r.width as f64, r.height as f64]),
             None => Value::Null,
         };
+        let panel = self
+            .panel
+            .lock()
+            .expect("runtime panel poisoned")
+            .clone()
+            .unwrap_or_default();
 
         json!({
             // --- 新线字段：探针协议按这些断言 ---
@@ -121,6 +136,21 @@ impl RuntimeState {
             "paneCount": self.pane_count.load(Ordering::Relaxed),
             "uiBackend": UI_BACKEND,
             "version": VERSION,
+            // --- M1 文件列表字段：名字与 Qt 版 state 对齐 ---
+            "location": panel.location,
+            "entryCount": panel.entry_count,
+            "modelCount": panel.model_count,
+            "selectedCount": panel.selected_count,
+            "selectedBytes": panel.selected_bytes,
+            "viewMode": panel.view_mode,
+            "scrollOffset": panel.scroll_offset as f64,
+            "scrollRow": panel.scroll_row,
+            "loadMs": panel.load_ms,
+            "firstBatchMs": panel.first_batch_ms,
+            "sortMs": panel.sort_ms,
+            "loading": panel.loading,
+            "panelError": panel.error,
+            "filter": panel.filter,
             // --- 旧线同名字段，脚本与人工对照都还在用 ---
             "windowGeometry": window_geometry,
             "windowSize": window_size,

@@ -18,12 +18,13 @@ use std::sync::Arc;
 
 use futures::channel::mpsc::unbounded;
 use gpui::{
-    px, size, App, AppContext, AsyncApp, Bounds, QuitMode, TitlebarOptions,
+    point, px, size, App, AppContext, AsyncApp, Bounds, QuitMode, TitlebarOptions,
     WindowBackgroundAppearance, WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
 
-use bosun_ui::RootView;
+use bosun_core::{Session, WindowState};
+use bosun_ui::{PanelInit, RootView};
 
 fn main() -> ExitCode {
     let args = args::AppArgs::parse(std::env::args().skip(1));
@@ -47,6 +48,26 @@ fn main() -> ExitCode {
         return selftest::run(&args, &data_dir);
     }
 
+    // 会话：--session-dir 存在才读写；--path 隔离模式下默认不碰用户的真实布局。
+    let session_file = args.session_file();
+    let restored = session_file
+        .as_ref()
+        .map(|path| path.exists())
+        .unwrap_or(false);
+    let session = match &session_file {
+        Some(path) => Session::load(path),
+        None => Session::default(),
+    };
+    let window_state = session.window.sanitized();
+    let mut panel_init = PanelInit::from_pane(&session.panes[0]);
+    if panel_init.location.trim().is_empty() || panel_init.location == "thispc:" {
+        panel_init.location = args.default_location();
+    }
+    eprintln!(
+        "[bosun] session={:?} restored={restored}",
+        session_file
+    );
+
     let runtime = Arc::new(runtime::RuntimeState::new(&args, data_dir.clone()));
     let (command_tx, command_rx) = unbounded::<bridge::UiCommand>();
     let pipe_name = args.debug_pipe.clone();
@@ -54,11 +75,21 @@ fn main() -> ExitCode {
     application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
-            let options = window_options(cx);
+            let options = window_options(cx, &window_state, restored);
             // 闭包是 'static：必须 move 住自己那份 data_dir，不能用外层借用。
             let root_data_dir = data_dir.clone();
+            let root_session_file = session_file.clone();
+            let root_init = panel_init.clone();
             let window_task = cx.open_window(options, move |_, cx| {
-                cx.new(|_| RootView::new("Bosun".into(), root_data_dir.clone().into()))
+                cx.new(move |cx| {
+                    RootView::new(
+                        "Bosun".into(),
+                        root_data_dir.clone().into(),
+                        root_init.clone(),
+                        root_session_file.clone(),
+                        cx,
+                    )
+                })
             });
 
             cx.spawn(async move |cx: &mut AsyncApp| {
@@ -90,13 +121,28 @@ fn main() -> ExitCode {
 
 /// 无边框 + Mica 的窗口配置。
 ///
-/// `appears_transparent: true` 是"无边框"的开关（GPUI 在 Windows 上用 WS_POPUP 建窗）；
-/// `MicaBackdrop` 让 GPUI 先设一次 DWMWA_SYSTEMBACKDROP_TYPE，
-/// `bosun-win::mica` 在窗口就绪后再补暗色模式与 DwmExtendFrameIntoClientArea。
-fn window_options(cx: &App) -> WindowOptions {
-    let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
+/// appears_transparent: true 是"无边框"的开关（GPUI 在 Windows 上用 WS_POPUP 建窗）；
+/// MicaBackdrop 让 GPUI 先设一次 DWMWA_SYSTEMBACKDROP_TYPE，
+/// bosun-win::mica 在窗口就绪后再补暗色模式与 DwmExtendFrameIntoClientArea。
+///
+/// 会话里的几何是逻辑像素（与 QML 的 root.x/width 同单位）。没有会话文件时居中，
+/// 避免首次启动落在屏幕左上角的 (0,0)——旧线第一次启动也是居中。
+fn window_options(cx: &App, window_state: &WindowState, restored: bool) -> WindowOptions {
+    let bounds = if restored {
+        Bounds::new(
+            point(px(window_state.x as f32), px(window_state.y as f32)),
+            size(px(window_state.width as f32), px(window_state.height as f32)),
+        )
+    } else {
+        Bounds::centered(None, size(px(1280.0), px(800.0)), cx)
+    };
+    let window_bounds = if restored && window_state.maximized {
+        WindowBounds::Maximized(bounds)
+    } else {
+        WindowBounds::Windowed(bounds)
+    };
     WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_bounds: Some(window_bounds),
         titlebar: Some(TitlebarOptions {
             title: Some("Bosun".into()),
             appears_transparent: true,

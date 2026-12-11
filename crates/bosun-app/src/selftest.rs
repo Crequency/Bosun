@@ -4,11 +4,20 @@
 //! `SELF-TEST: FAILED` + 退出码 1。脚本按最后一行判定，所以每一条断言都必须真实执行，
 //! 不能写"恒真"的占位。
 
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 
 use serde_json::json;
+use windows::core::PCWSTR;
+use windows::Win32::Storage::FileSystem::{
+    GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN, FILE_FLAGS_AND_ATTRIBUTES,
+};
 
-use bosun_core::{Location, LocationError, Session, Settings};
+use bosun_core::{
+    extended_path, sort, DirModel, Entry, EntryError, EntryKind, EntrySource, FileAttrs, FsSource,
+    Location, LocationError, Session, Settings, SortKey, SortSpec,
+};
 
 use crate::args::AppArgs;
 use crate::bridge::{decode_request, decode_response, Request};
@@ -152,34 +161,52 @@ fn collect(data_dir: &str) -> Vec<Check> {
         format!("{session_json}"),
     ));
 
-    // 10. 探针协议：合法请求解析。
+    // 10. 探针协议：合法请求解析（M0 五条 + M1 新增命令名与 Qt 版一致）。
     let ping = decode_request(r#"{"cmd":"ping"}"#);
     let resize = decode_request(r#"{"cmd":"resize","width":1400,"height":900}"#);
     let shot = decode_request(r#"{"cmd":"shot","path":"D:/Temp/Bosun-Test/x.png"}"#);
     let shot_alpha = decode_request(
         r#"{"cmd":"shot","path":"D:/Temp/Bosun-Test/x.png","alpha":true}"#,
     );
+    let navigate = decode_request(r#"{"cmd":"navigate","target":"fs:D:/Temp/Bosun-Test/big10w"}"#);
+    let select = decode_request(r#"{"cmd":"select","index":0}"#);
+    let ext = decode_request(r#"{"cmd":"selectByExt","ext":"png,txt"}"#);
+    let view = decode_request(r#"{"cmd":"viewMode","mode":"icons"}"#);
+    let band = decode_request(r#"{"cmd":"band","region":"top"}"#);
+    let scroll = decode_request(r#"{"cmd":"scroll","angle":-120}"#);
+    let key = decode_request(r#"{"cmd":"key","key":"Key_Return"}"#);
     checks.push(check(
-        "protocol: ping/resize/shot 解析",
+        "protocol: M0/M1 命令解析",
         matches!(ping, Ok(Request::Ping))
             && matches!(&resize, Ok(Request::Resize { width, height }) if *width == 1400.0 && *height == 900.0)
             && matches!(&shot, Ok(Request::Shot { path, alpha }) if path.ends_with("Bosun-Test/x.png") && !alpha)
-            && matches!(&shot_alpha, Ok(Request::Shot { path, alpha }) if path.ends_with("Bosun-Test/x.png") && *alpha),
+            && matches!(&shot_alpha, Ok(Request::Shot { path, alpha }) if path.ends_with("Bosun-Test/x.png") && *alpha)
+            && matches!(&navigate, Ok(Request::Navigate { target }) if target == "fs:D:/Temp/Bosun-Test/big10w")
+            && matches!(&select, Ok(Request::Select { index }) if *index == 0)
+            && matches!(&ext, Ok(Request::SelectByExt { ext }) if ext == "png,txt")
+            && matches!(&view, Ok(Request::ViewMode { mode }) if mode == "icons")
+            && matches!(&band, Ok(Request::Band { region }) if region == "top")
+            && matches!(&scroll, Ok(Request::Scroll { angle, rows }) if *angle == -120 && rows.is_none())
+            && matches!(&key, Ok(Request::Key { key, modifier }) if key == "Key_Return" && modifier.is_empty()),
         format!(
-            "ping={} resize={} shot={} shotAlpha={}",
-            ping.is_ok(),
-            resize.is_ok(),
-            shot.is_ok(),
-            shot_alpha.is_ok()
+            "navigate={} select={} ext={} view={} band={} scroll={} key={}",
+            navigate.is_ok(),
+            select.is_ok(),
+            ext.is_ok(),
+            view.is_ok(),
+            band.is_ok(),
+            scroll.is_ok(),
+            key.is_ok()
         ),
     ));
 
     // 11. 探针协议：非法命令与缺字段都必须得到错误，而不是 panic。
     let unknown_cmd = decode_request(r#"{"cmd":"nope"}"#);
     let missing_field = decode_request(r#"{"cmd":"resize","width":1400}"#);
+    let missing_index = decode_request(r#"{"cmd":"select"}"#);
     checks.push(check(
         "protocol: 非法命令被拒",
-        unknown_cmd.is_err() && missing_field.is_err(),
+        unknown_cmd.is_err() && missing_field.is_err() && missing_index.is_err(),
         format!(
             "unknown={:?} missing={:?}",
             unknown_cmd.err(),
@@ -233,7 +260,16 @@ fn collect(data_dir: &str) -> Vec<Check> {
             && state["paneCount"] == json!(1)
             && state["windowRect"]["width"] == json!(1920)
             && state["windowGeometry"]["width"] == json!(1280.0)
-            && state["windowSize"] == json!([1280.0, 800.0]),
+            && state["windowSize"] == json!([1280.0, 800.0])
+            // M1 文件列表面板字段必须在没有面板时也能给出默认值，脚本才不会拿到 null。
+            && state["location"] == json!("")
+            && state["entryCount"] == json!(0)
+            && state["modelCount"] == json!(0)
+            && state["selectedCount"] == json!(0)
+            && state["viewMode"] == json!("details")
+            && state["scrollOffset"] == json!(0.0)
+            && state["loadMs"] == json!(0)
+            && state["firstBatchMs"] == json!(0),
         format!("{state}"),
     ));
 
@@ -245,5 +281,255 @@ fn collect(data_dir: &str) -> Vec<Check> {
         format!("systemScale={scale}"),
     ));
 
+    // 15. 数据层：真实目录枚举（属性/大小/扩展名/隐藏位）。用 %TEMP% 下的临时目录，
+    //     不碰用户的数据目录与会话目录。
+    let temp = TempDir::new("enum");
+    let created = std::fs::write(temp.path.join("file2.txt"), b"hi")
+        .and_then(|_| std::fs::write(temp.path.join("file10.txt"), b"hello"))
+        .and_then(|_| std::fs::write(temp.path.join("hidden.dat"), b"secret"))
+        .and_then(|_| std::fs::create_dir(temp.path.join("folder")));
+    if created.is_ok() {
+        hide_file(&temp.path.join("hidden.dat"));
+    }
+    let cancel = AtomicBool::new(false);
+    let mut entries: Vec<Entry> = Vec::new();
+    let enumerated = if created.is_ok() {
+        FsSource.enumerate(&temp.path, &mut |entry| entries.push(entry), &cancel)
+    } else {
+        Err(EntryError::Win32(0))
+    };
+    let find = |name: &str| entries.iter().find(|entry| entry.name.as_ref() == name);
+    checks.push(check(
+        "entry: 真实目录枚举与展示字段",
+        created.is_ok()
+            && matches!(&enumerated, Ok(outcome) if outcome.entries == 4)
+            && find("folder").map(|entry| entry.is_dir()).unwrap_or(false)
+            && find("file2.txt")
+                .map(|entry| entry.extension.as_ref() == "txt" && entry.size == 2)
+                .unwrap_or(false)
+            && find("hidden.dat").map(|entry| entry.attrs.hidden).unwrap_or(false)
+            && find("folder")
+                .map(|entry| entry.type_text() == "文件夹" && entry.size_text().is_empty())
+                .unwrap_or(false),
+        format!(
+            "created={created:?} enumerated={enumerated:?} names={:?}",
+            entries.iter().map(|entry| entry.name.as_ref()).collect::<Vec<_>>()
+        ),
+    ));
+
+    // 16. 排序：自然序 + 目录优先 + 降序时目录仍在最前。
+    let sample = vec![
+        fake_entry("file10.txt", false, 10),
+        fake_entry("file2.txt", false, 2),
+        fake_entry("a.txt", false, 1),
+        fake_entry("folder", true, 0),
+    ];
+    let ascending = sort::compute_order(&sample, "", true, &SortSpec::default());
+    let ascending_names: Vec<&str> = ascending
+        .iter()
+        .map(|index| sample[*index as usize].name.as_ref())
+        .collect();
+    let descending = sort::compute_order(
+        &sample,
+        "",
+        true,
+        &SortSpec {
+            key: SortKey::Name,
+            descending: true,
+            folders_first: true,
+        },
+    );
+    let descending_names: Vec<&str> = descending
+        .iter()
+        .map(|index| sample[*index as usize].name.as_ref())
+        .collect();
+    checks.push(check(
+        "sort: file2 < file10、目录优先、降序",
+        ascending_names == vec!["folder", "a.txt", "file2.txt", "file10.txt"]
+            && descending_names == vec!["folder", "file10.txt", "file2.txt", "a.txt"],
+        format!("asc={ascending_names:?} desc={descending_names:?}"),
+    ));
+
+    // 17. 长路径（>260）：扩展前缀创建 + 用显示路径枚举回来。
+    let long_base = TempDir::new("long");
+    let mut long_dir = long_base.path.to_string_lossy().into_owned();
+    while long_dir.len() < 280 {
+        long_dir.push_str("\\abcdefghij");
+    }
+    let extended = extended_path(&long_dir);
+    let long_created = std::fs::create_dir_all(&extended).is_ok()
+        && std::fs::write(format!("{extended}\\long.txt"), b"x").is_ok();
+    let mut long_count = 0usize;
+    let long_result = if long_created {
+        FsSource.enumerate(Path::new(&long_dir), &mut |_| long_count += 1, &cancel)
+    } else {
+        Err(EntryError::Win32(0))
+    };
+    let _ = std::fs::remove_dir_all(&extended);
+    checks.push(check(
+        "path: >260 长路径可枚举",
+        long_created
+            && long_count == 1
+            && matches!(&long_result, Ok(outcome) if outcome.entries == 1)
+            && extended.starts_with("\\\\?\\"),
+        format!(
+            "len={} extended={extended} count={long_count} result={long_result:?}",
+            long_dir.len()
+        ),
+    ));
+
+    // 18. 模型：过滤/排序作用在已加载条目上，选中按条目（不是行号）保持。
+    let mut model = DirModel::new(false, SortSpec::default());
+    model.append(vec![
+        fake_entry("b.txt", false, 2),
+        fake_entry("a.png", false, 5),
+        fake_entry("c.txt", false, 1),
+    ]);
+    model.finish_load();
+    let total = model.row_count();
+    model.select_only(1);
+    model.set_filter("txt");
+    let filtered = model.row_count();
+    let selected_after_filter = model.is_selected_row(0);
+    model.set_sort(SortKey::Size, true);
+    let size_order: Vec<String> = (0..model.row_count())
+        .filter_map(|row| model.entry_at(row).map(|entry| entry.name.to_string()))
+        .collect();
+    model.set_filter("");
+    checks.push(check(
+        "model: 过滤/排序不重枚举，选中按条目保持",
+        total == 3
+            && filtered == 2
+            && selected_after_filter
+            && size_order == vec!["b.txt", "c.txt"],
+        format!("total={total} filtered={filtered} sizeOrder={size_order:?}"),
+    ));
+
+    // 19. 会话兼容：Qt 旧 schema、坏字段回落、新字段往返。
+    let legacy = Session::from_json(
+        r#"{
+            "layout": {
+                "panes": {
+                    "p1": {
+                        "tabs": [{"location": "fs:D:/Temp/Bosun-Test/big10w", "path": "D:/Temp/Bosun-Test/big10w"}],
+                        "locationUri": "fs:D:/Temp/Bosun-Test/big10w",
+                        "path": "D:/Temp/Bosun-Test/big10w",
+                        "viewMode": "details",
+                        "zoomLevel": -1
+                    }
+                },
+                "activePaneId": "p1",
+                "nextSerial": 2
+            },
+            "window": {"x": 100, "y": 50, "width": 1200, "height": 760, "maximized": true},
+            "sidebars": {"nav": 280, "tool": 0}
+        }"#,
+    );
+    let broken = Session::from_json(
+        r#"{"window":{"width":"oops"},"panes":[{"location":"fs:C:/Windows","viewMode":7,"selected":"nope"}]}"#,
+    );
+    let mut roundtrip = Session::default();
+    roundtrip.window.width = 1440.0;
+    roundtrip.panes[0].location = "fs:D:/Temp/Bosun-Test/big10w".to_string();
+    roundtrip.panes[0].set_view_mode("icons");
+    roundtrip.panes[0].scroll_offset = 777.0;
+    roundtrip.panes[0].selected = vec!["D:\\Temp\\a.txt".to_string()];
+    let back = Session::from_json(&roundtrip.to_json());
+    checks.push(check(
+        "session: Qt 旧 schema + 坏字段默认 + 新字段往返",
+        legacy.panes.len() == 1
+            && legacy.panes[0].location == "fs:D:/Temp/Bosun-Test/big10w"
+            && legacy.window.width == 1200.0
+            && legacy.window.maximized
+            && legacy.active_pane == "p1"
+            && broken.window.width == 1280.0
+            && broken.panes[0].location == "fs:C:/Windows"
+            && broken.panes[0].view_mode() == "details"
+            && broken.panes[0].selected.is_empty()
+            && back == roundtrip,
+        format!(
+            "legacy={:?} brokenWidth={} roundtrip={}",
+            legacy.panes.first().map(|pane| pane.location.clone()),
+            broken.window.width,
+            back == roundtrip
+        ),
+    ));
+
+    // 20. 错误分类：不存在 vs 不是目录（两者在 UI 上提示不同）。
+    let missing = FsSource.enumerate(
+        Path::new("D:\\__bosun_selftest_missing__"),
+        &mut |_| {},
+        &cancel,
+    );
+    let not_dir = FsSource.enumerate(&temp.path.join("file2.txt"), &mut |_| {}, &cancel);
+    checks.push(check(
+        "entry: 错误区分（不存在/不是目录）",
+        matches!(missing, Err(EntryError::NotFound))
+            && matches!(not_dir, Err(EntryError::NotDirectory)),
+        format!("missing={missing:?} notDir={not_dir:?}"),
+    ));
+
     checks
+}
+
+/// 自检用的临时目录：Drop 时递归删除，避免在 %TEMP% 里留垃圾。
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("bosun-selftest-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let _ = std::fs::create_dir_all(&path);
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// 构造一个不落盘的条目，供排序/模型断言用。
+fn fake_entry(name: &str, is_dir: bool, size: u64) -> Entry {
+    Entry {
+        name: name.into(),
+        path: format!("C:\\selftest\\{name}").into(),
+        kind: if is_dir {
+            EntryKind::Directory
+        } else {
+            EntryKind::File
+        },
+        size,
+        modified: 133_000_000_000_000_000,
+        attrs: FileAttrs::default(),
+        is_reparse: false,
+        extension: if is_dir {
+            String::new()
+        } else {
+            name.rsplit_once('.')
+                .map(|(_, ext)| ext)
+                .unwrap_or("")
+                .to_string()
+        }
+        .into_boxed_str(),
+    }
+}
+
+/// 给文件加隐藏属性：隐藏项的灰显是 M1 的验收点之一，必须真的走文件属性而不是造字段。
+fn hide_file(path: &Path) {
+    use std::iter::once;
+    use std::os::windows::ffi::OsStrExt;
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(once(0)).collect();
+    let attributes = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+    unsafe {
+        let _ = SetFileAttributesW(
+            PCWSTR(wide.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(attributes | FILE_ATTRIBUTE_HIDDEN.0),
+        );
+    }
 }
