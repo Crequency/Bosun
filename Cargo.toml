@@ -27,14 +27,27 @@ raw-window-handle = "0.6"
 
 # Win32/COM 统一用 windows crate（plan §3：不要混用 winapi）。
 windows = { version = "0.62", features = [
+    # WGC 窗口截屏（crates/bosun-win/src/wgc.rs）：捕获字节、D3D11/DXGI 设备、
+    # 以及 HWND → GraphicsCaptureItem 的 COM interop。启用 Graphics_Imaging
+    # 是为了后续缩略图/编码走同一套 WinRT 图形栈，当前截屏路径本身不依赖它。
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "Graphics_Imaging",
+    "Security_Authorization_AppCapabilityAccess",
     "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_Storage_Xps",
     "Win32_System_IO",
     "Win32_System_Pipes",
+    "Win32_System_WinRT_Direct3D11",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",

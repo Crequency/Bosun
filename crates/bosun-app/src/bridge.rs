@@ -4,7 +4,9 @@
 //!   {"cmd":"ping"}                                -> {"ok":true}
 //!   {"cmd":"state"}                               -> {"ok":true,"state":{...}}
 //!   {"cmd":"resize","width":1400,"height":900}    -> {"ok":true,...}（逻辑像素）
-//!   {"cmd":"shot","path":"D:/Temp/x.png"}         -> {"ok":true,...}（屏幕 BitBlt 抓窗口）
+//!   {"cmd":"shot","path":"D:/Temp/x.png","alpha":false}
+//!                                                 -> {"ok":true,"source":"wgc"|"printwindow",...}
+//!                                                    （alpha 省略 = 合成到不透明深色底；true 保留原始透明）
 //!   {"cmd":"quit"}                                -> {"ok":true} 然后退出
 //!
 //! 三条实现约束：
@@ -44,7 +46,7 @@ pub type Responder = SyncSender<String>;
 pub enum UiCommand {
     State { respond: Responder },
     Resize { width: f32, height: f32, respond: Responder },
-    Shot { path: PathBuf, respond: Responder },
+    Shot { path: PathBuf, alpha: bool, respond: Responder },
     Quit { respond: Responder },
 }
 
@@ -55,7 +57,12 @@ pub enum Request {
     Ping,
     State,
     Resize { width: f32, height: f32 },
-    Shot { path: String },
+    Shot {
+        path: String,
+        /// 省略时为 false：输出不透明合成图；true 保留 WGC 原始 alpha。
+        #[serde(default)]
+        alpha: bool,
+    },
     Quit,
 }
 
@@ -170,12 +177,19 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 commands,
             )
         }
-        Request::Shot { path } => {
+        Request::Shot { path, alpha } => {
             let path = PathBuf::from(path);
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            dispatch(|respond| UiCommand::Shot { path, respond }, commands)
+            dispatch(
+                |respond| UiCommand::Shot {
+                    path,
+                    alpha,
+                    respond,
+                },
+                commands,
+            )
         }
         Request::Quit => dispatch(|respond| UiCommand::Quit { respond }, commands),
     }
@@ -232,8 +246,12 @@ pub async fn pump(
                     json!({ "ok": true, "width": width, "height": height }).to_string(),
                 );
             }
-            UiCommand::Shot { path, respond } => {
-                let reply = capture(cx, window, &path);
+            UiCommand::Shot {
+                path,
+                alpha,
+                respond,
+            } => {
+                let reply = capture(cx, window, &path, alpha);
                 let _ = respond.send(reply);
             }
             UiCommand::Quit { respond } => {
@@ -245,20 +263,27 @@ pub async fn pump(
     }
 }
 
-fn capture(cx: &mut AsyncApp, window: AnyWindowHandle, path: &std::path::Path) -> String {
+fn capture(
+    cx: &mut AsyncApp,
+    window: AnyWindowHandle,
+    path: &std::path::Path,
+    alpha: bool,
+) -> String {
     let result = cx.update_window(window, |_, window, _| {
         let Some(hwnd) = hwnd_of(window) else {
             return Err("window has no HWND".to_string());
         };
-        bosun_win::gdi::capture_window_png(hwnd, path)
+        bosun_win::capture::capture_window_png(hwnd, path, alpha)
     });
 
     match result {
-        Ok(Ok((width, height))) => json!({
+        Ok(Ok(capture)) => json!({
             "ok": true,
             "path": path.display().to_string(),
-            "width": width,
-            "height": height,
+            "width": capture.width,
+            "height": capture.height,
+            // 验收时据此判断像素来自 WGC 窗口合成表面还是 PrintWindow 降级。
+            "source": capture.source.as_str(),
         })
         .to_string(),
         Ok(Err(err)) => error_json(format!("capture failed: {err}")),

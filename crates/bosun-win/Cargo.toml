@@ -2,7 +2,7 @@
 name = "bosun-win"
 version.workspace = true
 edition.workspace = true
-description = "Bosun 的 Win32/COM 层：DPI、DWM/Mica、GDI 抓屏（M0 最小集）"
+description = "Bosun 的 Win32/COM 层：DPI、DWM/Mica、窗口截屏（M0 最小集）"
 publish = false
 
 [dependencies]

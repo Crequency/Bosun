@@ -31,8 +31,11 @@ Start-Process .\target\debug\bosun.exe -ArgumentList @('--path','D:\Temp\Bosun-T
 
 - 命名管道一行一个 JSON。**当前已实现**：`ping / state / resize / shot / quit`（命令表以 `crates/bosun-app/src/bridge.rs` 为准，会随里程碑增加）。
 - 事件不走真实键鼠：**禁止** `SetCursorPos` + `mouse_event` + `SetForegroundWindow` 那一套，也不要 `SendInput`。
-- `shot` 走 `PrintWindow(PW_RENDERFULLCONTENT)`：能抓到 GPUI 的 D3D11/DComp 表面，
-  但**抓不到 DWM 材质（acrylic/Mica/圆角）**。要验收背景材质，只能用 `ffmpeg -f gdigrab` 抓真实屏幕并按 `state.windowRect` 裁剪。
+- `shot` 走 **Windows.Graphics.Capture 窗口项**（`source:"wgc"`）：直接抓目标窗口自己的画面，
+  **不得从屏幕 DC 抓**（不读桌面像素、不用 gdigrab、不用 `BitBlt(GetDC(NULL))`）。
+  老系统降级到 `PrintWindow(PW_RENDERFULLCONTENT)`，响应里会标 `"source":"printwindow"`。
+- **窗口截屏拿不到 DWM 材质**（acrylic/Mica/圆角是窗口之下的独立合成层，WGC 窗口项与 PrintWindow 都不含）。
+  所以背景材质**只能人眼确认**，不要为了"抓材质"去截整屏——那会把用户桌面的其他内容带进来。
 - `state.windowRect` 是**含阴影外框**的物理像素（宽 = 逻辑×DPI + 22，高 = 逻辑×DPI + 11），写布局断言或裁剪时记得减掉。
 
 ## 3. 构建与验证

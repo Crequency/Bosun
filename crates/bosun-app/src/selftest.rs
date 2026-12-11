@@ -156,12 +156,22 @@ fn collect(data_dir: &str) -> Vec<Check> {
     let ping = decode_request(r#"{"cmd":"ping"}"#);
     let resize = decode_request(r#"{"cmd":"resize","width":1400,"height":900}"#);
     let shot = decode_request(r#"{"cmd":"shot","path":"D:/Temp/Bosun-Test/x.png"}"#);
+    let shot_alpha = decode_request(
+        r#"{"cmd":"shot","path":"D:/Temp/Bosun-Test/x.png","alpha":true}"#,
+    );
     checks.push(check(
         "protocol: ping/resize/shot 解析",
         matches!(ping, Ok(Request::Ping))
             && matches!(&resize, Ok(Request::Resize { width, height }) if *width == 1400.0 && *height == 900.0)
-            && matches!(&shot, Ok(Request::Shot { path }) if path.ends_with("Bosun-Test/x.png")),
-        format!("ping={} resize={} shot={}", ping.is_ok(), resize.is_ok(), shot.is_ok()),
+            && matches!(&shot, Ok(Request::Shot { path, alpha }) if path.ends_with("Bosun-Test/x.png") && !alpha)
+            && matches!(&shot_alpha, Ok(Request::Shot { path, alpha }) if path.ends_with("Bosun-Test/x.png") && *alpha),
+        format!(
+            "ping={} resize={} shot={} shotAlpha={}",
+            ping.is_ok(),
+            resize.is_ok(),
+            shot.is_ok(),
+            shot_alpha.is_ok()
+        ),
     ));
 
     // 11. 探针协议：非法命令与缺字段都必须得到错误，而不是 panic。

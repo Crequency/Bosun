@@ -1,15 +1,18 @@
-//! 窗口几何与 GDI 抓屏。
+//! 窗口几何与 PrintWindow 降级抓图。
 //!
-//! 两条路径都保留（实测差异见 docs/notes-rust-m0.md §3.2）：
-//! - `PrintWindow` + `PW_RENDERFULLCONTENT`：**GPUI 这种 DComp 窗口只有它能抓到**；
-//! - 屏幕 `BitBlt`：普通 GDI 窗口的兜底，代价是窗口必须在屏幕上且未被遮挡。
-
-use std::path::Path;
+//! 主路径是 `wgc`（Windows.Graphics.Capture）；本模块只保留两块：
+//! - `window_rect`：`shot` 的像素基准，`state.windowRect` 也用它；
+//! - `capture_printwindow_rgba`：WGC 无法创建捕获项时的降级（例如 Win10 1903 之前）。
+//!
+//! **降级图不含 DWM 材质，不是 WGC 的等价物**：acrylic/Mica/圆角是 DWM 在合成阶段
+//! 画出来的，不在窗口自己的像素里，`PrintWindow` 只能拿到窗口内容。
+//! 屏幕 `BitBlt` 路径已删除：GPUI 的 D3D11/DirectComposition 表面本来就不进屏幕 DC，
+//! 抓回来的是窗口后面的桌面（见 docs/notes-rust-m0.md §3.2），且窗口被遮挡后结果不可信。
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ, SRCCOPY,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, SelectObject,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
@@ -23,7 +26,7 @@ pub struct WindowRect {
     pub height: i32,
 }
 
-/// 读窗口几何。`GetWindowRect` 已含边框，正好是屏幕抓取需要的区域。
+/// 读窗口几何。`GetWindowRect` 已含边框，正好是窗口截屏需要的区域。
 pub fn window_rect(hwnd: isize) -> Option<WindowRect> {
     let hwnd = HWND(hwnd as *mut core::ffi::c_void);
     if hwnd.0.is_null() {
@@ -44,123 +47,85 @@ pub fn window_rect(hwnd: isize) -> Option<WindowRect> {
     })
 }
 
-/// 从窗口抓像素并存成 PNG，返回像素尺寸。
-///
-/// **实测结论（与 plan 的假设不同，见 docs/notes-rust-m0.md §3.2）**：
-/// GPUI 0.3.0 的 Windows 后端走 D3D11 + DirectComposition（`WS_EX_NOREDIRECTIONBITMAP`），
-/// 屏幕 DC 的 `BitBlt` **抓不到**该窗口（实测连官方 hello world 都抓不到，
-/// 抓回来的是窗口后面的桌面内容）。可行的是 `PrintWindow` + `PW_RENDERFULLCONTENT`：
-/// flag=0 是纯黑，flag=2 能拿到完整内容（标题栏、文字、面板都在）。
-/// 所以这里先试 PrintWindow，失败或全黑再回退屏幕 BitBlt（普通 GDI 窗口仍然走那条路）。
-pub fn capture_window_png(hwnd: isize, path: &Path) -> Result<(u32, u32), String> {
-    let rect = window_rect(hwnd).ok_or_else(|| "window has no on-screen rect".to_string())?;
-    let width = rect.width as u32;
-    let height = rect.height as u32;
-
-    let pixels = grab(hwnd, rect, GrabMethod::PrintWindow)
-        .or_else(|_| grab(hwnd, rect, GrabMethod::ScreenBitBlt))
-        .map_err(|err| format!("capture failed: {err}"))?;
-
-    image::save_buffer(path, &pixels, width, height, image::ColorType::Rgba8)
-        .map_err(|err| format!("write png failed: {err}"))?;
-
-    Ok((width, height))
-}
-
 /// `PW_RENDERFULLCONTENT`：Win8.1+ 才支持；不设它时 PrintWindow 对 DComp 窗口返回黑图。
 /// `windows` crate 只导出了 `PW_CLIENTONLY`，这个值要自己写（0x2）。
 const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
 
-enum GrabMethod {
-    PrintWindow,
-    ScreenBitBlt,
-}
+/// 降级路径：用 `PrintWindow(PW_RENDERFULLCONTENT)` 抓窗口内容，返回 RGBA 像素。
+///
+/// 不使用屏幕 DC：位图用 `CreateDIBSection` 建在内存 DC 上，既不需要
+/// `GetDC(NULL)`，也不会碰桌面像素。DIB 是自下而上的 BGRA，这里顺手翻成
+/// 自上而下并交换成 RGBA（DIB 的 alpha 恒为 0，统一补 255）。
+pub fn capture_printwindow_rgba(hwnd: isize) -> Result<(Vec<u8>, u32, u32), String> {
+    let rect = window_rect(hwnd).ok_or_else(|| "window has no on-screen rect".to_string())?;
+    let width = rect.width as usize;
+    let height = rect.height as usize;
+    let stride = width * 4;
 
-/// 抓一块 BGRA，转成 PNG 需要的 RGBA（alpha 补 255）。
-fn grab(hwnd: isize, rect: WindowRect, method: GrabMethod) -> Result<Vec<u8>, String> {
-    let width = rect.width;
-    let height = rect.height;
-    let mut pixels = vec![0u8; (width as usize) * (height as usize) * 4];
-
-    unsafe {
-        let screen = GetDC(None);
-        if screen.0.is_null() {
-            return Err("GetDC(screen) failed".to_string());
-        }
-        let mem = CreateCompatibleDC(Some(screen));
-        if mem.0.is_null() {
-            ReleaseDC(None, screen);
-            return Err("CreateCompatibleDC failed".to_string());
-        }
-        let bitmap = CreateCompatibleBitmap(screen, width, height);
-        if bitmap.0.is_null() {
-            let _ = DeleteDC(mem);
-            ReleaseDC(None, screen);
-            return Err("CreateCompatibleBitmap failed".to_string());
-        }
-
-        let previous = SelectObject(mem, HGDIOBJ(bitmap.0));
-        let copied = match method {
-            GrabMethod::PrintWindow => PrintWindow(
-                HWND(hwnd as *mut core::ffi::c_void),
-                mem,
-                PW_RENDERFULLCONTENT,
-            )
-            .as_bool(),
-            GrabMethod::ScreenBitBlt => BitBlt(
-                mem,
-                0,
-                0,
-                width,
-                height,
-                Some(screen),
-                rect.x,
-                rect.y,
-                SRCCOPY,
-            )
-            .is_ok(),
-        };
-
-        let mut info = BITMAPINFO::default();
-        info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-        info.bmiHeader.biWidth = width;
-        // 负高度 = top-down，和 PNG 行序一致，省一次翻转。
-        info.bmiHeader.biHeight = -height;
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        info.bmiHeader.biCompression = BI_RGB.0;
-
-        let lines = if copied {
-            GetDIBits(
-                mem,
-                bitmap,
-                0,
-                height as u32,
-                Some(pixels.as_mut_ptr() as *mut core::ffi::c_void),
-                &mut info,
-                DIB_RGB_COLORS,
-            )
-        } else {
-            0
-        };
-
-        SelectObject(mem, previous);
-        let _ = DeleteObject(HGDIOBJ(bitmap.0));
-        let _ = DeleteDC(mem);
-        ReleaseDC(None, screen);
-
-        if !copied {
-            return Err(format!("{} failed", match method {
-                GrabMethod::PrintWindow => "PrintWindow",
-                GrabMethod::ScreenBitBlt => "BitBlt",
-            }));
-        }
-        if lines == 0 {
-            return Err("GetDIBits returned no lines".to_string());
-        }
+    let mem = unsafe { CreateCompatibleDC(None) };
+    if mem.0.is_null() {
+        return Err("CreateCompatibleDC failed".to_string());
     }
 
-    // DIB 是 BGRA，且 alpha 常为 0；PNG 需要 RGBA，alpha 统一补 255 才能看到内容。
+    let mut info = BITMAPINFO::default();
+    info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    info.bmiHeader.biWidth = width as i32;
+    // 正高度 = 自下而上；读取时自行按行翻转，避免依赖 CreateDIBSection 对负高度的处理。
+    info.bmiHeader.biHeight = height as i32;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB.0;
+
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let bitmap = unsafe { CreateDIBSection(Some(mem), &info, DIB_RGB_COLORS, &mut bits, None, 0) }
+        .map_err(|err| format!("CreateDIBSection failed: {err}"))?;
+    if bits.is_null() {
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(bitmap.0));
+            let _ = DeleteDC(mem);
+        }
+        return Err("CreateDIBSection returned no bits".to_string());
+    }
+
+    let previous = unsafe { SelectObject(mem, HGDIOBJ(bitmap.0)) };
+    let copied = unsafe {
+        PrintWindow(
+            HWND(hwnd as *mut core::ffi::c_void),
+            mem,
+            PW_RENDERFULLCONTENT,
+        )
+    }
+    .as_bool();
+    // PrintWindow 走 GDI 批处理；不解码前必须 flush，否则位图里可能是旧内容。
+    unsafe {
+        let _ = GdiFlush();
+        SelectObject(mem, previous);
+    }
+
+    if !copied {
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(bitmap.0));
+            let _ = DeleteDC(mem);
+        }
+        return Err("PrintWindow(PW_RENDERFULLCONTENT) failed".to_string());
+    }
+
+    // 位内存归 HBITMAP 所有：必须**先**拷贝再 DeleteObject。
+    // DIB 自下而上，PNG 自上而下；一次拷贝顺便翻转。
+    let mut pixels = vec![0u8; stride * height];
+    let source = bits as *const u8;
+    for row in 0..height {
+        let source_row = unsafe { source.add((height - 1 - row) * stride) };
+        let target = &mut pixels[row * stride..(row + 1) * stride];
+        unsafe { std::ptr::copy_nonoverlapping(source_row, target.as_mut_ptr(), stride) };
+    }
+
+    unsafe {
+        let _ = DeleteObject(HGDIOBJ(bitmap.0));
+        let _ = DeleteDC(mem);
+    }
+
+    // DIB 是 BGRA 且 alpha 常为 0；PNG 需要 RGBA，alpha 统一补 255 才能看到内容。
     let mut any_nonzero = false;
     for chunk in pixels.chunks_exact_mut(4) {
         if chunk[0] | chunk[1] | chunk[2] != 0 {
@@ -170,8 +135,8 @@ fn grab(hwnd: isize, rect: WindowRect, method: GrabMethod) -> Result<Vec<u8>, St
         chunk[3] = 255;
     }
     if !any_nonzero {
-        return Err("captured frame is fully black".to_string());
+        return Err("PrintWindow captured a fully black frame".to_string());
     }
 
-    Ok(pixels)
+    Ok((pixels, width as u32, height as u32))
 }

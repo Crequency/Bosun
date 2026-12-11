@@ -12,7 +12,7 @@
 ```
 Cargo.toml                    workspace，resolver = "2"，锁定 gpui =0.3.0
 crates/bosun-core/            纯逻辑（Location URI / 路径规范 / settings / session）
-crates/bosun-win/             Win32：DPI、DWM(Mica)、GDI 抓屏
+crates/bosun-win/             Win32：DPI、DWM(Mica)、窗口截屏（WGC + PrintWindow 降级）
 crates/bosun-preview/         占位（WebView2/PDF/视频，M4）
 crates/bosun-ui/              GPUI 视图：标题栏 / 文件面板 / 状态栏
 crates/bosun-app/             bin `bosun`：参数、窗口、debug bridge、self-test
@@ -125,7 +125,7 @@ LNK1104: 无法打开文件“msvcrt.lib”
 `scripts/msvc-env.ps1` 是唯一入口：`vswhere` 找 VS → `cmd /c call vcvars64.bat && set`
 → 逐行灌回 pwsh（`PATH` 额外补 `%USERPROFILE%\.cargo\bin`）。
 
-### 3.2 抓图：**屏幕 BitBlt 抓不到 GPUI 窗口，PrintWindow 反而可以**
+### 3.2 抓图：**屏幕 BitBlt 抓不到 GPUI 窗口，PrintWindow 只能拿到窗口内容**
 
 任务说明里写的是"gdigrab 能抓到 GPUI 的 D3D11 表面，PrintWindow 可能是黑图"。
 在本机实测**结论相反**：
@@ -134,24 +134,16 @@ LNK1104: 无法打开文件“msvcrt.lib”
 |---|---|
 | 屏幕 `BitBlt`（`GetDC(NULL)` → 窗口区域，`SRCCOPY` 或 `| CAPTUREBLT`） | 抓到的是**窗口后面的桌面内容**；连官方 hello world（rust-probe）也抓不到 |
 | `PrintWindow(hwnd, hdc, 0)` | 全黑（extrema 全 0） |
-| `PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT=2)` | **完整抓到**：标题栏、文字、面板、状态栏都在 |
+| `PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT=2)` | **完整抓到窗口内容**：标题栏、文字、面板、状态栏都在 |
 
 原因：GPUI 走 D3D11 + DirectComposition（swapchain 用
 `CreateSwapChainForComposition` + `DXGI_ALPHA_MODE_PREMULTIPLIED`，窗口带
 `WS_EX_NOREDIRECTIONBITMAP`），这类表面的合成结果不进屏幕 DC。
-`PW_RENDERFULLCONTENT` 会要求 DWM 渲染窗口的完整内容，这是唯一可用路径。
 
-所以 `bosun-win::gdi::capture_window_png` 的实现是：先 `PrintWindow(RENDERFULLCONTENT)`，
-若失败或整帧全黑再回退屏幕 `BitBlt`（普通 GDI 窗口/未来子窗口仍需要它）。
-注意抓到的图**不含 DWM 材质**（背景模糊/圆角是 DWM 画的，不在窗口像素里）——
-判断背景材质只能看真实屏幕：
-
-```powershell
-# windowRect 是物理像素；ffmpeg 也是物理像素（manifest 声明了 DPI aware）
-ffmpeg -y -f gdigrab -i desktop -frames:v 1 -vf "crop=<w>:<h>:<x>:<y>" D:/Temp/out.png
-```
-
-`gdigrab` 偶发 `Failed to capture image (error 5)`（DWM 忙/桌面切换），重试一两次即可。
+M0 首版把 `PrintWindow` 当唯一路径，并用屏幕 `BitBlt` 兜底；WGC 改造时**删掉了
+屏幕 BitBlt 路径**：从屏幕 DC 抓本来就不是"抓窗口"，窗口被遮挡/移出屏幕后结果不可信，
+也会把窗口之外的桌面像素带进来。现在的主路径是 Windows.Graphics.Capture，
+`PrintWindow` 只保留为 WGC 不可用时的降级（见 §3.10）。
 
 另一个容易踩的坑：`GetWindowRect` 在 DPI-unaware 的下游进程里返回**虚拟化**尺寸。
 本机 python/pwsh 进程 unaware、bosun 进程 aware，两边读同一个窗口会得到
@@ -169,7 +161,8 @@ GPUI 的空闲帧间隔约 33ms，读线程发送后额外投一个空 task 唤�
 
 ### 3.8 背景材质四选一的真实屏幕表现
 
-用 `ffmpeg gdigrab` 抓 `windowRect` 区域（物理像素），同一份 UI 下逐个试：
+M0 当时用 `ffmpeg gdigrab` 抓 `windowRect` 区域（物理像素），同一份 UI 下逐个试
+（历史记录；`shot` 改为 WGC 后验收流程不再使用屏幕抓图，见 §3.10）：
 
 | `window_background` | 真实屏幕表现 | 结论 |
 |---|---|---|
@@ -228,6 +221,62 @@ manifest 没声明感知级别——两种状态都要能跑。
 `WM_NCLBUTTONDOWN`/`WM_SYSCOMMAND`，最小化/最大化切换/关闭都是系统行为。
 代价：它们不进 GPUI 事件链，`.hover()`/`.on_click()` 不会触发，M0 截图里也看不到悬停态。
 要还原 Win11 那种"悬停渐显背景"需要自己在 `Render` 里读鼠标位置或 M5 再做。
+
+### 3.10 窗口截屏：Windows.Graphics.Capture（WGC）实测
+
+`shot` 已改为 WGC 窗口捕获（`crates/bosun-win/src/wgc.rs`），PrintWindow 只作降级。
+下面全部来自本机（Windows 11 10.0.26200，dpiScale=1.5）实测。
+
+| 路径 | 响应 source | 图像尺寸 | 耗时（含管道往返） |
+|---|---|---|---|
+| WGC | `"wgc"` | 1924×1202 | 首次 624 ms，之后 335–352 ms（同一进程连抓 5 次；其中固定 120ms 用于等后续帧） |
+| PrintWindow 降级 | `"printwindow"` | 1942×1211 | 156 ms（作为首选路径时） |
+
+- 降级路径的 156ms 是单独跑 `PrintWindow` 的耗时；实际触发降级时还要先付 WGC 的 2s 超时。
+- **默认输出不透明**：WGC 的窗口 alpha 很低（标题栏约 0.2、面板约 0.8），直接存 PNG 会被
+  查看器用白底合成，深色窗口整体泛白、白色标题/按钮看不见。所以 `shot` 默认把反预乘后的
+  直通颜色合成到 `#1f1f1f` 并写满 alpha；这个底色是**人为选择**（接近主题，只为可读），
+  **不代表真实材质**。需要原始透明图时传 `{"cmd":"shot","path":"...","alpha":true}`。
+  实测同一帧：默认图 alpha 全 255，标题栏 (34,34,34)、正文 (28,28,28)、状态栏 (27,27,27)，
+  与 `m0-shot.png` 缩放后的 (32,32,32)/(28,28,28)/(27,27,27) 基本一致。
+- **尺寸关系**：同一时刻 `state.windowRect` = 1942×1211，WGC 帧 = 1924×1202，
+  即宽 −18、高 −9。`windowRect` 含 DWM 阴影外扩（§3.9），WGC 的 `GraphicsCaptureItem`
+  只覆盖窗口自身，不含这圈外扩；`PrintWindow` 降级仍按 `windowRect` 出图。
+- **材质：WGC 也拿不到 acrylic，如实记录**。
+  实测帧带 alpha：2,312,648 个像素里只有 2,336 个 alpha=255；面板像素直通 RGBA =
+  (28,28,28,213)（即 #1b1b1b / 0.835），标题栏区域 = (43,43,43,53)，
+  图像里没有任何壁纸颜色或模糊梯度。
+  原因：`SetWindowCompositionAttribute(ACCENT_ENABLE_ACRYLICBLURBEHIND)` 是 DWM 在
+  **窗口之下**合成的背景层，不属于窗口自己的 visual；WGC 窗口项抓的是该窗口的
+  DComp 表面，只把"窗口有多透明"以 alpha 交出来。想把材质也抓进同一张图，只有
+  display capture（整屏合成）再裁剪，而那正是本次明确禁止的屏幕截屏。
+  所以验收图能保证"只有窗口内容、没有桌面"，但**看不到壁纸模糊**；这是 API 边界。
+- **权限**：未打包桌面应用不需要 manifest capability，也没有系统弹窗。拿到
+  `GraphicsCaptureItem` 走 `IGraphicsCaptureItemInterop::CreateForWindow`（HWND 入口）。
+  `GraphicsCaptureItem::TryCreateFromWindowId` 不可用：它要求包清单里的
+  `graphicsCaptureProgrammatic` 能力。关黄框需要的
+  `GraphicsCaptureAccess::RequestAccessAsync(Borderless)` 在本机会**把 UI 线程卡死**
+  （实测 10s 不返回），所以没有调用；黄框只叠在屏幕上，不进捕获帧。
+
+#### API 坑（windows 0.62.2）
+
+1. `windows` crate 的 `Graphics_Capture` **没有生成 `IGraphicsCaptureItemInterop`**
+   （该接口只在 `windows.graphics.capture.interop.h` 里，不在 WinRT 元数据）。
+   代码里手写了最小的 COM 包装，IID 是 `3628E81B-3CAC-4C60-B7F4-23CE0E0C3356`；
+   vtable 在 `IUnknown` 之后还有 `CreateForWindow` 与 `CreateForMonitor`，布局不能漏。
+2. feature 依赖容易漏：
+   - `Graphics_DirectX_Direct3D11` 才生成 `Direct3D11CaptureFrame::Surface` 与
+     `CreateFreeThreaded`；
+   - `Win32_Graphics_Dxgi_Common` 才生成 `D3D11_TEXTURE2D_DESC` / `DXGI_FORMAT`；
+   - `Win32_System_WinRT_Direct3D11` 提供 `CreateDirect3D11DeviceFromDXGIDevice` 与
+     `IDirect3DDxgiInterfaceAccess::GetInterface`；
+   - `HMONITOR` 在 `Win32::Graphics::Gdi`，不在 `Win32::Foundation`。
+3. 帧晚于 `StartCapture`：轮询 `TryGetNextFrame`，最多等 2s；首帧到达后再收 120ms
+   取最后一帧，避免拿到绘制未完成的首帧。帧池只开 2 个缓冲，旧帧必须及时 Close。
+4. WGC 的 BGRA 表面是**预乘 alpha**，PNG 要直通 alpha：写盘前按
+   `rgb * 255 / a` 反预乘，否则半透明区域偏暗。
+5. `CreateDIBSection` 的位内存归 `HBITMAP` 所有。PrintWindow 降级改用它之后，
+   必须**先拷贝像素再 `DeleteObject`**；先删再读会直接让进程退出（实测踩到）。
 
 ## 4. 下一里程碑从哪里接着写
 
