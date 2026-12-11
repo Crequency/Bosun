@@ -21,8 +21,10 @@ use bosun_core::{
     DirModel, Entry, EntryError, EntrySource, FsSource, Location, PaneState, SortKey, SortSpec,
     SESSION_SELECTION_LIMIT,
 };
+use bosun_win::clipboard;
 use bosun_win::drag_drop::{self, DragOutcome, DropEffect};
 use bosun_win::file_ops::{self, OpResult, Progress};
+use bosun_win::undo_ops;
 use bosun_win::shell_icons::{CacheStats, IconVariant};
 use gpui::{
     canvas, div, point, px, relative, uniform_list, AnyElement, Bounds, ClickEvent, Context,
@@ -96,6 +98,14 @@ pub struct PanelMetrics {
     pub thumbs_enabled: bool,
     /// 最近一次拖放的结果（复制/移动了多少项、有没有重名改名），状态栏显示。
     pub status_message: Option<String>,
+    /// M2c：当前浮层（"rename" / "confirm" / None）。探针据此确认 F2 真的弹出了输入框。
+    pub overlay: Option<String>,
+    /// 重命名浮层里正在输入的文本（不含光标位置）。
+    pub rename_text: Option<String>,
+    /// Shift+Delete 待确认的条目数。
+    pub confirm_count: usize,
+    /// 撤销栈深度（与 state.undoDepth 同源）。
+    pub undo_depth: usize,
 }
 
 impl Default for PanelMetrics {
@@ -118,8 +128,22 @@ impl Default for PanelMetrics {
             icon_cache: CacheStats::default(),
             thumbs_enabled: true,
             status_message: None,
+            overlay: None,
+            rename_text: None,
+            confirm_count: 0,
+            undo_depth: 0,
         }
     }
+}
+
+/// 一次粘贴的结果（探针 paste 与状态栏共用）。
+#[derive(Debug, Clone)]
+pub struct PasteReport {
+    /// "copy" | "move"（来自剪贴板的 Preferred DropEffect）。
+    pub effect: String,
+    pub count: usize,
+    pub target: String,
+    pub op_id: u64,
 }
 
 enum LoadMsg {
@@ -229,6 +253,27 @@ struct DropHover {
     effect: Option<DropEffect>,
 }
 
+/// F2 重命名浮层：一个自绘单行输入框。
+///
+/// 刻意只有"文本 + 光标在末尾"：完整文本编辑（选区、光标移动、IME 组合）是另一个量级的
+/// 工作，而 F2 的日常用法就是"改个名字回车"。中文输入依赖 IME，本期不支持 —— 这是
+/// 已知限制（docs/notes-rust-m2.md 里如实写了），不是"顺手漏掉"。
+struct RenameBox {
+    /// 正在编辑的新名字。
+    text: String,
+    /// 原名字：Esc 取消、空名字回退、以及"没改就别提交"都要用它。
+    original: String,
+    /// 目标条目的完整路径（回车时按它提交 rename）。
+    path: String,
+}
+
+/// Shift+Delete 的确认浮层。
+struct ConfirmDelete {
+    paths: Vec<String>,
+    /// 默认焦点在"取消"：永久删除不可撤销，误触的代价不对称。
+    cancel_focused: bool,
+}
+
 /// 文件面板状态。
 pub struct FilePanel {
     pub model: DirModel,
@@ -282,6 +327,13 @@ pub struct FilePanel {
     io_version: u64,
     /// 已经写进状态栏的结果 opId，避免同一条结果被重复播报。
     io_seen_result: u64,
+    /// F2 的重命名输入浮层（None = 没有浮层）。
+    rename_box: Option<RenameBox>,
+    /// Shift+Delete 的确认浮层（默认焦点在"取消"）。
+    confirm_delete: Option<ConfirmDelete>,
+    /// 刚发起、还没等到队列结果的撤销描述：结果落地时用它播报"已撤销：…"，
+    /// 而不是被操作本身的"已删除 3 项"顶掉。
+    pending_undo: Option<String>,
     pub dirty: bool,
 }
 
@@ -330,6 +382,9 @@ impl FilePanel {
             io_progress: None,
             io_version: 0,
             io_seen_result: 0,
+            rename_box: None,
+            confirm_delete: None,
+            pending_undo: None,
             dirty: false,
         };
 
@@ -493,6 +548,20 @@ impl FilePanel {
             icon_cache: self.icons.stats(),
             thumbs_enabled: self.icons.thumbs_enabled(),
             status_message: self.status_message.clone(),
+            overlay: if self.rename_box.is_some() {
+                Some("rename".to_string())
+            } else if self.confirm_delete.is_some() {
+                Some("confirm".to_string())
+            } else {
+                None
+            },
+            rename_text: self.rename_box.as_ref().map(|rename| rename.text.clone()),
+            confirm_count: self
+                .confirm_delete
+                .as_ref()
+                .map(|confirm| confirm.paths.len())
+                .unwrap_or(0),
+            undo_depth: bosun_core::undo::depth(),
         }
     }
 
@@ -1205,7 +1274,26 @@ impl FilePanel {
             if let Some(result) = snapshot.recent.last() {
                 if result.op_id > self.io_seen_result {
                     self.io_seen_result = result.op_id;
-                    self.status_message = Some(file_op_status(result));
+                    // 撤销的播报优先：用户刚按了 Ctrl+Z，看到的却是"已删除 3 项"，
+                    // 只会以为撤销没生效。等队列真闲下来再播报，多目标撤销才不会半句话。
+                    let undo_note = if snapshot.idle() {
+                        self.pending_undo.take()
+                    } else {
+                        None
+                    };
+                    self.status_message = Some(match undo_note {
+                        Some(description) if result.ok => {
+                            bosun_core::undo::undo_status(&description)
+                        }
+                        Some(description) => format!(
+                            "撤销失败：{description}（{}）",
+                            result
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| format!("{} 项未完成", result.failed))
+                        ),
+                        None => file_op_status(result),
+                    });
                     // 只有真的动了当前目录才重新枚举：10 万项目录的枚举不该被无关操作触发。
                     if self.target_is_current(&result.folder)
                         && (result.completed > 0 || result.cancelled)
@@ -1494,7 +1582,10 @@ impl FilePanel {
     pub fn key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<RootView>) -> bool {
         let key = event.keystroke.key.to_ascii_lowercase();
         let modifiers = event.keystroke.modifiers;
-        let handled = self.handle_key(&key, modifiers, cx);
+        // key_char 是"用户实际打出来的字符"（已考虑 Shift 与键盘布局）。探针没有它，
+        // 所以浮层输入同时接受键名兜底（见 rename_key）。
+        let text = event.keystroke.key_char.clone();
+        let handled = self.handle_key_text(&key, modifiers, text.as_deref(), cx);
         if handled {
             cx.stop_propagation();
         }
@@ -1509,7 +1600,25 @@ impl FilePanel {
         modifiers: Modifiers,
         cx: &mut Context<RootView>,
     ) -> bool {
+        self.handle_key_text(raw_key, modifiers, None, cx)
+    }
+
+    /// text = 真实按键的 key_char（探针路径为 None）。
+    pub fn handle_key_text(
+        &mut self,
+        raw_key: &str,
+        modifiers: Modifiers,
+        text: Option<&str>,
+        cx: &mut Context<RootView>,
+    ) -> bool {
         let key = normalize_key(raw_key);
+        // 浮层优先：浮层开着的时候字母属于输入框，漏到列表就变成"首字母跳转"了。
+        if self.confirm_delete.is_some() {
+            return self.confirm_key(&key, cx);
+        }
+        if self.rename_box.is_some() {
+            return self.rename_key(&key, modifiers, text, cx);
+        }
         let extend = modifiers.shift;
         let count = self.model.row_count();
         match key.as_str() {
@@ -1525,16 +1634,40 @@ impl FilePanel {
                 let step = self.visible_rows() as isize;
                 self.model.move_current(step, extend);
             }
+            // Alt+Enter 必须在 Enter 之前：否则会先被"打开"吃掉。
+            "enter" if modifiers.alt => self.open_properties(cx),
             "enter" => return self.enter_current(cx),
             "backspace" => return self.go_up(cx),
-            "escape" => {
-                self.model.clear_selection();
-                self.dirty = true;
-            }
+            // Esc 只关浮层（浮层在上面已经拦掉了）。列表上没有浮层时**不清空选中**：
+            // M2c 的约定是"Esc 是取消，不是取消选择"，清空选中是点空白的事。
+            "escape" => self.dirty = true,
             "a" if modifiers.control => self.model.select_all(),
             "space" if modifiers.control => self.model.toggle_row(
                 self.model.current_row().unwrap_or(0),
             ),
+            // ---- M2c：日常快捷键 ----
+            "delete" if modifiers.shift => self.ask_permanent_delete(cx),
+            "delete" => self.trash_selection(cx),
+            "f2" => self.open_rename_box(cx),
+            "f5" => {
+                // 不报条目数：begin_load 已经把模型清空了，此刻读出来一定是 0
+                // （第一版就是这么写出"已刷新 · 0 项"的）。条目数在状态栏本来就有。
+                self.refresh_from_shell(cx);
+                self.status_message = Some("已刷新".to_string());
+            }
+            "z" if modifiers.control => self.undo_step(cx),
+            "c" if modifiers.control => {
+                self.copy_selection_to_clipboard(clipboard::ClipEffect::Copy, cx)
+            }
+            "x" if modifiers.control => {
+                self.copy_selection_to_clipboard(clipboard::ClipEffect::Move, cx)
+            }
+            "v" if modifiers.control => {
+                if let Err(err) = self.paste_here(cx) {
+                    self.status_message = Some(err);
+                    cx.notify();
+                }
+            }
             other => {
                 let mut chars = other.chars();
                 match (chars.next(), chars.next()) {
@@ -1551,6 +1684,311 @@ impl FilePanel {
         self.dirty = true;
         cx.notify();
         true
+    }
+
+    // ---- M2c：撤销栈 / 剪贴板 / 日常快捷键 ----
+
+    /// 快捷键作用于谁：选中集优先，没有选中时退到光标所在行（Explorer 的 Delete 同理）。
+    fn action_paths(&self) -> Vec<String> {
+        let selected = self.model.selected_paths(usize::MAX);
+        if !selected.is_empty() {
+            return selected;
+        }
+        self.model
+            .current_row()
+            .and_then(|row| self.model.entry_at(row))
+            .map(|entry| vec![entry.path.to_string()])
+            .unwrap_or_default()
+    }
+
+    /// Delete（本期不确认）：进回收站，退路是 Ctrl+Z。
+    fn trash_selection(&mut self, cx: &mut Context<RootView>) {
+        let paths = self.action_paths();
+        if paths.is_empty() {
+            self.status_message = Some("删除：没有选中项".to_string());
+            cx.notify();
+            return;
+        }
+        let count = paths.len();
+        self.status_message = Some(match file_ops::submit(file_ops::Op::delete(paths, false)) {
+            Ok(_) => format!("已删除 {count} 项到回收站 · Ctrl+Z 可还原"),
+            Err(err) => format!("删除失败：{err}"),
+        });
+        cx.notify();
+    }
+
+    /// Shift+Delete：永久删除不可撤销，先弹确认（默认焦点在"取消"）。
+    fn ask_permanent_delete(&mut self, cx: &mut Context<RootView>) {
+        let paths = self.action_paths();
+        if paths.is_empty() {
+            self.status_message = Some("永久删除：没有选中项".to_string());
+            cx.notify();
+            return;
+        }
+        self.status_message = None;
+        self.confirm_delete = Some(ConfirmDelete {
+            paths,
+            cancel_focused: true,
+        });
+        self.dirty = true;
+        cx.notify();
+    }
+
+    /// 确认浮层按键：Tab/方向键换焦点，回车执行当前焦点，Esc 取消。
+    fn confirm_key(&mut self, key: &str, cx: &mut Context<RootView>) -> bool {
+        match key {
+            "escape" => self.cancel_confirm(cx),
+            "tab" | "left" | "right" | "up" | "down" => {
+                if let Some(confirm) = self.confirm_delete.as_mut() {
+                    confirm.cancel_focused = !confirm.cancel_focused;
+                }
+                self.dirty = true;
+                cx.notify();
+            }
+            "enter" => self.accept_confirm(cx),
+            // 浮层吃掉其余按键：确认框开着的时候按 F2/Delete 不该穿透到列表。
+            _ => {}
+        }
+        true
+    }
+
+    pub(crate) fn cancel_confirm(&mut self, cx: &mut Context<RootView>) {
+        if self.confirm_delete.take().is_some() {
+            self.status_message = Some("已取消永久删除".to_string());
+            self.dirty = true;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn accept_confirm(&mut self, cx: &mut Context<RootView>) {
+        let Some(confirm) = self.confirm_delete.take() else {
+            return;
+        };
+        if confirm.cancel_focused {
+            self.status_message = Some("已取消永久删除".to_string());
+        } else {
+            let count = confirm.paths.len();
+            self.status_message =
+                Some(
+                    match file_ops::submit(file_ops::Op::delete(confirm.paths, true)) {
+                        Ok(_) => format!("正在永久删除 {count} 项（不可撤销）"),
+                        Err(err) => format!("永久删除失败：{err}"),
+                    },
+                );
+        }
+        self.dirty = true;
+        cx.notify();
+    }
+
+    /// F2：打开重命名浮层，预填当前名字（光标在末尾）。
+    fn open_rename_box(&mut self, cx: &mut Context<RootView>) {
+        let Some(path) = self.action_paths().into_iter().next() else {
+            self.status_message = Some("重命名：没有选中项".to_string());
+            cx.notify();
+            return;
+        };
+        let Some(name) = PathBuf::from(&path)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        else {
+            self.status_message = Some(format!("重命名：{path} 没有名字"));
+            cx.notify();
+            return;
+        };
+        self.status_message = None;
+        self.rename_box = Some(RenameBox {
+            text: name.clone(),
+            original: name,
+            path,
+        });
+        self.dirty = true;
+        cx.notify();
+    }
+
+    /// 重命名浮层的按键。不做光标移动/选区/IME —— 见 RenameBox 的注释。
+    fn rename_key(
+        &mut self,
+        key: &str,
+        modifiers: Modifiers,
+        text: Option<&str>,
+        cx: &mut Context<RootView>,
+    ) -> bool {
+        let Some(mut rename) = self.rename_box.take() else {
+            return true;
+        };
+        match key {
+            "escape" => {
+                self.status_message = Some("已取消重命名".to_string());
+            }
+            "enter" => {
+                let message = self.commit_rename(&rename);
+                self.status_message = Some(message);
+            }
+            "backspace" => {
+                rename.text.pop();
+                self.rename_box = Some(rename);
+            }
+            _ => {
+                if !modifiers.control && !modifiers.alt {
+                    match text {
+                        Some(chars) => rename.text.push_str(chars),
+                        None => {
+                            // 探针没有 key_char：单字符键名（"a"、"1"）就是字符本身。
+                            // 中文/IME 走不了这条路，这是本期已知限制。
+                            let mut chars = key.chars();
+                            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                                rename.text.push(ch);
+                            }
+                        }
+                    }
+                }
+                self.rename_box = Some(rename);
+            }
+        }
+        self.dirty = true;
+        cx.notify();
+        true
+    }
+
+    /// 回车提交：先做本地校验，能被 Shell 直接拒绝的形状不要变成一条失败记录。
+    fn commit_rename(&mut self, rename: &RenameBox) -> String {
+        let name = rename.text.trim().to_string();
+        if name.is_empty() {
+            return "重命名失败：名字不能为空".to_string();
+        }
+        if name == rename.original {
+            return "名字没有变化".to_string();
+        }
+        if name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
+            return format!("重命名失败：名字里有非法字符（{name}）");
+        }
+        match file_ops::submit(file_ops::Op::rename(rename.path.clone(), name.clone())) {
+            Ok(_) => format!("正在重命名为 {name}"),
+            Err(err) => format!("重命名失败：{err}"),
+        }
+    }
+
+    pub(crate) fn accept_rename(&mut self, cx: &mut Context<RootView>) {
+        let Some(rename) = self.rename_box.take() else {
+            return;
+        };
+        let message = self.commit_rename(&rename);
+        self.status_message = Some(message);
+        self.dirty = true;
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_rename(&mut self, cx: &mut Context<RootView>) {
+        if self.rename_box.take().is_some() {
+            self.status_message = Some("已取消重命名".to_string());
+            self.dirty = true;
+            cx.notify();
+        }
+    }
+
+    /// Ctrl+Z。UI 侧**不等**队列（主线程一秒都不能停）：先出栈提交，
+    /// 结果落地时由 poll_file_ops 把 pending_undo 播报成"已撤销：…"。
+    fn undo_step(&mut self, cx: &mut Context<RootView>) {
+        let outcome = undo_ops::undo_submit();
+        if outcome.pending {
+            self.pending_undo = Some(outcome.description.clone());
+            self.status_message = Some(format!("正在撤销：{}", outcome.description));
+        } else {
+            self.pending_undo = None;
+            self.status_message = Some(outcome.status());
+        }
+        self.dirty = true;
+        cx.notify();
+    }
+
+    /// Ctrl+C / Ctrl+X：写 CF_HDROP + Preferred DropEffect，Explorer 能直接粘贴。
+    fn copy_selection_to_clipboard(
+        &mut self,
+        effect: clipboard::ClipEffect,
+        cx: &mut Context<RootView>,
+    ) {
+        let paths = self.action_paths();
+        if paths.is_empty() {
+            self.status_message = Some("剪贴板：没有选中项".to_string());
+            cx.notify();
+            return;
+        }
+        let verb = if effect == clipboard::ClipEffect::Move {
+            "剪切"
+        } else {
+            "复制"
+        };
+        self.status_message = Some(match clipboard::set_files(&paths, effect) {
+            Ok(count) => format!("已{verb} {count} 项到剪贴板 · Ctrl+V 粘贴"),
+            Err(err) => format!("{verb}到剪贴板失败：{err}"),
+        });
+        self.dirty = true;
+        cx.notify();
+    }
+
+    /// Ctrl+V / 探针 paste：读剪贴板，按 DropEffect 走队列。
+    pub fn paste_here(&mut self, cx: &mut Context<RootView>) -> Result<PasteReport, String> {
+        let Some(target) = self.path_text() else {
+            return Err("粘贴：当前不是文件系统目录".to_string());
+        };
+        let payload = clipboard::read_files()?;
+        if payload.paths.is_empty() {
+            return Err("剪贴板里没有文件".to_string());
+        }
+        let count = payload.paths.len();
+        let op = match payload.effect {
+            clipboard::ClipEffect::Copy => {
+                file_ops::Op::copy(payload.paths.clone(), target.clone())
+            }
+            clipboard::ClipEffect::Move => {
+                file_ops::Op::move_to(payload.paths.clone(), target.clone())
+            }
+        };
+        let op_id = file_ops::submit(op)?;
+        let verb = if payload.effect == clipboard::ClipEffect::Move {
+            "剪切"
+        } else {
+            "复制"
+        };
+        self.status_message = Some(format!("已粘贴 {count} 项（{verb}自剪贴板）"));
+        self.dirty = true;
+        cx.notify();
+        Ok(PasteReport {
+            effect: payload.effect.as_str().to_string(),
+            count,
+            target,
+            op_id,
+        })
+    }
+
+    /// Alt+Enter：属性对话框。复用 context_menu 的 properties verb（不另造一套 Shell 调用）。
+    ///
+    /// 为什么用 Task 延后一帧：属性对话框自带模态消息循环，不能在 GPUI 的事件派发里
+    /// 直接进（那时 AppCell 还被借用），与右键菜单同一个理由（见 request_menu）。
+    fn open_properties(&mut self, cx: &mut Context<RootView>) {
+        let paths = self.action_paths();
+        if paths.is_empty() {
+            self.status_message = Some("属性：没有选中项".to_string());
+            cx.notify();
+            return;
+        }
+        self.status_message = Some(format!("正在打开属性（{} 项）", paths.len()));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1))
+                .await;
+            let outcome = show_properties(&paths);
+            let _ = this.update(cx, |root, cx| {
+                root.panel.status_message = Some(match outcome {
+                    Ok(()) => "属性对话框已关闭".to_string(),
+                    Err(err) => format!("打开属性失败：{err}"),
+                });
+                // 属性里能改只读/隐藏：回来重新枚举一次，列表才对得上。
+                root.panel.refresh_from_shell(cx);
+            });
+        })
+        .detach();
     }
 }
 
@@ -1576,6 +2014,36 @@ fn file_op_status(result: &OpResult) -> String {
         Some(error) => format!("{verb}失败：{error}"),
         None => format!("{verb}失败（{} 项未完成）", result.failed),
     }
+}
+
+/// 查一次文件行菜单并执行其中的"属性"项。
+///
+/// 复用 context_menu 的 query_selection + item_verb + invoke_queried：属性对话框是
+/// Shell 自己的实现，任何"自己画属性页"的做法都会和系统脱节（大小/权限/自定义页签）。
+fn show_properties(paths: &[String]) -> Result<(), String> {
+    let summary = bosun_win::context_menu::query_selection(paths, false)?;
+    // 先按显示文本找：中文系统上是"属性(&R)"，滤掉加速键标记后含"属性"即可。
+    let by_text = summary.items.iter().find(|item| {
+        let text: String = item.text.chars().filter(|ch| *ch != '&').collect();
+        text.contains("属性")
+    });
+    let id = match by_text {
+        Some(item) => item.id,
+        None => {
+            // 兜底走规范动词：第三方/localized 菜单的显示文本不可靠，verb 是稳定的。
+            let mut found = None;
+            for item in &summary.items {
+                if let Ok(verb) = bosun_win::context_menu::item_verb(item.id) {
+                    if verb.eq_ignore_ascii_case("properties") {
+                        found = Some(item.id);
+                        break;
+                    }
+                }
+            }
+            found.ok_or_else(|| "菜单里没有属性项".to_string())?
+        }
+    };
+    bosun_win::context_menu::invoke_queried(id)
 }
 
 fn band_rect(band: &BandDrag) -> (f32, f32, f32, f32) {
@@ -1868,6 +2336,19 @@ pub fn render(root: &mut RootView, window: &mut Window, cx: &mut Context<RootVie
         .clone()
         .map(|progress| file_op_overlay(&progress, mica, cx));
 
+    // M2c 浮层：与进度浮层同一种做法 —— 绝对定位、不占布局高度，
+    // 按键由 handle_key 的"浮层优先"分支接管（见 handle_key_text）。
+    let rename_layer = root
+        .panel
+        .rename_box
+        .as_ref()
+        .map(|rename| rename_overlay(rename, mica, cx));
+    let confirm_layer = root
+        .panel
+        .confirm_delete
+        .as_ref()
+        .map(|confirm| confirm_overlay(confirm, mica, cx));
+
     let bounds_canvas = canvas(
         move |bounds, _window, _cx| {
             bounds_handle.set(Some(bounds));
@@ -1944,6 +2425,8 @@ pub fn render(root: &mut RootView, window: &mut Window, cx: &mut Context<RootVie
                 .children(band_overlay)
                 .children(drop_overlay)
                 .children(io_overlay)
+                .children(rename_layer)
+                .children(confirm_layer)
                 .child(bounds_canvas),
         )
         .into_any_element()
@@ -2072,6 +2555,225 @@ fn file_op_overlay(progress: &Progress, mica: bool, cx: &mut Context<RootView>) 
 }
 
 /// 视图切换按钮（详情 / 大图标）。没有它就只能靠探针切视图。
+/// F2 的重命名浮层：半透明遮罩 + 居中卡片 + 自绘单行输入框。
+///
+/// 光标用竖线自绘（拼在文本后面）：真实文本光标需要自己维护光标位置/选区/IME 组合，
+/// 那是下一期的事。本期只保证"看到当前名字、能改、回车生效、Esc 退出"。
+fn rename_overlay(rename: &RenameBox, mica: bool, cx: &mut Context<RootView>) -> AnyElement {
+    div()
+        .id("rename-overlay")
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(gpui::rgba(0x00000055))
+        .child(
+            div()
+                .w(px(460.0))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .px(px(16.0))
+                .py(px(14.0))
+                .rounded_lg()
+                .bg(theme::chrome_background(mica))
+                .border_1()
+                .border_color(theme::accent())
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme::text_secondary())
+                        .child(SharedString::from(format!("重命名 · {}", rename.original))),
+                )
+                .child(
+                    div()
+                        .id("rename-input")
+                        .h(px(28.0))
+                        .flex()
+                        .items_center()
+                        .px(px(8.0))
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme::accent())
+                        .text_size(px(13.0))
+                        .text_color(theme::text_primary())
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(SharedString::from(format!("{}▏", rename.text))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("rename-cancel")
+                                .h(px(24.0))
+                                .px(px(12.0))
+                                .flex()
+                                .items_center()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(theme::divider())
+                                .text_size(px(12.0))
+                                .text_color(theme::text_secondary())
+                                .on_click(cx.listener(
+                                    |root, _event: &ClickEvent, _window, cx| {
+                                        root.panel.cancel_rename(cx);
+                                    },
+                                ))
+                                .child(SharedString::from("取消（Esc）")),
+                        )
+                        .child(
+                            div()
+                                .id("rename-ok")
+                                .h(px(24.0))
+                                .px(px(12.0))
+                                .flex()
+                                .items_center()
+                                .rounded_md()
+                                .bg(theme::accent())
+                                .text_size(px(12.0))
+                                .text_color(theme::text_primary())
+                                .on_click(cx.listener(
+                                    |root, _event: &ClickEvent, _window, cx| {
+                                        root.panel.accept_rename(cx);
+                                    },
+                                ))
+                                .child(SharedString::from("确定（Enter）")),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme::text_tertiary())
+                        .child(SharedString::from(
+                            "回车确认 · Esc 取消 · 本期不支持光标移动/选区/IME",
+                        )),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Shift+Delete 的确认浮层。默认焦点在"取消"：永久删除不可撤销，误触代价不对称。
+fn confirm_overlay(confirm: &ConfirmDelete, mica: bool, cx: &mut Context<RootView>) -> AnyElement {
+    let cancel_border = if confirm.cancel_focused {
+        theme::accent()
+    } else {
+        theme::divider()
+    };
+    let delete_border = if confirm.cancel_focused {
+        theme::divider()
+    } else {
+        theme::danger()
+    };
+    div()
+        .id("confirm-overlay")
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(gpui::rgba(0x00000055))
+        .child(
+            div()
+                .w(px(460.0))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .px(px(16.0))
+                .py(px(14.0))
+                .rounded_lg()
+                .bg(theme::chrome_background(mica))
+                .border_1()
+                .border_color(theme::danger())
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(theme::text_primary())
+                        .child(SharedString::from(format!(
+                            "永久删除 {} 项？",
+                            confirm.paths.len()
+                        ))),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme::text_secondary())
+                        .child(SharedString::from(
+                            "这些项目不进回收站，删除后无法通过 Ctrl+Z 还原。",
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("confirm-cancel")
+                                .h(px(24.0))
+                                .px(px(12.0))
+                                .flex()
+                                .items_center()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(cancel_border)
+                                .text_size(px(12.0))
+                                .text_color(theme::text_primary())
+                                .on_click(cx.listener(
+                                    |root, _event: &ClickEvent, _window, cx| {
+                                        root.panel.cancel_confirm(cx);
+                                    },
+                                ))
+                                .child(SharedString::from(if confirm.cancel_focused {
+                                    "取消（默认 · Enter）"
+                                } else {
+                                    "取消"
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("confirm-delete")
+                                .h(px(24.0))
+                                .px(px(12.0))
+                                .flex()
+                                .items_center()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(delete_border)
+                                .text_size(px(12.0))
+                                .text_color(theme::danger())
+                                .on_click(cx.listener(
+                                    |root, _event: &ClickEvent, _window, cx| {
+                                        root.panel.accept_confirm(cx);
+                                    },
+                                ))
+                                .child(SharedString::from(if confirm.cancel_focused {
+                                    "永久删除"
+                                } else {
+                                    "永久删除（Enter）"
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme::text_tertiary())
+                        .child(SharedString::from("Tab 切换焦点 · Esc 取消")),
+                ),
+        )
+        .into_any_element()
+}
+
 fn view_mode_button(
     label: &'static str,
     mode: &'static str,

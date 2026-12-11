@@ -150,6 +150,8 @@ impl RuntimeState {
             .unwrap_or_default();
         // 队列状态自己带锁，直接问它：state 与 fileOpState 于是不可能各说各话。
         let io = bosun_win::file_ops::snapshot();
+        // 撤销栈同理：undoState 与 state.undoDepth 读的是同一份快照。
+        let undo = bosun_core::undo::state();
 
         json!({
             // --- 新线字段：探针协议按这些断言 ---
@@ -215,6 +217,15 @@ impl RuntimeState {
                 }),
                 None => Value::Null,
             },
+            // --- M2c 撤销栈：深度 + 最近一条描述（Ctrl+Z 能回退到哪一步） ---
+            "undoDepth": undo.depth,
+            "undoLast": undo.last,
+            "undoReversible": undo.reversible,
+            "undoCapacity": bosun_core::undo::UNDO_DEPTH,
+            // 浮层：F2 的重命名框 / Shift+Delete 的确认框（截图之外的可断言证据）。
+            "overlay": panel.overlay,
+            "renameText": panel.rename_text,
+            "confirmCount": panel.confirm_count,
             // --- 旧线同名字段，脚本与人工对照都还在用 ---
             "windowGeometry": window_geometry,
             "windowSize": window_size,

@@ -34,6 +34,12 @@
 //!   {"cmd":"fileOpState"}                         -> {"ok":true,"result":{pending,running,done,...,recent}}
 //!   {"cmd":"fileOpWait","timeoutMs":30000}        -> {"ok":true,"result":{idle,timedOut,last,recent,...}}
 //!   {"cmd":"fileOpAbort"}                         -> {"ok":true,"result":{requested,running}}
+//!   {"cmd":"undo","timeoutMs":20000}              -> {"ok":true,"result":{empty,skipped,description,status,opIds,depth}}
+//!   {"cmd":"undoState"}                           -> {"ok":true,"result":{depth,last,reversible,lastKind,capacity}}
+//!   {"cmd":"clipboard","action":"set","items":[...],"effect":"copy|move"}
+//!                                                 -> {"ok":true,"result":{count,effect,paths,ms}}
+//!   {"cmd":"clipboard","action":"get"}            -> {"ok":true,"result":{count,paths,effect,effectReported,...}}
+//!   {"cmd":"paste"}                               -> {"ok":true,"result":{effect,count,opIds,target,ms}}
 //!   {"cmd":"quit"}                                -> {"ok":true} 然后退出
 //!
 //! fileOp* 四条命令**不走主线程**：队列有自己的 STA 工作线程，管道线程直接问它，
@@ -162,6 +168,9 @@ pub enum UiCommand {
     DropHover {
         row: Option<usize>,
         effect: Option<String>,
+        respond: Responder,
+    },
+    Paste {
         respond: Responder,
     },
     Quit {
@@ -295,6 +304,25 @@ pub enum Request {
     /// 取消当前操作（或预置取消，见 file_ops 的消费语义）。
     #[serde(rename = "fileOpAbort")]
     FileOpAbort,
+    /// M2c：撤销一步（出栈 + 执行逆操作 + 等队列空闲）。
+    Undo {
+        #[serde(rename = "timeoutMs", default = "default_undo_timeout")]
+        timeout_ms: u64,
+    },
+    /// M2c：撤销栈状态（深度 + 最近一条描述）。
+    #[serde(rename = "undoState")]
+    UndoState,
+    /// M2c：剪贴板。action = set（写 CF_HDROP + Preferred DropEffect）| get（读回）。
+    Clipboard {
+        #[serde(default)]
+        action: String,
+        #[serde(default)]
+        items: Vec<String>,
+        #[serde(default)]
+        effect: Option<String>,
+    },
+    /// M2c：把剪贴板里的文件粘贴到**当前目录**（目标要问 UI，所以走主线程）。
+    Paste,
     Quit,
 }
 
@@ -670,6 +698,80 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 "running": bosun_win::file_ops::snapshot().running.is_some(),
             }))
         }
+        Request::Undo { timeout_ms } => {
+            // 撤销不走主线程：它要等 IFileOperation 队列跑完，等在主线程上会冻 UI。
+            // 管道线程可以大方地阻塞（每条命令独立超时，见模块头）。
+            let timeout = Duration::from_millis(timeout_ms.clamp(1_000, 120_000));
+            let started = Instant::now();
+            let outcome = bosun_win::undo_ops::undo_now(timeout);
+            result_json(json!({
+                "empty": outcome.empty,
+                "skipped": outcome.skipped,
+                "reason": outcome.reason,
+                "description": outcome.description,
+                "status": outcome.status(),
+                "queued": outcome.op_ids.len(),
+                "opIds": outcome.op_ids,
+                "ok": outcome.ok,
+                "error": outcome.error,
+                "waitedMs": started.elapsed().as_millis() as u64,
+                "depth": bosun_core::undo::depth(),
+            }))
+        }
+        Request::UndoState => {
+            let state = bosun_win::undo_ops::state();
+            result_json(json!({
+                "depth": state.depth,
+                "last": state.last,
+                "reversible": state.reversible,
+                "lastKind": state.last_kind,
+                "lastReversible": state.last_reversible,
+                "capacity": bosun_core::undo::UNDO_DEPTH,
+            }))
+        }
+        Request::Clipboard {
+            action,
+            items,
+            effect,
+        } => match action.trim().to_ascii_lowercase().as_str() {
+            "set" => {
+                if items.is_empty() {
+                    return error_json("clipboard set needs a non-empty items array");
+                }
+                let effect = match bosun_win::clipboard::ClipEffect::parse(
+                    effect.as_deref().unwrap_or("copy"),
+                ) {
+                    Ok(effect) => effect,
+                    Err(err) => return error_json(err),
+                };
+                let started = Instant::now();
+                match bosun_win::clipboard::set_files(&items, effect) {
+                    Ok(count) => result_json(json!({
+                        "count": count,
+                        "effect": effect.as_str(),
+                        "paths": items,
+                        "ms": started.elapsed().as_millis() as u64,
+                    })),
+                    Err(err) => error_json(err),
+                }
+            }
+            "get" => {
+                let started = Instant::now();
+                match bosun_win::clipboard::read_files() {
+                    Ok(payload) => result_json(json!({
+                        "count": payload.paths.len(),
+                        "paths": payload.paths,
+                        "effect": payload.effect.as_str(),
+                        "effectReported": payload.effect_reported,
+                        "rawEffect": payload.raw_effect,
+                        "ms": started.elapsed().as_millis() as u64,
+                    })),
+                    Err(err) => error_json(err),
+                }
+            }
+            other => error_json(format!("clipboard action must be set|get, got {other}")),
+        },
+        Request::Paste => dispatch(|respond| UiCommand::Paste { respond }, commands),
         Request::Quit => dispatch(|respond| UiCommand::Quit { respond }, commands),
     }
 }
@@ -933,6 +1035,13 @@ pub async fn pump(
                 };
                 let _ = respond.send(reply);
             }
+            UiCommand::Paste { respond } => {
+                let reply = match run_root(cx, window, |root, _window, cx| root.probe_paste(cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
             UiCommand::Quit { respond } => {
                 // quit 前最后落一次会话：探针 quit 是自动化里唯一的优雅退出路径。
                 let _ = run_root(cx, window, |root, _window, _cx| root.save_session());
@@ -1187,6 +1296,12 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 /// fileOpWait 的缺省等待时长。
+/// 撤销要等队列把逆操作做完才回报。20s 覆盖"撤销一次 3GB 移动"这种量级；
+/// 探针显式给 timeoutMs 时可以更长（上限 2 分钟）。
+fn default_undo_timeout() -> u64 {
+    20_000
+}
+
 fn default_wait_timeout() -> u64 {
     30_000
 }

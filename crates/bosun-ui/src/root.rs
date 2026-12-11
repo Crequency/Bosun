@@ -281,6 +281,13 @@ impl RootView {
         let mut result = self.selection_result();
         result["key"] = json!(key);
         result["handled"] = json!(handled);
+        // M2c：浮层与状态栏文案也要能被断言，F2 弹输入框不能只靠截图。
+        let metrics = self.panel.metrics();
+        result["overlay"] = json!(metrics.overlay);
+        result["renameText"] = json!(metrics.rename_text);
+        result["confirmCount"] = json!(metrics.confirm_count);
+        result["status"] = json!(metrics.status_message);
+        result["undoDepth"] = json!(metrics.undo_depth);
         Ok(result)
     }
 
@@ -389,6 +396,22 @@ impl RootView {
         }
         self.panel.set_drop_hover(row, effect, cx)?;
         Ok(json!({ "cleared": false, "row": row, "effect": effect }))
+    }
+
+    // ---- M2c 剪贴板粘贴 ----
+
+    /// 探针 paste：把剪贴板里的文件放到当前目录（目标目录只有 UI 知道，所以走主线程）。
+    pub fn probe_paste(&mut self, cx: &mut Context<Self>) -> Result<Value, String> {
+        let started = Instant::now();
+        let report = self.panel.paste_here(cx)?;
+        self.persist_after_action();
+        Ok(json!({
+            "effect": report.effect,
+            "count": report.count,
+            "target": report.target,
+            "opId": report.op_id,
+            "pasteMs": started.elapsed().as_millis() as u64,
+        }))
     }
 
     fn selection_result(&self) -> Value {

@@ -718,3 +718,210 @@ submit pending running opId phase
    目标里已有 `alpha.txt` 时应弹出系统"是否替换"对话框（Win11 上是 `#32770`）。
    注意：这一档**故意不加 `FOF_NO_UI`**，所以对话框会等用户点；不点就一直挂着队列。
 5. **删除到回收站**：删一个文件后到回收站里找得到它。
+
+## 17. M2c：撤销栈 + 剪贴板互操作 + 日常快捷键（2026-12-12）
+
+> 目标：补齐"不用再开资源管理器"的最后三件事 —— Ctrl+Z 能反悔、Ctrl+C/X/V 与
+> Explorer 双向互通、Delete/F2/F5/Alt+Enter 这些闭着眼睛也会按的键。
+
+### 17.1 落地范围
+
+| 文件 | 内容 |
+|---|---|
+| `crates/bosun-core/src/undo.rs`（新） | 撤销栈（深度 20）+ 逆操作描述 + 4 条单测 |
+| `crates/bosun-win/src/file_ops.rs` | 操作成功后记一条逆操作；`Job::Restore` 与 `submit_unrecorded` |
+| `crates/bosun-win/src/undo_ops.rs`（新） | 出栈 → 翻译成队列动作（UI 快路径不等，探针路径等） |
+| `crates/bosun-win/src/recycle.rs`（新） | 从回收站还原（回收站命名空间 + 还原动词） |
+| `crates/bosun-win/src/clipboard.rs`（新） | CF_HDROP + "Preferred DropEffect" 读写 |
+| `crates/bosun-ui/src/file_panel.rs` | 快捷键、重命名浮层、永久删除确认浮层、撤销播报 |
+| `crates/bosun-app/src/{bridge,runtime,selftest}.rs` | `undo`/`undoState`/`clipboard`/`paste` 探针、`state.undoDepth`、4 条自检 |
+
+新增依赖一处：`bosun-win` → `bosun-core`（栈与描述文案在纯逻辑层，执行在 Win 层；不构成循环）。
+
+### 17.2 撤销栈为什么是"纯描述"
+
+`bosun-core` 只允许"不需要窗口、不需要 COM、不依赖线程"的代码，而真正执行逆操作必须在
+`file_ops` 的那条 STA 队列上。所以栈里存的是**逆操作该怎么做**（`UndoAction`），
+不是"要调哪个接口"：
+
+~~~text
+Copy           -> RemoveCopies { paths }                  删掉这次新建的文件（永久删除，不再进栈）
+Move           -> MoveBack { now, dir, name }             搬回原目录，再把名字改回去
+Rename         -> RenameBack { current, name }            改回原名
+Delete(回收站)  -> RestoreRecycled { original, recycled }  从回收站还原
+CreateFolder   -> RemoveFolder { paths }                  删掉空目录
+永久删除        -> Irreversible { reason }                 占位，撤销时跳过并说明
+~~~
+
+三条语义是刻意的：
+
+1. **深度 20**，超出丢最旧的一条；
+2. **一次撤销只退一步**：出栈即消费，且撤销自己发起的逆操作走 `submit_unrecorded`，
+   否则 Ctrl+Z 会把刚还原的东西又动一遍（栈变绞肉机）；
+3. **不可撤销的操作也进栈**：按了 Ctrl+Z 却毫无反应是最差的手感。它占一格，撤销时
+   状态栏写"无法撤销：永久删除 1 项 · 未进入回收站"，然后继续往下走。
+
+### 17.3 从回收站还原：这条最难的，绕了两个弯
+
+**第一版（失败）**：`PostDeleteItem` 的 `psiNewlyCreated` 就是回收站条目，取它的
+`SIGDN_DESKTOPABSOLUTEPARSING`，再用 `IFileOperation::MoveItem` 搬回原目录。
+
+实测结果：解析名是**文件系统路径**（`C:\$Recycle.Bin\<SID>\$RQ6NFFJ.txt`），
+`PerformOperations` 返回 **S_OK**，原文件却没回到原位 —— 连"搬失败了"的错误都没有。
+根因：IFileOperation 把这个 `$R` 文件当**普通隐藏文件**搬，而"放回原路径、必要时重建目录、
+保留原名"这套语义只存在于 Shell 的**回收站命名空间**里（由 `$I` 元数据决定）。
+
+**第二版（成功）**：走 Explorer 自己那条路 ——
+打开回收站文件夹（CLSID `645FF040-5081-101B-9F08-00AA002F954E`）→ `EnumObjects`
+（带 `SHCONTF_INCLUDEHIDDEN`，`$R` 条目是隐藏的）→ 按 `$R` 文件名匹配目标条目、拿到
+**子 PIDL** → `IShellFolder::GetUIObjectOf::<IContextMenu>` → `QueryContextMenu` →
+找"还原"→ `InvokeCommand`。一个菜单调用可还原多条。
+
+第二个坑：**菜单位置 ≠ 命令偏移**。`QueryContextMenu` 期间 Shell 会插入分隔线/子菜单，
+它们同样消耗 id 序号，所以 `position != (wID - idCmdFirst)`。第一版用位置算偏移，
+`InvokeCommand` 直接回 **0x80070057 (E_INVALIDARG)**。正解：先用
+`GetMenuItemInfoW(MIIM_ID|MIIM_STRING)` 读真实 `wID` 与文本，再按 `wID - 1` 做偏移。
+
+"还原"项的定位顺序：**先规范动词**（`GCS_VERBW` 拿到 `undelete`，与语言无关），
+**再退回菜单文字**（中文"还原"、英文"Restore"）。两条都不中**直接报错** ——
+猜错会执行到"永久删除"，那是不可撤销的。
+
+### 17.4 剪贴板：只认 CF_HDROP + Preferred DropEffect
+
+Explorer 的复制/剪切/粘贴只认这两个格式：`CF_HDROP` 给"有哪些文件"，
+`Preferred DropEffect`（一个 DWORD，`DROPEFFECT_COPY`/`DROPEFFECT_MOVE`）
+给"复制还是剪切"。少写后者，Explorer 会把剪切当复制；只写后者不写前者，粘贴什么都放不出来。
+
+两个实测细节：
+
+- `OpenClipboard` 是独占的，Office 保存时会短暂占住。这里重试 15 × 20ms（约 300ms），
+  不重试会出现"一次 Ctrl+C 莫名其妙什么都没复制"。
+- 剪贴板里**没有** Preferred DropEffect 时（.NET 的 `Clipboard.SetFileDropList` 就不写）
+  一律按**复制**处理。把"没写"当剪切会让一次普通复制偷偷搬走文件。
+
+互通证据（两条，都不是自证）：
+
+1. Bosun → 第三方：`{"cmd":"clipboard","action":"set",...,"effect":"copy"}` 之后用
+   Windows PowerShell 5.1（STA）+ WinForms `Clipboard.GetFileDropList()` 读回，
+   拿到的正是那两个路径；
+2. 第三方 → Bosun：用同一套 `SetFileDropList()` 写入，`{"cmd":"clipboard","action":"get"}`
+   读出 `effectReported:false`（默认复制），`{"cmd":"paste"}` 真的复制到目标目录。
+
+> 顺带一个环境坑：PowerShell 7 的 `Get-Clipboard` **没有** `-Format FileDropList`
+> （报 "A parameter cannot be found that matches parameter name 'Format'"），
+> 而 `Add-Type -AssemblyName System.Windows.Forms` 在 5.1 的 `-File` 模式下也可能
+> 加载不到类型；用 `[System.Reflection.Assembly]::LoadWithPartialName` 或
+> `[System.Type]::GetType('System.Windows.Forms.Clipboard, ...')` 更稳。
+
+### 17.5 日常快捷键
+
+| 键 | 行为 | 实现要点 |
+|---|---|---|
+| Delete | 进回收站，**不确认** | 状态栏"已删除 N 项到回收站 · Ctrl+Z 可还原" |
+| Shift+Delete | 永久删除，**必弹确认** | 默认焦点在"取消"；Tab/方向键换焦点，Enter 执行，Esc 取消 |
+| F2 | 轻量重命名浮层 | 自绘单行输入框；回车提交、Esc 取消；无光标移动/选区/IME |
+| F5 | 重新枚举当前目录 | 只报"已刷新"，不报条目数（清空后读出来一定是 0） |
+| Ctrl+Z | 撤销一步 | 先出栈提交，结果落地再播报"已撤销：…"（主线程不等队列） |
+| Ctrl+C/X | 写剪贴板 | CF_HDROP + 对应 DropEffect |
+| Ctrl+V | 读剪贴板按 DropEffect 走队列 | 目标就是当前目录 |
+| Alt+Enter | 属性对话框 | 复用 `context_menu` 的 properties verb（不另造一套 Shell 调用） |
+| Esc | 关浮层 | 列表上**不再清空选中**（M1a 的老行为改了，见 17.8 第 4 条） |
+
+浮层的键盘有**优先级**：确认框 > 重命名框 > 列表。否则 F2 之后打字会变成"首字母跳转"。
+
+`Ctrl+Z` 的状态栏播报为什么要等队列：多目录移动的逆操作是"每目录一条 Op"，结果会
+一条条落地；播报必须等到队列 idle，否则会出现"已撤销：移动 2 项"后面又跟一句
+"已移动 1 项"的半截话。`pending_undo` 就是为此存在的。
+
+### 17.6 探针与状态字段
+
+~~~text
+{"cmd":"undo","timeoutMs":20000}   -> {empty,skipped,description,status,queued,opIds,ok,error,waitedMs,depth}
+{"cmd":"undoState"}                -> {depth,last,reversible,lastKind,lastReversible,capacity}
+{"cmd":"clipboard","action":"set","items":[...],"effect":"copy|move"} -> {count,effect,paths,ms}
+{"cmd":"clipboard","action":"get"} -> {count,paths,effect,effectReported,rawEffect,ms}
+{"cmd":"paste"}                    -> {effect,count,target,opId,pasteMs}
+state.undoDepth / undoLast / undoReversible / undoCapacity
+state.overlay / renameText / confirmCount        （F2 与 Shift+Delete 的可断言证据）
+key 命令的 result 也带上 overlay/status/undoDepth
+~~~
+
+`undo` 走管道线程（要等队列，等在主线程会冻 UI）；`paste` 走主线程（目标目录只有 UI 知道）。
+
+### 17.7 实测（`--debug-pipe bosun-m2u`，`D:\Temp\Bosun-Test`）
+
+四种撤销（全部在真实实例上跑过，文件系统前后各查一次）：
+
+| 操作 | 记录 | 撤销结果 |
+|---|---|---|
+| 复制 3 项到 `m2c-dst` | `depth=1 last="复制 3 项" lastKind=removeCopies` | 副本 3 个都没了，源文件不动；`status="已撤销：复制 3 项"` |
+| 移动 `alpha.txt` 到 `m2c-move` | `lastKind=moveBack` | 移回 `m2c-src`，`m2c-move` 里消失 |
+| 重命名 `rename-me.txt -> renamed-by-m2c.txt` | `lastKind=renameBack` | 改回 `rename-me.txt` |
+| 删除 `trash-me.txt` 到回收站 | `lastKind=restoreRecycled`（`created:["$RKYA227.txt"]`） | **从回收站还原**，内容 `payload-trash` 一致 |
+| 永久删除 `perm-me.txt` | `lastKind=irreversible reversible=false` | `{"skipped":true,"reason":"未进入回收站"}`，文件不回来 |
+
+冲突改名下的移动撤销（额外补的一条）：`a\dup.txt` 移到已有同名文件的 `b\`，
+Shell 改名成 `dup - 副本.txt`；撤销时**两条 Op**（先搬回 `a\`、再改回 `dup.txt`），
+最终 `a\dup.txt` 内容 `from-a`，`b\dup.txt` 仍是 `from-b`。
+
+快捷键（`{"cmd":"key",...}`）：
+
+- `Key_F5`：外部新建 `m2c-src\f5-new.txt` 后 `entryCount 5 -> 6`，`loadMs=146`；
+- `Key_F2`：`overlay=rename renameText="alpha - 副本.txt"`，截图 `m2c-f2-rename.png`；
+  再用 16 次 `Key_Backspace` + 逐个字母打 `m2crenamed` + `Key_Return` -> 真的改名成功，
+  `Key_Z`+ctrl 撤销回 `alpha - 副本.txt`；
+- `Key_Delete`：状态栏"已删除 1 项到回收站 · Ctrl+Z 可还原"，文件消失；
+  `Key_Z`+ctrl 之后文件回来（走回收站还原）；
+- `Key_Delete`+shift：`overlay=confirm confirmCount=1`，截图 `m2c-shift-delete-confirm.png`；
+  方向键切焦点再切回，`Key_Return` -> "已取消永久删除"，文件安然无恙；
+- `Key_C`+ctrl：状态栏"已复制 1 项到剪贴板"，独立读取器读到同一个路径；
+- `Key_V`+ctrl：目标目录出现该文件；
+- `Key_X`+ctrl：剪贴板 `effect=move rawEffect=2`（Effect 写对了）。
+
+### 17.8 坑（按踩到的顺序）
+
+1. **`IFileOperation::MoveItem` 搬不回回收站条目**：返回 S_OK，文件不回原位（见 17.3）。
+   这是本里程碑最贵的一次误判 —— "没有报错"不等于"做成了"。
+2. **菜单位置当命令偏移 -> 0x80070057**：分隔线也吃 id 序号（见 17.3）。
+3. **`Add-Type -AssemblyName System.Windows.Forms` 在 PS 5.1 的 `-File` 模式下不生效**，
+   `[System.Windows.Forms.Clipboard]` 报 "Unable to find type"；换
+   `LoadWithPartialName` / `Type::GetType` 才行。
+4. **`Esc` 的老语义与 M2c 冲突**：M1a 里 `Esc` 是"清空选中"，M2c 约定是"关浮层、
+   有选中时不清空"。改成后者 —— 清空选中的正路是点空白处。
+5. **F5 的"已刷新 · 0 项"**：`begin_load` 先清空模型，紧接着读 `entry_count()` 必然是 0。
+   第一版真的这么写了，改成只报"已刷新"。
+6. **撤销的播报会被操作结果覆盖**：`poll_file_ops` 每条结果都会写状态栏，
+   Ctrl+Z 之后先看到"已删除 3 项"会让人以为撤销没生效。加了 `pending_undo`，
+   队列 idle 时才用"已撤销：…"收尾。
+7. **cargo 换不掉正在运行的 exe**：`failed to remove file ... target\debug\bosun.exe`。
+   起验证实例之后要重建，必须先按 PID 关掉自己那一个（僵尸 56360/87868 不碰）。
+
+### 17.9 已知限制 / 妥协（如实）
+
+1. **重命名浮层是"轻量输入框"**：没有光标移动、没有选区、没有 IME 组合 —— 中文文件名
+   改不了（英文/数字可以）。要完整文本编辑得先有自己的 IME 处理，单开一期。
+2. **探针路径打不出符号**：`{"cmd":"key"}` 只有键名没有 `key_char`，所以只能输入
+   单字符键名（字母/数字）。真实按键走 `key_char`，`-`、`.`、空格都正常。
+3. **Alt+Enter 只验证到"查到了属性项"**：`id=20 text=属性(&R)`，
+   `{"cmd":"contextMenu","action":"verb","id":20}` 回 `properties`，与 `show_properties`
+   的定位顺序一致；但**没有**自动 `InvokeCommand` —— 属性对话框是 Shell 的模态窗口，
+   自动化会把主线程挂在那里等人点。这一条等人手验。
+4. **撤销栈是进程内的**：退出即清空，不落盘。Explorer 也一样（重启资源管理器就没了）。
+5. **载入/图标队列不进撤销栈**：只有 file_ops 队列的动作有逆操作。
+6. **拖入（drag & drop）也走 file_ops**，所以它同样会进撤销栈 —— 这是有意的，
+   但意味着"拖了 200 个文件"占掉栈里一格（一格 = 一次撤销，符合 Explorer 的语义）。
+
+### 17.10 手工验收（当前实例）
+
+`target\debug\bosun.exe --path D:\Temp\Bosun-Test --debug-pipe bosun-dev`，
+导航到 `D:\Temp\Bosun-Test\m2c-src`：
+
+1. 选中一个文件按 `F2` -> 浮层出现，改名回车 -> 状态栏"正在重命名为 …"，列表刷新；
+   `Ctrl+Z` -> 名字回来了。
+2. 选中文件按 `Delete` -> 状态栏"已删除 N 项到回收站 · Ctrl+Z 可还原"；
+   `Ctrl+Z` -> 文件回到原位（这条走的是回收站还原）。
+3. `Shift+Delete` -> 确认框，默认焦点在"取消"；`Tab` 切到"永久删除"回车才真删。
+4. 在 Explorer 里 `Ctrl+C` 两个文件 -> 回到 Bosun `Ctrl+V` -> 文件出现在当前目录；
+   反向：Bosun 里 `Ctrl+C` -> 切到 Explorer `Ctrl+V` -> 粘贴可用（格式与 DropEffect 都对）。
+5. `Alt+Enter` -> 系统的文件属性对话框（模态，关掉后列表自动刷新一次）。
+6. `F5` -> 状态栏"已刷新"，外部改动（新建/删除）反映到列表。

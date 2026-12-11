@@ -47,7 +47,7 @@ use windows::Win32::UI::Shell::{
     FileOperation, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl,
     IOperationsProgressDialog, IOperationsProgressDialog_Impl, IShellItem,
     SHCreateItemFromParsingName, FILEOPERATION_FLAGS, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NO_UI,
-    FOF_RENAMEONCOLLISION, SIGDN_NORMALDISPLAY, SPACTION,
+    FOF_RENAMEONCOLLISION, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY, SPACTION,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{PDOPSTATUS, PDOPS_RUNNING};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -509,7 +509,24 @@ impl Shared {
 
 // ---- 队列句柄 ----
 
-type Job = (u64, Op);
+/// 队列里的一件事。
+///
+/// Restore 为什么也走这条通道：IFileOperation 只能在 STA 上创建与使用，而这条队列已经
+/// 借好了那条 STA（见模块头）。另起一条 STA 只为还原几项，会把两条 IFileOperation
+/// 同时活在同一进程里，却换不来任何好处 —— 串行仍然是唯一正确的语义。
+enum Job {
+    Op {
+        op_id: u64,
+        op: Op,
+        /// 是否记一条逆操作（撤销自己发起的逆操作时必须为 false）。
+        record: bool,
+    },
+    Restore {
+        op_id: u64,
+        /// (回收站条目解析名, 原始完整路径)
+        items: Vec<(String, String)>,
+    },
+}
 
 /// 队列句柄：进程内只有一个（`queue()`）。
 struct FileOpQueue {
@@ -540,12 +557,21 @@ impl FileOpQueue {
         }
     }
 
-    fn submit(&self, op: Op) -> Result<u64, String> {
+    fn submit(&self, op: Op, record: bool) -> Result<u64, String> {
         op.validate()?;
         let op_id = self.next_id.fetch_add(1, Ordering::SeqCst);
         self.shared.enqueue();
         self.tx
-            .send((op_id, op))
+            .send(Job::Op { op_id, op, record })
+            .map_err(|_| "file-ops 工作线程已经不在了".to_string())?;
+        Ok(op_id)
+    }
+
+    fn submit_restore(&self, items: Vec<(String, String)>) -> Result<u64, String> {
+        let op_id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        self.shared.enqueue();
+        self.tx
+            .send(Job::Restore { op_id, items })
             .map_err(|_| "file-ops 工作线程已经不在了".to_string())?;
         Ok(op_id)
     }
@@ -558,7 +584,26 @@ fn queue() -> &'static FileOpQueue {
 
 /// 提一个操作，返回 `opId`。队列串行执行，后进排队。
 pub fn submit(op: Op) -> Result<u64, String> {
-    queue().submit(op)
+    queue().submit(op, true)
+}
+
+/// 提一个**不记逆操作**的操作。
+///
+/// 只有撤销自己会用它：撤销的逆操作如果再进栈，下一次 Ctrl+Z 就会把刚还原的东西又动一遍，
+/// 栈变成绞肉机。界面（复制/移动/删除/改名/新建）一律走 submit。
+pub fn submit_unrecorded(op: Op) -> Result<u64, String> {
+    queue().submit(op, false)
+}
+
+/// 从回收站还原（撤销"删除到回收站"的逆操作）。
+///
+/// items = (回收站条目解析名, 原始完整路径)。解析名来自 PostDeleteItem，这里用
+/// IFileOperation::MoveItem 把条目搬回原目录。
+pub fn submit_restore(items: Vec<(String, String)>) -> Result<u64, String> {
+    if items.is_empty() {
+        return Err("restore: items 不能为空".to_string());
+    }
+    queue().submit_restore(items)
 }
 
 /// 队列与当前操作的最新状态。
@@ -625,8 +670,11 @@ fn worker_loop(rx: Receiver<Job>, shared: Arc<Shared>) {
         // 空闲轮转时自己泵消息：STA 上 Shell 往这个线程投递的调用必须有人取走。
         pump_messages();
         match rx.recv_timeout(PUMP_INTERVAL) {
-            Ok((op_id, op)) => {
-                let result = run_op(&shared, op_id, op);
+            Ok(job) => {
+                let result = match job {
+                    Job::Op { op_id, op, record } => run_op(&shared, op_id, op, record),
+                    Job::Restore { op_id, items } => run_restore(&shared, op_id, items),
+                };
                 // 取消请求只对"当前/下一次"操作有效：操作一结束就清账，
                 // 否则一次取消会把后面排队的所有操作一起打掉。
                 shared.abort_requests.store(0, Ordering::SeqCst);
@@ -676,9 +724,13 @@ struct SinkCounters {
     aborted: AtomicBool,
     first_error: Mutex<Option<String>>,
     created: Mutex<Vec<String>>,
+    /// M2c：删除进回收站时，PostDeleteItem 的 psiNewlyCreated 就是回收站里的那个条目。
+    /// 这里存它的**绝对解析名**（::{645FF040-...}\$RZxxxx.txt）——撤销（还原）要拿它
+    /// 构造 IShellItem。事后再去回收站里按时间戳猜会认错文件，所以必须当场记下。
+    recycled: Mutex<Vec<String>>,
 }
 
-fn run_op(shared: &Arc<Shared>, op_id: u64, op: Op) -> OpResult {
+fn run_op(shared: &Arc<Shared>, op_id: u64, op: Op, record: bool) -> OpResult {
     let started = Instant::now();
     let kind = op.kind.as_str().to_string();
     let target_text = op.target.clone().unwrap_or_default();
@@ -773,7 +825,8 @@ fn run_op(shared: &Arc<Shared>, op_id: u64, op: Op) -> OpResult {
         Ok(performed) => {
             let failed = performed.failed + prepared.missing.len() as u32;
             let ok = failed == 0 && !performed.aborted;
-            OpResult {
+            let recycled = performed.recycled.clone();
+            let result = OpResult {
                 op_id,
                 kind,
                 ok,
@@ -801,7 +854,13 @@ fn run_op(shared: &Arc<Shared>, op_id: u64, op: Op) -> OpResult {
                 folder,
                 items: item_count,
                 created: performed.created,
+            };
+            // M2c：操作落地后记一条逆操作。record=false 只出现在"撤销自己"这条路径上
+            // （见 submit_unrecorded），否则 Ctrl+Z 会不断往栈里塞新条目。
+            if record {
+                record_undo(&op, &prepared, &result, &recycled);
             }
+            result
         }
         Err(err) => OpResult {
             op_id,
@@ -819,6 +878,249 @@ fn run_op(shared: &Arc<Shared>, op_id: u64, op: Op) -> OpResult {
             created: Vec::new(),
         },
     }
+}
+
+/// 一步操作成功后，把它"怎么反悔"记进撤销栈（bosun_core::undo）。
+///
+/// 只在**真的成功**时记：失败/取消的半成品状态没有一条干净的逆操作，硬记一条会让
+/// Ctrl+Z 去搬一个不存在或只搬了一半的东西。
+fn record_undo(op: &Op, prepared: &Prepared, result: &OpResult, recycled: &[String]) {
+    use bosun_core::undo::{UndoAction, UndoEntry, UndoMoveItem, UndoRestoreItem};
+
+    if !result.ok || result.cancelled || result.completed == 0 {
+        return;
+    }
+    let entry = match op.kind {
+        OpKind::Copy => {
+            let Some(dest) = prepared.dest.as_deref() else {
+                return;
+            };
+            let dest_text = dest.to_string_lossy().into_owned();
+            // created 是 sink 报回来的"实际新建出来的名字"（冲突改名后的真名），
+            // 拿源文件名去猜会在重名时删错东西。
+            let mut paths: Vec<String> = result
+                .created
+                .iter()
+                .map(|name| join_path(&dest_text, name))
+                .collect();
+            if paths.is_empty() {
+                paths = prepared
+                    .sources
+                    .iter()
+                    .filter_map(|source| {
+                        Path::new(source)
+                            .file_name()
+                            .map(|name| join_path(&dest_text, &name.to_string_lossy()))
+                    })
+                    .collect();
+            }
+            if paths.is_empty() {
+                return;
+            }
+            let count = paths.len();
+            UndoEntry::new(
+                format!("复制 {count} 项"),
+                UndoAction::RemoveCopies { paths },
+                result.op_id,
+            )
+        }
+        OpKind::Move => {
+            let Some(dest) = prepared.dest.as_deref() else {
+                return;
+            };
+            let dest_text = dest.to_string_lossy().into_owned();
+            let mut items = Vec::new();
+            for (index, source) in prepared.sources.iter().enumerate() {
+                let name = result.created.get(index).cloned().or_else(|| {
+                    Path::new(source)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                });
+                let (Some(name), Some(parent)) = (name, Path::new(source).parent()) else {
+                    continue;
+                };
+                // 原名与"实际搬过去的名字"可能不同（冲突改名）：两个都要记，
+                // 撤销时先把文件搬回原目录、再改回原名。
+                let original_name = Path::new(source)
+                    .file_name()
+                    .map(|value| value.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| name.clone());
+                items.push(UndoMoveItem {
+                    now: join_path(&dest_text, &name),
+                    dir: parent.to_string_lossy().into_owned(),
+                    name: original_name,
+                });
+            }
+            if items.is_empty() {
+                return;
+            }
+            let count = items.len();
+            UndoEntry::new(
+                format!("移动 {count} 项"),
+                UndoAction::MoveBack { items },
+                result.op_id,
+            )
+        }
+        OpKind::Rename => {
+            let Some(source) = prepared.sources.first() else {
+                return;
+            };
+            let Some(old_name) = Path::new(source)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+            else {
+                return;
+            };
+            // RenameItem 不会因为撞名而改名（撞名直接失败），所以新路径可以直接算出来。
+            let Some(parent) = Path::new(source).parent() else {
+                return;
+            };
+            let new_name = last_component(op.target.as_deref().unwrap_or(old_name.as_str()));
+            UndoEntry::new(
+                format!("重命名 {old_name} → {new_name}"),
+                UndoAction::RenameBack {
+                    current: join_path(&parent.to_string_lossy(), &new_name),
+                    name: old_name,
+                },
+                result.op_id,
+            )
+        }
+        OpKind::Delete => {
+            let count = prepared.sources.len().max(result.completed as usize);
+            if op.permanent {
+                // 永久删除不进回收站，没有任何可编程的反悔入口：进栈但标不可撤销，
+                // 让 Ctrl+Z 至少能说一句"这一步撤不回来"，而不是假装没听见。
+                UndoEntry::new(
+                    format!("永久删除 {count} 项"),
+                    UndoAction::Irreversible {
+                        reason: "未进入回收站".to_string(),
+                    },
+                    result.op_id,
+                )
+            } else {
+                let mut items = Vec::new();
+                for (index, source) in prepared.sources.iter().enumerate() {
+                    if let Some(recycled_name) = recycled.get(index) {
+                        items.push(UndoRestoreItem {
+                            original: source.clone(),
+                            recycled: recycled_name.clone(),
+                        });
+                    }
+                }
+                if items.is_empty() {
+                    UndoEntry::new(
+                        format!("删除 {count} 项到回收站"),
+                        UndoAction::Irreversible {
+                            reason: "回收站条目未定位".to_string(),
+                        },
+                        result.op_id,
+                    )
+                } else {
+                    let count = items.len();
+                    UndoEntry::new(
+                        format!("删除 {count} 项到回收站"),
+                        UndoAction::RestoreRecycled { items },
+                        result.op_id,
+                    )
+                }
+            }
+        }
+        OpKind::CreateFolder => {
+            let paths: Vec<String> = prepared
+                .folders
+                .iter()
+                .map(|(parent, name)| join_path(&parent.to_string_lossy(), name))
+                .collect();
+            if paths.is_empty() {
+                return;
+            }
+            let description = if paths.len() == 1 {
+                format!("新建 {}", last_component(&paths[0]))
+            } else {
+                format!("新建 {} 个文件夹", paths.len())
+            };
+            UndoEntry::new(
+                description,
+                UndoAction::RemoveFolder { paths },
+                result.op_id,
+            )
+        }
+    };
+    bosun_core::undo::push(entry);
+}
+
+fn join_path(dir: &str, name: &str) -> String {
+    Path::new(dir).join(name).to_string_lossy().into_owned()
+}
+
+/// "从回收站还原"这一条操作（撤销栈的执行侧，见 bosun_core::undo）。
+///
+/// 成败判据不看 HRESULT 而是**看文件是否真的回到了原路径** —— 还原走的是 Shell 的
+/// 回收站命名空间，中途可能出现"MoveItem 成功、文件却没回来"的怪状态，用结果说话
+/// 才不会谎报"已撤销"。
+fn run_restore(shared: &Arc<Shared>, op_id: u64, items: Vec<(String, String)>) -> OpResult {
+    let started = Instant::now();
+    let total = items.len().max(1) as u32;
+    let folder = items
+        .first()
+        .and_then(|(_, original)| Path::new(original).parent())
+        .map(|parent| parent.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    shared.begin(Progress {
+        op_id,
+        kind: "restore".to_string(),
+        current_name: String::new(),
+        current_index: 0,
+        total_items: total,
+        bytes_done: 0,
+        bytes_total: 0,
+        failed: 0,
+        phase: "start".to_string(),
+    });
+    shared.dequeue();
+
+    let error = restore_from_recycle(shared, op_id, &items);
+    let completed = items
+        .iter()
+        .filter(|(_, original)| Path::new(original).exists())
+        .count() as u32;
+    let failed = total.saturating_sub(completed);
+    shared.set_progress(op_id, "finish", "", completed, total, 0);
+
+    OpResult {
+        op_id,
+        kind: "restore".to_string(),
+        ok: error.is_none() && failed == 0,
+        cancelled: false,
+        completed,
+        failed,
+        bytes: 0,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        error,
+        target: folder.clone(),
+        folder,
+        items: total,
+        created: Vec::new(),
+    }
+}
+
+/// 把回收站条目还原到原路径。返回第一条错误（None = Shell 接受并执行了还原）。
+///
+/// 为什么不用 IFileOperation::MoveItem 直接搬：实测搬到的是 $R 隐藏文件，PerformOperations
+/// 报 S_OK 而原文件不回原位（详见 crate::recycle 的模块头与 notes §17）。还原语义只有
+/// Shell 回收站命名空间里的"还原"动词有，所以这里走菜单这条路。
+fn restore_from_recycle(
+    shared: &Arc<Shared>,
+    op_id: u64,
+    items: &[(String, String)],
+) -> Option<String> {
+    let total = items.len() as u32;
+    // 还原是一次菜单调用完成的，进度只能按"正在处理第几条"更新。
+    for (index, (recycled, _)) in items.iter().enumerate() {
+        shared.set_progress(op_id, "item", recycled, index as u32, total, 0);
+    }
+    crate::recycle::restore(items).err()
 }
 
 fn prepare(op: &Op) -> Result<Prepared, String> {
@@ -919,6 +1221,8 @@ struct Performed {
     aborted: bool,
     error: Option<String>,
     created: Vec<String>,
+    /// 仅 Delete（非永久）有：回收站条目的绝对解析名，顺序与 sources 一一对应。
+    recycled: Vec<String>,
     bytes: u64,
 }
 
@@ -947,6 +1251,7 @@ fn perform(
         let sink = ProgressSink {
             shared: shared.clone(),
             op_id,
+            kind: op.kind,
             bytes_total: prepared.bytes_total,
             total_items: prepared.total_items,
             pre_abort,
@@ -990,6 +1295,11 @@ fn perform(
             .lock()
             .map(|names| names.clone())
             .unwrap_or_default();
+        let recycled = counters
+            .recycled
+            .lock()
+            .map(|names| names.clone())
+            .unwrap_or_default();
         // 取消时 PerformOperations 返回的就是 E_ABORT：那不是"错误"，别再报一遍。
         let error = if aborted {
             None
@@ -1018,6 +1328,7 @@ fn perform(
             aborted,
             error,
             created,
+            recycled,
             bytes,
         })
     }
@@ -1200,6 +1511,8 @@ fn last_component(text: &str) -> String {
 struct ProgressSink {
     shared: Arc<Shared>,
     op_id: u64,
+    /// 只有 Delete 需要区分（回收站条目要单独记）；其余种类不看它。
+    kind: OpKind,
     bytes_total: u64,
     total_items: u32,
     pre_abort: bool,
@@ -1256,6 +1569,15 @@ impl ProgressSink {
         if let Some(name) = item_display_name(item) {
             if let Ok(mut created) = self.counters.created.lock() {
                 created.push(name);
+            }
+        }
+        // Delete 的 psiNewlyCreated 是回收站条目：记它的解析名，撤销（还原）时要用。
+        // 解析名拿不到时留空 —— record_undo 会把这一步标成不可撤销，而不是编一个假路径。
+        if self.kind == OpKind::Delete {
+            if let Some(parsing) = item_parsing_name(item) {
+                if let Ok(mut recycled) = self.counters.recycled.lock() {
+                    recycled.push(parsing);
+                }
             }
         }
     }
@@ -1562,6 +1884,17 @@ impl IOperationsProgressDialog_Impl for ProgressDialog_Impl {
         // 状态是只读查询：Shell 想知道现在跑到哪一步。我们一直报 RUNNING，
         // 取消由 sink 回调返回错误值完成（这个接口版本没有 HasUserCancelled）。
         Ok(PDOPS_RUNNING)
+    }
+}
+
+/// 绝对解析名：对回收站条目是 ::{645FF040-...}\$RZxxxx.txt，能直接喂给
+/// SHCreateItemFromParsingName。SIGDN_NORMALDISPLAY 只给显示名（$RZxxxx.txt），不够。
+fn item_parsing_name(item: &IShellItem) -> Option<String> {
+    unsafe {
+        let name = item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING).ok()?;
+        let text = name.to_string().ok();
+        CoTaskMemFree(Some(name.0 as *const c_void));
+        text
     }
 }
 

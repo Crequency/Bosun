@@ -11,3 +11,6 @@ windows = { workspace = true }
 # `::windows_core`，只依赖 windows 是不够的；版本必须与 windows 0.62.2 内部那份一致。
 windows-core = "0.62.2"
 image = { workspace = true }
+# M2c：撤销栈的数据结构与描述文案放在纯逻辑层（能否被 cargo test 覆盖是关键），
+# 这里只负责把逆操作变成 IFileOperation 调用。bosun-core 不回头依赖本 crate，无环。
+bosun-core = { workspace = true }

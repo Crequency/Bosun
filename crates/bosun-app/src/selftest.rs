@@ -817,7 +817,141 @@ fn collect(data_dir: &str) -> Vec<Check> {
         },
     ));
 
+    // 33. 撤销栈：复制成功后记一条"删掉副本"的逆操作，撤销真的把副本删掉。
+    //     栈的清洁度很重要：先清空，避免前面 30~32 条留下的记录干扰断言。
+    bosun_core::undo::clear();
+    let undo_root = TempDir::new("undo");
+    let undo_src_dir = undo_root.path.join("src");
+    let undo_dst_dir = undo_root.path.join("dst");
+    let _ = std::fs::create_dir_all(&undo_src_dir);
+    let _ = std::fs::create_dir_all(&undo_dst_dir);
+    let undo_source = undo_src_dir.join("copy-me.txt");
+    let _ = std::fs::write(&undo_source, b"undo-copy");
+    let _ = bosun_win::file_ops::submit(bosun_win::file_ops::Op::copy(
+        vec![undo_source.to_string_lossy().into_owned()],
+        undo_dst_dir.to_string_lossy().into_owned(),
+    ));
+    let _ = bosun_win::file_ops::wait_idle(Duration::from_secs(30));
+    let copy_recorded = bosun_core::undo::state();
+    let copied_path = undo_dst_dir.join("copy-me.txt");
+    let copy_undo = bosun_win::undo_ops::undo_now(Duration::from_secs(30));
+    let copy_undo_ok = copy_recorded.depth == 1
+        && copy_recorded.last_kind.as_deref() == Some("removeCopies")
+        && copy_recorded.last.as_deref() == Some("复制 1 项")
+        && copy_undo.ok
+        && !copied_path.exists()
+        && undo_source.exists()
+        && bosun_core::undo::depth() == 0;
+    checks.push(check(
+        "undo: 复制的逆操作（删掉副本）",
+        copy_undo_ok,
+        format!(
+            "recorded={:?}/{:?} depth={} undo={:?} 副本还在={} 源还在={}",
+            copy_recorded.last,
+            copy_recorded.last_kind,
+            copy_recorded.depth,
+            copy_undo.error,
+            copied_path.exists(),
+            undo_source.exists()
+        ),
+    ));
+
+    // 34. 撤销栈：删除到回收站后**从回收站还原**（M2c 最难的一条）。
+    //     走的是 PostDeleteItem 给的回收站条目解析名 + IFileOperation::MoveItem。
+    bosun_core::undo::clear();
+    let trash_source = undo_src_dir.join("trash-me.txt");
+    let _ = std::fs::write(&trash_source, b"undo-restore");
+    let _ = bosun_win::file_ops::submit(bosun_win::file_ops::Op::delete(
+        vec![trash_source.to_string_lossy().into_owned()],
+        false,
+    ));
+    let _ = bosun_win::file_ops::wait_idle(Duration::from_secs(30));
+    let trash_recorded = bosun_core::undo::state();
+    let trash_deleted = !trash_source.exists();
+    let trash_undo = bosun_win::undo_ops::undo_now(Duration::from_secs(30));
+    let trash_restored = std::fs::read(&trash_source)
+        .map(|bytes| bytes == b"undo-restore")
+        .unwrap_or(false);
+    checks.push(check(
+        "undo: 删除到回收站 → 从回收站还原",
+        trash_deleted
+            && trash_recorded.last_kind.as_deref() == Some("restoreRecycled")
+            && trash_undo.ok
+            && trash_restored
+            && bosun_core::undo::depth() == 0,
+        format!(
+            "已删除={trash_deleted} recorded={:?} undoOk={} error={:?} 已还原={trash_restored}",
+            trash_recorded.last_kind, trash_undo.ok, trash_undo.error
+        ),
+    ));
+
+    // 35. 不可撤销标记：永久删除进栈但标为不可撤销，撤销时跳过并给出原因。
+    bosun_core::undo::clear();
+    let perm_source = undo_src_dir.join("perm.txt");
+    let _ = std::fs::write(&perm_source, b"permanent");
+    let _ = bosun_win::file_ops::submit(bosun_win::file_ops::Op::delete(
+        vec![perm_source.to_string_lossy().into_owned()],
+        true,
+    ));
+    let _ = bosun_win::file_ops::wait_idle(Duration::from_secs(30));
+    let perm_recorded = bosun_core::undo::state();
+    let perm_undo = bosun_win::undo_ops::undo_now(Duration::from_secs(10));
+    checks.push(check(
+        "undo: 永久删除标为不可撤销",
+        perm_recorded.depth == 1
+            && !perm_recorded.last_reversible
+            && perm_recorded.last_kind.as_deref() == Some("irreversible")
+            && perm_undo.skipped
+            && perm_undo.reason.is_some()
+            && !perm_source.exists()
+            && bosun_core::undo::depth() == 0,
+        format!(
+            "recorded={:?} reversible={} skipped={} reason={:?}",
+            perm_recorded.last_kind,
+            perm_recorded.last_reversible,
+            perm_undo.skipped,
+            perm_undo.reason
+        ),
+    ));
+
+    // 36. 剪贴板：CF_HDROP + Preferred DropEffect 写进去再读回来。
+    //     注意副作用：自检会覆盖当前剪贴板（与 Explorer 互通必须用真剪贴板，没有替代品）。
+    let clip_a = undo_src_dir.join("clip-a.txt");
+    let clip_b = undo_src_dir.join("clip-b.txt");
+    let _ = std::fs::write(&clip_a, b"a");
+    let _ = std::fs::write(&clip_b, b"b");
+    let clip_paths = vec![
+        clip_a.to_string_lossy().into_owned(),
+        clip_b.to_string_lossy().into_owned(),
+    ];
+    let clip_wrote = bosun_win::clipboard::set_files(
+        &clip_paths,
+        bosun_win::clipboard::ClipEffect::Move,
+    );
+    let clip_read = bosun_win::clipboard::read_files();
+    let clip_ok = matches!(&clip_wrote, Ok(count) if *count == 2)
+        && matches!(&clip_read, Ok(payload)
+            if payload.paths == clip_paths
+                && payload.effect == bosun_win::clipboard::ClipEffect::Move
+                && payload.effect_reported);
+    checks.push(check(
+        "clipboard: CF_HDROP + Preferred DropEffect 往返",
+        clip_ok,
+        match (&clip_wrote, &clip_read) {
+            (Ok(count), Ok(payload)) => format!(
+                "wrote={count} read={} effect={} reported={} paths={:?}",
+                payload.paths.len(),
+                payload.effect.as_str(),
+                payload.effect_reported,
+                payload.paths
+            ),
+            (Err(err), _) => format!("写剪贴板失败: {err}"),
+            (_, Err(err)) => format!("读剪贴板失败: {err}"),
+        },
+    ));
+
     // 菜单对象与宿主窗口必须在退出前收掉：第三方 IContextMenu 在进程退出路径上
+
     // Release 会阻塞（自检实测 45s 仍未退出），显式释放后退出是即时的。
     bosun_win::context_menu::close();
 

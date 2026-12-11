@@ -6,18 +6,25 @@
 //! - 这里传 `isize` 而不是 HWND，是为了让上层（UI、app）不依赖 `windows` 类型，
 //!   句柄仍然只在 Win32 边界内被解释成 HWND。
 //!
-//! 现有八块：DPI 查询、Mica 设置、窗口截屏（WGC + PrintWindow 降级）、PrintWindow 用的
+//! 现有这些块：DPI 查询、Mica 设置、窗口截屏（WGC + PrintWindow 降级）、PrintWindow 用的
 //! GDI 位图、M2a 的 `shell_icons`（Shell 图标 / 缩略图 + LRU 缓存 + 后台线程池）、
 //! M2b1 的 `context_menu`（原生 IContextMenu：查询 / 弹出 / 执行）、M2b2 的
-//! `drag_drop`（CF_HDROP 出站数据对象 / IDropSource / 入站落盘），以及 M2b2b1 的
-//! `file_ops`（IFileOperation 串行队列 + 进度水槽 + 取消）。
+//! `drag_drop`（CF_HDROP 出站数据对象 / IDropSource / 入站落盘）、M2b2b1 的
+//! `file_ops`（IFileOperation 串行队列 + 进度水槽 + 取消），以及 M2c 的三块 ——
+//! `clipboard`（系统剪贴板的 CF_HDROP + Preferred DropEffect）、`undo_ops`
+//! （撤销栈的执行侧）、`recycle`（从回收站还原：回收站命名空间 + 还原动词）。
 
 pub mod capture;
+pub mod clipboard;
 pub mod context_menu;
 pub mod dpi;
 pub mod drag_drop;
 pub mod file_ops;
 pub mod gdi;
 pub mod mica;
+// M2c：从回收站还原（撤销"删除到回收站"的逆操作，走 Shell 回收站命名空间的还原动词）。
+pub mod recycle;
 pub mod shell_icons;
+// M2c：撤销的执行侧（把 bosun-core::undo 的逆操作描述变成队列动作）。
+pub mod undo_ops;
 pub mod wgc;

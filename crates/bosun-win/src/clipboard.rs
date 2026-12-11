@@ -1,0 +1,256 @@
+//! 剪贴板互操作（M2c）：把选中项写成 CF_HDROP + "Preferred DropEffect"。
+//!
+//! 为什么必须是这两个格式、而不是自己造一套：Explorer 的复制/剪切/粘贴**只认**这两个
+//! 注册格式。CF_HDROP 给"有哪些文件"，Preferred DropEffect（一个 DWORD，
+//! DROPEFFECT_COPY / DROPEFFECT_MOVE）给"这是复制还是剪切"。少写后者，Explorer 会把
+//! 剪切当复制处理；只写后者不写前者，粘贴什么都没得放。所以探针的两条断言
+//! （Explorer 复制 -> Bosun 粘贴、Bosun 复制 -> Explorer 粘贴）才是"真的互通"的证据。
+//!
+//! 与 drag_drop 的分工：那边构造的是**进程内 COM 数据对象**（IDataObject，拖放期间
+//! 由 OLE 回调取数据），这边直接往**系统剪贴板**写 HGLOBAL。编码规则一样
+//! （DROPFILES 头 + UTF-16 双 NUL 结尾），但生命周期完全不同，故各自实现一份。
+//!
+//! 剪贴板是**独占**资源：OpenClipboard 失败说明别的进程正开着它（Office 保存时很常见），
+//! 这里重试约 300ms 再放弃 —— 不重试会让一次 Ctrl+C 莫名其妙地什么都没复制。
+
+use std::time::Instant;
+
+use windows::core::{BOOL, PCWSTR};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, POINT};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
+use windows::Win32::System::Ole::{CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_MOVE};
+use windows::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
+
+/// Explorer 用这个名字协商复制/剪切；RegisterClipboardFormatW 进程内幂等。
+pub const DROP_EFFECT_FORMAT: &str = "Preferred DropEffect";
+/// OpenClipboard 的重试预算。300ms 足够跨过一次 Office 的短锁，再长用户已经以为失败了。
+const OPEN_RETRY: usize = 15;
+const OPEN_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// 剪贴板里这次是"复制"还是"剪切"。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipEffect {
+    Copy,
+    Move,
+}
+
+impl ClipEffect {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Copy => "copy",
+            Self::Move => "move",
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "" | "copy" => Ok(Self::Copy),
+            "move" | "cut" => Ok(Self::Move),
+            other => Err(format!("effect 必须是 copy|move，收到 {other}")),
+        }
+    }
+
+    /// 写进剪贴板 DWORD 的值。
+    pub fn dropeffect(self) -> u32 {
+        match self {
+            Self::Copy => DROPEFFECT_COPY.0,
+            Self::Move => DROPEFFECT_MOVE.0,
+        }
+    }
+
+    /// 从剪贴板 DWORD 反解。缺格式或写成 0 时按复制处理 —— 这也是 Explorer 的默认，
+    /// 把"没写"当剪切会让一次普通复制偷偷搬走文件。
+    pub fn from_mask(mask: u32) -> Self {
+        if mask & DROPEFFECT_MOVE.0 != 0 {
+            Self::Move
+        } else {
+            Self::Copy
+        }
+    }
+}
+
+/// 读剪贴板的结果。paths 为空 = 剪贴板里没有文件（不是错误）。
+#[derive(Debug, Clone, Default)]
+pub struct ClipPayload {
+    pub paths: Vec<String>,
+    pub effect: ClipEffect,
+    /// 剪贴板里真的带 Preferred DropEffect 吗（Explorer 总会带，第三方程序经常不带）。
+    pub effect_reported: bool,
+    pub raw_effect: u32,
+    pub ms: u64,
+}
+
+impl Default for ClipEffect {
+    fn default() -> Self {
+        Self::Copy
+    }
+}
+
+/// 打开剪贴板：带重试，且必须保证有配对的 CloseClipboard。
+fn open_clipboard() -> Result<(), String> {
+    let mut last = String::new();
+    for _ in 0..OPEN_RETRY {
+        match unsafe { OpenClipboard(None) } {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last = format!("0x{:08X}", err.code().0 as u32);
+                std::thread::sleep(OPEN_RETRY_DELAY);
+            }
+        }
+    }
+    Err(format!("剪贴板被其他程序占用（OpenClipboard 失败 {last}）"))
+}
+
+/// CF_HDROP 的 HGLOBAL 内容：DROPFILES 头 + UTF-16 路径列表（双 NUL 结尾）。
+///
+/// 与 drag_drop::dropfiles_bytes 同一编码（两处都必须跟 Explorer 一致，否则互相粘贴
+/// 会少条目或截断在第一个路径）。
+fn dropfiles_bytes(paths: &[String]) -> Vec<u8> {
+    let mut units: Vec<u16> = Vec::new();
+    for path in paths {
+        units.extend(path.encode_utf16());
+        units.push(0);
+    }
+    units.push(0);
+
+    let header_size = std::mem::size_of::<DROPFILES>();
+    let mut bytes = vec![0u8; header_size + units.len() * 2];
+    let header = DROPFILES {
+        pFiles: header_size as u32,
+        pt: POINT::default(),
+        fNC: BOOL(0),
+        // fWide = 1：宽字符。写成 0 就是 ANSI，中文路径会变乱码。
+        fWide: BOOL(1),
+    };
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            &header as *const DROPFILES as *const u8,
+            bytes.as_mut_ptr(),
+            header_size,
+        );
+    }
+    for (index, unit) in units.iter().enumerate() {
+        let offset = header_size + index * 2;
+        bytes[offset..offset + 2].copy_from_slice(&unit.to_ne_bytes());
+    }
+    bytes
+}
+
+/// 把一个字节缓冲塞进新的 HGLOBAL。所有权交给调用方（SetClipboardData 成功后由系统接管）。
+fn hglobal_from(bytes: &[u8]) -> Result<HGLOBAL, String> {
+    unsafe {
+        let memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len().max(1))
+            .map_err(|err| format!("GlobalAlloc({} 字节) 失败: {err}", bytes.len()))?;
+        let target = GlobalLock(memory);
+        if target.is_null() {
+            return Err("GlobalLock 失败".to_string());
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), target as *mut u8, bytes.len());
+        let _ = GlobalUnlock(memory);
+        Ok(memory)
+    }
+}
+
+fn preferred_drop_effect_format() -> u32 {
+    let wide: Vec<u16> = DROP_EFFECT_FORMAT
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe { RegisterClipboardFormatW(PCWSTR(wide.as_ptr())) }
+}
+
+/// 把路径列表写进剪贴板（CF_HDROP + Preferred DropEffect）。返回写进去的条目数。
+///
+/// 空列表直接拒绝：EmptyClipboard 之后再什么都不写，会把用户剪贴板里的东西洗掉。
+pub fn set_files(paths: &[String], effect: ClipEffect) -> Result<usize, String> {
+    if paths.is_empty() {
+        return Err("剪贴板：没有要复制的项目".to_string());
+    }
+    let hdrop = hglobal_from(&dropfiles_bytes(paths))?;
+    let effect_bytes = effect.dropeffect().to_ne_bytes();
+    let hdrop_effect = match hglobal_from(&effect_bytes) {
+        Ok(memory) => memory,
+        Err(err) => {
+            unsafe { let _ = GlobalFree(Some(hdrop)); }
+            return Err(err);
+        }
+    };
+
+    open_clipboard()?;
+    let result = (|| -> Result<(), String> {
+        unsafe { EmptyClipboard() }.map_err(|err| format!("EmptyClipboard 失败: {err}"))?;
+        // 两个格式都要写成功才算数：先写 CF_HDROP，再写效果。任何一步失败都撤空剪贴板，
+        // 避免留下"半份剪贴板"（Explorer 粘出来会是复制而不是剪切）。
+        unsafe { SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hdrop.0))) }
+            .map_err(|err| format!("SetClipboardData(CF_HDROP) 失败: {err}"))?;
+        let format = preferred_drop_effect_format();
+        if format == 0 {
+            return Err("RegisterClipboardFormatW(Preferred DropEffect) 返回 0".to_string());
+        }
+        unsafe { SetClipboardData(format, Some(HANDLE(hdrop_effect.0))) }
+            .map_err(|err| format!("SetClipboardData(Preferred DropEffect) 失败: {err}"))?;
+        Ok(())
+    })();
+    // 无论成功失败都关：不关会让整个系统剪贴板一直锁在本进程，用户复制任何东西都失败。
+    unsafe { let _ = CloseClipboard(); }
+    result?;
+    Ok(paths.len())
+}
+
+/// 读剪贴板里的文件列表与效果。
+pub fn read_files() -> Result<ClipPayload, String> {
+    let started = Instant::now();
+    open_clipboard()?;
+    let outcome = (|| -> Result<ClipPayload, String> {
+        let mut payload = ClipPayload::default();
+        // 没有 CF_HDROP：不是错误，是"剪贴板里没有文件"（Ctrl+V 应当静默无动作）。
+        if unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32) }.is_err() {
+            return Ok(payload);
+        }
+        let handle = unsafe { GetClipboardData(CF_HDROP.0 as u32) }
+            .map_err(|err| format!("GetClipboardData(CF_HDROP) 失败: {err}"))?;
+        let hdrop = HDROP(handle.0);
+        let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
+        for index in 0..count {
+            // 先问长度再取：DragQueryFileW 返回的是"不含结尾 NUL 的字符数"。
+            let length = unsafe { DragQueryFileW(hdrop, index, None) } as usize;
+            let mut buffer = vec![0u16; length + 1];
+            let written = unsafe { DragQueryFileW(hdrop, index, Some(&mut buffer)) } as usize;
+            if written == 0 {
+                continue;
+            }
+            payload.paths.push(String::from_utf16_lossy(&buffer[..written]));
+        }
+
+        let format = preferred_drop_effect_format();
+        if format != 0 && unsafe { IsClipboardFormatAvailable(format) }.is_ok() {
+            if let Ok(effect_handle) = unsafe { GetClipboardData(format) } {
+                let target = unsafe { GlobalLock(HGLOBAL(effect_handle.0)) };
+                if !target.is_null() {
+                    let mut value = [0u8; 4];
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(target as *const u8, value.as_mut_ptr(), 4);
+                        let _ = GlobalUnlock(HGLOBAL(effect_handle.0));
+                    }
+                    payload.raw_effect = u32::from_ne_bytes(value);
+                    payload.effect = ClipEffect::from_mask(payload.raw_effect);
+                    payload.effect_reported = true;
+                }
+            }
+        }
+        Ok(payload)
+    })();
+    unsafe { let _ = CloseClipboard(); }
+    let mut payload = outcome?;
+    payload.ms = started.elapsed().as_millis() as u64;
+    Ok(payload)
+}
+
+/// 剪贴板里当前有没有文件（Ctrl+V 用它决定要不要"空按一下"）。
+pub fn has_files() -> bool {
+    unsafe { IsClipboardFormatAvailable(CF_HDROP.0 as u32) }.is_ok()
+}

@@ -11,6 +11,7 @@ pub mod path;
 pub mod session;
 pub mod settings;
 pub mod sort;
+pub mod undo;
 
 pub use entry::{
     enumerate_fs, extended_path, Entry, EntryError, EntryKind, EntrySource, Enumeration, FileAttrs,
@@ -22,3 +23,4 @@ pub use path::normalize as normalize_path;
 pub use session::{PaneState, Session, WindowState, SESSION_SELECTION_LIMIT};
 pub use settings::{Settings, SettingsValue};
 pub use sort::{SortKey, SortSpec};
+pub use undo::{UndoAction, UndoEntry, UndoState, UNDO_DEPTH};
