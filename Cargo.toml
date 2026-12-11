@@ -50,10 +50,20 @@ windows = { version = "0.62", features = [
     # 后台线程降优先级。
     # LibraryLoader 给 GetModuleHandleW（右键菜单宿主窗口要 hInstance），
     # UI_Shell_Common 给 ITEMIDLIST / SHParseDisplayName / SHBindToParent / ILFree。
+    # 拖放（crates/bosun-win/src/drag_drop.rs）：Ole 给 IDataObject 的 STGMEDIUM/DoDragDrop/
+    # IDropSource/CF_HDROP/DROPEFFECT，StructuredStorage 是 IDataObject_Impl trait 的生成条件，
+    # Memory 给 GlobalAlloc（CF_HDROP 的 HGLOBAL）、DataExchange 给 RegisterClipboardFormatW
+    # 注册 "Preferred DropEffect"、SystemServices 给 MODIFIERKEYS_FLAGS，
+    # KeyboardAndMouse 给 GetKeyState（拖入时读 Shift/Ctrl）。
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
     "Win32_System_Pipes",
+    "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_System_Time",
     "Win32_System_WinRT_Direct3D11",
@@ -61,6 +71,7 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

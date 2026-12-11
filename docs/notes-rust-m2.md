@@ -402,3 +402,99 @@ Win11 的经典菜单本来就含"打开方式/发送到"，`CMF_EXTENDEDVERBS` 
 5. 点菜单外面或按 Esc：菜单收起，焦点回到主窗口；
 6. 用「新建 → 文件夹」或「属性」之后：列表应自动重新枚举（新建的文件夹立刻出现）。
 
+## 15. M2b2：双向拖放（2026-12-11）
+
+### 15.1 GPUI 0.3.0 自带的拖放能力（读源码 + 跑实例确认）
+
+| 能力 | 位置 | 能不能复用 |
+|---|---|---|
+| 窗口级 `IDropTarget` + `RegisterDragDrop` | `gpui_platform_windows/src/window.rs:1173`（实现）、`:1545`（注册） | **复用**：Explorer 拖入时它把 `CF_HDROP` 解析成路径 |
+| `FileDropEvent::{Entered,Pending,Submit,Exited,Ended}` | `gpui/src/interactive.rs:758` | **复用**：`Entered` 带 `ExternalPaths`，`Submit` 只带坐标 |
+| `.on_drop(|&ExternalPaths|)` | `gpui/src/elements/div.rs:3024` | **复用**：drop 监听挂 MouseUp，只有命中的元素触发；拿到的就是路径列表 |
+| 外部拖拽 → 内部拖拽的翻译 | `gpui/src/window.rs:6670` | 间接复用：高亮只能借它建的 `active_drag` 识别（见下面第 3 条） |
+| `ExternalDragPayload` / `FileDragPaths` / `start_external_drag` / `can_start_external_drag` | `gpui/src/interactive.rs:727`、`gpui/src/platform.rs:1473` | **不能复用**：`gpui_platform_windows-0.3.0` 没实现 `can_start_external_drag`（默认 `false`）与 `start_external_drag`，`external_drag_payload` 在这条平台上是空操作 |
+
+三个必须知道的限制：
+
+1. **drop 事件里没有修饰键**：`Submit` 被翻译成 `MouseUpEvent` 时 `modifiers` 被写死成 `Modifiers::default()`（`gpui/src/window.rs:6697`）。Shift/Ctrl 只能在回调里用 `GetKeyState` 现读（`drag_drop::current_modifiers`）。
+2. **拖入光标永远显示复制**：GPUI 的 `IDropTarget` 在 `DragEnter/DragOver/Drop` 里都写死 `pdweffect = DROPEFFECT_COPY`（`gpui_platform_windows/src/window.rs:1205/1253/1295`）。落盘效果是我们自己的，Shift 移动时光标仍带 `+`。
+3. **`Entered`/`Pending` 不会以 `FileDropEvent` 到达监听器**：它们先被翻译成 MouseMove。所以拖入悬停高亮只能靠 `cx.has_active_drag()` + 左键按着来识别（外部拖拽由 GPUI 建 `active_drag`）；离开窗口用 `.on_file_drop_exit` 收尾。
+
+### 15.2 补了什么（`crates/bosun-win/src/drag_drop.rs`，约 1000 行）
+
+| 层 | 内容 |
+|---|---|
+| 出站数据对象 | `#[implement(IDataObject)]`：`CF_HDROP`（`DROPFILES` 头 + UTF-16 路径 + 双 NUL，HGLOBAL）+ `Preferred DropEffect = COPY|MOVE`；`SetData` 接受任意 HGLOBAL / IStream 格式并保存（`DragImageBits` 是 HGLOBAL，`DragContext` 是 IStream —— 后者不收 `InitializeFromBitmap` 直接返回 `E_NOTIMPL`，这是实测踩到的） |
+| 拖出 | `#[implement(IDropSource)]`：Esc 取消、左键松开落下；`DoDragDrop` 允许 COPY|MOVE；返回 `DROPEFFECT` 决定结果 |
+| 拖拽影像 | `IDragSourceHelper::InitializeFromBitmap`：第一个条目的 32×32 `SHGFI_ICON` 画进品红底 DIB，品红做透明色键；失败退回 OLE 默认影像（`dragSourceProbe.dragImage` 如实报） |
+| 落盘 | `apply_drop(sources, target, effect)`：复制/移动、递归目录、跨盘移动退化为复制+删除、同名自动 ` - 副本`(2..999)、单条失败不中断、长路径 `\\?\` 前缀；拖入回调与 `dropTargetProbe` **共用** |
+| 拖出触发 | 行上左键按下记起点；位移 ≥ `DRAG_THRESHOLD_PX`(4) 且仍按左键 → 延迟 1ms（等 App 借用释放）调 `DoDragDrop`；按在未选中行上时先选中它（Explorer 行为）；`dragging` 闸门挡住 OLE 模态循环期间重入 GPUI 的鼠标事件 |
+| 拖入效果 | Ctrl=复制、Shift=移动、都不按=同盘移动/跨盘复制（`resolve_effect`）；同盘判断用盘符或 UNC 共享名前缀 |
+| 高亮 | `DropHover{row,effect}`：整块列表半透明覆盖 + 强调色边框 + 悬停行/格子条带 + 左下角提示文案；`dropHover` 探针可直接设置（不注入键鼠） |
+| 状态栏 | 成功后追加 `已复制/已移动 N 项`，有重名时追加 `（N 项重名，已加 副本）`，失败追加 `N 项失败` |
+
+拖出返回 `DROPEFFECT_MOVE` 时**只刷新列表、绝不删除源**：Explorer 的 drop 处理器已经完成移动，源再删一次就会把已搬走的文件删掉。
+
+### 15.3 探针实测（`--debug-pipe bosun-m2d`）
+
+```json
+{"cmd":"dragSourceProbe","selected":[0,1]}
+-> {"ok":true,"result":{"paths":["D:\\Temp\\Bosun-Test\\preview-media\\a-problem.pdf",
+    "D:\\Temp\\Bosun-Test\\preview-media\\b-solution.pdf"],
+    "preferredDropEffect":"copy|move","count":2,"dragThreshold":4.0,"dragImage":true,
+    "dragImageError":null}}
+```
+
+- `paths` 与选中行 0/1 一致；`dragImage:true` 证明 `SetData(DragImageBits) + SetData(DragContext) + InitializeFromBitmap` 整条路能跑。
+- `dropTargetProbe` 第一次 `effect:copy` 到 `D:/Temp/Bosun-Test/drop-out`：`completed:2, renamed:0, ms:1`，两个文件真实出现、内容与原文件一致；
+- 第二次同参数：`completed:2, renamed:2, conflictRenamed:2`，落成 `f-notes - 副本.txt` / `g-image - 副本.png`，原文件不被覆盖；
+- `effect:"move"` 单独验过：两个文件从源目录消失、出现在目标目录（同盘 rename；跨盘会走复制+删除回退）；
+- `state` 同时给出 `dropProbeCount:2`、`lastDropMs:1`、`dragThreshold:4.0`。
+
+截图：`m2d-drop-hover.png`（WGC，1924×1202）—— `preview-media` 里 `a-problem.pdf` 选中，`dropHover` 设置 `row=1,effect=move` 后整块列表出现蓝色边框/半透明覆盖、`b-solution.pdf` 一行高亮、左下角显示「移动到此文件夹」。
+
+### 15.4 自检
+
+`--self-test` **29/29 全过**（原 26 + 拖放 3 项）：
+
+27. `drag: CF_HDROP 编解码 + Preferred DropEffect` —— 构造数据对象、`GetData(CF_HDROP)` 解析回两个路径、`PreferredDropEffect=copy|move`；
+28. `drag: drop 内部函数复制（真实文件）` —— `apply_drop` 复制两个文件到临时目录，内容逐字节核对；
+29. `drag: 同名自动加 - 副本` —— 再复制一次，断言 `one - 副本.txt` / `two - 副本.txt` 出现且原文件不变。
+
+### 15.5 真实拖放的人工验证（禁止模拟键鼠，只能人点）
+
+实例：`target\debug\bosun.exe --path D:\Temp\Bosun-Test --debug-pipe bosun-m2d`，导航到 `D:\Temp\Bosun-Test\preview-media`。
+
+**拖出到资源管理器/桌面：**
+1. 单击选中 `f-notes.txt`，按住左键往窗口外拖（位移超过 4 像素才算拖拽）；应看到跟随光标的 32×32 图标；
+2. 拖到桌面或另一个资源管理器窗口上，光标应显示移动/复制提示；松手后目标里出现文件；
+3. 回到 Bosun：同盘默认移动，文件已不在列表里（Explorer 完成）；跨盘则是复制，源仍在；
+4. 按住 Shift 再拖：强制移动；按住 Ctrl 再拖：强制复制；都不按：同盘移动、跨盘复制；
+5. 拖动中途按 Esc：拖拽取消，列表不变。
+
+**从资源管理器拖入：**
+1. 从资源管理器拖 1–2 个文件到 Bosun 列表上；进入列表区域时应出现蓝框 + 半透明覆盖、目标行条带、左下角提示，目标行随光标移动；
+2. 松手后文件出现在当前目录，状态栏追加「已复制/已移动 N 项」；同名变成 ` - 副本` 并在状态栏标注重名数量；
+3. 拖出去（不松手离开窗口）时高亮消失；
+4. 按住 Ctrl/Shift 拖入分别强制复制/移动（注意 GPUI 光标提示恒为复制，以实际落盘为准）。
+
+### 15.6 已知限制 / 降级路径（如实）
+
+1. **落盘在 UI 主线程同步执行**：大文件/大目录复制会冻住界面直到完成（IFileOperation 队列是后续任务）。探针与真实拖放同一条路径，所以探针也同步。
+2. **光标效果不能自定义**：GPUI 的 `IDropTarget` 固定回 `DROPEFFECT_COPY`；Shift 移动时光标仍显示复制。真正效果按我们读到的修饰键执行。
+3. **拖拽影像只有一个条目**：32×32 图标 + 品红透明色键；多选时不会显示 N 项。`InitializeFromBitmap` 失败时静默退回 OLE 默认影像，拖拽本身不受影响。
+4. **数据对象只提供 CF_HDROP + Preferred DropEffect（+ helper 挂的 DragImageBits/DragContext）**：没有 `FileGroupDescriptorW`/`FileContents`，需要虚拟文件流的接收方不会工作；Explorer/桌面/大多数终端都认 CF_HDROP。
+5. **拖到自己身上**：文件拖进它所在的目录会按冲突规则落成 ` - 副本`（同一个 `apply_drop`，没有特判）；目录拖到它自己或自己的子目录上直接记 `failed` 拒绝——不拦会无限递归复制。
+6. **非 Shell 目标返回 MOVE 但没真的移动**：按协议只刷新、不删源，列表可能与磁盘不一致；这是不重复执行用户操作的取舍。
+7. **跨盘移动是复制 + 删除源**：中途失败会留下部分副本并报 `failed`，没有回滚（撤销栈不在本次范围）。
+8. **拖出起手只在列表内部有效**：`on_mouse_move` 只在列表热区收到事件；按下后立刻冲出窗口的极端操作可能不触发（重新拖动即可）。
+9. **拖入高亮依赖 `has_active_drag`**：以后接入内部拖拽（GPUI `on_drag`）时内部拖拽也会让它为真，需要按 payload 类型再区分；本次没有内部拖拽，所以安全。
+
+### 15.7 改动边界说明
+
+- 新增 `crates/bosun-win/src/drag_drop.rs`，在 `crates/bosun-win/src/lib.rs` 挂模块；
+- `Cargo.toml` 打开 windows 特性：`Win32_System_Ole`、`Win32_System_Com_StructuredStorage`（`IDataObject_Impl` 的生成条件）、`Win32_System_Memory`、`Win32_System_DataExchange`（`RegisterClipboardFormatW`）、`Win32_System_SystemServices`（`MODIFIERKEYS_FLAGS`）、`Win32_UI_Input_KeyboardAndMouse`（`GetKeyState`）；
+- `crates/bosun-win/Cargo.toml` 增加 `windows-core = "0.62.2"`：`#[implement]` 展开直接引用 `::windows_core`；
+- `crates/bosun-ui/src/file_panel.rs`（拖入/拖出/高亮/状态提示）、`crates/bosun-ui/src/root.rs`（探针与点击抑制）、`crates/bosun-ui/src/status_bar.rs`（一行状态提示 —— 任务清单里没列这个文件，但状态栏提示必须改这里）；
+- `crates/bosun-app/src/{bridge,runtime,selftest}.rs`。
+

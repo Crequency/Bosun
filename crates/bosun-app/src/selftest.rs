@@ -602,6 +602,102 @@ fn collect(data_dir: &str) -> Vec<Check> {
     };
     checks.push(check("contextMenu: Shift 菜单项多于普通菜单", shift_ok, shift_detail));
 
+    // 27. 拖放数据对象：CF_HDROP 编解码往返，以及 "Preferred DropEffect" 是 copy|move。
+    //     不调用 DoDragDrop —— 自检不能真的开始一次系统拖拽。
+    let hdrop_dir = TempDir::new("drag-hdrop");
+    let alpha = hdrop_dir.path.join("alpha.txt");
+    let beta = hdrop_dir.path.join("beta.txt");
+    let _ = std::fs::write(&alpha, b"a");
+    let _ = std::fs::write(&beta, b"b");
+    let drag_paths = vec![
+        alpha.to_string_lossy().into_owned(),
+        beta.to_string_lossy().into_owned(),
+    ];
+    let hdrop = bosun_win::drag_drop::make_file_data_object(&drag_paths)
+        .and_then(|data| bosun_win::drag_drop::read_file_data_object(&data));
+    checks.push(check(
+        "drag: CF_HDROP 编解码 + Preferred DropEffect",
+        matches!(&hdrop, Ok(probe) if probe.paths == drag_paths && probe.preferred == 3),
+        match &hdrop {
+            Ok(probe) => format!(
+                "paths={:?} preferred={}",
+                probe.paths,
+                bosun_win::drag_drop::dropeffect_text(probe.preferred)
+            ),
+            Err(err) => err.clone(),
+        },
+    ));
+
+    // 28. 拖入落盘：与真实 drop 共用 apply_drop，复制后文件真的出现、内容一致。
+    let drop_root = TempDir::new("drag-drop");
+    let drop_source = drop_root.path.join("src");
+    let drop_target = drop_root.path.join("dst");
+    let _ = std::fs::create_dir_all(&drop_source);
+    let _ = std::fs::write(drop_source.join("one.txt"), b"one");
+    let _ = std::fs::write(drop_source.join("two.txt"), b"two");
+    let drop_sources = vec![
+        drop_source.join("one.txt").to_string_lossy().into_owned(),
+        drop_source.join("two.txt").to_string_lossy().into_owned(),
+    ];
+    let drop_target_text = drop_target.to_string_lossy().into_owned();
+    let first_drop = bosun_win::drag_drop::apply_drop(
+        &drop_sources,
+        &drop_target_text,
+        bosun_win::drag_drop::DropEffect::Copy,
+    );
+    let first_ok = matches!(&first_drop, Ok(report)
+            if report.completed() == 2
+                && report.renamed.is_empty()
+                && report.failed.is_empty())
+        && std::fs::read(drop_target.join("one.txt"))
+            .map(|bytes| bytes == b"one")
+            .unwrap_or(false)
+        && drop_target.join("two.txt").exists();
+    checks.push(check(
+        "drag: drop 内部函数复制（真实文件）",
+        first_ok,
+        match &first_drop {
+            Ok(report) => format!(
+                "copied={:?} renamed={} failed={:?}",
+                report.copied,
+                report.renamed.len(),
+                report.failed
+            ),
+            Err(err) => err.clone(),
+        },
+    ));
+
+    // 29. 同名第二次进入：自动加 " - 副本"，不覆盖原文件、不询问对话框。
+    let second_drop = bosun_win::drag_drop::apply_drop(
+        &drop_sources,
+        &drop_target_text,
+        bosun_win::drag_drop::DropEffect::Copy,
+    );
+    let second_ok = matches!(&second_drop, Ok(report)
+            if report.completed() == 2
+                && report.renamed.len() == 2
+                && report.failed.is_empty())
+        && drop_target.join("one - 副本.txt").exists()
+        && drop_target.join("two - 副本.txt").exists()
+        && std::fs::read(drop_target.join("one.txt"))
+            .map(|bytes| bytes == b"one")
+            .unwrap_or(false);
+    checks.push(check(
+        "drag: 同名自动加 \" - 副本\"",
+        second_ok,
+        match &second_drop {
+            Ok(report) => format!(
+                "renamed={:?}",
+                report
+                    .renamed
+                    .iter()
+                    .map(|item| item.to.as_str())
+                    .collect::<Vec<_>>()
+            ),
+            Err(err) => err.clone(),
+        },
+    ));
+
     // 菜单对象与宿主窗口必须在退出前收掉：第三方 IContextMenu 在进程退出路径上
     // Release 会阻塞（自检实测 45s 仍未退出），显式释放后退出是即时的。
     bosun_win::context_menu::close();

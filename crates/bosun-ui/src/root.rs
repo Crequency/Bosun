@@ -139,6 +139,11 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 拖出时 DoDragDrop 的模态循环不保证把 mouse-up 还给 GPUI；万一还回来了，
+        // 这一下是"拖"不是"点"，不能让双击打开顺势执行。
+        if self.panel.suppress_click_row.take() == Some(row) {
+            return;
+        }
         window.focus(&self.panel.list_focus, cx);
         if event.click_count() >= 2 {
             self.panel.open_row(row, cx);
@@ -299,6 +304,88 @@ impl RootView {
             "modelCount": self.panel.model.row_count(),
             "entryCount": self.panel.model.entry_count(),
         }))
+    }
+
+    // ---- M2b2 拖放探针 ----
+
+    /// 构造 CF_HDROP 数据对象再读回来，证明编解码与 "Preferred DropEffect" 正确。
+    /// **不调用 DoDragDrop**：探针不能真的开始一次系统拖拽。
+    pub fn probe_drag_source(&mut self, rows: &[usize]) -> Result<Value, String> {
+        let paths = self.panel.source_paths(rows)?;
+        let data = bosun_win::drag_drop::make_file_data_object(&paths)?;
+        let probe = bosun_win::drag_drop::read_file_data_object(&data)?;
+        // 影像初始化走 SetData("DragImageBits")，是数据对象唯一的写路径；
+        // 探针顺带验证它，失败不影响拖出（只是退回 OLE 默认影像）。
+        let drag_image = match probe.paths.first() {
+            Some(path) => bosun_win::drag_drop::probe_drag_image(&data, path),
+            None => Err("没有路径".to_string()),
+        };
+        let (drag_image_ok, drag_image_error) = match drag_image {
+            Ok(()) => (true, Value::Null),
+            Err(reason) => (false, json!(reason)),
+        };
+        Ok(json!({
+            "paths": probe.paths,
+            "preferredDropEffect": bosun_win::drag_drop::dropeffect_text(probe.preferred),
+            "count": probe.paths.len(),
+            "dragThreshold": bosun_win::drag_drop::DRAG_THRESHOLD_PX,
+            "dragImage": drag_image_ok,
+            "dragImageError": drag_image_error,
+        }))
+    }
+
+    /// 走与真实 drop 完全相同的 apply_drop：复制/移动、重名改名、失败收集都在那边。
+    /// 返回 (探针结果, 落盘耗时)。
+    pub fn probe_drop_target(
+        &mut self,
+        sources: &[String],
+        target: &str,
+        effect: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(Value, u64), String> {
+        let effect = bosun_win::drag_drop::DropEffect::parse(effect)?;
+        let report = bosun_win::drag_drop::apply_drop(sources, target, effect)?;
+        let renamed: Vec<Value> = report
+            .renamed
+            .iter()
+            .map(|item| json!({ "from": item.from, "to": item.to }))
+            .collect();
+        let failed: Vec<Value> = report
+            .failed
+            .iter()
+            .map(|item| json!({ "path": item.path, "error": item.error }))
+            .collect();
+        let value = json!({
+            "target": report.target_dir,
+            "effect": report.effect.as_str(),
+            "copied": report.copied,
+            "moved": report.moved,
+            "renamed": renamed,
+            "failed": failed,
+            "completed": report.completed(),
+            "conflictRenamed": report.renamed.len(),
+            "ms": report.ms,
+        });
+        // 目标就是当前目录时把列表刷新到最新（探针落盘后 state 立刻能读到新文件）。
+        if self.panel.target_is_current(&report.target_dir) {
+            self.panel.refresh_from_shell(cx);
+        }
+        Ok((value, report.ms))
+    }
+
+    /// 探针直接设置/清除拖入高亮（截图验收用；不注入真实拖拽）。
+    pub fn probe_drop_hover(
+        &mut self,
+        row: Option<usize>,
+        effect: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        if row.is_none() && effect.is_none() {
+            self.panel.clear_drop_hover(cx);
+            return Ok(json!({ "cleared": true }));
+        }
+        self.panel.set_drop_hover(row, effect, cx)?;
+        Ok(json!({ "cleared": false, "row": row, "effect": effect }))
     }
 
     fn selection_result(&self) -> Value {

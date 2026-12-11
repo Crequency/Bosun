@@ -6,14 +6,16 @@
 //! - 这里传 `isize` 而不是 HWND，是为了让上层（UI、app）不依赖 `windows` 类型，
 //!   句柄仍然只在 Win32 边界内被解释成 HWND。
 //!
-//! 现有六块：DPI 查询、Mica 设置、窗口截屏（WGC + PrintWindow 降级）、PrintWindow 用的
-//! GDI 位图、M2a 的 `shell_icons`（Shell 图标 / 缩略图 + LRU 缓存 + 后台线程池），
-//! 以及 M2b 的 `context_menu`（原生 IContextMenu：查询 / 弹出 / 执行）。
+//! 现有七块：DPI 查询、Mica 设置、窗口截屏（WGC + PrintWindow 降级）、PrintWindow 用的
+//! GDI 位图、M2a 的 `shell_icons`（Shell 图标 / 缩略图 + LRU 缓存 + 后台线程池）、
+//! M2b1 的 `context_menu`（原生 IContextMenu：查询 / 弹出 / 执行），以及 M2b2 的
+//! `drag_drop`（CF_HDROP 出站数据对象 / IDropSource / 入站落盘）。
 //! IFileOperation 按 M2b 的后续任务加在 `file_ops` 模块。
 
 pub mod capture;
 pub mod context_menu;
 pub mod dpi;
+pub mod drag_drop;
 pub mod gdi;
 pub mod mica;
 pub mod shell_icons;

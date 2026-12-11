@@ -37,6 +37,11 @@ pub fn render(
     } else {
         "详情"
     };
+    // 拖放结果（复制/移动 + 重名改名）在这里露出来；它是最近一次操作的状态，
+    // 下一次拖放覆盖，不参与会话持久化。
+    if let Some(message) = &metrics.status_message {
+        summary.push_str(&format!(" · {message}"));
+    }
     let right = format!(
         "{summary} · {mode}{}",
         if session_enabled { "" } else { " · 会话隔离" }

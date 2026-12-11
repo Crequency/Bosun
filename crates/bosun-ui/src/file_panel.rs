@@ -21,12 +21,13 @@ use bosun_core::{
     DirModel, Entry, EntryError, EntrySource, FsSource, Location, PaneState, SortKey, SortSpec,
     SESSION_SELECTION_LIMIT,
 };
+use bosun_win::drag_drop::{self, DragOutcome, DropEffect, DropReport};
 use bosun_win::shell_icons::{CacheStats, IconVariant};
 use gpui::{
-    canvas, div, point, px, uniform_list, AnyElement, Bounds, ClickEvent, Context, FocusHandle,
-    InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, ScrollStrategy, SharedString,
-    StatefulInteractiveElement, Styled, UniformListScrollHandle, Window,
+    canvas, div, point, px, uniform_list, AnyElement, Bounds, ClickEvent, Context, ExternalPaths,
+    FileDropEvent, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, ScrollStrategy,
+    SharedString, StatefulInteractiveElement, Styled, UniformListScrollHandle, Window,
 };
 
 use crate::icons::{self, IconSpec, IconState};
@@ -91,6 +92,8 @@ pub struct PanelMetrics {
     pub icon_cache: CacheStats,
     /// 缩略图是否启用（`state.thumbsEnabled`）。
     pub thumbs_enabled: bool,
+    /// 最近一次拖放的结果（复制/移动了多少项、有没有重名改名），状态栏显示。
+    pub status_message: Option<String>,
 }
 
 impl Default for PanelMetrics {
@@ -112,6 +115,7 @@ impl Default for PanelMetrics {
             filter: String::new(),
             icon_cache: CacheStats::default(),
             thumbs_enabled: true,
+            status_message: None,
         }
     }
 }
@@ -208,6 +212,21 @@ struct PendingMenu {
     at: Option<(i32, i32)>,
 }
 
+/// 鼠标左键按在文件行上：位移超过阈值才升级成系统拖出（Explorer 的手感）。
+struct RowPress {
+    row: usize,
+    start: Point<Pixels>,
+    started: bool,
+}
+
+/// 外部文件悬停在列表上：目标行（None = 空白区）与当前修饰键暗示的效果。
+#[derive(Debug, Clone, Copy)]
+struct DropHover {
+    row: Option<usize>,
+    /// None = 没有按键强制，落盘时再按盘符决定（界面上只写"拖放到此文件夹"）。
+    effect: Option<DropEffect>,
+}
+
 /// 文件面板状态。
 pub struct FilePanel {
     pub model: DirModel,
@@ -240,6 +259,21 @@ pub struct FilePanel {
     pub(crate) icons: IconState,
     /// 右键菜单请求：真正弹菜单要等这一次事件派发结束（见 request_menu）。
     pending_menu: Option<PendingMenu>,
+    /// 左键按在行上，还没到拖出阈值。
+    drag_press: Option<RowPress>,
+    /// 阈值已过，等 App 借用释放后调 DoDragDrop 的模型行号。
+    pending_drag_row: Option<usize>,
+    /// DoDragDrop 正在跑：期间重入的鼠标事件全部忽略（模态消息循环会重入 GPUI）。
+    dragging: bool,
+    /// 外部文件拖入时的悬停状态（高亮层与状态栏提示都用它）。
+    drop_hover: Option<DropHover>,
+    /// 拖出吞掉一次 click：OLE 的模态循环不保证 mouse-up 走 GPUI，万一走回来了
+    /// 不能让它把"拖动"当成"点开"。
+    pub(crate) suppress_click_row: Option<usize>,
+    /// 最近一次拖出/拖入的结果提示（下一次操作覆盖）。
+    status_message: Option<String>,
+    /// 拖出时的条目数，只用于状态栏文案。
+    drag_item_count: usize,
     pub dirty: bool,
 }
 
@@ -278,6 +312,13 @@ impl FilePanel {
             icon_scale: 1.0,
             icons: IconState::new(),
             pending_menu: None,
+            drag_press: None,
+            pending_drag_row: None,
+            dragging: false,
+            drop_hover: None,
+            suppress_click_row: None,
+            status_message: None,
+            drag_item_count: 0,
             dirty: false,
         };
 
@@ -440,6 +481,7 @@ impl FilePanel {
             filter: self.filter_text.clone(),
             icon_cache: self.icons.stats(),
             thumbs_enabled: self.icons.thumbs_enabled(),
+            status_message: self.status_message.clone(),
         }
     }
 
@@ -884,14 +926,24 @@ impl FilePanel {
 
     fn list_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<RootView>) {
         window.focus(&self.list_focus, cx);
+        // 新手势开始：上一次拖出留下的"吞一次 click"标记到这里就过期。
+        // 不这样做的话，拖出被取消、OLE 又没把 mouse-up 还给 GPUI 时，
+        // 这个标记会一直挂着，把用户下一次正常点击吞掉。
+        self.suppress_click_row = None;
         if event.button != MouseButton::Left {
             return;
         }
         let Some(local) = self.local_point(event.position) else {
             return;
         };
-        // 落在行/格子上：交给行自己的 on_click，不在这里启动框选。
-        if self.hit_test(local).is_some() {
+        // 落在行/格子上：交给行自己的 on_click，不在这里启动框选；
+        // 但要把按下点记下来，位移超过阈值就是拖出（见 list_mouse_move）。
+        if let Some(row) = self.hit_test(local) {
+            self.drag_press = Some(RowPress {
+                row,
+                start: event.position,
+                started: false,
+            });
             return;
         }
         self.band = Some(BandDrag {
@@ -906,6 +958,52 @@ impl FilePanel {
     }
 
     fn list_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<RootView>) {
+        if self.dragging {
+            return;
+        }
+
+        // 外部文件拖入：GPUI 把 FileDropEvent::Entered/Pending 翻译成 MouseMove 才派发，
+        // 真正的 FileDropEvent 不会到达这里，所以"悬停高亮"只能沿着这条线索识别：
+        // 有平台拖拽在途（has_active_drag）+ 左键按着，且不是我们自己发起的拖出。
+        if cx.has_active_drag() && event.pressed_button == Some(MouseButton::Left) {
+            let row = self
+                .local_point(event.position)
+                .and_then(|local| self.hit_test(local));
+            let effect = self.drop_effect_hint();
+            let changed = match self.drop_hover {
+                Some(hover) => hover.row != row || hover.effect != effect,
+                None => true,
+            };
+            self.drop_hover = Some(DropHover { row, effect });
+            if changed {
+                cx.notify();
+            }
+            return;
+        }
+        if self.drop_hover.take().is_some() {
+            cx.notify();
+        }
+
+        // 行上按下 + 位移过阈值 = 拖出。
+        if let Some(press) = self.drag_press.as_mut() {
+            if event.pressed_button == Some(MouseButton::Left) && !press.started {
+                let dx = f32::from(event.position.x - press.start.x);
+                let dy = f32::from(event.position.y - press.start.y);
+                if dx * dx + dy * dy >= drag_drop::DRAG_THRESHOLD_PX * drag_drop::DRAG_THRESHOLD_PX
+                {
+                    press.started = true;
+                    let row = press.row;
+                    self.pending_drag_row = Some(row);
+                    // 先立起"拖拽中"：DoDragDrop 的模态循环会把鼠标消息重入回 GPUI，
+                    // 不清这个闸门就会在拖动过程中又启动一次。
+                    self.dragging = true;
+                    self.suppress_click_row = Some(row);
+                    self.spawn_drag_out(cx);
+                    return;
+                }
+            }
+        }
+
         if self.band.is_none() {
             return;
         }
@@ -933,7 +1031,25 @@ impl FilePanel {
         cx.notify();
     }
 
+    /// 悬停时能确定的效果：Ctrl 强制复制、Shift 强制移动；都不按则留空，
+    /// 等 drop 时按源/目标盘符判断（此时还没拿到外部路径，不能瞎猜）。
+    fn drop_effect_hint(&self) -> Option<DropEffect> {
+        let modifiers = drag_drop::current_modifiers();
+        if modifiers.control {
+            Some(DropEffect::Copy)
+        } else if modifiers.shift {
+            Some(DropEffect::Move)
+        } else {
+            None
+        }
+    }
+
     fn list_mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<RootView>) {
+        // 没触发拖出就是一次普通点击，行自己的 on_click 会处理；
+        // 这里只清掉"待拖出"状态（触发过的由 finish_drag_out 清）。
+        if !self.dragging {
+            self.drag_press = None;
+        }
         if self.band.is_none() {
             return;
         }
@@ -964,6 +1080,166 @@ impl FilePanel {
             self.dirty = true;
         }
         cx.notify();
+    }
+
+    // ---- 拖出 / 拖入（M2b2） ----
+
+    /// 排队开始系统拖拽：等这一轮事件派发与 App 借用结束再进 DoDragDrop 的模态循环。
+    /// 与右键菜单同一条规矩——借用期间到达的 GPUI 窗口消息会被 try_borrow_mut 丢掉。
+    fn spawn_drag_out(&mut self, cx: &mut Context<RootView>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1))
+                .await;
+            let paths = this
+                .update(cx, |root, _cx| root.panel.take_drag_paths())
+                .ok()
+                .flatten();
+            let Some(paths) = paths else {
+                let _ = this.update(cx, |root, cx| {
+                    root.panel.finish_drag_out(Err("没有可拖出的条目".to_string()), cx)
+                });
+                return;
+            };
+            let outcome = drag_drop::start_file_drag(&paths);
+            let _ = this.update(cx, |root, cx| root.panel.finish_drag_out(outcome, cx));
+        })
+        .detach();
+    }
+
+    /// 真正要拖的路径：按在未选中的行上时先选它（Explorer 行为），再取整个选中集。
+    fn take_drag_paths(&mut self) -> Option<Vec<String>> {
+        let row = self.pending_drag_row.take()?;
+        if !self.model.is_selected_row(row) {
+            self.model.select_only(row);
+            self.dirty = true;
+        }
+        self.drag_item_count = self.model.selected_count();
+        let paths = self.model.selected_paths(usize::MAX);
+        if paths.is_empty() {
+            None
+        } else {
+            Some(paths)
+        }
+    }
+
+    fn finish_drag_out(
+        &mut self,
+        outcome: Result<DragOutcome, String>,
+        cx: &mut Context<RootView>,
+    ) {
+        self.dragging = false;
+        self.drag_press = None;
+        self.pending_drag_row = None;
+        match outcome {
+            // Move 由目标的 Shell 处理器完成（Explorer 自己移动文件）；这里只刷新，
+            // 绝不再执行一次移动/删除 —— 那会把已经搬走的源再删一遍。
+            Ok(outcome) if outcome.effect == Some(DropEffect::Move) => {
+                self.status_message = Some(format!(
+                    "已移动 {} 项（由 Explorer 完成）",
+                    self.drag_item_count
+                ));
+                self.refresh_from_shell(cx);
+            }
+            Ok(outcome) if outcome.cancelled => {}
+            Ok(_) => {}
+            Err(err) => self.status_message = Some(format!("拖出失败：{err}")),
+        }
+        cx.notify();
+    }
+
+    /// 外部文件落在列表上（GPUI 的 on_drop 入口）。**这里与 dropTargetProbe 共用
+    /// drag_drop::apply_drop**，落盘、重名改名、错误收集只有一份实现。
+    pub(crate) fn external_drop(&mut self, paths: &ExternalPaths, cx: &mut Context<RootView>) {
+        self.drop_hover = None;
+        self.drag_press = None;
+        let Some(target) = self.path_text() else {
+            self.status_message = Some("拖入失败：当前面板不是文件系统目录".to_string());
+            cx.notify();
+            return;
+        };
+        let sources: Vec<String> = paths
+            .paths()
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        let modifiers = drag_drop::current_modifiers();
+        let effect = drag_drop::resolve_effect(&sources, &target, modifiers);
+        match drag_drop::apply_drop(&sources, &target, effect) {
+            Ok(report) => {
+                self.status_message = Some(drop_status(&report));
+                if report.completed() > 0 {
+                    self.refresh_from_shell(cx);
+                }
+            }
+            Err(err) => self.status_message = Some(format!("拖入失败：{err}")),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn path_text(&self) -> Option<String> {
+        self.path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned())
+    }
+
+    /// 探针用：直接设置悬停高亮（截图验收不注入真实拖拽，只能这样进入高亮态）。
+    pub(crate) fn set_drop_hover(
+        &mut self,
+        row: Option<usize>,
+        effect: Option<&str>,
+        cx: &mut Context<RootView>,
+    ) -> Result<(), String> {
+        if let Some(row) = row {
+            if row >= self.model.row_count() {
+                return Err(format!(
+                    "row out of range: {row} (modelCount={})",
+                    self.model.row_count()
+                ));
+            }
+        }
+        let effect = match effect {
+            Some(text) => Some(DropEffect::parse(text)?),
+            None => None,
+        };
+        self.drop_hover = Some(DropHover { row, effect });
+        cx.notify();
+        Ok(())
+    }
+
+    pub(crate) fn clear_drop_hover(&mut self, cx: &mut Context<RootView>) {
+        if self.drop_hover.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// 探针 dragSourceProbe 的路径来源：与拖出用的是同一份"选中集 → 路径"换算。
+    pub(crate) fn source_paths(&self, rows: &[usize]) -> Result<Vec<String>, String> {
+        let mut paths = Vec::with_capacity(rows.len());
+        for row in rows {
+            let entry = self
+                .model
+                .entry_at(*row)
+                .ok_or_else(|| format!("index out of range: {row}"))?;
+            paths.push(entry.path.to_string());
+        }
+        if paths.is_empty() {
+            return Err("dragSourceProbe 需要至少一行 selected".to_string());
+        }
+        Ok(paths)
+    }
+
+    /// 刷新后当前目录是否就是 target（探针落到当前目录时列表要更新）。
+    pub(crate) fn target_is_current(&self, target: &str) -> bool {
+        fn normalize(value: &str) -> String {
+            value
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_ascii_lowercase()
+        }
+        self.path_text()
+            .map(|current| normalize(&current) == normalize(target))
+            .unwrap_or(false)
     }
 
     // ---- 右键菜单（原生 IContextMenu，ADR 0003） ----
@@ -1231,6 +1507,25 @@ impl FilePanel {
     }
 }
 
+/// 状态栏文案：复制/移动了多少、多少项因重名改了名、多少项失败。
+fn drop_status(report: &DropReport) -> String {
+    let verb = match report.effect {
+        DropEffect::Copy => "复制",
+        DropEffect::Move => "移动",
+    };
+    let mut text = format!("已{verb} {} 项", report.completed());
+    if !report.renamed.is_empty() {
+        text.push_str(&format!(
+            "（{} 项重名，已加 \" - 副本\"）",
+            report.renamed.len()
+        ));
+    }
+    if !report.failed.is_empty() {
+        text.push_str(&format!("，{} 项失败", report.failed.len()));
+    }
+    text
+}
+
 fn band_rect(band: &BandDrag) -> (f32, f32, f32, f32) {
     let x0 = f32::from(band.start.x);
     let y0 = f32::from(band.start.y);
@@ -1451,6 +1746,69 @@ pub fn render(root: &mut RootView, window: &mut Window, cx: &mut Context<RootVie
             .border_color(theme::accent())
     });
 
+    // 拖入高亮：整块列表加边框 + 半透明覆盖，悬停到某一行/格子时再叠一条更亮的条带。
+    // 只读 drop_hover（真实拖动时由 MouseMove 更新，探针 dropHover 直接写入），不在
+    // 渲染里改任何状态；覆盖层没有 id/hitbox，不会挡鼠标。
+    let drop_overlay = root.panel.drop_hover.map(|hover| {
+        let label = match hover.effect {
+            Some(DropEffect::Copy) => "复制到此文件夹",
+            Some(DropEffect::Move) => "移动到此文件夹",
+            None => "释放以放入此文件夹",
+        };
+        let mut overlay = div()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .bg(theme::band_fill())
+            .border_2()
+            .border_color(theme::accent());
+        if let Some(row) = hover.row {
+            let (top, height) = if view_mode == "icons" {
+                let grid_row = row / root.panel.icon_cols.max(1);
+                (
+                    grid_row as f32 * theme::ICON_CELL_HEIGHT - root.panel.scroll_offset(),
+                    theme::ICON_CELL_HEIGHT,
+                )
+            } else {
+                (
+                    row as f32 * theme::ROW_HEIGHT - root.panel.scroll_offset(),
+                    theme::ROW_HEIGHT,
+                )
+            };
+            if top + height > 0.0 && top < root.panel.list_height() {
+                overlay = overlay.child(
+                    div()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(top))
+                        .w_full()
+                        .h(px(height))
+                        .bg(gpui::rgba(0x4c9aff44))
+                        .border_1()
+                        .border_color(theme::accent()),
+                );
+            }
+        }
+        overlay.child(
+            div()
+                .absolute()
+                .left(px(12.0))
+                .bottom(px(10.0))
+                .h(px(24.0))
+                .px(px(10.0))
+                .flex()
+                .items_center()
+                .rounded_md()
+                .bg(theme::chrome_background(mica))
+                .border_1()
+                .border_color(theme::accent())
+                .text_size(px(12.0))
+                .text_color(theme::accent())
+                .child(SharedString::from(label)),
+        )
+    });
+
     let bounds_canvas = canvas(
         move |bounds, _window, _cx| {
             bounds_handle.set(Some(bounds));
@@ -1512,8 +1870,20 @@ pub fn render(root: &mut RootView, window: &mut Window, cx: &mut Context<RootVie
                         root.panel.list_right_mouse_up(event, cx);
                     }),
                 )
+                // 外部文件落下：GPUI 已经注册了 IDropTarget，这里拿到的就是它解析出的路径。
+                // 修饰键要自己读（GPUI 把 drop 转成 MouseUp 时把 modifiers 清空了）。
+                .on_drop(cx.listener(|root, paths: &ExternalPaths, _window, cx| {
+                    root.panel.external_drop(paths, cx);
+                }))
+                // 拖到窗口外松手/取消：Entered/Pending 不进这里，只能用 Exited 收尾高亮。
+                .on_file_drop_exit(cx.listener(
+                    |root, _event: &FileDropEvent, _window, cx| {
+                        root.panel.clear_drop_hover(cx);
+                    },
+                ))
                 .child(list)
                 .children(band_overlay)
+                .children(drop_overlay)
                 .child(bounds_canvas),
         )
         .into_any_element()

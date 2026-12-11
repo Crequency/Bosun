@@ -24,6 +24,10 @@
 //!                                                 -> {"ok":true,"result":{shown,command,ms}}
 //!   {"cmd":"contextMenu","action":"invoke","id":3}-> {"ok":true,"result":{invoked,ms}}
 //!   {"cmd":"contextMenu","action":"verb","id":3}  -> {"ok":true,"result":{id,verb}}（核对 id→verb）
+//!   {"cmd":"dragSourceProbe","selected":[0,1]}    -> {"ok":true,"result":{paths,preferredDropEffect,...}}
+//!   {"cmd":"dropTargetProbe","paths":[...],"target":"D:/Temp/x","effect":"copy|move"}
+//!                                                 -> {"ok":true,"result":{copied,moved,renamed,...}}
+//!   {"cmd":"dropHover","row":0,"effect":"copy"}   -> {"ok":true,"result":{...}}（截图高亮）
 //!   {"cmd":"quit"}                                -> {"ok":true} 然后退出
 //!
 //! 三条实现约束：
@@ -135,6 +139,21 @@ pub enum UiCommand {
         id: Option<u32>,
         respond: Responder,
     },
+    DragSourceProbe {
+        selected: Vec<usize>,
+        respond: Responder,
+    },
+    DropTargetProbe {
+        sources: Vec<String>,
+        target: String,
+        effect: String,
+        respond: Responder,
+    },
+    DropHover {
+        row: Option<usize>,
+        effect: Option<String>,
+        respond: Responder,
+    },
     Quit {
         respond: Responder,
     },
@@ -220,6 +239,24 @@ pub enum Request {
         shift: bool,
         #[serde(default)]
         id: Option<u32>,
+    },
+    /// 构造 CF_HDROP 数据对象并读回，**不调用 DoDragDrop**（探针不能真拖）。
+    #[serde(rename = "dragSourceProbe")]
+    DragSourceProbe { selected: Vec<usize> },
+    /// 走与真实 drop 同一条 apply_drop 落盘；effect 决定复制还是移动。
+    #[serde(rename = "dropTargetProbe")]
+    DropTargetProbe {
+        paths: Vec<String>,
+        target: String,
+        effect: String,
+    },
+    /// 直接设置拖入高亮（截图验收用；不注入键鼠）。
+    #[serde(rename = "dropHover")]
+    DropHover {
+        #[serde(default)]
+        row: Option<usize>,
+        #[serde(default)]
+        effect: Option<String>,
     },
     Quit,
 }
@@ -513,6 +550,50 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 )),
             }
         }
+        Request::DragSourceProbe { selected } => {
+            if selected.is_empty() {
+                return error_json("dragSourceProbe needs a non-empty selected array");
+            }
+            dispatch(
+                |respond| UiCommand::DragSourceProbe { selected, respond },
+                commands,
+            )
+        }
+        Request::DropTargetProbe {
+            paths,
+            target,
+            effect,
+        } => {
+            if paths.is_empty() {
+                return error_json("dropTargetProbe needs a non-empty paths array");
+            }
+            if target.trim().is_empty() {
+                return error_json("dropTargetProbe needs a target directory");
+            }
+            if effect != "copy" && effect != "move" {
+                return error_json("dropTargetProbe effect must be copy|move");
+            }
+            dispatch(
+                |respond| UiCommand::DropTargetProbe {
+                    sources: paths,
+                    target,
+                    effect,
+                    respond,
+                },
+                commands,
+            )
+        }
+        Request::DropHover { row, effect } => {
+            if let Some(effect) = &effect {
+                if effect != "copy" && effect != "move" {
+                    return error_json("dropHover effect must be copy|move");
+                }
+            }
+            dispatch(
+                |respond| UiCommand::DropHover { row, effect, respond },
+                commands,
+            )
+        }
         Request::Quit => dispatch(|respond| UiCommand::Quit { respond }, commands),
     }
 }
@@ -735,6 +816,45 @@ pub async fn pump(
                 respond,
             } => {
                 let reply = context_menu_command(cx, window, &action, &target, shift, id, &runtime);
+                let _ = respond.send(reply);
+            }
+            UiCommand::DragSourceProbe { selected, respond } => {
+                let reply = match run_root(cx, window, |root, _window, _cx| {
+                    root.probe_drag_source(&selected)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::DropTargetProbe {
+                sources,
+                target,
+                effect,
+                respond,
+            } => {
+                let reply = match run_root(cx, window, |root, _window, cx| {
+                    root.probe_drop_target(&sources, &target, &effect, cx)
+                }) {
+                    Ok(Ok((value, ms))) => {
+                        runtime.record_drop_probe(ms);
+                        result_json(value)
+                    }
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::DropHover {
+                row,
+                effect,
+                respond,
+            } => {
+                let reply = match run_root(cx, window, |root, _window, cx| {
+                    root.probe_drop_hover(row, effect.as_deref(), cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
                 let _ = respond.send(reply);
             }
             UiCommand::Quit { respond } => {

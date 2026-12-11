@@ -50,6 +50,9 @@ pub struct RuntimeState {
     context_menu_items: AtomicUsize,
     /// 最近一次 contextMenu invoke 的耗时（Shell 命令执行可能拉起对话框，单独计时）。
     last_invoke_ms: AtomicU64,
+    /// M2b2：dropTargetProbe 的成功次数与最近一次落盘耗时。
+    drop_probe_count: AtomicUsize,
+    last_drop_ms: AtomicU64,
 }
 
 impl RuntimeState {
@@ -65,6 +68,8 @@ impl RuntimeState {
             panel: Mutex::new(None),
             context_menu_items: AtomicUsize::new(0),
             last_invoke_ms: AtomicU64::new(0),
+            drop_probe_count: AtomicUsize::new(0),
+            last_drop_ms: AtomicU64::new(0),
         }
     }
 
@@ -103,6 +108,12 @@ impl RuntimeState {
 
     pub fn set_last_invoke_ms(&self, ms: u64) {
         self.last_invoke_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// 记一次成功的 dropTargetProbe：次数自增，耗时取本次。
+    pub fn record_drop_probe(&self, ms: u64) {
+        self.drop_probe_count.fetch_add(1, Ordering::Relaxed);
+        self.last_drop_ms.store(ms, Ordering::Relaxed);
     }
 
     /// 探针 `state` 的 `state` 字段。
@@ -177,6 +188,10 @@ impl RuntimeState {
             // --- M2b1 右键菜单：菜单项数与最近一次 InvokeCommand 耗时 ---
             "contextMenuItems": self.context_menu_items.load(Ordering::Relaxed),
             "lastInvokeMs": self.last_invoke_ms.load(Ordering::Relaxed),
+            // --- M2b2 拖放：探针次数 / 最近一次落盘耗时 / 拖出阈值 ---
+            "dropProbeCount": self.drop_probe_count.load(Ordering::Relaxed),
+            "lastDropMs": self.last_drop_ms.load(Ordering::Relaxed),
+            "dragThreshold": bosun_win::drag_drop::DRAG_THRESHOLD_PX as f64,
             // --- 旧线同名字段，脚本与人工对照都还在用 ---
             "windowGeometry": window_geometry,
             "windowSize": window_size,
