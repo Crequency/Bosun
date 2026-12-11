@@ -1,0 +1,10 @@
+[package]
+name = "bosun-core"
+version.workspace = true
+edition.workspace = true
+description = "Bosun 纯逻辑层：Location URI、路径规范化、设置与会话结构体"
+publish = false
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }

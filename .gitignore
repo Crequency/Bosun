@@ -19,3 +19,6 @@ CMakeUserPresets.json
 # OS
 Thumbs.db
 desktop.ini
+
+# Rust workspace 构建产物（cargo build/check/test 全写这里）
+/target/

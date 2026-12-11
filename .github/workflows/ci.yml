@@ -1,132 +1,19 @@
-# Bosun 手动 CI：只在需要时手动触发（Actions → CI → Run workflow）。
-#
-# 为什么不再跟随 push / PR 自动运行：日常推 main 的每次提交都会在 CI 里完整装一遍 Qt + MinGW
-# 再构建、自测，既慢又会往邮箱里塞一堆失败通知。现在约定：
-#   - 推送 v*.*.* tag → 由 release.yml 构建、自测、打包并发布（它内部已经跑 configure + build + --self-test）；
-#   - 其余情况（含推 main、开 PR）→ 不自动跑任何 workflow；
-#   - 需要临时验证流水线时 → 手动 Run workflow。
-#
-# 工具链安装方式与 release.yml 一致（aqt 装到 .toolchain/qt，复用仓库里的 CMakePresets.json
-# 和 scripts/env.ps1），两份 workflow 因此能共用同一份 Qt 缓存。
-
-name: CI
+name: ci
 
 on:
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
 
-permissions:
-  contents: read
-
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
-env:
-  QT_VERSION: '6.8.3'
-  QT_ARCH: 'win64_mingw'
-  MINGW_TOOL: 'tools_mingw1310'
-  MINGW_DIR: 'mingw1310_64'
-
 jobs:
-  windows-build:
-    name: Configure, build & self-test (Windows x64)
-    runs-on: windows-2022
-    timeout-minutes: 60
-
+  build:
+    runs-on: windows-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: 安装 Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: 安装 aqtinstall
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          python -m pip install --disable-pip-version-check --upgrade aqtinstall
-          if ($LASTEXITCODE -ne 0) { throw "pip 安装 aqtinstall 失败 ($LASTEXITCODE)" }
-          python -m aqt version
-
-      - name: 缓存 Qt + MinGW 工具链（与 release.yml 同一把 key，互相复用）
-        id: qt-cache
-        uses: actions/cache@v4
-        with:
-          path: .toolchain/qt
-          key: qt-${{ env.QT_VERSION }}-${{ env.MINGW_TOOL }}-windows2022-v1
-
-      - name: 安装 Qt 6.8.3（win64_mingw）与 MinGW 13.1
-        if: steps.qt-cache.outputs.cache-hit != 'true'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force -Path .toolchain/qt | Out-Null
-          # Qt Multimedia 必须显式指定：CMakeLists 里有 find_package(Qt6 ... Multimedia)（视频预览用），
-          # 少了这个模块 configure 会以 "Failed to find required Qt component Multimedia" 直接失败。
-          python -m aqt install-qt windows desktop $env:QT_VERSION $env:QT_ARCH --modules qtmultimedia --outputdir .toolchain/qt
-          if ($LASTEXITCODE -ne 0) { throw "aqt install-qt 失败 ($LASTEXITCODE)" }
-          $mmCfg = ".toolchain/qt/$env:QT_VERSION/mingw_64/lib/cmake/Qt6Multimedia/Qt6MultimediaConfig.cmake"
-          if (-not (Test-Path $mmCfg)) { throw "Qt Multimedia 模块缺失：$mmCfg" }
-          python -m aqt install-tool windows desktop $env:MINGW_TOOL --outputdir .toolchain/qt
-          if ($LASTEXITCODE -ne 0) { throw "aqt install-tool 失败 ($LASTEXITCODE)" }
-
-      - name: 校验工具链布局（CMakePresets.json 的 base preset 依赖它）
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $qtCore = ".toolchain/qt/$env:QT_VERSION/mingw_64/bin/Qt6Core.dll"
-          $gxx = ".toolchain/qt/Tools/$env:MINGW_DIR/bin/g++.exe"
-          if (-not (Test-Path $qtCore)) { throw "Qt 不在预期位置：$qtCore" }
-          if (-not (Test-Path $gxx)) { throw "MinGW 不在预期位置：$gxx" }
-          Write-Host "Qt    : $((Resolve-Path $qtCore).Path)"
-          Write-Host "MinGW : $((Resolve-Path $gxx).Path)"
-
-      - name: 确保 CMake 与 Ninja 可用
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          foreach ($tool in @('cmake', 'ninja')) {
-              if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
-                  Write-Host "$tool 不在 PATH，用 choco 安装"
-                  choco install $tool -y --no-progress
-                  if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) { throw "$tool 仍不可用" }
-              }
-              Write-Host "$tool -> $((Get-Command $tool).Source)"
-          }
-          cmake --version | Select-Object -First 1
-          ninja --version
-
-      - name: 缓存构建目录
-        uses: actions/cache@v4
-        with:
-          path: build/release
-          key: build-release-win64-qt${{ env.QT_VERSION }}-${{ hashFiles('CMakeLists.txt') }}-${{ hashFiles('src/**/*.cpp', 'src/**/*.h', 'qml/**/*.qml') }}
-          restore-keys: |
-            build-release-win64-qt${{ env.QT_VERSION }}-${{ hashFiles('CMakeLists.txt') }}-
-            build-release-win64-qt${{ env.QT_VERSION }}-
-
-      - name: 配置并构建（Release / Ninja）
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          . .\scripts\env.ps1
-          cmake --preset release
-          if ($LASTEXITCODE -ne 0) { throw "configure 失败 ($LASTEXITCODE)" }
-          cmake --build --preset release
-          if ($LASTEXITCODE -ne 0) { throw "build 失败 ($LASTEXITCODE)" }
-
-      - name: 自检（--self-test 必须 exit 0）
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          . .\scripts\env.ps1
-          # WIN32 子系统程序的日志默认只进 OutputDebugString，CI 里要显式要求写 stderr。
-          $env:QT_ASSUME_STDERR_HAS_CONSOLE = '1'
-          $exe = (Resolve-Path '.\build\release\bin\Bosun.exe').Path
-          # Bosun 是 WIN32 子系统程序：用 & 调用时 PowerShell 既不捕获输出、也不刷新 $LASTEXITCODE
-          # （上一次命令的 0 会一直留着，于是"自检失败"被当成通过）。必须用 Start-Process 拿 ExitCode。
-          $proc = Start-Process -FilePath $exe -ArgumentList '--self-test' -Wait -PassThru -NoNewWindow
-          if ($proc.ExitCode -ne 0) { throw "--self-test 失败 (exit $($proc.ExitCode))" }
-          Write-Host "self-test OK (exit 0)"
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build -j 4
+      - name: Self-test
+        run: .\target\debug\bosun.exe --self-test

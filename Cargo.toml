@@ -1,0 +1,55 @@
+[workspace]
+# 五个 crate 对应 plan-rust-rewrite.md §2；Qt 线代码仍留在 src/ 与 qml/，由 Lead 单独删除。
+# resolver = "2" 是 GPUI 0.3.0 的依赖树要求（多个 windows/accesskit 版本并存）。
+resolver = "2"
+members = [
+    "crates/bosun-core",
+    "crates/bosun-win",
+    "crates/bosun-preview",
+    "crates/bosun-ui",
+    "crates/bosun-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+# GPUI 锁定 0.3.0：0.3.0 刚发布，pre-1.0 会有破坏性变更，升级必须单开任务（ADR 0014）。
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+futures = "0.3"
+anyhow = "1"
+raw-window-handle = "0.6"
+
+# Win32/COM 统一用 windows crate（plan §3：不要混用 winapi）。
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+# 只开 PNG：debug bridge 的 shot 命令要写 PNG，其余编解码器白拖编译时间。
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+bosun-core = { path = "crates/bosun-core" }
+bosun-win = { path = "crates/bosun-win" }
+bosun-ui = { path = "crates/bosun-ui" }
+
+# GPUI 依赖树在 debug 下未优化会慢到不可用（官方示例同样设 1）；debug 仍保留符号与断言的可用性。
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 1

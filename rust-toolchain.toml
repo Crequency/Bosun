@@ -1,0 +1,4 @@
+# 本机 stable 即 1.100.1 MSVC（rustc -vV 实测）。
+# 不写死补丁版本：写 "1.100.1" 会让 rustup 在只有 stable 的机器上去下载一份重复工具链。
+[toolchain]
+channel = "stable"

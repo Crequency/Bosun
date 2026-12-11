@@ -1,0 +1,119 @@
+//! Bosun 可执行入口（Rust + GPUI 线，M0）。
+//!
+//! 启动顺序是硬性的：
+//! 1. `SetProcessDpiAwarenessContext` —— 必须在任何窗口/DirectWrite 初始化之前，
+//!    否则 150% 屏幕上 GPUI 会拿到 96 DPI 并被系统位图拉伸；
+//! 2. 参数解析 + 数据目录（`--path`）；
+//! 3. `--self-test` 分支不建窗口，直接退出；
+//! 4. GPUI 应用：无边框窗口 + 自绘标题栏 + Mica；
+//! 5. `--debug-pipe` 服务线程 + 主线程命令泵。
+
+mod args;
+mod bridge;
+mod runtime;
+mod selftest;
+
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use futures::channel::mpsc::unbounded;
+use gpui::{
+    px, size, App, AppContext, AsyncApp, Bounds, QuitMode, TitlebarOptions,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions,
+};
+use gpui_platform::application;
+
+use bosun_ui::RootView;
+
+fn main() -> ExitCode {
+    let args = args::AppArgs::parse(std::env::args().skip(1));
+    for unknown in &args.unknown {
+        eprintln!("[args] ignoring unknown argument: {unknown}");
+    }
+    if args.help {
+        print!("{}", args::AppArgs::usage());
+        return ExitCode::SUCCESS;
+    }
+
+    // 必须在窗口创建前；失败常见于 manifest 已声明感知级别，可以继续。
+    let dpi_aware = bosun_win::dpi::enable_per_monitor_dpi_awareness();
+    let data_dir = args.resolve_data_dir();
+    eprintln!(
+        "[bosun] dataDir={data_dir} dpiAware={dpi_aware} debugPipe={:?}",
+        args.debug_pipe
+    );
+
+    if args.self_test {
+        return selftest::run(&args, &data_dir);
+    }
+
+    let runtime = Arc::new(runtime::RuntimeState::new(&args, data_dir.clone()));
+    let (command_tx, command_rx) = unbounded::<bridge::UiCommand>();
+    let pipe_name = args.debug_pipe.clone();
+
+    application()
+        .with_quit_mode(QuitMode::LastWindowClosed)
+        .run(move |cx: &mut App| {
+            let options = window_options(cx);
+            // 闭包是 'static：必须 move 住自己那份 data_dir，不能用外层借用。
+            let root_data_dir = data_dir.clone();
+            let window_task = cx.open_window(options, move |_, cx| {
+                cx.new(|_| RootView::new("Bosun".into(), root_data_dir.clone().into()))
+            });
+
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                // 管道先起：`ui.ps1` 在进程刚启动时就会 Connect(5s)，等窗口就绪再起会白等一帧。
+                if let Some(name) = pipe_name.clone() {
+                    match bridge::start(&name, command_tx.clone()) {
+                        Ok(_handle) => eprintln!("[bridge] listening on \\.\\pipe\\{name}"),
+                        Err(err) => eprintln!("[bridge] failed to start on {name}: {err}"),
+                    }
+                }
+
+                let window = match window_task.await {
+                    Ok(window) => window,
+                    Err(err) => {
+                        eprintln!("[bosun] open_window failed: {err}");
+                        return;
+                    }
+                };
+
+                bridge::pump(cx, window, runtime.clone(), command_rx).await;
+            })
+            .detach();
+
+            cx.activate(true);
+        });
+
+    ExitCode::SUCCESS
+}
+
+/// 无边框 + Mica 的窗口配置。
+///
+/// `appears_transparent: true` 是"无边框"的开关（GPUI 在 Windows 上用 WS_POPUP 建窗）；
+/// `MicaBackdrop` 让 GPUI 先设一次 DWMWA_SYSTEMBACKDROP_TYPE，
+/// `bosun-win::mica` 在窗口就绪后再补暗色模式与 DwmExtendFrameIntoClientArea。
+fn window_options(cx: &App) -> WindowOptions {
+    let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Bosun".into()),
+            appears_transparent: true,
+            traffic_light_position: None,
+        }),
+        is_resizable: true,
+        is_minimizable: true,
+        is_movable: true,
+        window_min_size: Some(size(px(720.0), px(480.0))),
+        // 背景材质的实际结论（M0 真实屏幕实测，见 notes §3.8）：
+        // - `Opaque`：D3D11 清屏 [1,1,1,1]，把一切盖住；
+        // - `MicaBackdrop`：只设 DWMWA_SYSTEMBACKDROP_TYPE，在 DComp 窗口上**不产生材质**，
+        //   客户区退化成纯透明（露下层窗口，没有模糊）；
+        // - `Blurred`：走 `SetWindowCompositionAttribute(ACCENT_ENABLE_ACRYLICBLURBEHIND)`，
+        //   本机实测是唯一能真正拿到"壁纸模糊透出"的路径。
+        // 三者都非 Opaque，清屏都是 [0,0,0,0]（directx_renderer.rs:424）。
+        window_background: WindowBackgroundAppearance::Blurred,
+        ..Default::default()
+    }
+}

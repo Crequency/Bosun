@@ -1,0 +1,130 @@
+//! 运行期状态：探针 `state` 命令的唯一数据源。
+//!
+//! 为什么要有它：窗口几何、DPI、Mica 生效值分散在 GPUI 与 DWM 两边，`state` 必须在
+//! 同一时刻给出"同一份真相"。所有值都由主线程在窗口操作后写入，管道线程只读快照。
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use serde_json::{json, Value};
+
+use crate::args::AppArgs;
+
+/// `state.uiBackend`：探针用它断言"跑的是新线还是旧线"。
+pub const UI_BACKEND: &str = "gpui";
+/// 与 Cargo.toml 保持一致；旧线把版本号写进 state 供脚本断言。
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// 窗口的物理像素矩形（`GetWindowRect` 语义）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RectPx {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// 逻辑像素矩形（GPUI `window.bounds()` 语义）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RectLogical {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub maximized: bool,
+}
+
+pub struct RuntimeState {
+    data_dir: String,
+    debug_pipe: Option<String>,
+    mica_enabled: AtomicBool,
+    /// f32 的位模式；用 AtomicU32 是因为它只被主线程写、管道线程读，不需要锁。
+    dpi_scale_bits: AtomicU32,
+    window_rect: Mutex<Option<RectPx>>,
+    logical_rect: Mutex<Option<RectLogical>>,
+    pane_count: AtomicUsize,
+}
+
+impl RuntimeState {
+    pub fn new(args: &AppArgs, data_dir: String) -> Self {
+        Self {
+            data_dir,
+            debug_pipe: args.debug_pipe.clone(),
+            mica_enabled: AtomicBool::new(false),
+            dpi_scale_bits: AtomicU32::new(1.0f32.to_bits()),
+            window_rect: Mutex::new(None),
+            logical_rect: Mutex::new(None),
+            pane_count: AtomicUsize::new(1),
+        }
+    }
+
+    pub fn set_mica_enabled(&self, enabled: bool) {
+        self.mica_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn mica_enabled(&self) -> bool {
+        self.mica_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_dpi_scale(&self, scale: f32) {
+        self.dpi_scale_bits.store(scale.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn dpi_scale(&self) -> f32 {
+        f32::from_bits(self.dpi_scale_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn set_window_rect(&self, rect: Option<RectPx>) {
+        *self.window_rect.lock().expect("runtime window_rect poisoned") = rect;
+    }
+
+    pub fn set_logical_rect(&self, rect: Option<RectLogical>) {
+        *self.logical_rect.lock().expect("runtime logical_rect poisoned") = rect;
+    }
+
+    /// 探针 `state` 的 `state` 字段。
+    pub fn snapshot(&self) -> Value {
+        let rect = *self.window_rect.lock().expect("runtime window_rect poisoned");
+        let logical = *self
+            .logical_rect
+            .lock()
+            .expect("runtime logical_rect poisoned");
+
+        let window_rect = match rect {
+            Some(r) => json!({"x": r.x, "y": r.y, "width": r.width, "height": r.height}),
+            None => Value::Null,
+        };
+        let window_geometry = match logical {
+            Some(r) => json!({
+                "x": r.x as f64,
+                "y": r.y as f64,
+                "width": r.width as f64,
+                "height": r.height as f64,
+                "maximized": r.maximized,
+            }),
+            None => Value::Null,
+        };
+        let window_size = match logical {
+            Some(r) => json!([r.width as f64, r.height as f64]),
+            None => Value::Null,
+        };
+
+        json!({
+            // --- 新线字段：探针协议按这些断言 ---
+            "windowRect": window_rect,
+            "dpiScale": self.dpi_scale() as f64,
+            "micaEnabled": self.mica_enabled(),
+            // 诚实标注实际起作用的材质：DWM Mica 在 GPUI 的 DComp 窗口上不出图，
+            // 本机真正可见的是 acrylic（GPUI 的 Blurred）。M3/M5 换窗口模型时再验证 mica。
+            "backdrop": "acrylic",
+            "dataDir": self.data_dir.clone(),
+            "paneCount": self.pane_count.load(Ordering::Relaxed),
+            "uiBackend": UI_BACKEND,
+            "version": VERSION,
+            // --- 旧线同名字段，脚本与人工对照都还在用 ---
+            "windowGeometry": window_geometry,
+            "windowSize": window_size,
+            "debugPipe": self.debug_pipe.clone(),
+        })
+    }
+}

@@ -1,0 +1,8 @@
+[package]
+name = "bosun-preview"
+version.workspace = true
+edition.workspace = true
+description = "Bosun 预览子系统占位（WebView2 宿主 / PDF / 视频，M4 落地）"
+publish = false
+
+[dependencies]

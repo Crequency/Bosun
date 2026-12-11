@@ -13,5 +13,6 @@
 | [0009](0009-everything-only-search.md) | 搜索强依赖 Everything，移除本地索引（取代 0007） | 已接受 |
 | [0011](0011-location-abstraction.md) | Location 抽象：fs / thispc / recycle / search 统一为 URI | 已接受 |
 | [0013](0013-webview2-preview-surface.md) | 预览窗格改用单一 WebView2 渲染面（取代 QML 原生工具栈渲染） | 已接受 |
+| [0014](0014-rust-gpui-rewrite.md) | 技术栈切换到 Rust + GPUI，重写全部代码（取代 0001） | 已接受 |
 
 记录格式：背景 / 备选方案 / 决策 / 后果。
