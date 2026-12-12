@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 gpui = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 # gpui 的 RenderImage 要 image::Frame，**必须**用 workspace 里的同一份 image：
 # 两个 image 版本会得到不兼容的 Frame 类型。

@@ -7,11 +7,16 @@
 
 pub mod file_panel;
 pub mod icons;
+// M3b：左侧栏三视图（导航树 / 此电脑 / 回收站）+ 容器状态。
+pub mod left_sidebar;
+pub mod nav_tree;
 pub mod palette;
+pub mod recycle_view;
 pub mod root;
 pub mod shell;
 pub mod status_bar;
 pub mod theme;
+pub mod this_pc_view;
 pub mod titlebar;
 
 pub use file_panel::{FilePanel, PanelInit, PanelMetrics};

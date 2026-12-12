@@ -416,7 +416,7 @@ impl FilePanel {
         };
 
         if !init.location.trim().is_empty() {
-            match parse_fs_location(&init.location) {
+            match parse_location(&init.location) {
                 Ok(location) => panel.begin_load(&location),
                 Err(message) => {
                     panel.error = Some(message);
@@ -440,11 +440,15 @@ impl FilePanel {
 
     fn begin_load(&mut self, location: &Location) {
         let Location::Fs(path) = location else {
+            // 虚拟位置（thispc: / recycle:）没有目录可枚举：清空列表模型，
+            // 由 render_pane 换成对应的页面；它们的后台数据在主线程的 poll 里预热。
             self.location = location.to_uri();
             self.path = None;
-            self.error = Some("M1a 只支持文件系统目录".to_string());
+            self.error = None;
             self.model.reset();
             self.loader = None;
+            self.icons.abandon();
+            self.dirty = true;
             return;
         };
         self.location = location.to_uri();
@@ -759,6 +763,16 @@ impl FilePanel {
         true
     }
 
+    /// 在**新页签**里打开一个位置（左栏点击的默认行为）。
+    ///
+    /// 复用 new_tab + navigate 而不自己拼 TabState：新页签要继承视图/排序、要写历史、
+    /// 要经过 begin_load 的清理 —— 这些语义只应该有一份实现。
+    pub fn new_tab_at(&mut self, target: &str, cx: &mut Context<RootView>) -> Result<String, String> {
+        self.sync_active_tab();
+        self.new_tab(cx);
+        self.navigate(target, cx)
+    }
+
     pub fn close_tab(&mut self, index: usize, cx: &mut Context<RootView>) -> bool {
         // 最后一个页签不关：窗格恒有内容，没有页签的窗格只会在布局里留下一个空洞。
         if self.tabs.len() <= 1 || index >= self.tabs.len() {
@@ -787,7 +801,7 @@ impl FilePanel {
 
     fn apply_active_tab(&mut self, cx: &mut Context<RootView>) {
         let tab = self.active_tab_state().clone();
-        match parse_fs_location(&tab.location) {
+        match parse_location(&tab.location) {
             Ok(location) => {
                 self.begin_load(&location);
                 self.view_mode = tab.view_mode();
@@ -817,7 +831,7 @@ impl FilePanel {
         let Some(target) = self.active_tab_state().back_target().map(str::to_string) else {
             return false;
         };
-        let Ok(location) = parse_fs_location(&target) else {
+        let Ok(location) = parse_location(&target) else {
             return false;
         };
         self.begin_load(&location);
@@ -833,7 +847,7 @@ impl FilePanel {
         let Some(target) = self.active_tab_state().forward_target().map(str::to_string) else {
             return false;
         };
-        let Ok(location) = parse_fs_location(&target) else {
+        let Ok(location) = parse_location(&target) else {
             return false;
         };
         self.begin_load(&location);
@@ -869,7 +883,7 @@ impl FilePanel {
 
     /// 探针/键盘共用的导航入口。
     pub fn navigate(&mut self, target: &str, cx: &mut Context<RootView>) -> Result<String, String> {
-        let parsed = parse_fs_location(target)?;
+        let parsed = parse_location(target)?;
         let uri = parsed.to_uri();
         if uri == self.location && self.error.is_none() {
             // 同一位置不重新枚举：与旧线 `applyLocation` 的提前返回一致。
@@ -1739,7 +1753,7 @@ impl FilePanel {
     /// 没有 ReadDirectoryChangesW，而菜单关闭后这一帧本来就要重绘。选中集按路径恢复，
     /// 被改名的条目自然落空，不会留下错位的选中。
     pub fn refresh_from_shell(&mut self, cx: &mut Context<RootView>) {
-        let Ok(location) = parse_fs_location(&self.location) else {
+        let Ok(location) = parse_location(&self.location) else {
             return;
         };
         let selected = self.model.selected_paths(SESSION_SELECTION_LIMIT);
@@ -2306,7 +2320,12 @@ fn normalize_key(raw: &str) -> String {
     }
 }
 
-fn parse_fs_location(target: &str) -> Result<Location, String> {
+/// 解析导航目标：fs:<path>（默认）/ thispc: / recycle:。
+///
+/// 为什么要接受虚拟位置：M3b 起「此电脑」与「回收站」是中央区的**页签**，
+/// 它们的 location 就是这两个 URI（与 Qt 线的 locationUri 同名），
+/// 页签切换、前进后退、会话恢复因此只走同一个解析入口。
+fn parse_location(target: &str) -> Result<Location, String> {
     let text = target.trim();
     if text.is_empty() {
         return Err("target is empty".to_string());
@@ -2317,8 +2336,11 @@ fn parse_fs_location(target: &str) -> Result<Location, String> {
         format!("fs:{text}")
     };
     match Location::parse(&raw) {
-        Ok(location @ Location::Fs(_)) => Ok(location),
-        Ok(other) => Err(format!("M1a 只支持文件系统位置，收到 {}", other.scheme())),
+        // 文件系统与两个虚拟位置都放行；搜索等还没实现的 scheme 继续报错。
+        Ok(location @ Location::Fs(_)) | Ok(location @ Location::ThisPc) | Ok(location @ Location::RecycleBin) => {
+            Ok(location)
+        }
+        Ok(other) => Err(format!("不支持的位置：{}", other.scheme())),
         Err(err) => Err(err.to_string()),
     }
 }
@@ -2391,6 +2413,13 @@ impl RootView {
 
 /// 页签标题：目录名（过长在渲染时省略），盘符根本身就用 "D:"。
 pub fn tab_title(location: &str) -> String {
+    // 虚拟位置有固定名字：页签上"此电脑"比"thispc:"可读。
+    if location.starts_with("thispc:") {
+        return "此电脑".to_string();
+    }
+    if location.starts_with("recycle:") {
+        return "回收站".to_string();
+    }
     let rest = location.strip_prefix("fs:").unwrap_or(location);
     let trimmed = rest.trim_end_matches(['/', '\\']);
     if let Some(name) = trimmed.rsplit(['/', '\\']).next() {
@@ -2399,6 +2428,47 @@ pub fn tab_title(location: &str) -> String {
         }
     }
     trimmed.to_string()
+}
+
+/// 虚拟位置窗格：页签栏 + 此电脑/回收站页面。
+///
+/// 与文件列表窗格共用同一个外层容器语义（绝对定位 + 点击激活），但**不画工具条**：
+/// 对着一个没有列表的页面摆出「详情/大图标/左右上下/过滤」只会让人乱点。
+fn render_virtual_pane(
+    root: &mut RootView,
+    pid: &str,
+    rect: Rect,
+    location: &str,
+    cx: &mut Context<RootView>,
+) -> AnyElement {
+    let mica = root.mica();
+    let pid_key = SharedString::from(pid);
+    let tab_bar = render_tab_bar(root, pid, cx);
+    let body = if location.starts_with("thispc:") {
+        crate::this_pc_view::render(root, cx)
+    } else {
+        crate::recycle_view::render(root, cx)
+    };
+    div()
+        .id(SharedString::from(format!("file-pane-{pid}")))
+        .absolute()
+        .left(px(rect.x))
+        .top(px(rect.y))
+        .w(px(rect.width.max(1.0)))
+        .h(px(rect.height.max(1.0)))
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .bg(theme::panel_background(mica))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |root, _event: &MouseDownEvent, _window, cx| {
+                root.activate_pane(pid_key.as_ref(), cx);
+            }),
+        )
+        .child(tab_bar)
+        .child(body)
+        .into_any_element()
 }
 
 /// 渲染一个窗格：页签栏 + 工具条 + 列标题 + 列表 + 浮层。
@@ -2413,6 +2483,15 @@ pub fn render_pane(
     window: &mut Window,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
+    // 非文件系统的位置（此电脑 / 回收站）走另一条渲染路径：没有工具条/列标题/列表，
+    // 也没有枚举器 —— 它们的页面本身就是内容。
+    let location = root.panel_for(pid).location.clone();
+    if let Ok(Location::ThisPc) | Ok(Location::RecycleBin) = Location::parse(&location) {
+        let _ = active;
+        let _ = window;
+        return render_virtual_pane(root, pid, rect, &location, cx);
+    }
+
     let mica = root.mica();
     let scale = window.scale_factor();
     let filter_focused;
@@ -2628,7 +2707,9 @@ pub fn render_pane(
     .left(px(0.0))
     .size_full();
 
-    let accent = if active { theme::accent() } else { theme::divider() };
+    // 用户要求：中央内容区不要高亮边框。活动窗格仍由点击激活（导航只作用于活动窗格），
+    // 但不再用描边表达；多窗格之间靠分隔条本身的颜色区分。
+    let _ = active;
 
     div()
         .id(SharedString::from(format!("file-pane-{pid}")))
@@ -2640,10 +2721,8 @@ pub fn render_pane(
         .flex()
         .flex_col()
         .overflow_hidden()
-        .border_1()
-        .border_color(accent)
         .bg(theme::panel_background(mica))
-        // 点格子里的任何地方先成为活动窗格：边框高亮与"导航只作用于活动窗格"都靠它。
+        // 点格子里的任何地方先成为活动窗格：导航只作用于活动窗格。
         .on_mouse_down(
             MouseButton::Left,
             cx.listener({

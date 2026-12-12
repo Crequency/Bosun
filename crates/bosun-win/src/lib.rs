@@ -19,9 +19,13 @@ pub mod clipboard;
 pub mod context_menu;
 pub mod dpi;
 pub mod drag_drop;
+// M3b：卷枚举（左侧栏"此电脑"的数据源：快速层 + 后台卷层）。
+pub mod drives;
 pub mod file_ops;
 pub mod gdi;
 pub mod mica;
+// M3b：已知文件夹（左侧栏"快速访问"六个标准目录，走 SHGetKnownFolderPath）。
+pub mod places;
 // M2c：从回收站还原（撤销"删除到回收站"的逆操作，走 Shell 回收站命名空间的还原动词）。
 pub mod recycle;
 pub mod shell_icons;

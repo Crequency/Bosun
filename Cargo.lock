@@ -515,6 +515,7 @@ dependencies = [
  "bosun-win",
  "gpui",
  "image",
+ "serde",
  "serde_json",
 ]
 

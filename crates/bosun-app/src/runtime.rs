@@ -48,6 +48,9 @@ pub struct RuntimeState {
     panel: Mutex<Option<PanelMetrics>>,
     /// M3a：左右侧栏/下栏/窗格/页签的快照（`state.layoutSummary`）。
     layout_summary: Mutex<Option<Value>>,
+    /// M3b：左栏三视图的快照（`state.leftView` / `navTree` / `drives` / `leftScroll`）。
+    /// 单独存一份是为了让它们落在 state 的**顶层**（脚本按 state.leftView 断言）。
+    left_state: Mutex<Option<Value>>,
     /// 最近一次 contextMenu query 的菜单项数（探针断言"菜单非空"）。
     context_menu_items: AtomicUsize,
     /// 最近一次 contextMenu invoke 的耗时（Shell 命令执行可能拉起对话框，单独计时）。
@@ -69,6 +72,7 @@ impl RuntimeState {
             pane_count: AtomicUsize::new(1),
             panel: Mutex::new(None),
             layout_summary: Mutex::new(None),
+            left_state: Mutex::new(None),
             context_menu_items: AtomicUsize::new(0),
             last_invoke_ms: AtomicU64::new(0),
             drop_probe_count: AtomicUsize::new(0),
@@ -116,6 +120,11 @@ impl RuntimeState {
             .layout_summary
             .lock()
             .expect("runtime layout_summary poisoned") = Some(summary);
+    }
+
+    /// `state.leftView` 等字段与 `layoutSummary` 同一次 State 命令落地。
+    pub fn set_left_state(&self, snapshot: Value) {
+        *self.left_state.lock().expect("runtime left_state poisoned") = Some(snapshot);
     }
 
     pub fn set_context_menu_items(&self, count: usize) {
@@ -175,7 +184,7 @@ impl RuntimeState {
         // 撤销栈同理：undoState 与 state.undoDepth 读的是同一份快照。
         let undo = bosun_core::undo::state();
 
-        json!({
+        let mut state = json!({
             // --- 新线字段：探针协议按这些断言 ---
             "windowRect": window_rect,
             "dpiScale": self.dpi_scale() as f64,
@@ -254,6 +263,21 @@ impl RuntimeState {
             "windowGeometry": window_geometry,
             "windowSize": window_size,
             "debugPipe": self.debug_pipe.clone(),
-        })
+        });
+        // M3b 左栏字段直接挂在顶层：脚本按 state.leftView / navTree / drives 断言。
+        // 合并在最后一次写，避免与上面两处同名键打架（目前没有同名键）。
+        if let Some(left) = self
+            .left_state
+            .lock()
+            .expect("runtime left_state poisoned")
+            .clone()
+        {
+            if let (Value::Object(target), Value::Object(extra)) = (&mut state, left) {
+                for (key, value) in extra {
+                    target.insert(key, value);
+                }
+            }
+        }
+        state
     }
 }

@@ -13,8 +13,13 @@ use gpui::{
 use crate::root::RootView;
 use crate::theme;
 
-/// 左侧栏的三个视图。内容在 M3b 接入，这一轮只放可切换的占位。
-pub const LEFT_VIEWS: [(&str, &str); 3] = [("nav", "导航树"), ("thispc", "此电脑"), ("recycle", "回收站")];
+/// 左侧栏的三个视图：目录树 / 快速访问 / 此电脑。
+/// 此电脑与回收站页面本体在中央区（thispc: / recycle: 页签），左栏只放入口。
+pub const LEFT_VIEWS: [(&str, &str); 3] = [
+    ("tree", "目录树"),
+    ("quickaccess", "快速访问"),
+    ("thispc", "此电脑"),
+];
 /// 下栏的两个页签。
 pub const BOTTOM_TABS: [(&str, &str); 2] = [("output", "输出"), ("queue", "队列")];
 
@@ -47,9 +52,10 @@ fn placeholder(title: &str, hint: &str) -> AnyElement {
 /// 左侧栏：三个视图按钮 + 折叠按钮 + 占位内容。
 pub fn left_sidebar(root: &mut RootView, width: f32, cx: &mut Context<RootView>) -> AnyElement {
     let mica = root.mica();
-    let current = root.shell.left.view.clone();
-    let view = current.clone();
 
+    // 三个视图按钮 + 折叠按钮。当前视图的高亮来自 shell.left.view（会话里的槽位值），
+    // 与探针 state.leftView 同源（映射在 root.rs 的 view_of_session）。
+    let current = crate::root::view_of_session(&root.shell.left.view);
     let mut header = div()
         .id("left-sidebar-header")
         .h(theme::shell_header_height())
@@ -65,7 +71,7 @@ pub fn left_sidebar(root: &mut RootView, width: f32, cx: &mut Context<RootView>)
             div()
                 .id(SharedString::from(format!("left-view-{key}")))
                 .h(px(20.0))
-                .px(px(7.0))
+                .px(px(6.0))
                 .flex()
                 .items_center()
                 .flex_shrink_0()
@@ -109,11 +115,8 @@ pub fn left_sidebar(root: &mut RootView, width: f32, cx: &mut Context<RootView>)
             .child(SharedString::from("«")),
     );
 
-    let body = match view.as_str() {
-        "thispc" => placeholder("此电脑", "M3b 接入：盘符 / 常用目录 / 库"),
-        "recycle" => placeholder("回收站", "M3b 接入：回收站列表与还原/清空"),
-        _ => placeholder("导航树", "M3b 接入：快速访问 / 磁盘 / 目录树"),
-    };
+    // 正文交给左栏模块按当前视图渲染；三个视图各自的滚动位置由它持有。
+    let body = crate::left_sidebar::render(root, cx);
 
     div()
         .id("left-sidebar")

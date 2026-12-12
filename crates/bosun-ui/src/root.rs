@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use bosun_core::{
-    LayoutNode, PaneState, Rect, Session, ShellLayout, ShellTarget, SplitDirection, WindowState,
-    MAX_PANES, SPLITTER_SIZE,
+    LayoutNode, Location, PaneState, Rect, Session, ShellLayout, ShellTarget, SplitDirection,
+    WindowState, MAX_PANES, SPLITTER_SIZE,
 };
 use gpui::{
     div, px, AnyElement, Context, InteractiveElement, IntoElement, KeyDownEvent, Modifiers,
@@ -54,6 +54,11 @@ pub struct RootView {
     pub(crate) output: Vec<String>,
     /// 命令面板（None = 关闭）。
     pub(crate) palette: Option<Palette>,
+    /// 左侧栏的快捷导航（目录树 / 快速访问 / 此电脑三个视图 + 滚动与固定项）。
+    pub(crate) left: crate::left_sidebar::LeftSidebar,
+    /// 回收站页签的数据源。回收站是**中央区页签**（location recycle:），
+    /// 状态挂在这里：多个 recycle: 页签共用一份，与资源管理器同一语义。
+    pub(crate) recycle: crate::recycle_view::RecycleState,
     /// 上一帧看到的各窗格状态栏文案：变了才往 output 追加一行，避免轮询刷屏。
     last_status: BTreeMap<String, Option<String>>,
     shell_drag: Option<ShellDrag>,
@@ -118,6 +123,13 @@ impl RootView {
             async {}
         });
 
+        // 左栏要在 session 被读走之前构造：它的视图来自 session.shell.left.view，
+        // 侧车路径来自 session_file。驱动器查询在这里就开始后台跑，首帧就有数据。
+        let left = crate::left_sidebar::LeftSidebar::new(
+            &session.shell.left.view,
+            session_file.as_deref(),
+        );
+
         Self {
             title,
             data_dir,
@@ -128,6 +140,8 @@ impl RootView {
             shell: session.shell,
             output: Vec::new(),
             palette: None,
+            left,
+            recycle: crate::recycle_view::RecycleState::new(),
             last_status: BTreeMap::new(),
             shell_drag: None,
             dirty: false,
@@ -157,9 +171,11 @@ impl RootView {
 
     /// 每个窗格一条轮询：返回是否有任何一个还在忙（决定下一次轮询间隔）。
     fn any_busy(&self) -> bool {
-        self.panes.values().any(|panel| {
-            panel.is_loading() || panel.icons_busy() || panel.file_ops_busy()
-        })
+        self.left.busy()
+            || self.recycle.busy()
+            || self.panes.values().any(|panel| {
+                panel.is_loading() || panel.icons_busy() || panel.file_ops_busy()
+            })
     }
 
     fn poll_all(&mut self, cx: &mut Context<Self>) {
@@ -172,6 +188,28 @@ impl RootView {
                 self.output.push(status.clone().unwrap_or_default());
             }
             self.last_status.insert(id.clone(), status);
+        }
+        // 左栏：导航树的后台枚举与驱动器快照在这里落地。
+        self.left.poll(cx);
+        if self.recycle.poll() {
+            cx.notify();
+        }
+        // 打开 thispc: / recycle: 页签才去预热各自的数据源：没开就不该有磁盘查询。
+        for panel in self.panes.values() {
+            let location = panel.location();
+            if location.starts_with("thispc:") && bosun_win::drives::stale() {
+                bosun_win::drives::spawn_refresh();
+            }
+            if location.starts_with("recycle:") && !self.recycle.loaded && !self.recycle.is_loading() {
+                self.recycle.refresh();
+            }
+        }
+        // 活动窗格的位置变了（导航/后退/切页签）就同步树里的高亮与展开链。
+        let location = self.active_panel().location().to_string();
+        if self.left.tree.set_current(&location) {
+            // 展开了父链还不够：高亮行可能在视口外，下一帧把它滚进来。
+            self.left.mark_reveal();
+            cx.notify();
         }
         while self.output.len() > 200 {
             self.output.remove(0);
@@ -215,6 +253,9 @@ impl RootView {
         if let Err(err) = session.save(path) {
             eprintln!("[bosun] session save failed ({}): {err}", path.display());
         }
+        // 左栏的滚动位置与固定项不在 session schema 里（见 left_sidebar 模块头），
+        // 与会话同一次落盘，重启才能接着看。
+        self.left.save();
     }
 
     fn persist_after_action(&mut self) {
@@ -390,17 +431,23 @@ impl RootView {
         cx.notify();
     }
 
+    /// 切换左栏视图。左栏有三个视图：目录树(tree) / 快速访问(quickaccess) / 此电脑(thispc)。
+    ///
+    /// 会话 schema（M3a，core 里的 SidebarLayout::sanitized）只认 nav/thispc/recycle，
+    /// 所以落盘时把三个视图映射到这三个值（tree→nav / thispc→thispc /
+    /// quickaccess→recycle），对外（探针 state.leftView）一律用新的名字。
+    /// 真实值另外写进 left-sidebar.json，读取时以会话值为准、缺失才回落侧车。
     pub(crate) fn set_left_view(&mut self, view: &str, cx: &mut Context<Self>) {
-        let view = if matches!(view, "nav" | "thispc" | "recycle") {
-            view
-        } else {
-            "nav"
-        };
-        if self.shell.left.view != view {
-            self.shell.left.view = view.to_string();
+        let view = normalize_left_view(view);
+        let stored = session_view_of(view);
+        if self.shell.left.view != stored {
+            self.shell.left.view = stored.to_string();
             self.dirty = true;
             cx.notify();
         }
+        // 左栏自己的视图状态（决定渲染哪份正文）与 shell.left.view 是同一件事的两面：
+        // 前者是 UI 的规范名，后者是会话槽位值。
+        self.left.set_view(view, cx);
     }
 
     pub(crate) fn set_bottom_tab(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -974,6 +1021,277 @@ impl RootView {
         })
     }
 
+    // ---- 中央区页签：按 location 打开 ----
+
+    /// 在活动窗格里打开一个位置。
+    ///
+    /// reuse = false（左栏点击的默认）：**新开一条页签**，当前页签原样留着 ——
+    /// 这是「导航不打断手上这摊事」的关键。reuse = true（Ctrl+点击）才复用当前页签。
+    pub(crate) fn open_location_tab(
+        &mut self,
+        target: &str,
+        reuse: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        let started = Instant::now();
+        let pid = self.active_pane.clone();
+        let panel = self.panel_mut_for(&pid);
+        let uri = if reuse {
+            panel.navigate(target, cx)?
+        } else {
+            panel.new_tab_at(target, cx)?
+        };
+        self.dirty = true;
+        cx.notify();
+        Ok(json!({
+            "target": target,
+            "location": uri,
+            "kind": location_kind(&uri),
+            "reused": reuse,
+            "tabCount": self.panel_for(&pid).tab_count(),
+            "openMs": started.elapsed().as_millis() as u64,
+        }))
+    }
+    // ---- M3b 左栏与中央页签探针 ----
+
+    /// 左栏的对外快照：`state.leftView` / `navTree` / `drives` / `leftScroll` / `recycle`。
+    ///
+    /// 驱动器只给前 10 个：这是「此电脑」一屏能看全的量，也避免 state 被 26 个盘撑长。
+    pub fn left_state(&self) -> Value {
+        let drives: Vec<Value> = self
+            .left
+            .drives
+            .iter()
+            .take(10)
+            .map(|drive| {
+                json!({
+                    "letter": drive.letter.to_string(),
+                    "label": drive.label,
+                    "fs": drive.file_system,
+                    "used": drive.used(),
+                    "total": drive.total,
+                    "free": drive.free,
+                    "usedPercent": drive.used_ratio().map(|ratio| (ratio * 1000.0).round() / 10.0),
+                    "kind": drive.kind.as_str(),
+                    "state": drive.state.as_str(),
+                    "root": drive.root,
+                })
+            })
+            .collect();
+        let mut scroll = serde_json::Map::new();
+        for (view, offset) in self.left.scroll_offsets() {
+            scroll.insert(view, json!(offset));
+        }
+        let panel = self.active_panel();
+        let tab_kinds: Vec<&'static str> = panel
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| {
+                let location = if index == panel.active_tab_index() {
+                    panel.location()
+                } else {
+                    tab.location.as_str()
+                };
+                location_kind(location)
+            })
+            .collect();
+        json!({
+            // 左栏视图：tree / quickaccess / thispc（会话里存的是 nav/thispc/recycle）。
+            "leftView": view_of_session(&self.shell.left.view),
+            "tabKinds": tab_kinds,
+            "activeTabKind": location_kind(panel.location()),
+            "navTree": {
+                "visibleRows": self.left.nav_visible_rows(),
+                "expanded": self.left.tree.expanded_paths(),
+                "current": self.left.tree.current(),
+            },
+            "drives": drives,
+            "drivesQueried": self.left.drives_queried(),
+            "leftScroll": Value::Object(scroll),
+            "recycle": {
+                "count": self.recycle.items.len(),
+                "selected": self.recycle.selected,
+                "confirm": self.recycle.confirm.is_some(),
+                "loading": self.recycle.is_loading(),
+                "loaded": self.recycle.loaded,
+                "error": self.recycle.error,
+                "status": self.recycle.status,
+            },
+        })
+    }
+
+    /// 左栏探针：切换视图 / 新开页签 / 展开折叠 / 固定。
+    pub fn probe_nav(
+        &mut self,
+        action: &str,
+        view: Option<&str>,
+        path: Option<&str>,
+        target: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        let action = action.trim().to_ascii_lowercase();
+        let detail: Value;
+        match action.as_str() {
+            "activateview" | "view" => {
+                let view = view.ok_or_else(|| "nav activateView 需要 view".to_string())?;
+                let normalized = normalize_left_view(view);
+                self.set_left_view(normalized, cx);
+                self.shell.left.visible = true;
+                detail = json!({ "view": normalized });
+            }
+            "opentab" => {
+                let target = target
+                    .or(path)
+                    .ok_or_else(|| "nav openTab 需要 target".to_string())?;
+                detail = self.open_location_tab(&target, false, cx)?;
+            }
+            "expand" => {
+                let path = path.ok_or_else(|| "nav expand 需要 path".to_string())?;
+                let normalized = bosun_core::normalize_path(path);
+                self.left.tree.expand(&normalized);
+                detail = json!({
+                    "path": normalized,
+                    "expanded": self.left.tree.is_expanded(&normalized),
+                });
+            }
+            "collapse" => {
+                let path = path.ok_or_else(|| "nav collapse 需要 path".to_string())?;
+                let normalized = bosun_core::normalize_path(path);
+                if self.left.tree.is_expanded(&normalized) {
+                    self.left.tree.toggle(&normalized);
+                }
+                detail = json!({
+                    "path": normalized,
+                    "expanded": self.left.tree.is_expanded(&normalized),
+                });
+            }
+            "navigate" => {
+                // 兼容老脚本：导航**当前**页签（不新开）。
+                let target = target
+                    .or(path)
+                    .ok_or_else(|| "nav navigate 需要 target".to_string())?;
+                detail = self.probe_navigate(target, cx)?;
+            }
+            "pin" => {
+                let path = path.ok_or_else(|| "nav pin 需要 path".to_string())?;
+                let normalized = bosun_core::normalize_path(path);
+                let pinned = self.left.toggle_pin(&normalized);
+                detail = json!({
+                    "pinned": pinned,
+                    "pinnedCount": self.left.tree.pinned().len(),
+                });
+            }
+            other => {
+                return Err(format!(
+                    "nav action 必须是 activateView|openTab|expand|collapse|navigate|pin，收到 {other}"
+                ))
+            }
+        }
+        self.dirty = true;
+        cx.notify();
+        Ok(json!({
+            "action": action,
+            "leftView": view_of_session(&self.shell.left.view),
+            "visibleRows": self.left.nav_visible_rows(),
+            "expanded": self.left.tree.expanded_paths(),
+            "tabKind": location_kind(self.active_panel().location()),
+            "detail": detail,
+        }))
+    }
+
+    /// 回收站探针：list / restore / remove / clear / confirm / cancel。
+    ///
+    /// clear 只打开确认浮层（与真实点击同一条路径），真正执行要再发 confirm：
+    /// 验收要求「清空前有确认」，探针必须能证明这一步真的存在，而不是绕过它。
+    pub fn probe_recycle(
+        &mut self,
+        action: &str,
+        index: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        let action = action.trim().to_ascii_lowercase();
+        let started = Instant::now();
+        match action.as_str() {
+            "list" => {
+                // 探针走同步调用：它要的是「此刻回收站里到底有什么」，
+                // 后台线程的结果会晚一帧，断言就没法成立。
+                match bosun_win::recycle::list() {
+                    Ok(items) => {
+                        self.recycle.items = items;
+                        self.recycle.loaded = true;
+                        self.recycle.error = None;
+                        self.recycle.selected = None;
+                    }
+                    Err(err) => {
+                        self.recycle.error = Some(err.clone());
+                        return Err(err);
+                    }
+                }
+            }
+            "restore" => {
+                let index = index.ok_or_else(|| "recycle restore 需要 index".to_string())?;
+                self.recycle.select(index);
+                let op_id = self.recycle.restore_selected()?;
+                cx.notify();
+                return Ok(json!({
+                    "action": action,
+                    "opId": op_id,
+                    "awaitingFileOps": self.recycle.busy(),
+                    "ms": started.elapsed().as_millis() as u64,
+                }));
+            }
+            "remove" => {
+                let index = index.ok_or_else(|| "recycle remove 需要 index".to_string())?;
+                self.recycle.select(index);
+                self.recycle.request_remove();
+            }
+            "clear" => {
+                self.recycle.request_clear();
+            }
+            "confirm" => {
+                self.recycle.accept_confirm();
+            }
+            "cancel" => {
+                self.recycle.cancel_confirm();
+            }
+            other => {
+                return Err(format!(
+                    "recycle action 必须是 list|restore|remove|clear|confirm|cancel，收到 {other}"
+                ))
+            }
+        }
+        self.dirty = true;
+        cx.notify();
+        // 条目可能很多：只回前 20 条，count 才是验收要的数字（与资源管理器一致）。
+        let items: Vec<Value> = self
+            .recycle
+            .items
+            .iter()
+            .take(20)
+            .map(|item| {
+                json!({
+                    "name": item.name,
+                    "originalPath": item.original_path,
+                    "deletedText": item.deleted_text,
+                    "deletedMs": item.deleted_ms,
+                    "size": item.size,
+                    "parsing": item.parsing,
+                })
+            })
+            .collect();
+        Ok(json!({
+            "action": action,
+            "count": self.recycle.items.len(),
+            "items": items,
+            "truncated": self.recycle.items.len() > 20,
+            "selected": self.recycle.selected,
+            "confirm": self.recycle.confirm.is_some(),
+            "error": self.recycle.error,
+            "status": self.recycle.status,
+            "ms": started.elapsed().as_millis() as u64,
+        }))
+    }
     // ---- 行点击 ----
 
     pub(crate) fn row_clicked_for(
@@ -1207,6 +1525,51 @@ impl RootView {
     }
 }
 
+/// 三个左栏视图 key。会话 schema 只有三个槽位，所以这里同时给出双向映射。
+pub const LEFT_TABS: [(&str, &str); 3] = [
+    ("tree", "目录树"),
+    ("quickaccess", "快速访问"),
+    ("thispc", "此电脑"),
+];
+
+/// 探针/界面的视图名 → 规范名。老名字（nav/quicknav）当作目录树。
+pub fn normalize_left_view(view: &str) -> &'static str {
+    match view.trim() {
+        "quickaccess" => "quickaccess",
+        "thispc" => "thispc",
+        _ => "tree",
+    }
+}
+
+/// 视图名 → 会话里存的槽位值。
+fn session_view_of(view: &str) -> &'static str {
+    match view {
+        "thispc" => "thispc",
+        "quickaccess" => "recycle",
+        _ => "nav",
+    }
+}
+
+/// 会话槽位值 → 视图名。
+pub fn view_of_session(value: &str) -> &'static str {
+    match value {
+        "thispc" => "thispc",
+        "recycle" => "quickaccess",
+        _ => "tree",
+    }
+}
+
+/// 页签类型：fs / thispc / recycle。state.tabKinds 与断言都用它。
+pub fn location_kind(location: &str) -> &'static str {
+    match Location::parse(location) {
+        Ok(Location::Fs(_)) => "fs",
+        Ok(Location::ThisPc) => "thispc",
+        Ok(Location::RecycleBin) => "recycle",
+        Ok(Location::Search(_)) => "search",
+        Err(_) => "unknown",
+    }
+}
+
 fn shell_target_label(target: ShellTarget) -> &'static str {
     match target {
         ShellTarget::Left => "左侧栏",
@@ -1307,6 +1670,7 @@ impl Render for RootView {
             right_visible: self.shell.right.visible,
             panel_visible: self.shell.panel.visible,
             left_view: self.shell.left.view.clone(),
+            tab_kind: location_kind(self.active_panel().location()),
         };
 
         let mut content = div()

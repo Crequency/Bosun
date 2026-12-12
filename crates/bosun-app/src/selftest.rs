@@ -1038,6 +1038,122 @@ fn collect(data_dir: &str) -> Vec<Check> {
         ),
     ));
 
+    // 39. M3b：驱动器查询（快速层 < 50 ms、卷信息与盘符一一对应）。
+    let drive_started = std::time::Instant::now();
+    let drive_snapshot = bosun_win::drives::refresh();
+    let drive_total_ms = drive_started.elapsed().as_millis() as u64;
+    let ready = drive_snapshot
+        .drives
+        .iter()
+        .filter(|drive| drive.state == bosun_win::drives::DriveState::Ready)
+        .count();
+    let sized = drive_snapshot
+        .drives
+        .iter()
+        .filter(|drive| drive.state == bosun_win::drives::DriveState::Ready && drive.total > 0)
+        .count();
+    // 判据：至少一个盘符、快速层 < 50 ms（验收的硬指标）、每个 Ready 卷都能给出总量，
+    // 且占用比在 0–1 之间（不出现"用过 > 总量"这种算术错误）。
+    let ratios_ok = drive_snapshot.drives.iter().all(|drive| match drive.used_ratio() {
+        Some(ratio) => (0.0..=1.0).contains(&ratio),
+        None => drive.total == 0,
+    });
+    // 占用条的两个阈值（≥85% 琥珀、≥95% 红）是纯函数，直接断言。
+    let levels_ok = bosun_ui::this_pc_view::usage_level(0.10) == "normal"
+        && bosun_ui::this_pc_view::usage_level(0.85) == "warn"
+        && bosun_ui::this_pc_view::usage_level(0.949) == "warn"
+        && bosun_ui::this_pc_view::usage_level(0.95) == "danger"
+        && bosun_ui::this_pc_view::usage_level(1.0) == "danger";
+    let drive_ok = !drive_snapshot.drives.is_empty()
+        && drive_snapshot.list_ms < 50
+        && sized > 0
+        && ratios_ok
+        && levels_ok;
+    checks.push(check(
+        "drives: 卷枚举（快速层 < 50 ms、Ready 卷给得出总量）",
+        drive_ok,
+        format!(
+            "drives={} ready={} sized={} listMs={} volumeMs={} totalMs={} first={:?}",
+            drive_snapshot.drives.len(),
+            ready,
+            sized,
+            drive_snapshot.list_ms,
+            drive_snapshot.volume_ms,
+            drive_total_ms,
+            drive_snapshot
+                .drives
+                .first()
+                .map(|drive| (drive.letter, drive.kind.as_str(), drive.state.as_str()))
+        ),
+    ));
+
+    // 40. M3b：回收站（$I 元数据解析 + 命名空间枚举可调用）。
+    //
+    // $I 的 V2 布局是"8 字节版本 + 8 字节大小 + 8 字节 FILETIME + 4 字节字符数 + UTF-16 路径"；
+    // 这里造一份合成元数据，断言原路径/大小/时间三项都解析对了。再真枚举一次回收站：
+    // 空回收站也必须是 Ok（不能因为"没东西"就报错，界面靠它区分"空"与"读失败"）。
+    let mut info = Vec::new();
+    info.extend_from_slice(&2u64.to_le_bytes());
+    info.extend_from_slice(&4096u64.to_le_bytes());
+    let deleted_filetime: u64 = 133_000_000_000_000_000;
+    info.extend_from_slice(&deleted_filetime.to_le_bytes());
+    let original = "D:\\Temp\\Bosun-Test\\recycled.txt";
+    let mut wide: Vec<u16> = original.encode_utf16().collect();
+    wide.push(0);
+    info.extend_from_slice(&(wide.len() as u32).to_le_bytes());
+    for unit in &wide {
+        info.extend_from_slice(&unit.to_le_bytes());
+    }
+    let parsed = bosun_win::recycle::parse_info(&info);
+    let recycle_list = bosun_win::recycle::list();
+    let meta_ok = matches!(&parsed, Some(meta)
+        if meta.original_path == original
+            && meta.size == 4096
+            && meta.deleted_ms > 0);
+    checks.push(check(
+        "recycle: $I 元数据解析 + 命名空间枚举",
+        meta_ok && recycle_list.is_ok(),
+        match (&parsed, &recycle_list) {
+            (Some(meta), Ok(items)) => format!(
+                "path={:?} size={} deletedText={} items={}",
+                meta.original_path,
+                meta.size,
+                bosun_win::recycle::format_unix_ms(meta.deleted_ms),
+                items.len()
+            ),
+            (None, _) => "parse_info 返回 None".to_string(),
+            (_, Err(err)) => format!("recycle::list 失败: {err}"),
+        },
+    ));
+
+    // 41. M3b：导航树（父链归一化 + 懒加载只枚举一层）。
+    //
+    // 父链是"自动展开到当前目录"的唯一依据：大小写与斜杠都归一化后才能与 expanded 对上。
+    // 懒加载用真目录验证：建一个带子目录与文件的临时目录，只应看到子目录。
+    let nav_dir = TempDir::new("nav-tree");
+    let _ = std::fs::create_dir_all(nav_dir.path.join("child-a"));
+    let _ = std::fs::create_dir_all(nav_dir.path.join("child-b"));
+    let _ = std::fs::write(nav_dir.path.join("file.txt"), b"x");
+    let chain = bosun_ui::nav_tree::ancestor_keys("d:/temp/bosun-test/x");
+    let children = bosun_ui::nav_tree::children_for(&nav_dir.path.to_string_lossy());
+    let child_names: Vec<String> = children
+        .as_ref()
+        .map(|list| list.iter().map(|child| child.name.clone()).collect())
+        .unwrap_or_default();
+    let chain_ok = chain
+        == vec![
+            "d:\\".to_string(),
+            "d:\\temp".to_string(),
+            "d:\\temp\\bosun-test".to_string(),
+            "d:\\temp\\bosun-test\\x".to_string(),
+        ];
+    let lazy_ok = child_names == vec!["child-a".to_string(), "child-b".to_string()];
+    checks.push(check(
+        "navTree: 父链归一化 + 懒加载只枚举一层",
+        chain_ok && lazy_ok,
+        format!("chain={chain:?} children={child_names:?}"),
+    ));
+
     // 菜单对象与宿主窗口必须在退出前收掉：第三方 IContextMenu 在进程退出路径上
 
     // Release 会阻塞（自检实测 45s 仍未退出），显式释放后退出是即时的。

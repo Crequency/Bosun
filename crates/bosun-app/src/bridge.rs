@@ -196,6 +196,20 @@ pub enum UiCommand {
         index: Option<usize>,
         respond: Responder,
     },
+    /// M3b：左栏（切视图 / 新开页签 / 展开 / 固定）。
+    Nav {
+        action: String,
+        view: Option<String>,
+        path: Option<String>,
+        target: Option<String>,
+        respond: Responder,
+    },
+    /// M3b：回收站（列出 / 还原 / 逐项删除 / 清空）。
+    Recycle {
+        action: String,
+        index: Option<usize>,
+        respond: Responder,
+    },
     Quit {
         respond: Responder,
     },
@@ -361,6 +375,24 @@ pub enum Request {
         mode: Option<String>,
         #[serde(default)]
         text: Option<String>,
+        #[serde(default)]
+        index: Option<usize>,
+    },
+    /// M3b：左栏。action = activateView | openTab | expand | collapse | navigate | pin。
+    Nav {
+        action: String,
+        #[serde(default)]
+        view: Option<String>,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        target: Option<String>,
+    },
+    /// M3b：驱动器列表。与左栏「此电脑」同数据源（bosun-win::drives）。
+    Drives,
+    /// M3b：回收站。action = list | restore | remove | clear | confirm | cancel。
+    Recycle {
+        action: String,
         #[serde(default)]
         index: Option<usize>,
     },
@@ -863,6 +895,90 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 commands,
             )
         }
+        Request::Nav {
+            action,
+            view,
+            path,
+            target,
+        } => {
+            let action = action.trim().to_ascii_lowercase();
+            if !matches!(
+                action.as_str(),
+                "activateview" | "view" | "opentab" | "expand" | "collapse" | "navigate" | "pin"
+            ) {
+                return error_json(format!(
+                    "nav action must be activateView|openTab|expand|collapse|navigate|pin, got {action}"
+                ));
+            }
+            dispatch(
+                |respond| UiCommand::Nav {
+                    action,
+                    view,
+                    path,
+                    target,
+                    respond,
+                },
+                commands,
+            )
+        }
+        // 驱动器查询**不进主线程**：它会真的碰设备（空光驱、掉线网络盘），
+        // 而管道线程本来就在等这一条命令，界面不该陪着等。
+        Request::Drives => {
+            let started = Instant::now();
+            let snapshot = bosun_win::drives::refresh();
+            let enumerate_ms = started.elapsed().as_millis() as u64;
+            let drives: Vec<Value> = snapshot
+                .drives
+                .iter()
+                .map(|drive| {
+                    json!({
+                        "letter": drive.letter.to_string(),
+                        "root": drive.root,
+                        "kind": drive.kind.as_str(),
+                        "typeLabel": drive.kind.label(),
+                        "label": drive.label,
+                        "fs": drive.file_system,
+                        "used": drive.used(),
+                        "total": drive.total,
+                        "free": drive.free,
+                        // 占用比给「与资源管理器一致」这条验收用（百分比）。
+                        "usedPercent": drive.used_ratio().map(|ratio| (ratio * 1000.0).round() / 10.0),
+                        "state": drive.state.as_str(),
+                        "note": drive.note,
+                    })
+                })
+                .collect();
+            result_json(json!({
+                "count": drives.len(),
+                "drives": drives,
+                "enumerateMs": enumerate_ms,
+                "listMs": snapshot.list_ms,
+                "volumeMs": snapshot.volume_ms,
+                "generatedMs": snapshot.generated_ms,
+            }))
+        }
+        Request::Recycle { action, index } => {
+            let action = action.trim().to_ascii_lowercase();
+            if !matches!(
+                action.as_str(),
+                "list" | "restore" | "remove" | "clear" | "confirm" | "cancel"
+            ) {
+                return error_json(format!(
+                    "recycle action must be list|restore|remove|clear|confirm|cancel, got {action}"
+                ));
+            }
+            if matches!(action.as_str(), "restore" | "remove") && index.is_none() {
+                return error_json(format!("recycle {action} needs index"));
+            }
+            dispatch(
+                |respond| UiCommand::Recycle {
+                    action,
+                    index,
+                    respond,
+                },
+                commands,
+            )
+        }
         Request::Quit => dispatch(|respond| UiCommand::Quit { respond }, commands),
     }
 }
@@ -916,6 +1032,11 @@ pub async fn pump(
                     run_root(cx, window, |root, _window, _cx| root.layout_summary())
                 {
                     runtime.set_layout_summary(summary);
+                }
+                // 左栏与页签类型的快照与 layoutSummary 同一次落地：脚本读到的
+                // state.leftView / tabKinds / drives 不会比外壳状态晚一帧。
+                if let Ok(left) = run_root(cx, window, |root, _window, _cx| root.left_state()) {
+                    runtime.set_left_state(left);
                 }
                 let _ =
                     respond.send(json!({ "ok": true, "state": runtime.snapshot() }).to_string());
@@ -1161,6 +1282,40 @@ pub async fn pump(
                         window,
                         cx,
                     )
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::Nav {
+                action,
+                view,
+                path,
+                target,
+                respond,
+            } => {
+                let reply = match run_root(cx, window, |root, _window, cx| {
+                    root.probe_nav(
+                        &action,
+                        view.as_deref(),
+                        path.as_deref(),
+                        target.as_deref(),
+                        cx,
+                    )
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::Recycle {
+                action,
+                index,
+                respond,
+            } => {
+                let reply = match run_root(cx, window, |root, _window, cx| {
+                    root.probe_recycle(&action, index, cx)
                 }) {
                     Ok(Ok(value)) => result_json(value),
                     Ok(Err(err)) | Err(err) => error_json(err),

@@ -236,3 +236,196 @@ M3a 只做了"按树渲染 + 工具栏切分/关闭"，**中央区内部的分�
    （探针已用同一段 `handle_shortcut_keys` 覆盖了匹配逻辑，真实按键只多一层 GPUI 事件派发。）
 4. **左侧栏三个视图**点击切换（导航树/此电脑/回收站），切换后重开应用应保持。
 5. Mica/acrylic 材质与圆角：窗口截屏拿不到 DWM 材质，只能人眼看（见 AGENTS §2）。
+
+## 11. M3b：左栏三视图真内容 + 中央区虚拟页签（2026-12-12）
+
+> 目标：左栏从"三个占位"变成真内容（目录树 / 快速访问 / 此电脑），并让中央区页签能承载
+> thispc: 与 recycle: 这两种非文件系统位置。中途按用户要求改过两次方向，下面是最终形态。
+
+### 11.1 落地范围
+
+| 层 | 文件 | 内容 |
+|---|---|---|
+| win | crates/bosun-win/src/drives.rs（新） | 卷枚举：快速层（GetLogicalDrives + GetDriveTypeW）+ 卷层（GetVolumeInformationW + GetDiskFreeSpaceExW），4 秒缓存，后台刷新线程（BelowNormal） |
+| win | crates/bosun-win/src/places.rs（新） | 六个已知文件夹（桌面/下载/文档/图片/音乐/视频），走 SHGetKnownFolderPath |
+| win | crates/bosun-win/src/recycle.rs（扩） | list（回收站命名空间 + $I 元数据）、empty（SHEmptyRecycleBinW）、remove（逐项永久删除）、parse_info、本地时间格式化 |
+| ui | crates/bosun-ui/src/nav_tree.rs（新） | 目录树模型：扁平 Vec<NavRow>、懒加载（每次展开只枚举一层）、父链自动展开、uniform_list 渲染 |
+| ui | crates/bosun-ui/src/left_sidebar.rs（新） | 左栏三视图容器：视图切换、各视图滚动位置、侧车持久化、驱动器快照落地 |
+| ui | crates/bosun-ui/src/this_pc_view.rs（新） | 中央区此电脑页（64px 卡片）+ 左栏紧凑版（40px 一行） |
+| ui | crates/bosun-ui/src/recycle_view.rs（新） | 中央区回收站页：列表 / 还原 / 逐项删除 / 清空 + 确认浮层 |
+| ui | crates/bosun-ui/src/file_panel.rs（改） | parse_location 接受 thispc:/recycle:；begin_load 虚拟位置分支；tab_title 中文标题；new_tab_at；render_pane 虚拟页签走 render_virtual_pane（无工具条） |
+| ui | crates/bosun-ui/src/{shell,root,status_bar}.rs（改） | 三个视图按钮；左栏状态与探针；状态栏"此电脑/回收站"页签文案 |
+| app | crates/bosun-app/src/{bridge,runtime,selftest}.rs | nav/drives/recycle 探针、state.leftView 与 tabKinds、自检 38 → 41 |
+
+### 11.2 左栏三个视图（用户指定的最终结构）
+
+| tab | 内容 | 点击行为 |
+|---|---|---|
+| 目录树 | 只有树。驱动器根是根节点，展开才枚举那一层；当前目录自动展开父链并高亮，并把它滚进视口 | 中央区新开页签 |
+| 快速访问 | 此电脑 / 回收站两个虚拟位置入口 + 桌面/下载/文档/图片/音乐/视频 + 固定项 | 同上（thispc: / recycle: / fs:…） |
+| 此电脑 | 驱动器紧凑版：盘符 + 卷标 + 3px 占用条 + "NTFS · 剩 N GB"；180px 宽仍然可读 | 导航到该盘根目录（新页签） |
+
+- 左栏视图的真值在 shell.left.view；但 M3a 的 SidebarLayout::sanitized 只认
+  nav|thispc|recycle（core 不在本轮可改范围），所以落盘做了一次槽位映射：
+  tree → nav、thispc → thispc、quickaccess → recycle。读取用反向映射，
+  对外（state.leftView）始终是 tree|quickaccess|thispc。
+- 滚动位置与固定项写在侧车 left-sidebar.json（与 session.json 同目录）：
+  "scroll": {"tree": 968.0}, "pinned": []。重启后精确恢复（见 11.6 第 4 条）。
+
+### 11.3 中央区页签：三种 location
+
+fs: / thispc: / recycle: 都由 FilePanel 的 location 承载，页签、历史、会话共用一套。
+
+- begin_load 对虚拟位置只清空列表模型、不建枚举器；页面数据由 root.poll_all 在主线程预热
+  （打开 thispc: 页签才叫一次卷查询，打开 recycle: 才拉一次列表）。
+- render_pane 对虚拟位置走 render_virtual_pane：页签栏 + 页面本体，没有工具条
+  （视图/排序/过滤/分栏对一个没有列表的页面只会误导）。
+- 页签标题：thispc: → 此电脑，recycle: → 回收站；状态栏对虚拟页签显示页面名而不是"0 个项目 · 详情"。
+
+
+### 11.4 为什么不会重演 Qt 的 ThisPcView 卡死（归档缺陷第 0 条）
+
+Qt 线 ThisPcView.qml 里是三个 Repeater { model: view.model }（文件夹组/设备组/网络组各一个，
+靠 visible 过滤）：进 10 万项目录时，QML 会为**模型里的每一项**建三份委托 —— 30 万个对象，
+界面直接冻住。根因是"把整个目录模型当成此电脑页的数据源"。
+
+这次的三条对策是结构性的，不是调优：
+
+1. **此电脑的数据源里根本没有目录内容**：行数 = 盘符数量（本机 6，上限 26）；每行的字段只来自
+   四个"问一句就回来"的 Win32 调用，不递归、不遍历目录树。
+2. **卷查询与 UI 解耦**：GetVolumeInformationW / GetDiskFreeSpaceExW 会真的碰设备（空光驱、
+   掉线网络映射可能卡几秒），所以它们只在 drives::spawn_refresh 的后台线程跑；UI 读
+   drives::cached()（不看有效期），主线程零系统调用。
+3. **目录树是懒加载的扁平向量**：NavTree::rows() 只包含"已展开的节点"，uniform_list 只渲染
+   可视区间；展开一个目录 = 后台枚举**一层**子目录（bosun_core::enumerate_fs，已是 10 万项快路径），
+   并过滤隐藏/系统目录。
+
+实测证据：导航进 D:\Temp\Bosun-Test\big10w（10 万项、0 个子目录）后，中央列表 100000 项照常显示，
+树的可见行只从 121 涨到 122（多出 big10w 这一行 + 一行"（空）"）。
+
+### 11.5 探针
+
+~~~json
+{"cmd":"nav","action":"activateView","view":"tree|quickaccess|thispc"}
+{"cmd":"nav","action":"openTab","target":"recycle:|thispc:|fs:D:/Temp"}
+{"cmd":"nav","action":"expand","path":"D:/Temp"}
+{"cmd":"nav","action":"collapse","path":"D:/Temp"}
+{"cmd":"nav","action":"navigate","target":"fs:D:/Temp"}   兼容：导航当前页签
+{"cmd":"nav","action":"pin","path":"D:/Temp"}            固定项（侧车持久化）
+{"cmd":"drives"}
+{"cmd":"recycle","action":"list|restore|remove|confirm|cancel","index":0}
+{"cmd":"recycle","action":"clear"}                       只打开确认浮层（不执行）
+~~~
+
+- drives 在**管道线程**上跑，不进主线程：它要真的碰设备，界面不该陪着等。返回
+  {count,drives[],enumerateMs,listMs,volumeMs,generatedMs}，每个盘带
+  letter/label/fs/used/total/free/usedPercent/kind/state/note。
+- recycle list 走同步调用（探针要的是"此刻到底有什么"，后台结果会晚一帧）；restore 提交到
+  M2c 的 file_ops 队列并返回 opId；clear/remove 先开确认浮层，confirm 才真执行 ——
+  验收要求"清空前有确认"，探针必须能证明这一步真的存在。
+- state 追加 leftView（tree|quickaccess|thispc）、tabKinds（fs|thispc|recycle 数组）、
+  activeTabKind、navTree{visibleRows,expanded,current}、drives[]（前 10 个）、drivesQueried、
+  leftScroll{nav/quickaccess/thispc/recycle}、recycle{count,selected,confirm,loading,loaded,error,status}。
+
+
+### 11.6 实测（2026-12-12，--debug-pipe bosun-m3b --session-dir D:\Temp\Bosun-Test\m3b-session）
+
+1. **驱动器**（{"cmd":"drives"}，本机 6 个盘符 = C/D/E/F/G/H）：
+
+| 盘 | 类型 | 卷标 | 文件系统 | 总量 | 剩余 | 占用 | 状态 |
+|---|---|---|---|---|---|---|---|
+| C: | fixed | System | NTFS | 1999248551936 | 523831287808 | 73.8% | ready |
+| D: | fixed | Development | NTFS | 2000397791232 | 845917470720 | 57.6% | ready |
+| E: | **remote** | Storage | NTFS | 4395355865088 | 4046276259840 | 7.9% | ready |
+| F: | removable | — | — | — | — | — | nomedia（空读卡器，ERROR_NOT_READY 21） |
+| G: | fixed | Games | NTFS | 2048406843392 | 563241041920 | 72.5% | ready |
+| H: | removable | — | — | — | — | — | nomedia（ERROR_INVALID_PARAMETER 87） |
+
+   与 Get-CimInstance Win32_LogicalDisk（资源管理器"此电脑"同口径）逐项对照：总量**完全相等**；
+   剩余相差 1.6 MB（C:）/ 137 MB（D:），是两次调用之间系统本身的写入，远小于 1 GB 或 1% 的判据。
+   枚举耗时：enumerateMs = 6–11 ms、listMs = 0 ms、volumeMs = 6–11 ms —— **< 50 ms 达标**，
+   "把盘符列出来"这一层单独可查（listMs 恒为 0）。
+2. **回收站**：{"cmd":"recycle","action":"list"} 返回 **665 项**，同期
+   (New-Object -ComObject Shell.Application).Namespace(10).Items().Count 也是 **665**
+   （含文件夹与跨卷条目）。$I 元数据解析出的原路径 / 删除时间 / 大小与资源管理器一致，
+   例如 C:\Users\Public\Desktop\Absentia.lnk · 2026-12-12 13:53 · 859 B。
+   list 同步耗时 126–150 ms（665 项）；界面走后台线程，不占主线程。
+3. **回收站还原**：在 D:\Temp\Bosun-Test\m3b-recycle-test 造一个 recycle2.txt → fileOp delete
+   进回收站 → recycle list（count 665 → 666）→ recycle restore index=0 → fileOpWait 回
+   last.kind = restore / ok = true → 文件回到原路径，内容 payload-m3b-2 完好。
+4. **重启恢复**：左栏视图写进 session.json 的 shell.left.view（本机实测三次往返：
+   tree → thispc → quickaccess 都正确恢复，state.leftView 与界面 tab 高亮一致）；
+   树的滚动偏移写在侧车（scroll.tree = 968.0），重启后 state.leftScroll.tree = 968
+   与关闭前一致 —— 它会和"滚到当前目录"打架，所以首帧让精确偏移赢一次（suppress_reveal），
+   之后的导航照常滚到目标行。
+5. **树懒加载**：nav expand D:/Temp 只枚举这一层；导航到 10 万项目录 big10w 后
+   navTree.visibleRows 121 → 122（100000 个**文件**不产生树节点），自动展开链
+   [d:\, d:\temp, d:\temp\bosun-test, d:\temp\bosun-test\big10w]，当前节点高亮并滚进视口。
+
+截图（D:\Temp\Bosun-Test\）：
+
+| 截图 | 观察到的 |
+|---|---|
+| m3b-nav.png | 左栏"目录树"视图：树从当前目录所在层展开并高亮 m2c-src；中央区是 fs: 页签（工具条正常） |
+| m3b-quickaccess.png | 左栏"快速访问"：此电脑 / 回收站 + 桌面/下载/文档/图片/音乐/视频 |
+| m3b-left-thispc.png | 左栏"此电脑"紧凑版：System (C:) 1.34TB/1.82TB · 剩 488 GB · NTFS；F:/H: 显示"无光盘" |
+| m3b-left-180.png | 左栏拉到 180 宽：三视图名字、盘符、占用条都还在，标签按需省略 |
+| m3b-thispc.png | 中央区 thispc: 页签：六个驱动器卡片（占用条 + 剩余 + 文件系统），没有工具条 |
+| m3b-recycle.png | 中央区 recycle: 页签：665 项，还原/删除/清空/刷新，两行一条（名字+时间 / 原路径+大小） |
+| m3b-recycle-confirm.png | 清空确认浮层：红框卡片 + 默认焦点在"取消" + "Enter 取消 · Tab 换到清空" |
+
+
+### 11.7 自检 38 → 41
+
+1. **drives: 卷枚举（快速层 < 50 ms、Ready 卷给得出总量）**：至少一个盘符、list_ms < 50、
+   至少一个 Ready 卷有总量、占用比都在 0–1；并断言占用条阈值函数
+   usage_level(0.10)=normal / 0.85=warn / 0.949=warn / 0.95=danger / 1.0=danger。
+2. **recycle: $I 元数据解析 + 命名空间枚举**：造一份 V2 格式的 $I（版本/大小/FILETIME/字符数/UTF-16 路径），
+   断言解析出的原路径、大小、时间都对；再真枚举一次回收站（空回收站也必须是 Ok）。
+3. **navTree: 父链归一化 + 懒加载只枚举一层**：ancestor_keys("d:/temp/bosun-test/x") 得到
+   [d:\, d:\temp, d:\temp\bosun-test, d:\temp\bosun-test\x]；在临时目录里建两个子目录 + 一个文件，
+   children_for 只返回两个子目录（文件不产生树节点）。
+
+### 11.8 坑（按踩到的顺序）
+
+1. **tool read 对大文件会截断**（实测 file_panel.rs 3810 行只回 1388 行、bridge.rs 只回 1332 行），
+   于是"读全文 → 改 → 写回"把文件尾巴吃掉过两次。教训：**大文件只用 edit 做锚点替换**，
+   绝不 read 全文再 write；看到 unclosed delimiter 就是被截断了，git checkout -- 之后按锚点重做。
+2. **GetVolumeInformationW 对空读卡器返回 87 而不是 21**：F: 回 ERROR_NOT_READY(21)、
+   H: 回 ERROR_INVALID_PARAMETER(87)。只对 removable/cdrom 把两个码都当"无介质"，
+   固定盘仍算"不可用"。
+3. **SHGDN_NORMAL 对部分回收站条目返回完整路径**（刚删除、原目录还在的条目）：名字列会出现一整条
+   D:\Temp\…\xxx.txt。解法：名字里含分隔符时改用 $I 原路径的最后一段。
+4. **scroll_to_item 与"恢复滚动"打架**：重启时既想恢复用户上次的偏移、又想滚到当前目录，
+   两个都要就必然有一方被顶掉。最终让侧车里的精确偏移赢一次（suppress_reveal）。
+5. **空闲时窗口不出帧**：恢复滚动要在"第二帧"才落得上，而 notify 不一定会再来一帧 ——
+   poll 里对"还有待应用的滚动"主动催帧。
+6. **recycle::restore 的原始路径参数其实没被用到**：它只按 $R 文件名匹配条目。所以 $I 缺失
+   （原路径未知）的条目也能还原，界面不用禁用"还原"。
+
+### 11.9 妥协与已知限制（如实）
+
+1. **误回滚过 lead 的 file_panel 改动一次**：用 git checkout 恢复被截断的文件时，把"去掉中央内容区
+   高亮边框"那处一并回滚了；已按 diff 原文重新应用（let _ = active; + 删掉 border_1/border_color），
+   当前代码里没有描边。
+2. **左栏视图在会话里是槽位映射**（tree→nav、quickaccess→recycle）：core 的
+   SidebarLayout::sanitized 只认三个值，本轮不可改 core。想让 session.json 直接可读，
+   需要在 core 里扩这两个值（下轮一行改动）。
+3. **控制面板 / 网络没有加进快速访问**：它们是 Shell 命名空间（CLSID），而中央区页签目前只解析
+   fs: / thispc: / recycle:。加它们要先有第四种 location。
+4. **固定项只有探针入口**（nav pin）：原生 Shell 菜单不接受插入自有菜单项，右键固定要做自绘菜单。
+   固定项本身会持久化并渲染在快速访问里。
+5. **中央区两个 recycle: 页签共享同一份回收站状态**（与资源管理器一致 —— 回收站是全局视图）。
+6. **recycle: 页签不响应 F5**：F5 走 FilePanel，虚拟页签没有枚举器；页面上有"刷新"按钮，
+   探针用 recycle list。
+7. **驱动器行没有真图标**：左栏与中央区都用字符（▤/▣）。M2a 的 Shell 图标线程只服务文件列表。
+8. **$I 缺失的条目大小显示为空**（不写 0 B）。
+9. **占用条配色**：本机没有 ≥85% 的卷，琥珀/红只在自检里断言阈值函数，界面上暂时看不到。
+
+### 11.10 需要人眼/真键盘确认的部分
+
+1. 三视图切换（点页头三个按钮）与重启后的高亮恢复。
+2. 左栏点击目录/驱动器/此电脑/回收站 → 中央区**新增**页签（探针 openTab 走同一段代码，
+   但"点击"这条链路只有真鼠标能证明）。
+3. 树节点右键 → 原生目录菜单（show_background）；菜单里执行"新建"后树会自动刷新那一层。
+4. 回收站"还原/删除/清空"三个按钮与确认浮层的键盘（Enter / Tab / Esc）。
