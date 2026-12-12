@@ -46,6 +46,8 @@ pub struct RuntimeState {
     logical_rect: Mutex<Option<RectLogical>>,
     pane_count: AtomicUsize,
     panel: Mutex<Option<PanelMetrics>>,
+    /// M3a：左右侧栏/下栏/窗格/页签的快照（`state.layoutSummary`）。
+    layout_summary: Mutex<Option<Value>>,
     /// 最近一次 contextMenu query 的菜单项数（探针断言"菜单非空"）。
     context_menu_items: AtomicUsize,
     /// 最近一次 contextMenu invoke 的耗时（Shell 命令执行可能拉起对话框，单独计时）。
@@ -66,6 +68,7 @@ impl RuntimeState {
             logical_rect: Mutex::new(None),
             pane_count: AtomicUsize::new(1),
             panel: Mutex::new(None),
+            layout_summary: Mutex::new(None),
             context_menu_items: AtomicUsize::new(0),
             last_invoke_ms: AtomicU64::new(0),
             drop_probe_count: AtomicUsize::new(0),
@@ -100,6 +103,19 @@ impl RuntimeState {
     /// 文件面板的快照在 `state` 命令里现取（主线程），这里只做一次交接口。
     pub fn set_panel(&self, metrics: PanelMetrics) {
         *self.panel.lock().expect("runtime panel poisoned") = Some(metrics);
+    }
+
+    /// `layoutSummary` 与 `paneCount` 从同一份快照落地：两个字段不可能各说各话。
+    pub fn set_layout_summary(&self, summary: Value) {
+        let panes = summary
+            .get("paneCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(1) as usize;
+        self.pane_count.store(panes, Ordering::Relaxed);
+        *self
+            .layout_summary
+            .lock()
+            .expect("runtime layout_summary poisoned") = Some(summary);
     }
 
     pub fn set_context_menu_items(&self, count: usize) {
@@ -148,6 +164,12 @@ impl RuntimeState {
             .expect("runtime panel poisoned")
             .clone()
             .unwrap_or_default();
+        let layout_summary = self
+            .layout_summary
+            .lock()
+            .expect("runtime layout_summary poisoned")
+            .clone()
+            .unwrap_or(Value::Null);
         // 队列状态自己带锁，直接问它：state 与 fileOpState 于是不可能各说各话。
         let io = bosun_win::file_ops::snapshot();
         // 撤销栈同理：undoState 与 state.undoDepth 读的是同一份快照。
@@ -163,6 +185,8 @@ impl RuntimeState {
             "backdrop": "acrylic",
             "dataDir": self.data_dir.clone(),
             "paneCount": self.pane_count.load(Ordering::Relaxed),
+            // --- M3a 外壳：左右栏宽度/可见性、下栏、窗格与页签数 ---
+            "layoutSummary": layout_summary,
             "uiBackend": UI_BACKEND,
             "version": VERSION,
             // --- M1 文件列表字段：名字与 Qt 版 state 对齐 ---

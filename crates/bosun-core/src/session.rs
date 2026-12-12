@@ -1,13 +1,14 @@
-//! `session.json`：窗口几何 + 每个窗格的位置/视图/滚动/选中。
+//! session.json：窗口几何 + 分栏树 + 外壳 + 每个页签的位置/视图/滚动/选中/历史。
 //!
-//! 旧线（v0.3.1 Qt）的会话是 QML 直接 `session.save(QVariantMap)` 写出来的，
-//! 形状是 `{ "layout": { "panes": { "p1": { "tabs": [...], "locationUri": ...,
-//! "viewMode": ..., "zoomLevel": ..., "thisPcRatio": ... } }, ... }, "window": {...},
-//! "sidebars": {...} }`。M0 的 Rust 骨架则用 `panes: [PaneState]` 数组。
+//! 旧线（v0.3.1 Qt）的会话是 QML 直接 session.save(QVariantMap) 写出来的，形状是
+//! { "layout": { "tree": {...}, "panes": { "p1": { "tabs": [...], "locationUri": ...,
+//! "viewMode": ..., "zoomLevel": ..., "thisPcRatio": ... } }, "activePaneId": ... },
+//! "window": {...}, "sidebars": {"nav": 280, "tool": 0} }。
+//! M1a 的 Rust 骨架则用 panes: [PaneState] 数组，且一个窗格只有一个页签。
 //!
-//! 兼容策略：**先按新结构反序列化，失败或关键字段缺失时再逐字段读旧结构**；
-//! 任何读不出来的字段回落到默认值，绝不因为一个坏字段丢弃整份会话（这是
-//! 升到 v1.0.0-alpha 时用户布局不能丢的硬约束）。
+//! 兼容策略：先按新结构反序列化，失败或关键字段缺失时再逐字段读旧结构；任何读不出来的
+//! 字段回落到默认值，绝不因为一个坏字段丢弃整份会话（这是升到 v1.0.0-alpha 时用户布局
+//! 不能丢的硬约束）。M3 起还要能把 M1a 的单窗格单页签会话"升级"成带页签的结构。
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -15,6 +16,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::layout::{LayoutNode, ShellLayout, MAX_PANES, MIN_RATIO};
 use crate::location::Location;
 use crate::sort::{SortKey, SortSpec};
 
@@ -25,7 +27,13 @@ use crate::sort::{SortKey, SortSpec};
 /// 所以这个取舍不会让任何既有会话变差。
 pub const SESSION_SELECTION_LIMIT: usize = 2048;
 
-/// 主窗口几何，逻辑像素（与旧 QML 的 `root.x/width` 同单位）。
+/// 单个页签保留的历史条数上限。
+///
+/// 历史是"后退/前进"的全部状态，理论上可以无限长；但会话是每次操作都可能重写的文件，
+/// 64 条（足够回溯一整轮浏览）让最坏体积可控。
+pub const SESSION_HISTORY_LIMIT: usize = 64;
+
+/// 主窗口几何，逻辑像素（与旧 QML 的 root.x/width 同单位）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct WindowState {
@@ -83,12 +91,13 @@ impl WindowState {
     }
 }
 
-/// 一个页签（窗格）的状态。
+/// 一个页签的持久状态：位置、视图、滚动、选中、排序、以及**自己的**后退/前进历史。
+///
+/// 历史存 Location URI 序列：位置从 Location 派生出来的值必须保持 URI 形式
+/// （Qt 线踩过"URI 塞进 path 字段"的坑，见 tabbed_directory.h 的约定）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub struct PaneState {
-    pub id: String,
-    /// Location URI，见 `bosun_core::Location`。
+pub struct TabState {
     pub location: String,
     pub view_mode: String,
     /// 垂直滚动位置（逻辑像素，向下为正）。
@@ -97,6 +106,207 @@ pub struct PaneState {
     pub selected: Vec<String>,
     pub sort_key: String,
     pub sort_descending: bool,
+    /// 历史（Location URI），history_index 指向当前项，-1 = 还没导航过。
+    pub history: Vec<String>,
+    pub history_index: i64,
+}
+
+impl Default for TabState {
+    fn default() -> Self {
+        Self {
+            location: "thispc:".to_string(),
+            view_mode: "details".to_string(),
+            scroll_offset: 0.0,
+            selected: Vec::new(),
+            sort_key: "name".to_string(),
+            sort_descending: false,
+            history: Vec::new(),
+            history_index: -1,
+        }
+    }
+}
+
+impl TabState {
+    pub fn new(location: impl Into<String>) -> Self {
+        Self {
+            location: location.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn view_mode(&self) -> &'static str {
+        match self.view_mode.as_str() {
+            "icons" => "icons",
+            _ => "details",
+        }
+    }
+
+    pub fn set_view_mode(&mut self, mode: &str) {
+        self.view_mode = if mode == "icons" { "icons" } else { "details" }.to_string();
+    }
+
+    pub fn sort_spec(&self) -> SortSpec {
+        let key = SortKey::parse(&self.sort_key).unwrap_or(SortKey::Name);
+        SortSpec {
+            key,
+            descending: self.sort_descending,
+            folders_first: true,
+        }
+    }
+
+    /// 记一次导航：截断前进分支后追加，超长时丢最旧的一条。
+    pub fn push_history(&mut self, location: &str) {
+        if self.history.is_empty() {
+            self.history.push(location.to_string());
+            self.history_index = 0;
+            return;
+        }
+        let keep_to = (self.history_index + 1).clamp(0, self.history.len() as i64) as usize;
+        self.history.truncate(keep_to);
+        if self.history.last().map(String::as_str) == Some(location) {
+            self.history_index = self.history.len() as i64 - 1;
+            return;
+        }
+        self.history.push(location.to_string());
+        if self.history.len() > SESSION_HISTORY_LIMIT {
+            let excess = self.history.len() - SESSION_HISTORY_LIMIT;
+            self.history.drain(0..excess);
+        }
+        self.history_index = self.history.len() as i64 - 1;
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        self.history_index > 0
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        self.history_index >= 0 && (self.history_index as usize + 1) < self.history.len()
+    }
+
+    /// 后退/前进目标；不改 index（由调用方在导航成功后写入）。
+    pub fn back_target(&self) -> Option<&str> {
+        if !self.can_go_back() {
+            return None;
+        }
+        self.history.get((self.history_index - 1) as usize).map(String::as_str)
+    }
+
+    pub fn forward_target(&self) -> Option<&str> {
+        if !self.can_go_forward() {
+            return None;
+        }
+        self.history.get((self.history_index + 1) as usize).map(String::as_str)
+    }
+
+    fn from_value(value: &Value) -> Self {
+        let mut tab = TabState::default();
+        let Some(object) = value.as_object() else {
+            return tab;
+        };
+        // 位置优先级：locationUri > location > path（v0.3.0 只有裸路径）。
+        let location = object
+            .get("locationUri")
+            .and_then(Value::as_str)
+            .or_else(|| object.get("location").and_then(Value::as_str))
+            .or_else(|| object.get("path").and_then(Value::as_str));
+        if let Some(location) = location {
+            if let Some(normalized) = normalize_location(location) {
+                tab.location = normalized;
+            }
+        }
+        if let Some(mode) = object.get("viewMode").and_then(Value::as_str) {
+            let lower = mode.to_ascii_lowercase();
+            tab.set_view_mode(if lower.contains("icon") || lower.contains("grid") {
+                "icons"
+            } else {
+                "details"
+            });
+        }
+        if let Some(offset) = object.get("scrollOffset").and_then(Value::as_f64) {
+            tab.scroll_offset = offset.max(0.0);
+        }
+        if let Some(selected) = object.get("selected").and_then(Value::as_array) {
+            tab.selected = selected
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .take(SESSION_SELECTION_LIMIT)
+                .collect();
+        }
+        if let Some(key) = object.get("sortKey").and_then(Value::as_str) {
+            if SortKey::parse(key).is_some() {
+                tab.sort_key = key.to_ascii_lowercase();
+            }
+        }
+        if let Some(descending) = object.get("sortDescending").and_then(Value::as_bool) {
+            tab.sort_descending = descending;
+        }
+        if let Some(history) = object.get("history").and_then(Value::as_array) {
+            let mut entries: Vec<String> = history
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(normalize_location)
+                .collect();
+            if entries.len() > SESSION_HISTORY_LIMIT {
+                let excess = entries.len() - SESSION_HISTORY_LIMIT;
+                entries.drain(0..excess);
+            }
+            if !entries.is_empty() {
+                let index = object
+                    .get("historyIndex")
+                    .and_then(Value::as_i64)
+                    .or_else(|| object.get("index").and_then(Value::as_i64))
+                    .unwrap_or(entries.len() as i64 - 1);
+                tab.history = entries;
+                tab.history_index = index.clamp(0, tab.history.len() as i64 - 1);
+            }
+        }
+        tab
+    }
+
+    fn normalize(&mut self) {
+        if self.location.is_empty() {
+            self.location = "thispc:".to_string();
+        }
+        self.scroll_offset = self.scroll_offset.max(0.0);
+        if self.view_mode != "icons" {
+            self.view_mode = "details".to_string();
+        }
+        if SortKey::parse(&self.sort_key).is_none() {
+            self.sort_key = "name".to_string();
+        }
+        if self.history.len() > SESSION_HISTORY_LIMIT {
+            let excess = self.history.len() - SESSION_HISTORY_LIMIT;
+            self.history.drain(0..excess);
+        }
+        if self.history.is_empty() {
+            self.history_index = -1;
+        } else {
+            self.history_index = self
+                .history_index
+                .clamp(0, self.history.len() as i64 - 1);
+        }
+        self.selected.truncate(SESSION_SELECTION_LIMIT);
+    }
+}
+
+/// 一个窗格的状态：id + 若干页签 + 活动页签。
+///
+/// 顶层字段（location/viewMode/scrollOffset/selected/sortKey/sortDescending）继续保留，
+/// 值与活动页签一致：M1a 的会话、探针与旧脚本都还在读它们，去掉等于把兼容面砍掉一半。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PaneState {
+    pub id: String,
+    /// Location URI，见 bosun_core::Location（活动页签的位置）。
+    pub location: String,
+    pub view_mode: String,
+    pub scroll_offset: f64,
+    pub selected: Vec<String>,
+    pub sort_key: String,
+    pub sort_descending: bool,
+    pub tabs: Vec<TabState>,
+    pub active_tab: usize,
 }
 
 impl Default for PaneState {
@@ -109,11 +319,84 @@ impl Default for PaneState {
             selected: Vec::new(),
             sort_key: "name".to_string(),
             sort_descending: false,
+            tabs: vec![TabState::default()],
+            active_tab: 0,
         }
     }
 }
 
 impl PaneState {
+    pub fn new(id: impl Into<String>, tab: TabState) -> Self {
+        let mut pane = PaneState {
+            id: id.into(),
+            ..Self::default()
+        };
+        pane.tabs = vec![tab];
+        pane.active_tab = 0;
+        pane.sync_active_tab();
+        pane
+    }
+
+    /// 保证 tabs 非空、active_tab 合法，并把顶层字段对齐到活动页签。
+    pub fn normalize(&mut self) {
+        if self.tabs.is_empty() {
+            // M1a 的会话没有 tabs：用顶层字段补一个，这正是"逐字段回落"的那一步。
+            self.tabs.push(TabState {
+                location: std::mem::take(&mut self.location),
+                view_mode: std::mem::take(&mut self.view_mode),
+                scroll_offset: self.scroll_offset,
+                selected: std::mem::take(&mut self.selected),
+                sort_key: std::mem::take(&mut self.sort_key),
+                sort_descending: self.sort_descending,
+                ..TabState::default()
+            });
+            self.active_tab = 0;
+        }
+        for tab in &mut self.tabs {
+            tab.normalize();
+        }
+        if self.active_tab >= self.tabs.len() {
+            self.active_tab = 0;
+        }
+        if self.location.is_empty() {
+            self.location = "thispc:".to_string();
+        }
+        if self.view_mode.is_empty() {
+            self.view_mode = "details".to_string();
+        }
+        if self.sort_key.is_empty() {
+            self.sort_key = "name".to_string();
+        }
+        self.sync_active_tab();
+    }
+
+    /// 顶层字段 = 活动页签。所有写路径（保存前、切页签后）都要调它。
+    pub fn sync_active_tab(&mut self) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        self.location = tab.location.clone();
+        self.view_mode = tab.view_mode.clone();
+        self.scroll_offset = tab.scroll_offset;
+        self.selected = tab.selected.clone();
+        self.sort_key = tab.sort_key.clone();
+        self.sort_descending = tab.sort_descending;
+    }
+
+    pub fn active_tab(&self) -> &TabState {
+        debug_assert!(!self.tabs.is_empty(), "PaneState 必须先 normalize");
+        &self.tabs[self.active_tab.min(self.tabs.len().saturating_sub(1))]
+    }
+
+    pub fn active_tab_mut(&mut self) -> &mut TabState {
+        let index = self.active_tab.min(self.tabs.len().saturating_sub(1));
+        &mut self.tabs[index]
+    }
+
+    pub fn tab_count(&self) -> usize {
+        self.tabs.len().max(1)
+    }
+
     pub fn view_mode(&self) -> &'static str {
         match self.view_mode.as_str() {
             "icons" => "icons",
@@ -122,8 +405,7 @@ impl PaneState {
     }
 
     pub fn set_view_mode(&mut self, mode: &str) {
-        self.view_mode = if mode == "icons" { "icons" } else { "details" }
-            .to_string();
+        self.view_mode = if mode == "icons" { "icons" } else { "details" }.to_string();
     }
 
     pub fn sort_spec(&self) -> SortSpec {
@@ -138,6 +420,9 @@ impl PaneState {
     fn from_value(id: &str, value: &Value) -> Self {
         let mut pane = PaneState {
             id: id.to_string(),
+            // tabs 必须从空开始：default 里那一个页签是"新建窗格"用的，
+            // 读盘时若留着它，M1a 的顶层字段就会被它覆盖（normalize 会同步活动页签）。
+            tabs: Vec::new(),
             ..Default::default()
         };
         let Some(object) = value.as_object() else {
@@ -191,6 +476,51 @@ impl PaneState {
         if let Some(descending) = object.get("sortDescending").and_then(Value::as_bool) {
             pane.sort_descending = descending;
         }
+
+        // 页签：Qt 的 tabs 数组；没有就留空，交给 normalize 用顶层字段补。
+        if let Some(tabs) = object.get("tabs").and_then(Value::as_array) {
+            for tab in tabs {
+                if tab.get("location").is_some()
+                    || tab.get("path").is_some()
+                    || tab.get("locationUri").is_some()
+                {
+                    pane.tabs.push(TabState::from_value(tab));
+                }
+            }
+        }
+        if let Some(index) = object.get("activeTab").and_then(Value::as_u64) {
+            pane.active_tab = index as usize;
+        }
+        if pane.tabs.is_empty() {
+            // 顶层字段就是唯一的那个页签；normalize 会把它装进 tabs。
+            pane.active_tab = 0;
+        } else if pane.active_tab >= pane.tabs.len() {
+            pane.active_tab = 0;
+        }
+        // 顶层字段是 M1a 的权威写法（旧脚本与旧测试都只改这里）：只要 JSON 里出现，
+        // 就覆盖活动页签的同名字段，否则"改了顶层、页签还是旧值"会读回陈旧状态。
+        if let Some(tab) = pane.tabs.get_mut(pane.active_tab) {
+            let has = |key: &str| object.get(key).is_some();
+            if has("locationUri") || has("location") || has("path") {
+                tab.location = pane.location.clone();
+            }
+            if has("viewMode") {
+                tab.view_mode = pane.view_mode.clone();
+            }
+            if has("scrollOffset") {
+                tab.scroll_offset = pane.scroll_offset;
+            }
+            if has("selected") {
+                tab.selected = pane.selected.clone();
+            }
+            if has("sortKey") {
+                tab.sort_key = pane.sort_key.clone();
+            }
+            if has("sortDescending") {
+                tab.sort_descending = pane.sort_descending;
+            }
+        }
+        pane.normalize();
         pane
     }
 }
@@ -200,16 +530,22 @@ impl PaneState {
 #[serde(rename_all = "camelCase", default)]
 pub struct Session {
     pub window: WindowState,
+    /// 分栏树（ADR 0006）。只引用 pane id，窗格状态在 panes 里。
+    pub layout: LayoutNode,
     pub panes: Vec<PaneState>,
     pub active_pane: String,
+    /// 左/右侧栏 + 下栏的宽度与可见性。
+    pub shell: ShellLayout,
 }
 
 impl Default for Session {
     fn default() -> Self {
         Self {
             window: WindowState::default(),
+            layout: LayoutNode::single("p1"),
             panes: vec![PaneState::default()],
             active_pane: "p1".to_string(),
+            shell: ShellLayout::default(),
         }
     }
 }
@@ -230,7 +566,7 @@ impl Session {
         Session::from_value(&value)
     }
 
-    /// 把当前会话写到 `path`（原子替换：先写临时文件再 rename）。
+    /// 把当前会话写到 path（原子替换：先写临时文件再 rename）。
     pub fn save(&self, path: &Path) -> io::Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -243,6 +579,33 @@ impl Session {
 
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// 恢复后统一收口：树与窗格对齐、比例夹取、外壳宽度夹取。
+    pub fn normalized(&self) -> Session {
+        let mut session = self.clone();
+        if session.panes.is_empty() {
+            session.panes.push(PaneState::default());
+        }
+        session.panes.truncate(MAX_PANES);
+        for (index, pane) in session.panes.iter_mut().enumerate() {
+            if pane.id.trim().is_empty() {
+                pane.id = format!("p{}", index + 1);
+            }
+            pane.normalize();
+        }
+        reconcile(&mut session.panes, &mut session.layout);
+        session.layout = session.layout.normalized();
+        session.shell = session.shell.sanitized();
+        if !session.layout.contains(&session.active_pane) {
+            session.active_pane = session
+                .layout
+                .leaves()
+                .first()
+                .cloned()
+                .unwrap_or_else(|| session.panes[0].id.clone());
+        }
+        session
     }
 
     fn from_value(value: &Value) -> Session {
@@ -267,6 +630,8 @@ impl Session {
             session.panes = vec![PaneState::default()];
         }
 
+        session.layout = layout_from_value(value).unwrap_or_else(|| layout_from_panes(&session.panes));
+
         let active = value
             .get("activePane")
             .and_then(Value::as_str)
@@ -277,15 +642,138 @@ impl Session {
                     .and_then(Value::as_str)
             });
         session.active_pane = active
-            .filter(|id| session.panes.iter().any(|pane| &pane.id == id))
+            .filter(|id| session.layout.contains(id))
             .map(str::to_string)
-            .unwrap_or_else(|| session.panes[0].id.clone());
+            .unwrap_or_else(|| {
+                session
+                    .layout
+                    .leaves()
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "p1".to_string())
+            });
 
-        session
+        session.shell = shell_from_value(value);
+        session.normalized()
     }
 }
 
-/// 从三种形状里取窗格：新数组、Qt 的 `layout.panes` 对象、更旧的 `leftTabs/rightTabs`。
+/// 树与窗格列表互相补齐：谁少了谁就按另一边重建（数据比比例重要）。
+fn reconcile(panes: &mut Vec<PaneState>, layout: &mut LayoutNode) {
+    let mut leaves = layout.leaves();
+    leaves.retain(|id| !id.trim().is_empty());
+    let no_duplicates = {
+        let mut sorted = leaves.clone();
+        sorted.sort();
+        sorted.dedup();
+        sorted.len() == leaves.len()
+    };
+    let ids: Vec<String> = panes.iter().map(|pane| pane.id.clone()).collect();
+    let aligned = no_duplicates
+        && leaves.len() <= MAX_PANES
+        && leaves.len() == panes.len()
+        && leaves.iter().all(|leaf| ids.contains(leaf));
+    if aligned {
+        return;
+    }
+    *layout = layout_from_panes(panes);
+}
+
+/// 没有树（M1a / v0.3.0 会话）或树坏了时的回落：按窗格顺序横向排开。
+///
+/// 两只窗格各占一半，三只以上按"第一只 1/n，其余再切"递推 —— 等价于均分，
+/// 且每一层比例都在 MIN_RATIO 之上。
+fn layout_from_panes(panes: &[PaneState]) -> LayoutNode {
+    let ids: Vec<String> = panes
+        .iter()
+        .take(MAX_PANES)
+        .map(|pane| pane.id.clone())
+        .collect();
+    match ids.len() {
+        0 => LayoutNode::single("p1"),
+        1 => LayoutNode::single(ids[0].clone()),
+        _ => {
+            // 从右往左把"第 index 只"与"后面全部"合成一层，比例取 1/剩余数量：
+            // 三只窗格得到 1/3 + 2/3，四只得 1/4 + 3/4，每层都在 MIN_RATIO 之上。
+            let mut node = LayoutNode::single(ids[ids.len() - 1].clone());
+            for index in (0..ids.len() - 1).rev() {
+                let remaining = (ids.len() - index) as f32;
+                let ratio = (1.0 / remaining).clamp(MIN_RATIO, 1.0 - MIN_RATIO);
+                node = LayoutNode::split_node(
+                    crate::layout::SplitDirection::Horizontal,
+                    ratio,
+                    LayoutNode::single(ids[index].clone()),
+                    node,
+                );
+            }
+            node
+        }
+    }
+}
+
+fn layout_from_value(value: &Value) -> Option<LayoutNode> {
+    // 新结构：顶层 layout 就是树；Qt 结构：layout.tree。
+    let candidate = value
+        .get("layout")
+        .and_then(|layout| layout.get("tree").or(Some(layout)))
+        .filter(|layout| layout.get("kind").is_some())?;
+    serde_json::from_value::<LayoutNode>(candidate.clone()).ok()
+}
+
+fn shell_from_value(value: &Value) -> ShellLayout {
+    let mut shell = ShellLayout::default();
+    if let Some(object) = value.get("shell").and_then(Value::as_object) {
+        if let Some(left) = object.get("left") {
+            if let Some(width) = left.get("width").and_then(Value::as_f64) {
+                shell.left.width = width;
+            }
+            if let Some(visible) = left.get("visible").and_then(Value::as_bool) {
+                shell.left.visible = visible;
+            }
+            if let Some(view) = left.get("view").and_then(Value::as_str) {
+                shell.left.view = view.to_string();
+            }
+        }
+        if let Some(right) = object.get("right") {
+            if let Some(width) = right.get("width").and_then(Value::as_f64) {
+                shell.right.width = width;
+            }
+            if let Some(visible) = right.get("visible").and_then(Value::as_bool) {
+                shell.right.visible = visible;
+            }
+        }
+        if let Some(panel) = object.get("panel") {
+            if let Some(height) = panel.get("height").and_then(Value::as_f64) {
+                shell.panel.height = height;
+            }
+            if let Some(visible) = panel.get("visible").and_then(Value::as_bool) {
+                shell.panel.visible = visible;
+            }
+            if let Some(tab) = panel.get("activeTab").and_then(Value::as_u64) {
+                shell.panel.active_tab = tab as usize;
+            }
+        }
+        return shell.sanitized();
+    }
+    // Qt 的 sidebars：nav / tool 是像素宽度，0 表示收起。
+    if let Some(sidebars) = value.get("sidebars").and_then(Value::as_object) {
+        if let Some(nav) = sidebars.get("nav").and_then(Value::as_f64) {
+            shell.left.width = nav;
+            shell.left.visible = nav > 0.0;
+        }
+        if let Some(tool) = sidebars.get("tool").and_then(Value::as_f64) {
+            if tool > 0.0 {
+                shell.right.width = tool;
+                shell.right.visible = true;
+            } else {
+                shell.right.visible = false;
+            }
+        }
+    }
+    shell.sanitized()
+}
+
+/// 从三种形状里取窗格：新数组、Qt 的 layout.panes 对象、更旧的 leftTabs/rightTabs。
 fn panes_from_value(value: &Value) -> Vec<PaneState> {
     if let Some(panes) = value.get("panes").and_then(Value::as_array) {
         let mut result = Vec::new();
@@ -316,14 +804,17 @@ fn panes_from_value(value: &Value) -> Vec<PaneState> {
         }
     }
 
-    // v0.3.0 及更早：左右两侧各一个 `tabs` 数组。
+    // v0.3.0 及更早：左右两侧各一个 tabs 数组。
     let mut result = Vec::new();
     for (id, key) in [("p1", "leftTabs"), ("p2", "rightTabs")] {
         if let Some(tabs) = value.get(key).and_then(Value::as_array) {
             if let Some(first) = tabs.first() {
                 // 没有位置信息的空页签不算一个窗格，否则会凭空多出默认的 thispc 窗格。
                 if first.get("location").is_some() || first.get("path").is_some() {
-                    result.push(PaneState::from_value(id, first));
+                    let mut pane = PaneState::from_value(id, first);
+                    pane.tabs = tabs.iter().map(TabState::from_value).collect();
+                    pane.normalize();
+                    result.push(pane);
                 }
             }
         }
@@ -335,7 +826,7 @@ fn panes_from_value(value: &Value) -> Vec<PaneState> {
     Vec::new()
 }
 
-/// 把会话里的位置字符串统一成 `fs:<规范化路径>` 或原样的虚拟位置 URI。
+/// 把会话里的位置字符串统一成 fs:<规范化路径> 或原样的虚拟位置 URI。
 fn normalize_location(raw: &str) -> Option<String> {
     let text = raw.trim();
     if text.is_empty() {
@@ -403,6 +894,9 @@ mod tests {
         assert_eq!(session.panes[0].location, "fs:D:/Temp/Bosun-Test");
         assert_eq!(session.panes[0].view_mode(), "details");
         assert_eq!(session.active_pane, "p1");
+        // Qt 的 sidebars.nav = 280 要落到左侧栏宽度上，tool = 0 表示右侧收起。
+        assert_eq!(session.shell.left.width, 280.0);
+        assert!(!session.shell.right.visible);
     }
 
     #[test]
@@ -419,17 +913,83 @@ mod tests {
         assert_eq!(session.panes[0].location, "fs:C:/Windows");
         assert_eq!(session.panes[0].view_mode(), "details");
         assert_eq!(session.panes[0].selected.len(), 1);
+        // M1a 的单页签会话读进来之后要有一个页签，且顶层字段与它一致。
+        assert_eq!(session.panes[0].tab_count(), 1);
+        assert_eq!(session.panes[0].active_tab().location, "fs:C:/Windows");
     }
 
     #[test]
-    fn roundtrip_saves_scroll_and_selection() {
+    fn m1a_single_pane_gains_layout_and_shell() {
+        let text = r#"{
+            "window": {"width": 1280, "height": 800},
+            "panes": [{"id": "p1", "location": "fs:D:/Temp/Bosun-Test/big10w",
+                       "viewMode": "icons", "scrollOffset": 640.0,
+                       "sortKey": "size", "sortDescending": true}],
+            "activePane": "p1"
+        }"#;
+        let session = Session::from_json(text);
+        assert_eq!(session.layout.leaves(), vec!["p1"]);
+        let tab = session.panes[0].active_tab();
+        assert_eq!(tab.location, "fs:D:/Temp/Bosun-Test/big10w");
+        assert_eq!(tab.view_mode(), "icons");
+        assert_eq!(tab.scroll_offset, 640.0);
+        assert_eq!(tab.sort_key, "size");
+        assert!(tab.sort_descending);
+        // 没有 shell 字段的会话拿到默认外壳（左栏可见 260，下栏收起）。
+        assert!(session.shell.left.visible);
+        assert_eq!(session.shell.left.width, crate::layout::LEFT_WIDTH_DEFAULT);
+        assert!(!session.shell.panel.visible);
+    }
+
+    #[test]
+    fn roundtrip_saves_layout_tabs_and_shell() {
         let mut session = Session::default();
         session.window.width = 1440.0;
-        session.panes[0].location = "fs:D:/Temp/Bosun-Test/big10w".to_string();
-        session.panes[0].set_view_mode("icons");
-        session.panes[0].scroll_offset = 1234.5;
-        session.panes[0].selected = vec!["D:\\Temp\\a.txt".to_string()];
+        session.shell.left.width = 320.0;
+        session.shell.panel.visible = true;
+        session.shell.panel.height = 260.0;
+        session.shell.panel.active_tab = 1;
+        let mut tree = LayoutNode::single("p1");
+        tree.split("p1", crate::layout::SplitDirection::Horizontal, "p2")
+            .unwrap();
+        tree.set_ratio(0, 0.62);
+        session.layout = tree;
+        let mut second = PaneState::new(
+            "p2",
+            TabState::new("fs:D:/Temp/Bosun-Test/big10w"),
+        );
+        let mut tab = TabState::new("fs:D:/Temp/Bosun-Test");
+        tab.push_history("fs:D:/Temp/Bosun-Test");
+        tab.push_history("fs:D:/Temp/Bosun-Test/big10w");
+        tab.set_view_mode("icons");
+        tab.scroll_offset = 1234.5;
+        tab.selected = vec!["D:\\Temp\\a.txt".to_string()];
+        second.tabs.push(tab);
+        second.active_tab = 1;
+        second.normalize();
+        session.panes.push(second);
+        session.active_pane = "p2".to_string();
+
         let back = Session::from_json(&session.to_json());
         assert_eq!(back, session);
+        assert_eq!(back.layout.pane_count(), 2);
+        assert_eq!(back.panes[1].active_tab().scroll_offset, 1234.5);
+        assert!(back.panes[1].active_tab().can_go_back());
+        assert_eq!(back.shell.panel.active_tab, 1);
+    }
+
+    #[test]
+    fn layout_orphans_are_reconciled() {
+        // 树里多了一个不存在的窗格 id：数据比比例重要，按窗格列表重建。
+        let text = r#"{
+            "layout": {"kind": "split", "orientation": "row", "ratio": 0.3,
+                        "first": {"kind": "pane", "paneId": "p1"},
+                        "second": {"kind": "pane", "paneId": "p9"}},
+            "panes": [{"id": "p1", "location": "fs:C:/"}],
+            "activePane": "p9"
+        }"#;
+        let session = Session::from_json(text);
+        assert_eq!(session.layout.leaves(), vec!["p1"]);
+        assert_eq!(session.active_pane, "p1");
     }
 }

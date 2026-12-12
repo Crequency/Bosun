@@ -1,21 +1,39 @@
-//! 主窗口根视图：标题栏 + 文件面板 + 状态栏。
+//! 主窗口根视图：标题栏 + VSCode 式外壳（左/右/下三块）+ 中央分栏区 + 状态栏 + 命令面板。
 //!
 //! 视图持有窗口几何的缓存（每帧从 `Window` 抄一份）：会话保存发生在
 //! `on_app_quit` 与探针命令里，那些时机拿不到 `&mut Window`，而几何只有窗口知道。
 //! 缓存让"保存"变成纯文件写，不依赖当前帧。
+//!
+//! 外壳的尺寸真值在 `bosun_core::ShellLayout`，分栏树在 `bosun_core::LayoutNode`：
+//! 这里只负责把两者算出的矩形摆上去，探针改宽度与用户拖分隔条走同一条 `set_width`。
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use bosun_core::{Session, WindowState};
+use bosun_core::{
+    LayoutNode, PaneState, Rect, Session, ShellLayout, ShellTarget, SplitDirection, WindowState,
+    MAX_PANES, SPLITTER_SIZE,
+};
 use gpui::{
-    div, Context, InteractiveElement, IntoElement, ParentElement, Render, SharedString, Styled,
-    Subscription, Window,
+    div, px, AnyElement, Context, InteractiveElement, IntoElement, KeyDownEvent, Modifiers,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Point, Pixels, Render,
+    SharedString, Styled, Subscription, Window,
 };
 use serde_json::{json, Value};
 
 use crate::file_panel::{self, FilePanel, PanelInit, PanelMetrics};
+use crate::palette::{self, Entry as PaletteEntry, Palette, PaletteMode};
+use crate::shell;
 use crate::{status_bar, theme, titlebar};
+
+/// 分隔条拖动中的状态。起点记的是指针位置而不是"已拖了多少"：越过阈值后窗格
+/// 立刻贴住指针，不会出现拖了 40px 才开始动、位置却对不上的错位感。
+struct ShellDrag {
+    target: ShellTarget,
+    start: Point<Pixels>,
+    start_size: f64,
+}
 
 /// 主视图。
 pub struct RootView {
@@ -25,7 +43,25 @@ pub struct RootView {
     data_dir: SharedString,
     /// Mica 是否真的被 DWM 接受（不是"设置里开着"）。
     mica: bool,
-    pub(crate) panel: FilePanel,
+    /// 每个窗格一份文件列表状态。按 pane id 索引，布局树里只存 id。
+    panes: BTreeMap<String, FilePanel>,
+    /// 中央区的分栏树（ADR 0006），叶子是窗格 id。
+    layout: LayoutNode,
+    active_pane: String,
+    /// 左右侧栏 + 下栏的宽度/可见性/页签。
+    pub(crate) shell: ShellLayout,
+    /// 下栏"输出"页签的数据源：最近的状态消息，最新在末尾，最多保留 200 行。
+    pub(crate) output: Vec<String>,
+    /// 命令面板（None = 关闭）。
+    pub(crate) palette: Option<Palette>,
+    /// 上一帧看到的各窗格状态栏文案：变了才往 output 追加一行，避免轮询刷屏。
+    last_status: BTreeMap<String, Option<String>>,
+    shell_drag: Option<ShellDrag>,
+    /// 布局/外壳/页签变化：下一帧节流落盘。
+    dirty: bool,
+    /// 首帧把焦点交给活动窗格的列表：没有焦点元素时 GPUI 不会把按键派发到 root，
+    /// Ctrl+B / Ctrl+J / Ctrl+Shift+P 这些全局快捷键就永远收不到。
+    focus_initialized: bool,
     /// `None` = 不读写会话（`--path` 隔离模式且没有 `--session-dir`）。
     pub(crate) session_file: Option<PathBuf>,
     /// 最近一帧的窗口几何（逻辑像素），会话保存用。
@@ -38,20 +74,29 @@ impl RootView {
     pub fn new(
         title: SharedString,
         data_dir: SharedString,
-        init: PanelInit,
+        session: Session,
         session_file: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let panel = FilePanel::new(init, cx);
+        let session = session.normalized();
+        let mut panes = BTreeMap::new();
+        for pane in &session.panes {
+            panes.insert(pane.id.clone(), FilePanel::new(PanelInit::from_pane(pane), cx));
+        }
+        if panes.is_empty() {
+            panes.insert("p1".to_string(), FilePanel::new(PanelInit::default(), cx));
+        }
+        let active_pane = if panes.contains_key(&session.active_pane) {
+            session.active_pane.clone()
+        } else {
+            panes.keys().next().cloned().unwrap_or_else(|| "p1".to_string())
+        };
 
         // 后台枚举的批次与图标结果都要在主线程落地：GPUI 空闲帧约 33ms，这里在有活干时
         // 15ms 轮询一次，拿到就 notify；枚举和图标都闲下来时降到 200ms，避免空转。
+        // 所有窗格共用一条轮询循环：每只窗格各自有枚举与图标线程，但唤醒节奏一致。
         cx.spawn(async move |this, cx| loop {
-            let busy = match this.update(cx, |root, _| {
-                root.panel.is_loading()
-                    || root.panel.icons_busy()
-                    || root.panel.file_ops_busy()
-            }) {
+            let busy = match this.update(cx, |root, _| root.any_busy()) {
                 Ok(busy) => busy,
                 Err(_) => break,
             };
@@ -60,11 +105,7 @@ impl RootView {
                 .timer(Duration::from_millis(delay))
                 .await;
             if this
-                .update(cx, |root, cx| {
-                    root.panel.poll_loader(cx);
-                    root.panel.poll_icons(cx);
-                    root.panel.poll_file_ops(cx);
-                })
+                .update(cx, |root, cx| root.poll_all(cx))
                 .is_err()
             {
                 break;
@@ -81,7 +122,16 @@ impl RootView {
             title,
             data_dir,
             mica: false,
-            panel,
+            panes,
+            layout: session.layout,
+            active_pane,
+            shell: session.shell,
+            output: Vec::new(),
+            palette: None,
+            last_status: BTreeMap::new(),
+            shell_drag: None,
+            dirty: false,
+            focus_initialized: false,
             session_file,
             geometry: WindowState::default(),
             last_saved: Instant::now() - Duration::from_secs(1),
@@ -105,13 +155,37 @@ impl RootView {
         self.data_dir.clone()
     }
 
-    pub fn panel_metrics(&self) -> PanelMetrics {
-        self.panel.metrics()
+    /// 每个窗格一条轮询：返回是否有任何一个还在忙（决定下一次轮询间隔）。
+    fn any_busy(&self) -> bool {
+        self.panes.values().any(|panel| {
+            panel.is_loading() || panel.icons_busy() || panel.file_ops_busy()
+        })
     }
 
-    /// 会话里的面板状态（供 app 组装 `Session` 与测试断言）。
-    pub fn pane_state(&self) -> bosun_core::PaneState {
-        self.panel.to_pane_state()
+    fn poll_all(&mut self, cx: &mut Context<Self>) {
+        for (id, panel) in self.panes.iter_mut() {
+            panel.poll_loader(cx);
+            panel.poll_icons(cx);
+            panel.poll_file_ops(cx);
+            let status = panel.metrics().status_message;
+            if status.is_some() && self.last_status.get(id) != Some(&status) {
+                self.output.push(status.clone().unwrap_or_default());
+            }
+            self.last_status.insert(id.clone(), status);
+        }
+        while self.output.len() > 200 {
+            self.output.remove(0);
+        }
+    }
+
+    pub fn panel_metrics(&self) -> PanelMetrics {
+        self.panel_for(&self.active_pane).metrics()
+    }
+
+    /// 会话里的活动窗格状态（供 app 组装 `Session` 与测试断言）。
+    pub fn pane_state(&self) -> PaneState {
+        self.panel_for(&self.active_pane)
+            .to_pane_state(&self.active_pane)
     }
 
     /// 立即落盘。写失败只报错，不 panic：会话不是核心数据，丢一次也不能让进程崩。
@@ -119,10 +193,24 @@ impl RootView {
         let Some(path) = &self.session_file else {
             return;
         };
+        // 按布局树的叶子顺序写窗格：reconcile 按"集合相等"校验，顺序不是硬性的，
+        // 但保持与树一致能让手读 session.json 更容易对照界面。
+        let leaves = self.layout.leaves();
+        let mut panes = Vec::with_capacity(leaves.len());
+        for id in &leaves {
+            if let Some(panel) = self.panes.get(id) {
+                panes.push(panel.to_pane_state(id));
+            }
+        }
+        if panes.is_empty() {
+            panes.push(self.pane_state());
+        }
         let session = Session {
             window: self.geometry.clone(),
-            panes: vec![self.panel.to_pane_state()],
-            active_pane: "p1".to_string(),
+            layout: self.layout.clone(),
+            panes,
+            active_pane: self.active_pane.clone(),
+            shell: self.shell.clone(),
         };
         if let Err(err) = session.save(path) {
             eprintln!("[bosun] session save failed ({}): {err}", path.display());
@@ -130,48 +218,485 @@ impl RootView {
     }
 
     fn persist_after_action(&mut self) {
-        self.panel.dirty = false;
+        self.dirty = false;
         self.last_saved = Instant::now();
         self.save_session();
     }
 
-    pub fn row_clicked(
+    // ---- 窗格访问 ----
+
+    pub(crate) fn panel_for(&self, pid: &str) -> &FilePanel {
+        if let Some(panel) = self.panes.get(pid) {
+            return panel;
+        }
+        self.panes
+            .values()
+            .next()
+            .expect("RootView 至少有一个窗格")
+    }
+
+    pub(crate) fn panel_mut_for(&mut self, pid: &str) -> &mut FilePanel {
+        if self.panes.contains_key(pid) {
+            return self.panes.get_mut(pid).expect("窗格刚检查过");
+        }
+        self.panes
+            .values_mut()
+            .next()
+            .expect("RootView 至少有一个窗格")
+    }
+
+    pub(crate) fn active_panel(&self) -> &FilePanel {
+        self.panel_for(&self.active_pane)
+    }
+
+    pub(crate) fn active_panel_mut(&mut self) -> &mut FilePanel {
+        let pid = self.active_pane.clone();
+        self.panel_mut_for(&pid)
+    }
+
+    pub(crate) fn pane_count(&self) -> usize {
+        self.layout.pane_count()
+    }
+
+    /// 点中某个窗格：它成为"导航/命令/页签快捷键"的作用对象。
+    pub(crate) fn activate_pane(&mut self, pid: &str, cx: &mut Context<Self>) {
+        if !self.panes.contains_key(pid) || self.active_pane == pid {
+            return;
+        }
+        self.active_pane = pid.to_string();
+        self.dirty = true;
+        cx.notify();
+    }
+
+    pub(crate) fn activate_tab(&mut self, pid: &str, index: usize, cx: &mut Context<Self>) {
+        self.activate_pane(pid, cx);
+        if self.panel_mut_for(pid).switch_tab(index, cx) {
+            self.dirty = true;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn close_tab(&mut self, pid: &str, index: usize, cx: &mut Context<Self>) {
+        self.activate_pane(pid, cx);
+        if self.panel_mut_for(pid).close_tab(index, cx) {
+            self.dirty = true;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn new_tab(&mut self, pid: &str, cx: &mut Context<Self>) {
+        self.activate_pane(pid, cx);
+        if self.panel_mut_for(pid).new_tab(cx) {
+            self.dirty = true;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn go_back(&mut self, pid: &str, cx: &mut Context<Self>) {
+        self.activate_pane(pid, cx);
+        if self.panel_mut_for(pid).go_back(cx) {
+            self.dirty = true;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn go_forward(&mut self, pid: &str, cx: &mut Context<Self>) {
+        self.activate_pane(pid, cx);
+        if self.panel_mut_for(pid).go_forward(cx) {
+            self.dirty = true;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn go_up(&mut self, pid: &str, cx: &mut Context<Self>) {
+        self.activate_pane(pid, cx);
+        if self.panel_mut_for(pid).go_up(cx) {
+            self.dirty = true;
+            cx.notify();
+        }
+    }
+
+    /// 下一个可用窗格 id：取最小的 pN，避免关掉 p2 再切分时 id 一路膨胀。
+    fn next_pane_id(&self) -> String {
+        for index in 1..=MAX_PANES + 1 {
+            let candidate = format!("p{index}");
+            if !self.panes.contains_key(&candidate) && !self.layout.contains(&candidate) {
+                return candidate;
+            }
+        }
+        format!("p{}", self.panes.len() + 1)
+    }
+
+    /// 切分：新窗格沿用被切分窗格的位置与视图，成为活动窗格（与 VSCode 的 split 一致）。
+    pub fn split_pane(
         &mut self,
-        row: usize,
-        event: &gpui::ClickEvent,
+        pid: &str,
+        direction: SplitDirection,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.pane_count() >= MAX_PANES {
+            return Err(format!("最多 {MAX_PANES} 个窗格"));
+        }
+        let source = self
+            .panes
+            .get(pid)
+            .ok_or_else(|| format!("窗格不存在：{pid}"))?
+            .to_pane_state(pid);
+        let new_id = self.next_pane_id();
+        self.layout.split(pid, direction, &new_id)?;
+        let mut init = PanelInit::from_pane(&source);
+        init.tabs = Vec::new();
+        init.active_tab = 0;
+        init.selected = Vec::new();
+        init.scroll_offset = 0.0;
+        self.panes.insert(new_id.clone(), FilePanel::new(init, cx));
+        self.active_pane = new_id;
+        self.dirty = true;
+        self.save_session();
+        cx.notify();
+        Ok(())
+    }
+
+    pub fn close_pane(&mut self, pid: &str, cx: &mut Context<Self>) -> Result<(), String> {
+        if self.pane_count() <= 1 {
+            return Err("至少要保留一个窗格".to_string());
+        }
+        self.layout.close(pid)?;
+        let _ = self.panes.remove(pid);
+        if self.active_pane == pid {
+            self.active_pane = self
+                .layout
+                .leaves()
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "p1".to_string());
+        }
+        self.dirty = true;
+        self.save_session();
+        cx.notify();
+        Ok(())
+    }
+
+    // ---- 外壳 ----
+
+    pub(crate) fn toggle_shell(&mut self, target: ShellTarget, cx: &mut Context<Self>) {
+        self.shell.toggle(target);
+        self.output.push(format!(
+            "{}：{}",
+            shell_target_label(target),
+            if self.shell.visible_of(target) { "展开" } else { "收起" }
+        ));
+        self.dirty = true;
+        cx.notify();
+    }
+
+    pub(crate) fn set_left_view(&mut self, view: &str, cx: &mut Context<Self>) {
+        let view = if matches!(view, "nav" | "thispc" | "recycle") {
+            view
+        } else {
+            "nav"
+        };
+        if self.shell.left.view != view {
+            self.shell.left.view = view.to_string();
+            self.dirty = true;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_bottom_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.shell.panel.active_tab = index.min(shell::BOTTOM_TABS.len() - 1);
+        self.shell.panel.visible = true;
+        self.dirty = true;
+        cx.notify();
+    }
+
+    pub(crate) fn set_shell_size(
+        &mut self,
+        target: ShellTarget,
+        value: f64,
+        cx: &mut Context<Self>,
+    ) {
+        self.shell.set_width(target, value);
+        self.dirty = true;
+        cx.notify();
+    }
+
+    /// 双击分隔条：回到该区域的默认宽度/高度（与 VSCode 的 double-click reset 一致）。
+    pub(crate) fn reset_shell_size(&mut self, target: ShellTarget, cx: &mut Context<Self>) {
+        let default = ShellLayout::default().width_of(target);
+        self.shell.set_width(target, default);
+        self.dirty = true;
+        self.save_session();
+        cx.notify();
+    }
+
+    pub(crate) fn begin_shell_drag(
+        &mut self,
+        target: ShellTarget,
+        event: &MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        self.shell_drag = Some(ShellDrag {
+            target,
+            start: event.position,
+            start_size: self.shell.width_of(target),
+        });
+        cx.notify();
+    }
+
+    fn update_shell_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some(drag) = self.shell_drag.as_ref() else {
+            return;
+        };
+        let target = drag.target;
+        let dx = f32::from(event.position.x - drag.start.x) as f64;
+        let dy = f32::from(event.position.y - drag.start.y) as f64;
+        let value = match target {
+            // 左栏向右拖变宽；右栏向左拖变宽（分隔条在它左边）；下栏向上拖变高。
+            ShellTarget::Left => drag.start_size + dx,
+            ShellTarget::Right => drag.start_size - dx,
+            ShellTarget::Panel => drag.start_size - dy,
+        };
+        self.shell.set_width(target, value);
+        self.dirty = true;
+        cx.notify();
+    }
+
+    fn end_shell_drag(&mut self, cx: &mut Context<Self>) {
+        if self.shell_drag.take().is_some() {
+            self.dirty = true;
+            self.save_session();
+            cx.notify();
+        }
+    }
+
+    // ---- 命令面板 ----
+
+    pub fn open_palette(
+        &mut self,
+        mode: PaletteMode,
+        text: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // 拖出时 DoDragDrop 的模态循环不保证把 mouse-up 还给 GPUI；万一还回来了，
-        // 这一下是"拖"不是"点"，不能让双击打开顺势执行。
-        if self.panel.suppress_click_row.take() == Some(row) {
-            return;
+        let mut palette = Palette::new(mode, cx);
+        if let Some(text) = text {
+            palette.text = text.to_string();
         }
-        window.focus(&self.panel.list_focus, cx);
-        if event.click_count() >= 2 {
-            self.panel.open_row(row, cx);
-            return;
+        self.palette = Some(palette);
+        // 面板输入必须拿到焦点：列表的 key_down 会把字母当成"首字母跳转"吃掉。
+        if let Some(palette) = &self.palette {
+            window.focus(&palette.focus, cx);
         }
-        let modifiers = event.modifiers();
-        if modifiers.shift {
-            self.panel.select_range(row, modifiers.control, cx);
-        } else if modifiers.control {
-            self.panel.toggle_row(row, cx);
+        cx.notify();
+    }
+
+    pub fn close_palette(&mut self, cx: &mut Context<Self>) {
+        if self.palette.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// 把焦点还给活动窗格的列表：命令面板关闭后键盘必须能继续操作文件列表。
+    pub(crate) fn focus_active_list(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.active_panel().list_focus.clone();
+        window.focus(&focus, cx);
+    }
+
+    /// 跳转模式的候选：所有窗格里出现过的位置（页签 + 历史），按模糊分排序。
+    pub fn goto_entries(&self, query: &str) -> Vec<PaletteEntry> {
+        let mut seen = Vec::new();
+        for id in self.layout.leaves() {
+            let Some(panel) = self.panes.get(&id) else {
+                continue;
+            };
+            for tab in &panel.tabs {
+                for location in tab.history.iter().chain(std::iter::once(&tab.location)) {
+                    if !seen.contains(location) {
+                        seen.push(location.clone());
+                    }
+                }
+            }
+        }
+        let mut scored: Vec<(i32, usize, PaletteEntry)> = seen
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, location)| {
+                palette::fuzzy_score(query, &location).map(|score| {
+                    (
+                        score,
+                        index,
+                        PaletteEntry {
+                            id: format!("goto:{location}"),
+                            label: location.clone(),
+                            shortcut: String::new(),
+                        },
+                    )
+                })
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        scored.into_iter().map(|(_, _, entry)| entry).collect()
+    }
+
+    fn palette_entries(&self) -> Vec<PaletteEntry> {
+        match &self.palette {
+            Some(palette) => palette::entries(self, palette),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn palette_run_at(
+        &mut self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        let entries = self.palette_entries();
+        let Some(entry) = entries.get(index).cloned() else {
+            return Err(format!(
+                "命令面板没有第 {} 项（共 {} 项）",
+                index + 1,
+                entries.len()
+            ));
+        };
+        let mut result = if let Some(location) = entry.id.strip_prefix("goto:") {
+            let location = location.to_string();
+            let location_value = self.active_panel_mut().navigate(&location, cx)?;
+            json!({ "command": "goto", "location": location_value })
         } else {
-            self.panel.select_only(row, cx);
+            self.run_command(&entry.id, cx)?
+        };
+        result["label"] = json!(entry.label);
+        result["index"] = json!(index);
+        result["entryCount"] = json!(entries.len());
+        // 面板执行完就收起；"打开命令面板"和"导航到路径"两条例外：前者切到跳转模式，后者把查询框清空。
+        if entry.id != "nav.goto" {
+            self.palette = None;
         }
+        self.persist_after_action();
+        cx.notify();
+        Ok(result)
+    }
+
+    fn run_command(&mut self, id: &str, cx: &mut Context<Self>) -> Result<Value, String> {
+        let active = self.active_pane.clone();
+        match id {
+            "view.details" => {
+                self.active_panel_mut().set_view_mode("details", cx)?;
+                Ok(json!({ "command": id, "viewMode": "details" }))
+            }
+            "view.icons" => {
+                self.active_panel_mut().set_view_mode("icons", cx)?;
+                Ok(json!({ "command": id, "viewMode": "icons" }))
+            }
+            "split.horizontal" => {
+                self.split_pane(&active, SplitDirection::Horizontal, cx)?;
+                Ok(json!({ "command": id, "paneCount": self.pane_count() }))
+            }
+            "split.vertical" => {
+                self.split_pane(&active, SplitDirection::Vertical, cx)?;
+                Ok(json!({ "command": id, "paneCount": self.pane_count() }))
+            }
+            "pane.close" => {
+                self.close_pane(&active, cx)?;
+                Ok(json!({ "command": id, "paneCount": self.pane_count() }))
+            }
+            "tab.new" => {
+                self.active_panel_mut().new_tab(cx);
+                Ok(json!({ "command": id, "tabCount": self.active_panel().tab_count() }))
+            }
+            "tab.close" => {
+                let index = self.active_panel().active_tab_index();
+                self.active_panel_mut().close_tab(index, cx);
+                Ok(json!({ "command": id, "tabCount": self.active_panel().tab_count() }))
+            }
+            "tab.next" => {
+                self.active_panel_mut().next_tab(cx);
+                Ok(json!({ "command": id, "tabCount": self.active_panel().tab_count() }))
+            }
+            "sidebar.left" => {
+                self.toggle_shell(ShellTarget::Left, cx);
+                Ok(json!({ "command": id, "visible": self.shell.left.visible }))
+            }
+            "sidebar.right" => {
+                self.toggle_shell(ShellTarget::Right, cx);
+                Ok(json!({ "command": id, "visible": self.shell.right.visible }))
+            }
+            "panel.bottom" => {
+                self.toggle_shell(ShellTarget::Panel, cx);
+                Ok(json!({ "command": id, "visible": self.shell.panel.visible }))
+            }
+            "panel.output" => {
+                self.set_bottom_tab(0, cx);
+                Ok(json!({ "command": id, "activeTab": 0 }))
+            }
+            "panel.queue" => {
+                self.set_bottom_tab(1, cx);
+                Ok(json!({ "command": id, "activeTab": 1 }))
+            }
+            "nav.goto" => {
+                // 不执行导航：把同一个面板切到"输入路径"模式，下一次回车才导航。
+                if let Some(palette) = self.palette.as_mut() {
+                    palette.mode = PaletteMode::Goto;
+                    palette.text.clear();
+                    palette.selected = 0;
+                }
+                Ok(json!({ "command": id, "mode": "goto" }))
+            }
+            "file.refresh" => {
+                self.active_panel_mut().refresh_from_shell(cx);
+                Ok(json!({ "command": id }))
+            }
+            "edit.undo" => {
+                let modifiers = Modifiers {
+                    control: true,
+                    ..Modifiers::default()
+                };
+                let handled = self.active_panel_mut().handle_key("z", modifiers, cx);
+                Ok(json!({ "command": id, "handled": handled }))
+            }
+            "settings.open" => {
+                self.output.push("设置窗口：M5 接入".to_string());
+                Ok(json!({ "command": id, "placeholder": true }))
+            }
+            "help.about" => {
+                self.output.push("Bosun · Rust + GPUI（M3a）".to_string());
+                Ok(json!({ "command": id, "placeholder": true }))
+            }
+            other => Err(format!("未知命令：{other}")),
+        }
+    }
+
+    fn palette_summary(&self) -> Value {
+        let Some(palette) = &self.palette else {
+            return json!({ "open": false });
+        };
+        let entries = self.palette_entries();
+        json!({
+            "open": true,
+            "mode": palette.mode.as_str(),
+            "text": palette.text,
+            "selected": palette.selected,
+            "count": entries.len(),
+            "entries": entries
+                .iter()
+                .take(10)
+                .map(|entry| json!({ "id": entry.id, "label": entry.label, "shortcut": entry.shortcut }))
+                .collect::<Vec<_>>(),
+        })
     }
 
     // ---- 探针入口（命令名与 Qt 版一致；返回 `result` 对象） ----
 
     pub fn probe_navigate(&mut self, target: &str, cx: &mut Context<Self>) -> Result<Value, String> {
         let started = Instant::now();
-        let location = self.panel.navigate(target, cx)?;
+        let location = self.active_panel_mut().navigate(target, cx)?;
         self.persist_after_action();
+        let panel = self.active_panel();
         Ok(json!({
             "location": location,
-            "entryCount": self.panel.model.entry_count(),
-            "modelCount": self.panel.model.row_count(),
+            "entryCount": panel.model.entry_count(),
+            "modelCount": panel.model.row_count(),
             "navigateMs": started.elapsed().as_millis() as u64,
         }))
     }
@@ -180,7 +705,7 @@ impl RootView {
         if index < 0 {
             return Err("index must be >= 0".to_string());
         }
-        self.panel.select_row(index as usize, cx)?;
+        self.active_panel_mut().select_row(index as usize, cx)?;
         self.persist_after_action();
         Ok(self.selection_result())
     }
@@ -189,25 +714,26 @@ impl RootView {
         if ext.split(',').all(|part| part.trim().is_empty()) {
             return Err("ext is empty".to_string());
         }
-        self.panel.select_by_ext(ext, cx);
+        self.active_panel_mut().select_by_ext(ext, cx);
         self.persist_after_action();
         Ok(self.selection_result())
     }
 
     pub fn probe_view_mode(&mut self, mode: &str, cx: &mut Context<Self>) -> Result<Value, String> {
-        self.panel.set_view_mode(mode, cx)?;
+        self.active_panel_mut().set_view_mode(mode, cx)?;
         self.persist_after_action();
-        Ok(json!({ "viewMode": self.panel.view_mode() }))
+        Ok(json!({ "viewMode": self.active_panel().view_mode() }))
     }
 
     pub fn probe_band(&mut self, region: &str, cx: &mut Context<Self>) -> Result<Value, String> {
         // 只量"几何区间 → 选中集"的时间，不含管道/帧等待；与 Qt 的 band 20ms 同口径。
         let started = Instant::now();
-        let (first, last, rect) = self.panel.probe_band(region, cx)?;
+        let (first, last, rect) = self.active_panel_mut().probe_band(region, cx)?;
         let band_ms = started.elapsed().as_secs_f64() * 1000.0;
         self.persist_after_action();
         let mut result = self.selection_result();
-        let hits = if self.panel.model.row_count() == 0 {
+        let rows = self.active_panel().model.row_count();
+        let hits = if rows == 0 {
             0
         } else {
             last.saturating_sub(first) + 1
@@ -225,7 +751,7 @@ impl RootView {
         if region != "top" && region != "bottom" {
             return Err("region must be top|bottom".to_string());
         }
-        self.panel.clear_selection(cx);
+        self.active_panel_mut().clear_selection(cx);
         self.persist_after_action();
         Ok(self.selection_result())
     }
@@ -237,25 +763,22 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
         // 计时口径：从进入面板的滚动处理到 scroll handle 与模型同步完成，不含管道往返。
-        // 十万行滚到第 5 万行如果要靠"每行重建图标"才慢得下来，这里会立刻看到。
         let started = Instant::now();
+        let count = self.active_panel().model.row_count();
         match rows {
             Some(row) => {
-                if row >= self.panel.model.row_count() {
-                    return Err(format!(
-                        "row out of range: {row} (modelCount={})",
-                        self.panel.model.row_count()
-                    ));
+                if row >= count {
+                    return Err(format!("row out of range: {row} (modelCount={count})"));
                 }
-                self.panel.scroll_to_row(row, cx);
+                self.active_panel_mut().scroll_to_row(row, cx);
             }
             None => {
-                self.panel.scroll_by_angle(angle, cx);
+                self.active_panel_mut().scroll_by_angle(angle, cx);
             }
         }
         let scroll_ms = started.elapsed().as_secs_f64() * 1000.0;
         self.persist_after_action();
-        let metrics = self.panel.metrics();
+        let metrics = self.panel_metrics();
         Ok(json!({
             "scrollOffset": metrics.scroll_offset,
             "scrollRow": metrics.scroll_row,
@@ -273,16 +796,29 @@ impl RootView {
         &mut self,
         key: &str,
         modifier: &str,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
         let modifiers = parse_modifiers(modifier);
-        let handled = self.panel.handle_key(key, modifiers, cx);
+        // 带 Ctrl/Alt 的键先交给外壳快捷键：与真实按键同一段逻辑。
+        if (modifiers.control || modifiers.alt) && self.palette.is_none() {
+            let normalized = normalize_probe_key(key);
+            if self.handle_shortcut_keys(&normalized, modifiers, window, cx) {
+                let mut result = self.selection_result();
+                result["key"] = json!(key);
+                result["handled"] = json!(true);
+                result["shortcut"] = json!(true);
+                result["layoutSummary"] = self.layout_summary();
+                return Ok(result);
+            }
+        }
+        let handled = self.active_panel_mut().handle_key(key, modifiers, cx);
         self.persist_after_action();
         let mut result = self.selection_result();
         result["key"] = json!(key);
         result["handled"] = json!(handled);
         // M2c：浮层与状态栏文案也要能被断言，F2 弹输入框不能只靠截图。
-        let metrics = self.panel.metrics();
+        let metrics = self.panel_metrics();
         result["overlay"] = json!(metrics.overlay);
         result["renameText"] = json!(metrics.rename_text);
         result["confirmCount"] = json!(metrics.confirm_count);
@@ -297,23 +833,181 @@ impl RootView {
         descending: Option<bool>,
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
-        let spec = self.panel.set_sort(key, descending, cx)?;
+        let spec = self.active_panel_mut().set_sort(key, descending, cx)?;
         self.persist_after_action();
+        let panel = self.active_panel();
         Ok(json!({
             "sortKey": spec.key.as_str(),
             "descending": spec.descending,
-            "modelCount": self.panel.model.row_count(),
-            "sortMs": self.panel.model.sort_ms(),
+            "modelCount": panel.model.row_count(),
+            "sortMs": panel.model.sort_ms(),
         }))
     }
 
     pub fn probe_filter(&mut self, text: &str, cx: &mut Context<Self>) -> Result<Value, String> {
-        self.panel.set_filter(text, cx);
+        self.active_panel_mut().set_filter(text, cx);
+        let panel = self.active_panel();
         Ok(json!({
-            "filter": self.panel.filter_text(),
-            "modelCount": self.panel.model.row_count(),
-            "entryCount": self.panel.model.entry_count(),
+            "filter": panel.filter_text(),
+            "modelCount": panel.model.row_count(),
+            "entryCount": panel.model.entry_count(),
         }))
+    }
+
+    // ---- M3a 外壳 / 布局 / 命令面板探针 ----
+
+    /// `layout` 命令：toggle / size / reset。改完立刻回一份 layoutSummary，
+    /// 脚本不必再发一条 state 就能断言结果。
+    pub fn probe_layout(
+        &mut self,
+        action: &str,
+        target: &str,
+        value: Option<f64>,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        let target = ShellTarget::parse(target)
+            .ok_or_else(|| format!("layout target must be left|right|panel, got {target}"))?;
+        match action {
+            "toggle" => self.toggle_shell(target, cx),
+            "size" => {
+                let value = value.ok_or_else(|| "layout size needs value".to_string())?;
+                self.set_shell_size(target, value, cx);
+            }
+            "reset" => self.reset_shell_size(target, cx),
+            other => {
+                return Err(format!(
+                    "layout action must be toggle|size|reset, got {other}"
+                ))
+            }
+        }
+        self.persist_after_action();
+        Ok(self.layout_summary())
+    }
+
+    /// `palette` 命令：open / close / run。open 时可以带 text（截图验收要"输入视图后过滤"）。
+    pub fn probe_palette(
+        &mut self,
+        action: &str,
+        mode: Option<&str>,
+        text: Option<&str>,
+        index: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        match action {
+            "open" => {
+                let mode = mode
+                    .map(|mode| {
+                        PaletteMode::parse(mode)
+                            .ok_or_else(|| format!("palette mode must be command|goto, got {mode}"))
+                    })
+                    .transpose()?
+                    .unwrap_or(PaletteMode::Commands);
+                self.open_palette(mode, text, window, cx);
+                Ok(self.palette_summary())
+            }
+            "close" => {
+                self.close_palette(cx);
+                Ok(json!({ "open": false }))
+            }
+            "run" => {
+                if self.palette.is_none() {
+                    return Err("命令面板没有打开：先 palette open".to_string());
+                }
+                if let Some(mode) = mode {
+                    let mode = PaletteMode::parse(mode).ok_or_else(|| {
+                        format!("palette mode must be command|goto, got {mode}")
+                    })?;
+                    if let Some(palette) = self.palette.as_mut() {
+                        palette.mode = mode;
+                        palette.selected = 0;
+                    }
+                }
+                if let Some(text) = text {
+                    if let Some(palette) = self.palette.as_mut() {
+                        palette.text = text.to_string();
+                        palette.selected = 0;
+                    }
+                }
+                let index = index.unwrap_or(0);
+                if let Some(palette) = self.palette.as_mut() {
+                    palette.selected = index;
+                }
+                let result = self.palette_run_at(index, cx);
+                if self.palette.is_none() {
+                    self.focus_active_list(window, cx);
+                }
+                result
+            }
+            other => Err(format!(
+                "palette action must be open|close|run, got {other}"
+            )),
+        }
+    }
+
+    /// `state.layoutSummary`：左右宽度/可见性、下栏高度/可见/活动页签、窗格与页签数。
+    pub fn layout_summary(&self) -> Value {
+        json!({
+            "left": {
+                "width": self.shell.left.width,
+                "visible": self.shell.left.visible,
+                "view": self.shell.left.view,
+            },
+            "right": {
+                "width": self.shell.right.width,
+                "visible": self.shell.right.visible,
+            },
+            "panel": {
+                "height": self.shell.panel.height,
+                "visible": self.shell.panel.visible,
+                "activeTab": self.shell.panel.active_tab,
+                "tab": shell::BOTTOM_TABS
+                    .get(self.shell.panel.active_tab.min(shell::BOTTOM_TABS.len() - 1))
+                    .map(|(_, label)| *label)
+                    .unwrap_or("输出"),
+            },
+            "paneCount": self.layout.pane_count(),
+            "tabCount": self.active_panel().tab_count(),
+            "totalTabCount": self.panes.values().map(|panel| panel.tab_count()).sum::<usize>(),
+            "activePane": self.active_pane,
+            "layout": serde_json::to_value(&self.layout).unwrap_or(Value::Null),
+        })
+    }
+
+    // ---- 行点击 ----
+
+    pub(crate) fn row_clicked_for(
+        &mut self,
+        pid: &str,
+        row: usize,
+        event: &gpui::ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.activate_pane(pid, cx);
+        // 拖出时 DoDragDrop 的模态循环不保证把 mouse-up 还给 GPUI；万一还回来了，
+        // 这一下是"拖"不是"点"，不能让双击打开顺势执行。
+        let suppress = self.panel_mut_for(pid).suppress_click_row.take() == Some(row);
+        if suppress {
+            return;
+        }
+        let focus = self.panel_for(pid).list_focus.clone();
+        window.focus(&focus, cx);
+        if event.click_count() >= 2 {
+            self.panel_mut_for(pid).open_row(row, cx);
+            self.dirty = true;
+            return;
+        }
+        let modifiers = event.modifiers();
+        let panel = self.panel_mut_for(pid);
+        if modifiers.shift {
+            panel.select_range(row, modifiers.control, cx);
+        } else if modifiers.control {
+            panel.toggle_row(row, cx);
+        } else {
+            panel.select_only(row, cx);
+        }
+        self.dirty = true;
     }
 
     // ---- M2b2 拖放探针 ----
@@ -321,7 +1015,7 @@ impl RootView {
     /// 构造 CF_HDROP 数据对象再读回来，证明编解码与 "Preferred DropEffect" 正确。
     /// **不调用 DoDragDrop**：探针不能真的开始一次系统拖拽。
     pub fn probe_drag_source(&mut self, rows: &[usize]) -> Result<Value, String> {
-        let paths = self.panel.source_paths(rows)?;
+        let paths = self.active_panel().source_paths(rows)?;
         let data = bosun_win::drag_drop::make_file_data_object(&paths)?;
         let probe = bosun_win::drag_drop::read_file_data_object(&data)?;
         // 影像初始化走 SetData("DragImageBits")，是数据对象唯一的写路径；
@@ -377,8 +1071,9 @@ impl RootView {
             "ms": report.ms,
         });
         // 目标就是当前目录时把列表刷新到最新（探针落盘后 state 立刻能读到新文件）。
-        if self.panel.target_is_current(&report.target_dir) {
-            self.panel.refresh_from_shell(cx);
+        let active = self.active_panel();
+        if active.target_is_current(&report.target_dir) {
+            self.active_panel_mut().refresh_from_shell(cx);
         }
         Ok((value, report.ms))
     }
@@ -391,10 +1086,10 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
         if row.is_none() && effect.is_none() {
-            self.panel.clear_drop_hover(cx);
+            self.active_panel_mut().clear_drop_hover(cx);
             return Ok(json!({ "cleared": true }));
         }
-        self.panel.set_drop_hover(row, effect, cx)?;
+        self.active_panel_mut().set_drop_hover(row, effect, cx)?;
         Ok(json!({ "cleared": false, "row": row, "effect": effect }))
     }
 
@@ -403,7 +1098,7 @@ impl RootView {
     /// 探针 paste：把剪贴板里的文件放到当前目录（目标目录只有 UI 知道，所以走主线程）。
     pub fn probe_paste(&mut self, cx: &mut Context<Self>) -> Result<Value, String> {
         let started = Instant::now();
-        let report = self.panel.paste_here(cx)?;
+        let report = self.active_panel_mut().paste_here(cx)?;
         self.persist_after_action();
         Ok(json!({
             "effect": report.effect,
@@ -415,7 +1110,7 @@ impl RootView {
     }
 
     fn selection_result(&self) -> Value {
-        let model = &self.panel.model;
+        let model = &self.active_panel().model;
         json!({
             "selectedCount": model.selected_count(),
             "selectedBytes": model.selected_bytes(),
@@ -423,6 +1118,112 @@ impl RootView {
             "selectedRows": model.selected_rows(16),
             "currentIndex": model.current_row(),
         })
+    }
+
+    /// 全局快捷键。只在没有浮层/面板消费时走到这里（子元素的 key_down 会先 stop_propagation）。
+    fn handle_shortcut(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.palette.is_some() {
+            // 面板打开时键盘归它；它内部会 stop_propagation，避免同一键被处理两次。
+            return palette::key_down(self, event, window, cx);
+        }
+        self.handle_shortcut_keys(
+            &event.keystroke.key,
+            event.keystroke.modifiers,
+            window,
+            cx,
+        )
+    }
+
+    /// 快捷键的实际匹配逻辑。与 KeyDownEvent 解耦，探针 `key` 才能直接验证
+    /// "Ctrl+B 真的切左栏"而不依赖窗口焦点（真实按键仍走 handle_shortcut）。
+    fn handle_shortcut_keys(
+        &mut self,
+        key: &str,
+        modifiers: Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = key.to_ascii_lowercase();
+        let toggle = |root: &mut Self, target: ShellTarget, cx: &mut Context<Self>| {
+            root.toggle_shell(target, cx);
+        };
+        match (key.as_str(), modifiers.control, modifiers.shift, modifiers.alt) {
+            ("b", true, false, true) => toggle(self, ShellTarget::Right, cx),
+            ("b", true, false, false) => toggle(self, ShellTarget::Left, cx),
+            ("j", true, false, _) => toggle(self, ShellTarget::Panel, cx),
+            ("p", true, true, _) => {
+                self.open_palette(PaletteMode::Commands, None, window, cx)
+            }
+            ("p", true, false, _) => self.open_palette(PaletteMode::Goto, None, window, cx),
+            ("t", true, false, _) => {
+                let pid = self.active_pane.clone();
+                self.new_tab(&pid, cx);
+            }
+            ("w", true, true, _) => {
+                let pid = self.active_pane.clone();
+                self.close_pane(&pid, cx).ok();
+            }
+            ("w", true, false, _) => {
+                let pid = self.active_pane.clone();
+                let index = self.panel_for(&pid).active_tab_index();
+                self.close_tab(&pid, index, cx);
+            }
+            ("tab", true, _, _) => {
+                self.active_panel_mut().next_tab(cx);
+                self.dirty = true;
+            }
+            _ => return false,
+        }
+        cx.stop_propagation();
+        true
+    }
+
+    /// 渲染一帧中央区：按布局树算矩形，把每个窗格的绝对定位块画出来。
+    fn render_center(
+        &mut self,
+        area: Rect,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let geometry = self.layout.geometry(area);
+        let mut layer = div()
+            .id("pane-layer")
+            .relative()
+            .w_full()
+            .h_full()
+            .overflow_hidden();
+        for pane in &geometry.panes {
+            let pid = pane.pane.clone();
+            let active = pid == self.active_pane;
+            let rect = pane.rect;
+            layer = layer.child(file_panel::render_pane(self, &pid, rect, active, window, cx));
+        }
+        layer.into_any_element()
+    }
+}
+
+fn shell_target_label(target: ShellTarget) -> &'static str {
+    match target {
+        ShellTarget::Left => "左侧栏",
+        ShellTarget::Right => "右侧栏",
+        ShellTarget::Panel => "下栏",
+    }
+}
+
+fn normalize_probe_key(raw: &str) -> String {
+    let text = raw.trim();
+    let stripped = text
+        .strip_prefix("Key_")
+        .or_else(|| text.strip_prefix("key_"))
+        .unwrap_or(text);
+    match stripped.to_ascii_lowercase().as_str() {
+        "return" => "enter".to_string(),
+        other => other.to_string(),
     }
 }
 
@@ -451,33 +1252,162 @@ impl Render for RootView {
         };
 
         let mica = self.mica;
-        let panel = file_panel::render(self, window, cx);
-        let metrics = self.panel.metrics();
+        let metrics = self.panel_metrics();
         let session_enabled = self.session_file.is_some();
 
-        // 真实交互（点选/滚轮/键盘）只置 dirty，落盘在这里节流：
-        // 连续滚动时每秒几十次写盘没有意义，150ms 合并一次足够。
-        if self.panel.dirty && self.last_saved.elapsed() >= Duration::from_millis(150) {
-            self.panel.dirty = false;
+        // 首帧给列表焦点：否则全局快捷键没有派发起点（见 RootView::focus_initialized）。
+        if !self.focus_initialized {
+            self.focus_initialized = true;
+            self.focus_active_list(window, cx);
+        }
+
+        // 真实交互（点选/滚轮/键盘/拖分隔条）只置 dirty，落盘在这里节流：
+        // 连续滚动或拖动时每秒几十次写盘没有意义，150ms 合并一次足够。
+        let panels_dirty = self.panes.values().any(|panel| panel.dirty);
+        if (self.dirty || panels_dirty) && self.last_saved.elapsed() >= Duration::from_millis(150) {
+            self.dirty = false;
+            for panel in self.panes.values_mut() {
+                panel.dirty = false;
+            }
             self.last_saved = Instant::now();
             self.save_session();
         }
 
-        div()
+        let total_width = f32::from(bounds.size.width);
+        let total_height = f32::from(bounds.size.height);
+        let content_height = (total_height - theme::TITLEBAR_HEIGHT - theme::STATUS_BAR_HEIGHT).max(0.0);
+        let left_reserve = if self.shell.left.visible {
+            self.shell.left.width as f32 + SPLITTER_SIZE
+        } else {
+            0.0
+        };
+        let right_reserve = if self.shell.right.visible {
+            self.shell.right.width as f32 + SPLITTER_SIZE
+        } else {
+            0.0
+        };
+        let center_width = (total_width - left_reserve - right_reserve).max(1.0);
+        let panel_reserve = if self.shell.panel.visible {
+            self.shell.panel.height as f32 + SPLITTER_SIZE
+        } else {
+            0.0
+        };
+        let pane_height = (content_height - panel_reserve).max(1.0);
+
+        let center = self.render_center(
+            Rect::new(0.0, 0.0, center_width, pane_height),
+            window,
+            cx,
+        );
+
+        let shell_status = status_bar::ShellStatus {
+            pane_count: self.pane_count(),
+            tab_count: self.active_panel().tab_count(),
+            left_visible: self.shell.left.visible,
+            right_visible: self.shell.right.visible,
+            panel_visible: self.shell.panel.visible,
+            left_view: self.shell.left.view.clone(),
+        };
+
+        let mut content = div()
+            .id("bosun-content")
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .flex_row()
+            .overflow_hidden();
+
+        if self.shell.left.visible {
+            content = content
+                .child(shell::left_sidebar(
+                    self,
+                    self.shell.left.width as f32,
+                    cx,
+                ))
+                .child(shell::sidebar_splitter(self, ShellTarget::Left, cx));
+        }
+
+        let mut center_column = div()
+            .id("center-column")
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden();
+        center_column = center_column.child(
+            div()
+                .id("pane-area")
+                .relative()
+                .flex_1()
+                .min_h(px(0.0))
+                .overflow_hidden()
+                .child(center),
+        );
+        if self.shell.panel.visible {
+            center_column = center_column
+                .child(shell::bottom_splitter(self, cx))
+                .child(shell::bottom_panel(
+                    self,
+                    self.shell.panel.height as f32,
+                    cx,
+                ));
+        }
+        content = content.child(center_column);
+
+        if self.shell.right.visible {
+            content = content
+                .child(shell::sidebar_splitter(self, ShellTarget::Right, cx))
+                .child(shell::right_sidebar(
+                    self,
+                    self.shell.right.width as f32,
+                    cx,
+                ));
+        }
+
+        let palette_open = self.palette.is_some();
+        let palette_layer = if palette_open {
+            palette::render(self, cx)
+        } else {
+            div().into_any_element()
+        };
+
+        let root = div()
             .id("bosun-root")
+            .relative()
             .size_full()
             .flex()
             .flex_col()
             // 根不设底色：Mica 下必须让系统材质从透明像素透出来。
             .bg(theme::titlebar_background(mica))
+            .on_mouse_move(cx.listener(|root, event: &MouseMoveEvent, _window, cx| {
+                root.update_shell_drag(event, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|root, _event: &MouseUpEvent, _window, cx| {
+                    root.end_shell_drag(cx);
+                }),
+            )
+            .on_key_down(cx.listener(
+                |root, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>| {
+                    root.handle_shortcut(event, window, cx);
+                },
+            ))
             .child(titlebar::render(mica, self.title.clone()))
-            .child(panel)
+            .child(content)
             .child(status_bar::render(
                 mica,
                 self.data_dir.clone(),
                 &metrics,
                 session_enabled,
-            ))
-            .into_any_element()
+                &shell_status,
+            ));
+        let root = if palette_open {
+            root.child(palette_layer)
+        } else {
+            root
+        };
+        root.into_any_element()
     }
 }

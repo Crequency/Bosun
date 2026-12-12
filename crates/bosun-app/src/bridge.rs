@@ -40,6 +40,14 @@
 //!                                                 -> {"ok":true,"result":{count,effect,paths,ms}}
 //!   {"cmd":"clipboard","action":"get"}            -> {"ok":true,"result":{count,paths,effect,effectReported,...}}
 //!   {"cmd":"paste"}                               -> {"ok":true,"result":{effect,count,opIds,target,ms}}
+//!   {"cmd":"layout","action":"toggle","target":"left|right|panel"}
+//!                                                 -> {"ok":true,"result":{left,right,panel,paneCount,...}}
+//!   {"cmd":"layout","action":"size","target":"left","value":320}
+//!                                                 -> {"ok":true,"result":{...}}（夹到 180–480）
+//!   {"cmd":"layout","action":"reset","target":"panel"} -> 双击分隔条的同一路径
+//!   {"cmd":"palette","action":"open","mode":"command","text":"视图"}
+//!                                                 -> {"ok":true,"result":{open,mode,text,count,entries}}
+//!   {"cmd":"palette","action":"run","index":0}    -> {"ok":true,"result":{command,label,...}}
 //!   {"cmd":"quit"}                                -> {"ok":true} 然后退出
 //!
 //! fileOp* 四条命令**不走主线程**：队列有自己的 STA 工作线程，管道线程直接问它，
@@ -171,6 +179,21 @@ pub enum UiCommand {
         respond: Responder,
     },
     Paste {
+        respond: Responder,
+    },
+    /// M3a：外壳布局（左右栏/下栏的开合与尺寸）。
+    Layout {
+        action: String,
+        target: String,
+        value: Option<f64>,
+        respond: Responder,
+    },
+    /// M3a：命令面板（打开/关闭/执行第 N 项）。
+    Palette {
+        action: String,
+        mode: Option<String>,
+        text: Option<String>,
+        index: Option<usize>,
         respond: Responder,
     },
     Quit {
@@ -323,6 +346,24 @@ pub enum Request {
     },
     /// M2c：把剪贴板里的文件粘贴到**当前目录**（目标要问 UI，所以走主线程）。
     Paste,
+    /// M3a：外壳布局。action = toggle | size | reset。
+    Layout {
+        action: String,
+        #[serde(default)]
+        target: String,
+        #[serde(default)]
+        value: Option<f64>,
+    },
+    /// M3a：命令面板。action = open | close | run；mode = command | goto。
+    Palette {
+        action: String,
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        index: Option<usize>,
+    },
     Quit,
 }
 
@@ -772,6 +813,56 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
             other => error_json(format!("clipboard action must be set|get, got {other}")),
         },
         Request::Paste => dispatch(|respond| UiCommand::Paste { respond }, commands),
+        Request::Layout {
+            action,
+            target,
+            value,
+        } => {
+            let action = action.trim().to_ascii_lowercase();
+            if !matches!(action.as_str(), "toggle" | "size" | "reset") {
+                return error_json(format!(
+                    "layout action must be toggle|size|reset, got {action}"
+                ));
+            }
+            if target.trim().is_empty() {
+                return error_json("layout needs target left|right|panel");
+            }
+            if action == "size" && value.is_none() {
+                return error_json("layout size needs value");
+            }
+            dispatch(
+                |respond| UiCommand::Layout {
+                    action,
+                    target,
+                    value,
+                    respond,
+                },
+                commands,
+            )
+        }
+        Request::Palette {
+            action,
+            mode,
+            text,
+            index,
+        } => {
+            let action = action.trim().to_ascii_lowercase();
+            if !matches!(action.as_str(), "open" | "close" | "run") {
+                return error_json(format!(
+                    "palette action must be open|close|run, got {action}"
+                ));
+            }
+            dispatch(
+                |respond| UiCommand::Palette {
+                    action,
+                    mode,
+                    text,
+                    index,
+                    respond,
+                },
+                commands,
+            )
+        }
         Request::Quit => dispatch(|respond| UiCommand::Quit { respond }, commands),
     }
 }
@@ -820,6 +911,11 @@ pub async fn pump(
                 refresh_metrics(cx, window, &runtime);
                 if let Ok(metrics) = run_root(cx, window, |root, _window, _cx| root.panel_metrics()) {
                     runtime.set_panel(metrics);
+                }
+                if let Ok(summary) =
+                    run_root(cx, window, |root, _window, _cx| root.layout_summary())
+                {
+                    runtime.set_layout_summary(summary);
                 }
                 let _ =
                     respond.send(json!({ "ok": true, "state": runtime.snapshot() }).to_string());
@@ -922,8 +1018,8 @@ pub async fn pump(
                 modifier,
                 respond,
             } => {
-                let reply = match run_root(cx, window, |root, _window, cx| {
-                    root.probe_key(&key, &modifier, cx)
+                let reply = match run_root(cx, window, |root, window, cx| {
+                    root.probe_key(&key, &modifier, window, cx)
                 }) {
                     Ok(Ok(value)) => result_json(value),
                     Ok(Err(err)) | Err(err) => error_json(err),
@@ -1029,6 +1125,42 @@ pub async fn pump(
             } => {
                 let reply = match run_root(cx, window, |root, _window, cx| {
                     root.probe_drop_hover(row, effect.as_deref(), cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::Layout {
+                action,
+                target,
+                value,
+                respond,
+            } => {
+                let reply = match run_root(cx, window, |root, _window, cx| {
+                    root.probe_layout(&action, &target, value, cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::Palette {
+                action,
+                mode,
+                text,
+                index,
+                respond,
+            } => {
+                let reply = match run_root(cx, window, |root, window, cx| {
+                    root.probe_palette(
+                        &action,
+                        mode.as_deref(),
+                        text.as_deref(),
+                        index,
+                        window,
+                        cx,
+                    )
                 }) {
                     Ok(Ok(value)) => result_json(value),
                     Ok(Err(err)) | Err(err) => error_json(err),

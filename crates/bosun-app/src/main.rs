@@ -8,6 +8,9 @@
 //! 4. GPUI 应用：无边框窗口 + 自绘标题栏 + Mica；
 //! 5. `--debug-pipe` 服务线程 + 主线程命令泵。
 
+// 探针 state 的 `json!` 快照字段很多，默认 128 层展开不够（M3a 加了 layoutSummary）。
+#![recursion_limit = "256"]
+
 mod args;
 mod bridge;
 mod runtime;
@@ -24,7 +27,7 @@ use gpui::{
 use gpui_platform::application;
 
 use bosun_core::{Session, WindowState};
-use bosun_ui::{PanelInit, RootView};
+use bosun_ui::RootView;
 
 fn main() -> ExitCode {
     let args = args::AppArgs::parse(std::env::args().skip(1));
@@ -54,15 +57,25 @@ fn main() -> ExitCode {
         .as_ref()
         .map(|path| path.exists())
         .unwrap_or(false);
-    let session = match &session_file {
+    let mut session = match &session_file {
         Some(path) => Session::load(path),
         None => Session::default(),
     };
-    let window_state = session.window.sanitized();
-    let mut panel_init = PanelInit::from_pane(&session.panes[0]);
-    if panel_init.location.trim().is_empty() || panel_init.location == "thispc:" {
-        panel_init.location = args.default_location();
+    // 首次启动（或旧会话停在"此电脑"）时用命令行默认目录；页签与顶层位置一起改，
+    // 否则 normalize 会拿旧页签把顶层字段又覆盖回去。
+    if let Some(pane) = session.panes.first_mut() {
+        if pane.location.trim().is_empty() || pane.location == "thispc:" {
+            let default_location = args.default_location();
+            pane.location = default_location.clone();
+            if pane.tabs.is_empty() {
+                pane.tabs.push(bosun_core::TabState::new(default_location));
+            } else if let Some(tab) = pane.tabs.first_mut() {
+                tab.location = default_location;
+            }
+        }
     }
+    let session = session.normalized();
+    let window_state = session.window.sanitized();
     eprintln!(
         "[bosun] session={:?} restored={restored}",
         session_file
@@ -79,13 +92,13 @@ fn main() -> ExitCode {
             // 闭包是 'static：必须 move 住自己那份 data_dir，不能用外层借用。
             let root_data_dir = data_dir.clone();
             let root_session_file = session_file.clone();
-            let root_init = panel_init.clone();
+            let root_session = session.clone();
             let window_task = cx.open_window(options, move |_, cx| {
                 cx.new(move |cx| {
                     RootView::new(
                         "Bosun".into(),
                         root_data_dir.clone().into(),
-                        root_init.clone(),
+                        root_session.clone(),
                         root_session_file.clone(),
                         cx,
                     )

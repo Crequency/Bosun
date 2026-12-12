@@ -2,7 +2,7 @@
 
 - 状态：**M0 已完成**（提交 `5ff76ee`）；M1 待启动
 - 基线：旧线 `v0.3.1`（`560a9c9`）；新线 `v1.0.0-alpha.N`
-- 决策：[ADR 0014](adr/0014-rust-gpui-rewrite.md)
+- 决策：[ADR 0014](adr/0014-rust-gpui-rewrite.md)、[ADR 0015](adr/0015-vscode-shell-layout.md)（工作区外壳）
 - 评估与数据：[plan-rust-gpui-eval.md](plan-rust-gpui-eval.md)
 
 ## 0. 硬约束（先读这个）
@@ -67,7 +67,7 @@ third_party/webview2/      # 保留 WebView2Loader.dll
 | **M0 清场与骨架** ✅ | 归档基线（见 §1）、删旧代码一个 commit、workspace 五个 crate、GPUI 窗口 + Mica + 无边框标题栏、`--self-test` 空壳、`--debug-pipe` 协议 + 12 条命令（state/shot/resize/click/press/key/quit…） | 4–5 | `ui.ps1` 能对空窗口跑通 `state` 与 `shot`；截图与旧版窗口几何一致 |
 | **M1 文件列表** | `Location` / `EntrySource` / `FsSource` 移植、`uniform_list` 十万行、框选与竖条、5 种视图、排序分组、会话持久化 | 9–11 | 10 万项打开耗时 ≤ 旧基线；框选 30 步 ≤ 旧基线；state 断言与旧版字段一致 |
 | **M2 Shell 交互** | `IShellItemImageFactory` 缩略图 + `SHGetFileInfo` 图标（含异步池与缓存）、`IContextMenu` 原生右键、双向拖放、`IFileOperation` 队列 + 撤销栈、快捷键 | 9–11 | 与 Explorer 逐项对照；右键第三方扩展可见；Explorer 拖入拖出往返正常 |
-| **M3 布局与侧栏** | 分栏树 + 自算矩形、页签、右侧侧栏、导航树、此电脑、回收站、`SmoothScrollBar` 等价物 | 6–7 | 布局持久化与旧版 JSON 双向兼容 |
+| **M3 外壳与导航** | VSCode 式外壳（ADR 0015）：左侧栏/右侧栏/中央区/下栏/状态栏/命令面板；中央区保留分栏树 + 页签；导航树、此电脑、回收站 | 8–10 | 布局持久化与旧版 JSON 双向兼容；命令面板可执行核心命令 |
 | **M4 预览子系统** | WebView2 child HWND 叠 D3D11 表面、路径白名单 + `bosun.local` 虚拟主机 + Range、PDF 封面/单击全屏、视频、图片旋转镜像、工具栈拖拽调高/临时展开、空闲销毁 | 9–11 | `http://bosun.local/app/` 页面零改动可跑；`webProbe` 断言全过；RSS 回收 ≥ 旧版 |
 | **M5 设置与打磨** | 设置窗口 24 项、对话框、toast、空/错状态、高 DPI 多屏 | 4–5 | 24 项与旧版逐项对照，改动实时生效 |
 | **M6 发版** | 性能基线、8h 挂机、`package.ps1` 出 Inno Setup + zip、CI `cargo` 化、README/文档 | 4–5 | `v1.0.0-alpha` 可装可卸；手测清单通过 |

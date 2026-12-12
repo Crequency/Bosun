@@ -17,7 +17,8 @@ use windows::Win32::Storage::FileSystem::{
 
 use bosun_core::{
     extended_path, sort, DirModel, Entry, EntryError, EntryKind, EntrySource, FileAttrs, FsSource,
-    Location, LocationError, Session, Settings, SortKey, SortSpec,
+    LayoutNode, Location, LocationError, PaneState, Session, Settings, SortKey, SortSpec,
+    SplitDirection, TabState,
 };
 use bosun_win::shell_icons::{key_for, IconKey, IconVariant, LruCache};
 
@@ -438,6 +439,16 @@ fn collect(data_dir: &str) -> Vec<Check> {
     roundtrip.panes[0].set_view_mode("icons");
     roundtrip.panes[0].scroll_offset = 777.0;
     roundtrip.panes[0].selected = vec!["D:\\Temp\\a.txt".to_string()];
+    // M3a 起每个窗格有 tabs：活动页签必须与顶层字段一致才是合法会话。
+    // 这里同时改两边，覆盖的是"新 schema 往返"，不是"只改顶层"的兼容写法。
+    let pane_location = roundtrip.panes[0].location.clone();
+    let pane_selected = roundtrip.panes[0].selected.clone();
+    if let Some(tab) = roundtrip.panes[0].tabs.first_mut() {
+        tab.location = pane_location;
+        tab.set_view_mode("icons");
+        tab.scroll_offset = 777.0;
+        tab.selected = pane_selected;
+    }
     let back = Session::from_json(&roundtrip.to_json());
     checks.push(check(
         "session: Qt 旧 schema + 坏字段默认 + 新字段往返",
@@ -948,6 +959,83 @@ fn collect(data_dir: &str) -> Vec<Check> {
             (Err(err), _) => format!("写剪贴板失败: {err}"),
             (_, Err(err)) => format!("读剪贴板失败: {err}"),
         },
+    ));
+
+    // 37. M3a：分栏树 + 外壳布局的会话往返（新字段读写、旧 schema 回落）。
+    let mut layout = LayoutNode::single("p1");
+    layout
+        .split("p1", SplitDirection::Horizontal, "p2")
+        .expect("split p1");
+    layout
+        .split("p2", SplitDirection::Vertical, "p3")
+        .expect("split p2");
+    layout.set_ratio(1, 0.4);
+    let mut shell_session = Session::default();
+    shell_session.layout = layout.clone();
+    shell_session.panes = vec![
+        PaneState::new("p1", TabState::new("fs:D:\\Temp\\Bosun-Test")),
+        PaneState::new("p2", TabState::new("fs:D:\\Temp")),
+        PaneState::new("p3", TabState::new("fs:D:\\")),
+    ];
+    shell_session.active_pane = "p2".to_string();
+    shell_session.shell.left.width = 320.0;
+    shell_session.shell.left.visible = true;
+    shell_session.shell.right.width = 400.0;
+    shell_session.shell.right.visible = true;
+    shell_session.shell.panel.height = 260.0;
+    shell_session.shell.panel.visible = true;
+    shell_session.shell.panel.active_tab = 1;
+    let shell_json = shell_session.to_json();
+    let shell_back = Session::from_json(&shell_json);
+    let old_session = Session::from_json(r#"{"panes":[{"location":"fs:D:\\Temp"}]}"#);
+    let layout_ok = shell_back.layout == layout
+        && shell_back.layout.leaves() == vec!["p1", "p2", "p3"]
+        && shell_back.panes.len() == 3
+        && shell_back.active_pane == "p2"
+        && shell_back.shell.left.width == 320.0
+        && shell_back.shell.right.width == 400.0
+        && shell_back.shell.panel.height == 260.0
+        && shell_back.shell.panel.visible
+        && shell_back.shell.panel.active_tab == 1
+        && shell_back.panes[1].tabs.len() == 1
+        // 旧 schema（只有 panes、没有 layout/shell）：缺的字段回落默认，不能整份会话作废。
+        && old_session.layout == LayoutNode::single("p1")
+        && old_session.shell.left.visible
+        && !old_session.shell.panel.visible
+        && old_session.panes[0].location == "fs:D:/Temp";
+    checks.push(check(
+        "layout: 分栏树 + 外壳布局会话往返（旧 schema 回落）",
+        layout_ok,
+        format!(
+            "leaves={:?} active={} left={} right={} panel={}x{} oldLocation={}",
+            shell_back.layout.leaves(),
+            shell_back.active_pane,
+            shell_back.shell.left.width,
+            shell_back.shell.right.width,
+            shell_back.shell.panel.height,
+            shell_back.shell.panel.active_tab,
+            old_session.panes[0].location
+        ),
+    ));
+
+    // 38. M3a：命令面板的模糊匹配（中文、子序列、无匹配）。
+    let view_entries = bosun_ui::palette::command_entries("视图");
+    let ids: Vec<&str> = view_entries.iter().map(|entry| entry.id.as_str()).collect();
+    let palette_ok = view_entries.len() == 2
+        && ids == vec!["view.details", "view.icons"]
+        && bosun_ui::palette::command_entries("").len() == bosun_ui::palette::COMMANDS.len()
+        && bosun_ui::palette::command_entries("zzzz").is_empty()
+        && bosun_ui::palette::fuzzy_score("", "任意").is_some()
+        && bosun_ui::palette::fuzzy_score("视图", "下栏：操作队列").is_none();
+    checks.push(check(
+        "palette: 中文模糊匹配（视图 → 2 条命令）",
+        palette_ok,
+        format!(
+            "视图 -> {:?}；空查询 {} 条；无匹配 {} 条",
+            ids,
+            bosun_ui::palette::COMMANDS.len(),
+            bosun_ui::palette::command_entries("zzzz").len()
+        ),
     ));
 
     // 菜单对象与宿主窗口必须在退出前收掉：第三方 IContextMenu 在进程退出路径上

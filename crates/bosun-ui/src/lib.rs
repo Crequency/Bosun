@@ -7,7 +7,9 @@
 
 pub mod file_panel;
 pub mod icons;
+pub mod palette;
 pub mod root;
+pub mod shell;
 pub mod status_bar;
 pub mod theme;
 pub mod titlebar;

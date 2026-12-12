@@ -22,6 +22,10 @@ pub const ICON_CELL_WIDTH: f32 = 104.0;
 pub const ICON_CELL_HEIGHT: f32 = 92.0;
 /// 选中行左侧强调条宽度（与 Qt 版一致）。
 pub const ACCENT_BAR_WIDTH: f32 = 3.0;
+/// 页签栏高度（每个窗格一条）。
+pub const TAB_BAR_HEIGHT: f32 = 30.0;
+/// 侧栏/下栏的标题栏高度。
+pub const SHELL_HEADER_HEIGHT: f32 = 28.0;
 
 pub fn titlebar_height() -> Pixels {
     px(TITLEBAR_HEIGHT)
@@ -57,6 +61,14 @@ pub fn icon_cell_height() -> Pixels {
 
 pub fn accent_bar_width() -> Pixels {
     px(ACCENT_BAR_WIDTH)
+}
+
+pub fn tab_bar_height() -> Pixels {
+    px(TAB_BAR_HEIGHT)
+}
+
+pub fn shell_header_height() -> Pixels {
+    px(SHELL_HEADER_HEIGHT)
 }
 
 /// 标题栏底色：开着 Mica 时必须透明，否则系统 backdrop 被盖住。
@@ -182,4 +194,43 @@ pub fn hover_background() -> Rgba {
 /// 关闭按钮的悬停色，与系统 caption 一致。
 pub fn close_hover_background() -> Rgba {
     rgb(0xc42b1c)
+}
+
+/// 分隔条底色：默认透明（看得出是空隙），悬停/拖动时才亮。
+pub fn splitter_idle() -> Rgba {
+    rgba(0x00000000)
+}
+
+/// 分隔条悬停与拖动中的高亮色。
+pub fn splitter_hover() -> Rgba {
+    rgba(0x4c9aff66)
+}
+
+/// 侧栏/下栏的底色：比中央内容略深，一眼能分出"这是壳不是内容"。
+pub fn sidebar_background(mica: bool) -> Rgba {
+    if mica {
+        rgba(0x1f1f1fdc)
+    } else {
+        rgb(0x1f1f1f)
+    }
+}
+
+/// 命令面板背后的遮罩。
+pub fn palette_backdrop() -> Rgba {
+    rgba(0x00000066)
+}
+
+/// 命令面板卡片底色：必须不透明，否则底下的列表会把文字搅乱。
+pub fn palette_card() -> Rgba {
+    rgb(0x252526)
+}
+
+/// 命令面板里被选中那一行的底色。
+pub fn palette_selected() -> Rgba {
+    rgba(0x4c9aff33)
+}
+
+/// 侧栏/下栏里"当前项"的底色。
+pub fn shell_active_background() -> Rgba {
+    rgba(0x4c9aff2b)
 }

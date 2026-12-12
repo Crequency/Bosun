@@ -18,8 +18,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bosun_core::{
-    DirModel, Entry, EntryError, EntrySource, FsSource, Location, PaneState, SortKey, SortSpec,
-    SESSION_SELECTION_LIMIT,
+    DirModel, Entry, EntryError, EntrySource, FsSource, Location, PaneState, Rect, SortKey,
+    SortSpec, SplitDirection, TabState, SESSION_SELECTION_LIMIT,
 };
 use bosun_win::clipboard;
 use bosun_win::drag_drop::{self, DragOutcome, DropEffect};
@@ -47,6 +47,9 @@ pub struct PanelInit {
     pub selected: Vec<String>,
     pub sort: SortSpec,
     pub show_hidden: bool,
+    /// 该窗格的全部页签（非活动页签的状态原样保留，切回去时恢复）。
+    pub tabs: Vec<TabState>,
+    pub active_tab: usize,
 }
 
 impl Default for PanelInit {
@@ -58,6 +61,8 @@ impl Default for PanelInit {
             selected: Vec::new(),
             sort: SortSpec::default(),
             show_hidden: false,
+            tabs: Vec::new(),
+            active_tab: 0,
         }
     }
 }
@@ -71,6 +76,8 @@ impl PanelInit {
             selected: pane.selected.clone(),
             sort: pane.sort_spec(),
             show_hidden: false,
+            tabs: pane.tabs.clone(),
+            active_tab: pane.active_tab,
         }
     }
 }
@@ -335,6 +342,10 @@ pub struct FilePanel {
     /// 而不是被操作本身的"已删除 3 项"顶掉。
     pending_undo: Option<String>,
     pub dirty: bool,
+    /// 页签元数据。活动页签的实时状态以本结构为准（location/view/scroll/selection/sort），
+    /// 非活动页签只在这里保存快照，切回去时重新载入。
+    pub(crate) tabs: Vec<TabState>,
+    active_tab: usize,
 }
 
 impl FilePanel {
@@ -343,6 +354,20 @@ impl FilePanel {
         // 会话里的选中/滚动补回去。
         let restore_selection = init.selected.clone();
         let restore_scroll = init.scroll_offset;
+        // 旧会话（M1a）没有 tabs：按顶层字段补一个，保证"每个窗格至少一个页签"。
+        let mut tabs = init.tabs;
+        if tabs.is_empty() {
+            tabs.push(TabState {
+                location: init.location.clone(),
+                view_mode: init.view_mode.clone(),
+                scroll_offset: init.scroll_offset.max(0.0) as f64,
+                selected: init.selected.clone(),
+                sort_key: init.sort.key.as_str().to_string(),
+                sort_descending: init.sort.descending,
+                ..TabState::default()
+            });
+        }
+        let active_tab = init.active_tab.min(tabs.len().saturating_sub(1));
         let mut panel = Self {
             model: DirModel::new(init.show_hidden, init.sort),
             scroll: UniformListScrollHandle::new(),
@@ -386,6 +411,8 @@ impl FilePanel {
             confirm_delete: None,
             pending_undo: None,
             dirty: false,
+            tabs,
+            active_tab,
         };
 
         if !init.location.trim().is_empty() {
@@ -613,10 +640,28 @@ impl FilePanel {
         self.set_scroll_offset(offset);
     }
 
-    pub fn to_pane_state(&self) -> PaneState {
+    /// 把活动页签的实时状态写回 `tabs`。保存会话、切页签、关页签之前都要先走它：
+    /// 同一份状态只能有一个真值来源（活动页签是实时结构，其余是快照）。
+    fn sync_active_tab(&mut self) {
         let spec = self.model.sort_spec();
-        PaneState {
-            id: "p1".to_string(),
+        let scroll = self.scroll_offset().max(0.0) as f64;
+        let selected = self
+            .model
+            .selection_for_session(SESSION_SELECTION_LIMIT)
+            .unwrap_or_default();
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.location = self.location.clone();
+            tab.view_mode = self.view_mode.to_string();
+            tab.scroll_offset = scroll;
+            tab.selected = selected;
+            tab.sort_key = spec.key.as_str().to_string();
+            tab.sort_descending = spec.descending;
+        }
+    }
+
+    pub fn to_pane_state(&self, id: &str) -> PaneState {
+        let mut pane = PaneState {
+            id: id.to_string(),
             location: self.location.clone(),
             view_mode: self.view_mode.to_string(),
             scroll_offset: self.scroll_offset().max(0.0) as f64,
@@ -624,9 +669,180 @@ impl FilePanel {
                 .model
                 .selection_for_session(SESSION_SELECTION_LIMIT)
                 .unwrap_or_default(),
-            sort_key: spec.key.as_str().to_string(),
-            sort_descending: spec.descending,
+            sort_key: self.model.sort_spec().key.as_str().to_string(),
+            sort_descending: self.model.sort_spec().descending,
+            tabs: self.tabs.clone(),
+            active_tab: self.active_tab,
+        };
+        // 顶层的实时值覆盖 tabs 里的活动页签，再按活动页签回写顶层字段（两者必须一致）。
+        if let Some(tab) = pane.tabs.get_mut(pane.active_tab) {
+            tab.location = pane.location.clone();
+            tab.view_mode = pane.view_mode.clone();
+            tab.scroll_offset = pane.scroll_offset;
+            tab.selected = pane.selected.clone();
+            tab.sort_key = pane.sort_key.clone();
+            tab.sort_descending = pane.sort_descending;
         }
+        pane.sync_active_tab();
+        pane
+    }
+
+    pub fn active_tab_state(&self) -> &TabState {
+        &self.tabs[self.active_tab.min(self.tabs.len().saturating_sub(1))]
+    }
+
+    fn active_tab_state_mut(&mut self) -> &mut TabState {
+        let index = self.active_tab.min(self.tabs.len().saturating_sub(1));
+        &mut self.tabs[index]
+    }
+
+    pub fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    pub fn active_tab_index(&self) -> usize {
+        self.active_tab
+    }
+
+    /// 页签栏的标题与活动标记。活动页签取实时位置：它才是用户眼前那一个。
+    pub fn tab_entries(&self) -> Vec<(usize, String, bool)> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| {
+                let location = if index == self.active_tab {
+                    self.location.as_str()
+                } else {
+                    tab.location.as_str()
+                };
+                (index, tab_title(location), index == self.active_tab)
+            })
+            .collect()
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        self.active_tab_state().can_go_back()
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        self.active_tab_state().can_go_forward()
+    }
+
+    fn record_history(&mut self, uri: &str) {
+        self.active_tab_state_mut().push_history(uri);
+    }
+
+    /// 切到某个页签：先把当前页签的实时状态存回快照，再按目标页签的位置/视图/选中/滚动重新载入。
+    pub fn switch_tab(&mut self, index: usize, cx: &mut Context<RootView>) -> bool {
+        if index >= self.tabs.len() || index == self.active_tab {
+            return false;
+        }
+        self.sync_active_tab();
+        self.active_tab = index;
+        self.apply_active_tab(cx);
+        true
+    }
+
+    /// 新页签沿用当前页签的位置/视图/排序，但**不继承**历史与选中：那是上一个页签的事。
+    pub fn new_tab(&mut self, cx: &mut Context<RootView>) -> bool {
+        self.sync_active_tab();
+        let current = self.tabs[self.active_tab].clone();
+        self.tabs.push(TabState {
+            location: current.location,
+            view_mode: current.view_mode,
+            sort_key: current.sort_key,
+            sort_descending: current.sort_descending,
+            ..TabState::default()
+        });
+        self.active_tab = self.tabs.len() - 1;
+        self.apply_active_tab(cx);
+        true
+    }
+
+    pub fn close_tab(&mut self, index: usize, cx: &mut Context<RootView>) -> bool {
+        // 最后一个页签不关：窗格恒有内容，没有页签的窗格只会在布局里留下一个空洞。
+        if self.tabs.len() <= 1 || index >= self.tabs.len() {
+            return false;
+        }
+        self.sync_active_tab();
+        self.tabs.remove(index);
+        if index < self.active_tab {
+            self.active_tab -= 1;
+        } else if index == self.active_tab {
+            self.active_tab = self.active_tab.min(self.tabs.len() - 1);
+            self.apply_active_tab(cx);
+        }
+        self.dirty = true;
+        cx.notify();
+        true
+    }
+
+    pub fn next_tab(&mut self, cx: &mut Context<RootView>) -> bool {
+        if self.tabs.len() <= 1 {
+            return false;
+        }
+        let next = (self.active_tab + 1) % self.tabs.len();
+        self.switch_tab(next, cx)
+    }
+
+    fn apply_active_tab(&mut self, cx: &mut Context<RootView>) {
+        let tab = self.active_tab_state().clone();
+        match parse_fs_location(&tab.location) {
+            Ok(location) => {
+                self.begin_load(&location);
+                self.view_mode = tab.view_mode();
+                let spec = tab.sort_spec();
+                self.model.set_sort(spec.key, spec.descending);
+                // begin_load 清空了恢复队列，目标页签的选中/滚动要在它之后补回去。
+                self.restore_selection = tab.selected.clone();
+                self.restore_scroll = if tab.scroll_offset > 0.0 {
+                    Some(tab.scroll_offset as f32)
+                } else {
+                    None
+                };
+            }
+            Err(message) => {
+                self.location = tab.location.clone();
+                self.path = None;
+                self.error = Some(message);
+                self.model.reset();
+                self.loader = None;
+            }
+        }
+        self.dirty = true;
+        cx.notify();
+    }
+
+    pub fn go_back(&mut self, cx: &mut Context<RootView>) -> bool {
+        let Some(target) = self.active_tab_state().back_target().map(str::to_string) else {
+            return false;
+        };
+        let Ok(location) = parse_fs_location(&target) else {
+            return false;
+        };
+        self.begin_load(&location);
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.history_index -= 1;
+        }
+        self.dirty = true;
+        cx.notify();
+        true
+    }
+
+    pub fn go_forward(&mut self, cx: &mut Context<RootView>) -> bool {
+        let Some(target) = self.active_tab_state().forward_target().map(str::to_string) else {
+            return false;
+        };
+        let Ok(location) = parse_fs_location(&target) else {
+            return false;
+        };
+        self.begin_load(&location);
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.history_index += 1;
+        }
+        self.dirty = true;
+        cx.notify();
+        true
     }
 
     fn list_height(&self) -> f32 {
@@ -659,9 +875,18 @@ impl FilePanel {
             // 同一位置不重新枚举：与旧线 `applyLocation` 的提前返回一致。
             return Ok(uri);
         }
+        self.record_history(&uri);
         self.begin_load(&parsed);
         cx.notify();
         Ok(uri)
+    }
+
+    pub fn can_go_up(&self) -> bool {
+        self.path
+            .as_ref()
+            .and_then(|path| path.parent())
+            .map(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(false)
     }
 
     pub fn go_up(&mut self, cx: &mut Context<RootView>) -> bool {
@@ -676,6 +901,8 @@ impl FilePanel {
             return false;
         }
         let location = Location::Fs(parent);
+        let uri = location.to_uri();
+        self.record_history(&uri);
         self.begin_load(&location);
         cx.notify();
         true
@@ -689,6 +916,8 @@ impl FilePanel {
             return false;
         }
         let location = Location::Fs(PathBuf::from(entry.path.as_ref()));
+        let uri = location.to_uri();
+        self.record_history(&uri);
         self.begin_load(&location);
         cx.notify();
         true
@@ -702,6 +931,8 @@ impl FilePanel {
             return false;
         }
         let location = Location::Fs(PathBuf::from(path));
+        let uri = location.to_uri();
+        self.record_history(&uri);
         self.begin_load(&location);
         cx.notify();
         true
@@ -1172,17 +1403,18 @@ impl FilePanel {
                 .timer(Duration::from_millis(1))
                 .await;
             let paths = this
-                .update(cx, |root, _cx| root.panel.take_drag_paths())
+                .update(cx, |root, _cx| root.active_panel_mut().take_drag_paths())
                 .ok()
                 .flatten();
             let Some(paths) = paths else {
                 let _ = this.update(cx, |root, cx| {
-                    root.panel.finish_drag_out(Err("没有可拖出的条目".to_string()), cx)
+                    root.active_panel_mut()
+                        .finish_drag_out(Err("没有可拖出的条目".to_string()), cx)
                 });
                 return;
             };
             let outcome = drag_drop::start_file_drag(&paths);
-            let _ = this.update(cx, |root, cx| root.panel.finish_drag_out(outcome, cx));
+            let _ = this.update(cx, |root, cx| root.active_panel_mut().finish_drag_out(outcome, cx));
         })
         .detach();
     }
@@ -1470,7 +1702,7 @@ impl FilePanel {
                 .timer(Duration::from_millis(1))
                 .await;
             let Some(pending) = this
-                .update(cx, |root, _| root.panel.pending_menu.take())
+                .update(cx, |root, _| root.active_panel_mut().pending_menu.take())
                 .ok()
                 .flatten()
             else {
@@ -1492,7 +1724,7 @@ impl FilePanel {
                 // 只有真的执行了命令才重新枚举：取消菜单时文件系统没动，
                 // 十万项目录不该为一次"点开又关掉"付 270ms 的枚举。
                 Ok(Some(_)) => {
-                    let _ = this.update(cx, |root, cx| root.panel.refresh_from_shell(cx));
+                    let _ = this.update(cx, |root, cx| root.active_panel_mut().refresh_from_shell(cx));
                 }
                 Ok(None) => {}
                 Err(err) => eprintln!("[bosun] context menu failed: {err}"),
@@ -1671,7 +1903,11 @@ impl FilePanel {
             other => {
                 let mut chars = other.chars();
                 match (chars.next(), chars.next()) {
-                    (Some(ch), None) if ch.is_alphabetic() => {
+                    // 带 Ctrl/Alt 的单字母是窗口级快捷键（Ctrl+T/W/B/J/P），
+                    // 列表不能把它当成"首字母跳转"吃掉，否则 root 永远收不到。
+                    (Some(ch), None)
+                        if ch.is_alphabetic() && !modifiers.control && !modifiers.alt =>
+                    {
                         self.model.jump_to_letter(ch);
                     }
                     _ => return false,
@@ -1980,12 +2216,13 @@ impl FilePanel {
                 .await;
             let outcome = show_properties(&paths);
             let _ = this.update(cx, |root, cx| {
-                root.panel.status_message = Some(match outcome {
+                let panel = root.active_panel_mut();
+                panel.status_message = Some(match outcome {
                     Ok(()) => "属性对话框已关闭".to_string(),
                     Err(err) => format!("打开属性失败：{err}"),
                 });
                 // 属性里能改只读/隐藏：回来重新枚举一次，列表才对得上。
-                root.panel.refresh_from_shell(cx);
+                panel.refresh_from_shell(cx);
             });
         })
         .detach();
@@ -2088,111 +2325,138 @@ fn parse_fs_location(target: &str) -> Result<Location, String> {
 
 // ---- 渲染 ----
 
-/// 整个文件面板（工具条 + 列标题 + 列表 + 框选层）。
-pub fn render(root: &mut RootView, window: &mut Window, cx: &mut Context<RootView>) -> AnyElement {
-    let mica = root.mica();
-    let bounds_handle = root.panel.list_bounds.clone();
+/// 一条详情/图标视图行的快照。
+///
+/// 抄出来而不是持借用：行渲染既要读 model，又要可变借用同一格的图标状态去发请求，
+/// 而 Entry 还借在 model 上（与 icons.rs 里 IconSpec 的存在理由相同）。
+pub(crate) struct RowData {
+    pub name: SharedString,
+    pub modified: SharedString,
+    pub type_text: SharedString,
+    pub size_text: SharedString,
+    pub hidden: bool,
+    pub is_dir: bool,
+    pub selected: bool,
+    pub spec: IconSpec,
+}
 
-    // 会话恢复的滚动位置必须等到列表按全量行数布局后的第一帧才设置。
-    if let Some(offset) = root.panel.pending_scroll_apply.take() {
-        let state = root.panel.scroll.0.borrow();
-        state.base_handle.set_offset(point(px(0.0), px(-offset)));
+impl RootView {
+    pub(crate) fn row_data(&self, pid: &str, row: usize) -> Option<RowData> {
+        let panel = self.panel_for(pid);
+        let entry = panel.model.entry_at(row)?;
+        Some(RowData {
+            name: SharedString::from(entry.name.to_string()),
+            modified: SharedString::from(entry.modified_text()),
+            type_text: SharedString::from(entry.type_text()),
+            size_text: SharedString::from(entry.size_text()),
+            hidden: entry.attrs.hidden,
+            is_dir: entry.is_dir(),
+            selected: panel.model.is_selected_row(row),
+            spec: IconSpec::from_entry(entry),
+        })
     }
 
-    // 行/格子的渲染函数拿不到 Window：DPI 缩放比在这里抄一份，图标按它换算物理像素。
-    root.panel.icon_scale = window.scale_factor();
+    /// 详情视图行首图标：16 逻辑像素，与占位方块共用同一套外边距，换图时行不跳。
+    pub(crate) fn small_icon(&mut self, pid: &str, spec: &IconSpec, is_dir: bool) -> AnyElement {
+        let panel = self.panel_mut_for(pid);
+        let scale = panel.icon_scale;
+        match panel.icons.request(IconVariant::Small, spec, scale) {
+            Some(image) => div()
+                .w(px(16.0))
+                .h(px(16.0))
+                .flex_shrink_0()
+                .ml(px(4.0))
+                .mr(px(4.0))
+                .child(icons::icon_element(image, 16.0))
+                .into_any_element(),
+            None => icon_block(is_dir, 16.0),
+        }
+    }
 
-    // 图标列数按窗口宽度算：M1a 没有侧栏，面板就是整窗宽。
-    let viewport_width = f32::from(window.viewport_size().width);
-    let usable = (viewport_width - 16.0).max(theme::ICON_CELL_WIDTH);
-    root.panel.icon_cols = (usable / theme::ICON_CELL_WIDTH).floor().max(1.0) as usize;
-    root.panel.icon_cell_width = usable / root.panel.icon_cols as f32;
+    /// 大图标视图的格子图标：64 逻辑像素；加载期间仍是 40 像素占位方块。
+    pub(crate) fn thumb_icon(&mut self, pid: &str, spec: &IconSpec, is_dir: bool) -> AnyElement {
+        let panel = self.panel_mut_for(pid);
+        let scale = panel.icon_scale;
+        match panel.icons.request(IconVariant::Thumb, spec, scale) {
+            Some(image) => div()
+                .w(px(64.0))
+                .h(px(64.0))
+                .flex_shrink_0()
+                .child(icons::icon_element(image, 64.0))
+                .into_any_element(),
+            None => icon_block(is_dir, 40.0),
+        }
+    }
+}
 
-    let view_mode = root.panel.view_mode;
-    let filter_text = SharedString::from(root.panel.filter_text.clone());
-    let filter_focused = root.panel.filter_focus.is_focused(window);
-    let location_text = root.panel.location.clone();
-    let error = root.panel.error.clone();
-    let sort_spec = root.panel.model.sort_spec();
-    let row_count = root.panel.model.row_count();
+/// 页签标题：目录名（过长在渲染时省略），盘符根本身就用 "D:"。
+pub fn tab_title(location: &str) -> String {
+    let rest = location.strip_prefix("fs:").unwrap_or(location);
+    let trimmed = rest.trim_end_matches(['/', '\\']);
+    if let Some(name) = trimmed.rsplit(['/', '\\']).next() {
+        if !name.is_empty() {
+            return name.to_string();
+        }
+    }
+    trimmed.to_string()
+}
 
-    let toolbar = div()
-        .id("file-toolbar")
-        .h(theme::toolbar_height())
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .px(px(12.0))
-        .bg(theme::chrome_background(mica))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .text_size(px(12.0))
-                .text_color(theme::text_secondary())
-                .child(display_location(&location_text)),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .gap_1()
-                .child(view_mode_button("详情", "details", view_mode, cx))
-                .child(view_mode_button("大图标", "icons", view_mode, cx)),
-        )
-        .child(
-            div()
-                .id("filter-box")
-                .w(px(260.0))
-                .h(px(26.0))
-                .flex()
-                .items_center()
-                .px(px(8.0))
-                .rounded_md()
-                .border_1()
-                .border_color(if filter_focused {
-                    theme::accent()
-                } else {
-                    theme::input_border()
-                })
-                .text_size(px(12.0))
-                .text_color(if filter_text.is_empty() {
-                    theme::text_tertiary()
-                } else {
-                    theme::text_primary()
-                })
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .track_focus(&root.panel.filter_focus)
-                .on_key_down(cx.listener(|root, event: &KeyDownEvent, window, cx| {
-                    root.panel.filter_key_down(event, window, cx);
-                }))
-                .on_click(cx.listener(|root, _event: &ClickEvent, window, cx| {
-                    window.focus(&root.panel.filter_focus, cx);
-                    cx.notify();
-                }))
-                .child(if filter_text.is_empty() {
-                    SharedString::from("过滤（输入即筛选）")
-                } else {
-                    filter_text
-                }),
-        );
+/// 渲染一个窗格：页签栏 + 工具条 + 列标题 + 列表 + 浮层。
+///
+/// 几何由 bosun_core::LayoutNode::geometry 算好后以绝对定位摆进来（ADR 0006），
+/// 这里只认 rect，不参与分隔条换算。
+pub fn render_pane(
+    root: &mut RootView,
+    pid: &str,
+    rect: Rect,
+    active: bool,
+    window: &mut Window,
+    cx: &mut Context<RootView>,
+) -> AnyElement {
+    let mica = root.mica();
+    let scale = window.scale_factor();
+    let filter_focused;
+    {
+        let panel = root.panel_mut_for(pid);
+        // 会话恢复的滚动位置必须等到列表按全量行数布局后的第一帧才设置。
+        if let Some(offset) = panel.pending_scroll_apply.take() {
+            let state = panel.scroll.0.borrow();
+            state.base_handle.set_offset(point(px(0.0), px(-offset)));
+        }
+        // 行/格子的渲染函数拿不到 Window：DPI 缩放比在这里抄一份。
+        panel.icon_scale = scale;
+        // 图标列数按**窗格宽度**算：四栏时每格只有 600 宽，不能再用整窗宽。
+        let usable = (rect.width - 16.0).max(theme::ICON_CELL_WIDTH);
+        panel.icon_cols = (usable / theme::ICON_CELL_WIDTH).floor().max(1.0) as usize;
+        panel.icon_cell_width = usable / panel.icon_cols as f32;
+        filter_focused = panel.filter_focus.is_focused(window);
+    }
+
+    let pid_key = SharedString::from(pid);
+    let scroll = root.panel_for(pid).scroll.clone();
+    let list_focus = root.panel_for(pid).list_focus.clone();
+    let filter_focus = root.panel_for(pid).filter_focus.clone();
+    let bounds_handle = root.panel_for(pid).list_bounds.clone();
+
+    let view_mode = root.panel_for(pid).view_mode;
+    let error = root.panel_for(pid).error.clone();
+    let sort_spec = root.panel_for(pid).model.sort_spec();
+    let row_count = root.panel_for(pid).model.row_count();
+    let loading = root.panel_for(pid).is_loading();
+    let narrow = rect.width < 520.0;
+
+    let tab_bar = render_tab_bar(root, pid, cx);
+    let toolbar = render_toolbar(root, pid, narrow, &filter_focus, filter_focused, cx);
 
     let header = if view_mode == "details" {
-        render_header(sort_spec, mica, cx)
+        render_header(sort_spec, mica, pid, cx)
     } else {
         div().h(px(0.0)).into_any_element()
     };
 
     let error_banner = match &error {
         Some(message) => div()
-            .id("file-error")
+            .id(SharedString::from(format!("pane-error-{pid}")))
             .h(px(24.0))
             .flex()
             .items_center()
@@ -2213,47 +2477,53 @@ pub fn render(root: &mut RootView, window: &mut Window, cx: &mut Context<RootVie
             .justify_center()
             .text_color(theme::text_secondary())
             .text_size(px(13.0))
-            .child(if root.panel.is_loading() {
+            .child(if loading {
                 SharedString::from("正在载入…")
             } else {
                 SharedString::from("此目录没有项目")
             })
             .into_any_element()
     } else if view_mode == "icons" {
-        let cols = root.panel.icon_cols;
-        let rows = root.panel.icon_rows();
+        let cols = root.panel_for(pid).icon_cols;
+        let rows = root.panel_for(pid).icon_rows();
         uniform_list(
-            "file-icons",
+            SharedString::from(format!("file-icons-{pid}")),
             rows,
-            cx.processor(move |root, range: std::ops::Range<usize>, _window, cx| {
-                let mut items = Vec::with_capacity(range.len());
-                for grid_row in range {
-                    items.push(render_icon_row(root, grid_row, cols, cx));
+            cx.processor({
+                let pid = pid_key.clone();
+                move |root, range: std::ops::Range<usize>, _window, cx| {
+                    let mut items = Vec::with_capacity(range.len());
+                    for grid_row in range {
+                        items.push(render_icon_row(root, pid.as_ref(), grid_row, cols, cx));
+                    }
+                    items
                 }
-                items
             }),
         )
-        .track_scroll(&root.panel.scroll)
+        .track_scroll(&scroll)
         .h_full()
         .into_any_element()
     } else {
         uniform_list(
-            "file-rows",
+            SharedString::from(format!("file-rows-{pid}")),
             row_count,
-            cx.processor(|root, range: std::ops::Range<usize>, _window, cx| {
-                let mut items = Vec::with_capacity(range.len());
-                for row in range {
-                    items.push(render_details_row(root, row, cx));
+            cx.processor({
+                let pid = pid_key.clone();
+                move |root, range: std::ops::Range<usize>, _window, cx| {
+                    let mut items = Vec::with_capacity(range.len());
+                    for row in range {
+                        items.push(render_details_row(root, pid.as_ref(), row, cx));
+                    }
+                    items
                 }
-                items
             }),
         )
-        .track_scroll(&root.panel.scroll)
+        .track_scroll(&scroll)
         .h_full()
         .into_any_element()
     };
 
-    let band_overlay = root.panel.band.as_ref().map(|band| {
+    let band_overlay = root.panel_for(pid).band.as_ref().map(|band| {
         let (x, y, width, height) = band_rect(band);
         div()
             .absolute()
@@ -2269,7 +2539,11 @@ pub fn render(root: &mut RootView, window: &mut Window, cx: &mut Context<RootVie
     // 拖入高亮：整块列表加边框 + 半透明覆盖，悬停到某一行/格子时再叠一条更亮的条带。
     // 只读 drop_hover（真实拖动时由 MouseMove 更新，探针 dropHover 直接写入），不在
     // 渲染里改任何状态；覆盖层没有 id/hitbox，不会挡鼠标。
-    let drop_overlay = root.panel.drop_hover.map(|hover| {
+    let drop_hover = root.panel_for(pid).drop_hover;
+    let icon_cols = root.panel_for(pid).icon_cols.max(1);
+    let scroll_offset = root.panel_for(pid).scroll_offset();
+    let list_height = root.panel_for(pid).list_height();
+    let drop_overlay = drop_hover.map(|hover| {
         let label = match hover.effect {
             Some(DropEffect::Copy) => "复制到此文件夹",
             Some(DropEffect::Move) => "移动到此文件夹",
@@ -2285,18 +2559,15 @@ pub fn render(root: &mut RootView, window: &mut Window, cx: &mut Context<RootVie
             .border_color(theme::accent());
         if let Some(row) = hover.row {
             let (top, height) = if view_mode == "icons" {
-                let grid_row = row / root.panel.icon_cols.max(1);
+                let grid_row = row / icon_cols;
                 (
-                    grid_row as f32 * theme::ICON_CELL_HEIGHT - root.panel.scroll_offset(),
+                    grid_row as f32 * theme::ICON_CELL_HEIGHT - scroll_offset,
                     theme::ICON_CELL_HEIGHT,
                 )
             } else {
-                (
-                    row as f32 * theme::ROW_HEIGHT - root.panel.scroll_offset(),
-                    theme::ROW_HEIGHT,
-                )
+                (row as f32 * theme::ROW_HEIGHT - scroll_offset, theme::ROW_HEIGHT)
             };
-            if top + height > 0.0 && top < root.panel.list_height() {
+            if top + height > 0.0 && top < list_height {
                 overlay = overlay.child(
                     div()
                         .absolute()
@@ -2330,24 +2601,21 @@ pub fn render(root: &mut RootView, window: &mut Window, cx: &mut Context<RootVie
     });
 
     // 进度浮层：只在 IFileOperation 队列有活时出现，绝对定位在列表底部，不占布局高度。
-    let io_overlay = root
-        .panel
-        .io_progress
-        .clone()
-        .map(|progress| file_op_overlay(&progress, mica, cx));
+    let io_progress = root.panel_for(pid).io_progress.clone();
+    let io_overlay = io_progress.map(|progress| file_op_overlay(&progress, mica, pid, cx));
 
     // M2c 浮层：与进度浮层同一种做法 —— 绝对定位、不占布局高度，
     // 按键由 handle_key 的"浮层优先"分支接管（见 handle_key_text）。
     let rename_layer = root
-        .panel
+        .panel_for(pid)
         .rename_box
         .as_ref()
-        .map(|rename| rename_overlay(rename, mica, cx));
+        .map(|rename| rename_overlay(rename, mica, pid, cx));
     let confirm_layer = root
-        .panel
+        .panel_for(pid)
         .confirm_delete
         .as_ref()
-        .map(|confirm| confirm_overlay(confirm, mica, cx));
+        .map(|confirm| confirm_overlay(confirm, mica, pid, cx));
 
     let bounds_canvas = canvas(
         move |bounds, _window, _cx| {
@@ -2360,67 +2628,113 @@ pub fn render(root: &mut RootView, window: &mut Window, cx: &mut Context<RootVie
     .left(px(0.0))
     .size_full();
 
+    let accent = if active { theme::accent() } else { theme::divider() };
+
     div()
-        .id("file-panel")
-        .flex_1()
-        .min_h(px(0.0))
+        .id(SharedString::from(format!("file-pane-{pid}")))
+        .absolute()
+        .left(px(rect.x))
+        .top(px(rect.y))
+        .w(px(rect.width.max(1.0)))
+        .h(px(rect.height.max(1.0)))
         .flex()
         .flex_col()
+        .overflow_hidden()
+        .border_1()
+        .border_color(accent)
         .bg(theme::panel_background(mica))
+        // 点格子里的任何地方先成为活动窗格：边框高亮与"导航只作用于活动窗格"都靠它。
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener({
+                let pid = pid_key.clone();
+                move |root, _event: &MouseDownEvent, _window, cx| {
+                    root.activate_pane(pid.as_ref(), cx);
+                }
+            }),
+        )
+        .child(tab_bar)
         .child(toolbar)
         .child(header)
         .child(error_banner)
         .child(
             div()
-                .id("file-list-area")
+                .id(SharedString::from(format!("file-list-area-{pid}")))
                 .relative()
                 .flex_1()
                 .min_h(px(0.0))
                 .flex()
                 .flex_col()
-                .track_focus(&root.panel.list_focus)
-                .on_key_down(cx.listener(|root, event: &KeyDownEvent, _window, cx| {
-                    root.panel.key_down(event, cx);
+                .track_focus(&list_focus)
+                .on_key_down(cx.listener({
+                    let pid = pid_key.clone();
+                    move |root, event: &KeyDownEvent, _window, cx| {
+                        root.activate_pane(pid.as_ref(), cx);
+                        root.panel_mut_for(pid.as_ref()).key_down(event, cx);
+                    }
                 }))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|root, event: &MouseDownEvent, window, cx| {
-                        root.panel.list_mouse_down(event, window, cx);
+                    cx.listener({
+                        let pid = pid_key.clone();
+                        move |root, event: &MouseDownEvent, window, cx| {
+                            root.activate_pane(pid.as_ref(), cx);
+                            window.focus(&root.panel_for(pid.as_ref()).list_focus.clone(), cx);
+                            root.panel_mut_for(pid.as_ref()).list_mouse_down(event, window, cx);
+                        }
                     }),
                 )
-                .on_mouse_move(cx.listener(|root, event: &MouseMoveEvent, _window, cx| {
-                    root.panel.list_mouse_move(event, cx);
+                .on_mouse_move(cx.listener({
+                    let pid = pid_key.clone();
+                    move |root, event: &MouseMoveEvent, _window, cx| {
+                        root.panel_mut_for(pid.as_ref()).list_mouse_move(event, cx);
+                    }
                 }))
                 .on_mouse_up(
                     MouseButton::Left,
-                    cx.listener(|root, event: &MouseUpEvent, _window, cx| {
-                        root.panel.list_mouse_up(event, cx);
+                    cx.listener({
+                        let pid = pid_key.clone();
+                        move |root, event: &MouseUpEvent, _window, cx| {
+                            root.panel_mut_for(pid.as_ref()).list_mouse_up(event, cx);
+                        }
                     }),
                 )
                 // 右键分两段：按下只改选中集，松开才弹原生菜单（见 list_right_mouse_up）。
                 .on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(|root, event: &MouseDownEvent, window, cx| {
-                        root.panel.list_right_mouse_down(event, window, cx);
+                    cx.listener({
+                        let pid = pid_key.clone();
+                        move |root, event: &MouseDownEvent, window, cx| {
+                            root.activate_pane(pid.as_ref(), cx);
+                            root.panel_mut_for(pid.as_ref()).list_right_mouse_down(event, window, cx);
+                        }
                     }),
                 )
                 .on_mouse_up(
                     MouseButton::Right,
-                    cx.listener(|root, event: &MouseUpEvent, _window, cx| {
-                        root.panel.list_right_mouse_up(event, cx);
+                    cx.listener({
+                        let pid = pid_key.clone();
+                        move |root, event: &MouseUpEvent, _window, cx| {
+                            root.panel_mut_for(pid.as_ref()).list_right_mouse_up(event, cx);
+                        }
                     }),
                 )
                 // 外部文件落下：GPUI 已经注册了 IDropTarget，这里拿到的就是它解析出的路径。
                 // 修饰键要自己读（GPUI 把 drop 转成 MouseUp 时把 modifiers 清空了）。
-                .on_drop(cx.listener(|root, paths: &ExternalPaths, _window, cx| {
-                    root.panel.external_drop(paths, cx);
+                .on_drop(cx.listener({
+                    let pid = pid_key.clone();
+                    move |root, paths: &ExternalPaths, _window, cx| {
+                        root.activate_pane(pid.as_ref(), cx);
+                        root.panel_mut_for(pid.as_ref()).external_drop(paths, cx);
+                    }
                 }))
                 // 拖到窗口外松手/取消：Entered/Pending 不进这里，只能用 Exited 收尾高亮。
-                .on_file_drop_exit(cx.listener(
-                    |root, _event: &FileDropEvent, _window, cx| {
-                        root.panel.clear_drop_hover(cx);
-                    },
-                ))
+                .on_file_drop_exit(cx.listener({
+                    let pid = pid_key.clone();
+                    move |root, _event: &FileDropEvent, _window, cx| {
+                        root.panel_mut_for(pid.as_ref()).clear_drop_hover(cx);
+                    }
+                }))
                 .child(list)
                 .children(band_overlay)
                 .children(drop_overlay)
@@ -2432,11 +2746,341 @@ pub fn render(root: &mut RootView, window: &mut Window, cx: &mut Context<RootVie
         .into_any_element()
 }
 
+/// 页签栏：每个窗格一条 [目录名 ×] … [+]。中键关、× 关，点击切换。
+fn render_tab_bar(root: &mut RootView, pid: &str, cx: &mut Context<RootView>) -> AnyElement {
+    let mica = root.mica();
+    let entries = root.panel_for(pid).tab_entries();
+    let pid_key = SharedString::from(pid);
+
+    let mut bar = div()
+        .id(SharedString::from(format!("tab-bar-{pid}")))
+        .flex()
+        .flex_row()
+        .items_end()
+        .gap_1()
+        .px(px(4.0))
+        .h(theme::tab_bar_height())
+        .flex_shrink_0()
+        .overflow_hidden()
+        // 活动窗格的高亮由窗格自身的边框表达（见 render_pane），页签栏不再叠一条线，
+        // 否则同一条边会被描两次，深浅对不上。
+        .bg(theme::chrome_background(mica));
+
+    for (index, title, active_tab) in entries {
+        bar = bar.child(
+            div()
+                .id(SharedString::from(format!("tab-{pid}-{index}")))
+                .h(px(theme::TAB_BAR_HEIGHT - 4.0))
+                .max_w(px(200.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .px(px(8.0))
+                .rounded_sm()
+                .overflow_hidden()
+                .bg(if active_tab {
+                    theme::panel_background(mica)
+                } else {
+                    gpui::rgba(0x00000000)
+                })
+                .text_size(px(11.5))
+                .text_color(if active_tab {
+                    theme::text_primary()
+                } else {
+                    theme::text_secondary()
+                })
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::row_hover_background()))
+                .on_click(cx.listener({
+                    let pid = pid_key.clone();
+                    move |root, _event: &ClickEvent, _window, cx| {
+                        root.activate_tab(pid.as_ref(), index, cx);
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener({
+                        let pid = pid_key.clone();
+                        move |root, _event: &MouseDownEvent, _window, cx| {
+                            root.close_tab(pid.as_ref(), index, cx);
+                        }
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(10.0))
+                        .h(px(10.0))
+                        .flex_shrink_0()
+                        .rounded_sm()
+                        .bg(theme::folder_icon()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(SharedString::from(title)),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("tab-close-{pid}-{index}")))
+                        .w(px(15.0))
+                        .h(px(15.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_sm()
+                        .text_size(px(12.0))
+                        .text_color(theme::text_secondary())
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme::hover_background()))
+                        .on_click(cx.listener({
+                            let pid = pid_key.clone();
+                            move |root, _event: &ClickEvent, _window, cx| {
+                                // × 在页签里面：不掐断冒泡会连带触发外层页签的切换。
+                                cx.stop_propagation();
+                                root.close_tab(pid.as_ref(), index, cx);
+                            }
+                        }))
+                        .child(SharedString::from("×")),
+                ),
+        );
+    }
+
+    bar.child(
+        div()
+            .id(SharedString::from(format!("tab-new-{pid}")))
+            .h(px(theme::TAB_BAR_HEIGHT - 6.0))
+            .w(px(26.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_sm()
+            .text_size(px(14.0))
+            .text_color(theme::text_secondary())
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::row_hover_background()))
+            .on_click(cx.listener({
+                let pid = pid_key.clone();
+                move |root, _event: &ClickEvent, _window, cx| {
+                    root.new_tab(pid.as_ref(), cx);
+                }
+            }))
+            .child(SharedString::from("+")),
+    )
+    .into_any_element()
+}
+
+/// 窗格工具条：后退/前进/上一级 + 位置 + 分栏 + 视图切换 + 过滤框。
+fn render_toolbar(
+    root: &mut RootView,
+    pid: &str,
+    narrow: bool,
+    filter_focus: &FocusHandle,
+    filter_focused: bool,
+    cx: &mut Context<RootView>,
+) -> AnyElement {
+    let mica = root.mica();
+    let pid_key = SharedString::from(pid);
+    let panel = root.panel_for(pid);
+    let view_mode = panel.view_mode;
+    let location_text = panel.location.clone();
+    let filter_text = SharedString::from(panel.filter_text.clone());
+    let can_back = panel.can_go_back();
+    let can_forward = panel.can_go_forward();
+    let can_up = panel.can_go_up();
+    let can_split = root.pane_count() < bosun_core::MAX_PANES;
+
+    let nav_button = |label: &'static str, id: &'static str, enabled: bool| {
+        let mut button = div()
+            .id(SharedString::from(format!("{id}-{pid}")))
+            .w(px(22.0))
+            .h(px(22.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_sm()
+            .text_size(px(12.0))
+            .text_color(if enabled {
+                theme::text_secondary()
+            } else {
+                theme::text_tertiary()
+            });
+        if enabled {
+            button = button
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::row_hover_background()));
+        }
+        button.child(SharedString::from(label))
+    };
+
+    let mut back = nav_button("←", "nav-back", can_back);
+    if can_back {
+        back = back.on_click(cx.listener({
+            let pid = pid_key.clone();
+            move |root, _event: &ClickEvent, _window, cx| {
+                root.go_back(pid.as_ref(), cx);
+            }
+        }));
+    }
+    let mut forward = nav_button("→", "nav-forward", can_forward);
+    if can_forward {
+        forward = forward.on_click(cx.listener({
+            let pid = pid_key.clone();
+            move |root, _event: &ClickEvent, _window, cx| {
+                root.go_forward(pid.as_ref(), cx);
+            }
+        }));
+    }
+    let mut up = nav_button("↑", "nav-up", can_up);
+    if can_up {
+        up = up.on_click(cx.listener({
+            let pid = pid_key.clone();
+            move |root, _event: &ClickEvent, _window, cx| {
+                root.go_up(pid.as_ref(), cx);
+            }
+        }));
+    }
+
+    let split_button = |label: &'static str,
+                        id: &'static str,
+                        direction: SplitDirection,
+                        cx: &mut Context<RootView>| {
+        let mut button = div()
+            .id(SharedString::from(format!("{id}-{pid}")))
+            .h(px(22.0))
+            .px(px(7.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .rounded_sm()
+            .text_size(px(11.5))
+            .text_color(if can_split {
+                theme::text_secondary()
+            } else {
+                theme::text_tertiary()
+            });
+        if can_split {
+            button = button
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::row_hover_background()))
+                .on_click(cx.listener({
+                    let pid = pid_key.clone();
+                    move |root, _event: &ClickEvent, _window, cx| {
+                        // 上限（4 格）由 core 的 split 再拦一道，这里只是不给按钮可点的样子。
+                        root.split_pane(pid.as_ref(), direction, cx).ok();
+                    }
+                }));
+        }
+        button.child(SharedString::from(label))
+    };
+
+    let mut toolbar = div()
+        .id(SharedString::from(format!("file-toolbar-{pid}")))
+        .h(theme::toolbar_height())
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .px(px(8.0))
+        .bg(theme::chrome_background(mica))
+        .child(back)
+        .child(forward)
+        .child(up)
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(12.0))
+                .text_color(theme::text_secondary())
+                .child(display_location(&location_text)),
+        )
+        .child(split_button("左右", "split-horizontal", SplitDirection::Horizontal, cx))
+        .child(split_button("上下", "split-vertical", SplitDirection::Vertical, cx));
+
+    if !narrow {
+        toolbar = toolbar
+            .child(view_mode_button("详情", "details", view_mode, pid, cx))
+            .child(view_mode_button(
+                "大图标",
+                "icons",
+                view_mode,
+                pid,
+                cx,
+            ))
+            .child(
+                div()
+                    .id(SharedString::from(format!("filter-box-{pid}")))
+                    .w(px(150.0))
+                    .h(px(24.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .px(px(8.0))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if filter_focused {
+                        theme::accent()
+                    } else {
+                        theme::input_border()
+                    })
+                    .text_size(px(11.5))
+                    .text_color(if filter_text.is_empty() {
+                        theme::text_tertiary()
+                    } else {
+                        theme::text_primary()
+                    })
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .track_focus(&filter_focus)
+                    .on_key_down(cx.listener({
+                        let pid = pid_key.clone();
+                        move |root, event: &KeyDownEvent, window, cx| {
+                            root.panel_mut_for(pid.as_ref()).filter_key_down(event, window, cx);
+                        }
+                    }))
+                    .on_click(cx.listener({
+                        let pid = pid_key.clone();
+                        move |root, _event: &ClickEvent, window, cx| {
+                            let focus = root.panel_for(pid.as_ref()).filter_focus.clone();
+                            window.focus(&focus, cx);
+                            cx.notify();
+                        }
+                    }))
+                    .child(if filter_text.is_empty() {
+                        SharedString::from("过滤")
+                    } else {
+                        filter_text
+                    }),
+            );
+    }
+
+    toolbar.into_any_element()
+}
+
+
 /// 进度浮层：动词 + 当前文件名 + 条目序号 + 进度条 + 取消按钮 + 错误计数。
 ///
 /// 只读 io_progress（由 poll_file_ops 从队列快照写入），渲染里不改任何状态；
 /// 取消按钮只置队列的取消请求，真正的取消发生在下一次 sink 回调（见 bosun_win::file_ops）。
-fn file_op_overlay(progress: &Progress, mica: bool, cx: &mut Context<RootView>) -> AnyElement {
+fn file_op_overlay(
+    progress: &Progress,
+    mica: bool,
+    pid: &str,
+    cx: &mut Context<RootView>,
+) -> AnyElement {
+    let pid_key = SharedString::from(pid);
     let verb = file_ops::OpKind::parse(&progress.kind)
         .map(|kind| kind.verb_cn())
         .unwrap_or("操作");
@@ -2514,10 +3158,14 @@ fn file_op_overlay(progress: &Progress, mica: bool, cx: &mut Context<RootView>) 
                                 .border_color(theme::accent())
                                 .text_size(px(12.0))
                                 .text_color(theme::accent())
-                                .on_click(cx.listener(|root, _event: &ClickEvent, _window, cx| {
-                                    file_ops::request_abort();
-                                    root.panel.status_message = Some("正在取消…".to_string());
-                                    cx.notify();
+                                .on_click(cx.listener({
+                                    let pid = pid_key.clone();
+                                    move |root, _event: &ClickEvent, _window, cx| {
+                                        file_ops::request_abort();
+                                        root.panel_mut_for(pid.as_ref()).status_message =
+                                            Some("正在取消…".to_string());
+                                        cx.notify();
+                                    }
                                 }))
                                 .child(SharedString::from("取消")),
                         ),
@@ -2559,7 +3207,13 @@ fn file_op_overlay(progress: &Progress, mica: bool, cx: &mut Context<RootView>) 
 ///
 /// 光标用竖线自绘（拼在文本后面）：真实文本光标需要自己维护光标位置/选区/IME 组合，
 /// 那是下一期的事。本期只保证"看到当前名字、能改、回车生效、Esc 退出"。
-fn rename_overlay(rename: &RenameBox, mica: bool, cx: &mut Context<RootView>) -> AnyElement {
+fn rename_overlay(
+    rename: &RenameBox,
+    mica: bool,
+    pid: &str,
+    cx: &mut Context<RootView>,
+) -> AnyElement {
+    let pid_key = SharedString::from(pid);
     div()
         .id("rename-overlay")
         .absolute()
@@ -2622,11 +3276,12 @@ fn rename_overlay(rename: &RenameBox, mica: bool, cx: &mut Context<RootView>) ->
                                 .border_color(theme::divider())
                                 .text_size(px(12.0))
                                 .text_color(theme::text_secondary())
-                                .on_click(cx.listener(
-                                    |root, _event: &ClickEvent, _window, cx| {
-                                        root.panel.cancel_rename(cx);
-                                    },
-                                ))
+                                .on_click(cx.listener({
+                                    let pid = pid_key.clone();
+                                    move |root, _event: &ClickEvent, _window, cx| {
+                                        root.panel_mut_for(pid.as_ref()).cancel_rename(cx);
+                                    }
+                                }))
                                 .child(SharedString::from("取消（Esc）")),
                         )
                         .child(
@@ -2640,11 +3295,12 @@ fn rename_overlay(rename: &RenameBox, mica: bool, cx: &mut Context<RootView>) ->
                                 .bg(theme::accent())
                                 .text_size(px(12.0))
                                 .text_color(theme::text_primary())
-                                .on_click(cx.listener(
-                                    |root, _event: &ClickEvent, _window, cx| {
-                                        root.panel.accept_rename(cx);
-                                    },
-                                ))
+                                .on_click(cx.listener({
+                                    let pid = pid_key.clone();
+                                    move |root, _event: &ClickEvent, _window, cx| {
+                                        root.panel_mut_for(pid.as_ref()).accept_rename(cx);
+                                    }
+                                }))
                                 .child(SharedString::from("确定（Enter）")),
                         ),
                 )
@@ -2661,7 +3317,13 @@ fn rename_overlay(rename: &RenameBox, mica: bool, cx: &mut Context<RootView>) ->
 }
 
 /// Shift+Delete 的确认浮层。默认焦点在"取消"：永久删除不可撤销，误触代价不对称。
-fn confirm_overlay(confirm: &ConfirmDelete, mica: bool, cx: &mut Context<RootView>) -> AnyElement {
+fn confirm_overlay(
+    confirm: &ConfirmDelete,
+    mica: bool,
+    pid: &str,
+    cx: &mut Context<RootView>,
+) -> AnyElement {
+    let pid_key = SharedString::from(pid);
     let cancel_border = if confirm.cancel_focused {
         theme::accent()
     } else {
@@ -2729,11 +3391,12 @@ fn confirm_overlay(confirm: &ConfirmDelete, mica: bool, cx: &mut Context<RootVie
                                 .border_color(cancel_border)
                                 .text_size(px(12.0))
                                 .text_color(theme::text_primary())
-                                .on_click(cx.listener(
-                                    |root, _event: &ClickEvent, _window, cx| {
-                                        root.panel.cancel_confirm(cx);
-                                    },
-                                ))
+                                .on_click(cx.listener({
+                                    let pid = pid_key.clone();
+                                    move |root, _event: &ClickEvent, _window, cx| {
+                                        root.panel_mut_for(pid.as_ref()).cancel_confirm(cx);
+                                    }
+                                }))
                                 .child(SharedString::from(if confirm.cancel_focused {
                                     "取消（默认 · Enter）"
                                 } else {
@@ -2752,11 +3415,12 @@ fn confirm_overlay(confirm: &ConfirmDelete, mica: bool, cx: &mut Context<RootVie
                                 .border_color(delete_border)
                                 .text_size(px(12.0))
                                 .text_color(theme::danger())
-                                .on_click(cx.listener(
-                                    |root, _event: &ClickEvent, _window, cx| {
-                                        root.panel.accept_confirm(cx);
-                                    },
-                                ))
+                                .on_click(cx.listener({
+                                    let pid = pid_key.clone();
+                                    move |root, _event: &ClickEvent, _window, cx| {
+                                        root.panel_mut_for(pid.as_ref()).accept_confirm(cx);
+                                    }
+                                }))
                                 .child(SharedString::from(if confirm.cancel_focused {
                                     "永久删除"
                                 } else {
@@ -2778,9 +3442,11 @@ fn view_mode_button(
     label: &'static str,
     mode: &'static str,
     current: &'static str,
+    pid: &str,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
     let active = current == mode;
+    let pid_key = SharedString::from(pid);
     div()
         .id(match mode {
             "icons" => "view-mode-icons",
@@ -2804,15 +3470,24 @@ fn view_mode_button(
         })
         .cursor_pointer()
         .hover(|style| style.bg(theme::row_hover_background()))
-        .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
-            root.panel.set_view_mode(mode, cx).ok();
-            root.save_session();
+        .on_click(cx.listener({
+            let pid = pid_key.clone();
+            move |root, _event: &ClickEvent, _window, cx| {
+                root.panel_mut_for(pid.as_ref()).set_view_mode(mode, cx).ok();
+                root.save_session();
+            }
         }))
         .child(label)
         .into_any_element()
 }
 
-fn render_header(sort_spec: SortSpec, mica: bool, cx: &mut Context<RootView>) -> AnyElement {
+fn render_header(
+    sort_spec: SortSpec,
+    mica: bool,
+    pid: &str,
+    cx: &mut Context<RootView>,
+) -> AnyElement {
+    let pid_key = SharedString::from(pid);
     let column = |label: &'static str,
                   key: SortKey,
                   width: Option<f32>,
@@ -2840,8 +3515,12 @@ fn render_header(sort_spec: SortSpec, mica: bool, cx: &mut Context<RootView>) ->
                 theme::text_secondary()
             })
             .whitespace_nowrap()
-            .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
-                root.panel.header_sort(key, cx);
+            .on_click(cx.listener({
+                let pid = pid_key.clone();
+                move |root, _event: &ClickEvent, _window, cx| {
+                    root.panel_mut_for(pid.as_ref()).header_sort(key, cx);
+                    root.save_session();
+                }
             }))
             .child(SharedString::from(format!("{label}{arrow}")));
         if right {
@@ -2877,18 +3556,17 @@ fn render_header(sort_spec: SortSpec, mica: bool, cx: &mut Context<RootView>) ->
         .into_any_element()
 }
 
-fn render_details_row(root: &mut RootView, row: usize, cx: &mut Context<RootView>) -> AnyElement {
-    let Some(entry) = root.panel.model.entry_at(row) else {
+fn render_details_row(
+    root: &mut RootView,
+    pid: &str,
+    row: usize,
+    cx: &mut Context<RootView>,
+) -> AnyElement {
+    let Some(data) = root.row_data(pid, row) else {
         return div().into_any_element();
     };
-    let panel = &root.panel;
-    let selected = panel.model.is_selected_row(row);
-    let hidden = entry.attrs.hidden;
-    let is_dir = entry.is_dir();
-    let name = SharedString::from(entry.name.to_string());
-    let modified = SharedString::from(entry.modified_text());
-    let type_text = SharedString::from(entry.type_text());
-    let size_text = SharedString::from(entry.size_text());
+    let selected = data.selected;
+    let hidden = data.hidden;
     let name_color = if hidden {
         theme::text_hidden()
     } else {
@@ -2896,10 +3574,15 @@ fn render_details_row(root: &mut RootView, row: usize, cx: &mut Context<RootView
     };
     // 图标：命中缓存就画真图，没有则先画占位方块（后台线程回来后的那一帧替换）。
     // 只在这一行真的要画的时候才请求 —— uniform_list 只调可见行，这就是「只请求视口」。
-    let icon = row_icon(root, &IconSpec::from_entry(entry), is_dir);
+    let icon = root.small_icon(pid, &data.spec, data.is_dir);
+    let name = data.name.clone();
+    let modified = data.modified.clone();
+    let type_text = data.type_text.clone();
+    let size_text = data.size_text.clone();
+    let pid_key = SharedString::from(pid);
 
     let mut element = div()
-        .id(("file-row", row))
+        .id(SharedString::from(format!("file-row-{pid}-{row}")))
         .h(theme::row_height())
         .w_full()
         .flex()
@@ -2912,8 +3595,11 @@ fn render_details_row(root: &mut RootView, row: usize, cx: &mut Context<RootView
             gpui::rgba(0x00000000)
         })
         .cursor_pointer()
-        .on_click(cx.listener(move |root, event: &ClickEvent, window, cx| {
-            root.row_clicked(row, event, window, cx);
+        .on_click(cx.listener({
+            let pid = pid_key.clone();
+            move |root, event: &ClickEvent, window, cx| {
+                root.row_clicked_for(pid.as_ref(), row, event, window, cx);
+            }
         }))
         .child(
             div()
@@ -2994,9 +3680,16 @@ fn render_details_row(root: &mut RootView, row: usize, cx: &mut Context<RootView
     element.into_any_element()
 }
 
-fn render_icon_row(root: &mut RootView, grid_row: usize, cols: usize, cx: &mut Context<RootView>) -> AnyElement {
-    let cell_width = root.panel.icon_cell_width;
-    let count = root.panel.model.row_count();
+fn render_icon_row(
+    root: &mut RootView,
+    pid: &str,
+    grid_row: usize,
+    cols: usize,
+    cx: &mut Context<RootView>,
+) -> AnyElement {
+    let panel = root.panel_for(pid);
+    let cell_width = panel.icon_cell_width;
+    let count = panel.model.row_count();
     let first = grid_row * cols;
     let mut row = div()
         .h(theme::icon_cell_height())
@@ -3009,27 +3702,33 @@ fn render_icon_row(root: &mut RootView, grid_row: usize, cols: usize, cx: &mut C
         if index >= count {
             break;
         }
-        row = row.child(render_icon_cell(root, index, cell_width, cx));
+        row = row.child(render_icon_cell(root, pid, index, cell_width, cx));
     }
     row.into_any_element()
 }
 
-fn render_icon_cell(root: &mut RootView, index: usize, width: f32, cx: &mut Context<RootView>) -> AnyElement {
-    let Some(entry) = root.panel.model.entry_at(index) else {
+fn render_icon_cell(
+    root: &mut RootView,
+    pid: &str,
+    index: usize,
+    width: f32,
+    cx: &mut Context<RootView>,
+) -> AnyElement {
+    let Some(data) = root.row_data(pid, index) else {
         return div().into_any_element();
     };
-    let selected = root.panel.model.is_selected_row(index);
-    let hidden = entry.attrs.hidden;
-    let is_dir = entry.is_dir();
-    let name = SharedString::from(entry.name.to_string());
+    let selected = data.selected;
+    let hidden = data.hidden;
+    let name = data.name.clone();
     let name_color = if hidden {
         theme::text_hidden()
     } else {
         theme::text_primary()
     };
-    let icon = icon_cell_icon(root, &IconSpec::from_entry(entry), is_dir);
+    let icon = root.thumb_icon(pid, &data.spec, data.is_dir);
+    let pid_key = SharedString::from(pid);
     let mut cell = div()
-        .id(("file-cell", index))
+        .id(SharedString::from(format!("file-cell-{pid}-{index}")))
         .w(px(width))
         .h_full()
         .flex()
@@ -3043,8 +3742,11 @@ fn render_icon_cell(root: &mut RootView, index: usize, width: f32, cx: &mut Cont
         } else {
             gpui::rgba(0x00000000)
         })
-        .on_click(cx.listener(move |root, event: &ClickEvent, window, cx| {
-            root.row_clicked(index, event, window, cx);
+        .on_click(cx.listener({
+            let pid = pid_key.clone();
+            move |root, event: &ClickEvent, window, cx| {
+                root.row_clicked_for(pid.as_ref(), index, event, window, cx);
+            }
         }))
         .child(icon)
         .child(
@@ -3063,37 +3765,6 @@ fn render_icon_cell(root: &mut RootView, index: usize, width: f32, cx: &mut Cont
         cell = cell.hover(|style| style.bg(theme::row_hover_background()));
     }
     cell.into_any_element()
-}
-
-/// 详情视图行首图标：16 逻辑像素，与占位方块共用同一套外边距，换图时行不跳。
-fn row_icon(root: &mut RootView, spec: &IconSpec, is_dir: bool) -> AnyElement {
-    let scale = root.panel.icon_scale;
-    match root.panel.icons.request(IconVariant::Small, spec, scale) {
-        Some(image) => div()
-            .w(px(16.0))
-            .h(px(16.0))
-            .flex_shrink_0()
-            .ml(px(4.0))
-            .mr(px(4.0))
-            .child(icons::icon_element(image, 16.0))
-            .into_any_element(),
-        None => icon_block(is_dir, 16.0),
-    }
-}
-
-/// 大图标视图的格子图标：64 逻辑像素（目录和无缩略图的文件是大尺寸图标）。
-/// 加载期间仍是 M1 的 40 像素占位方块，不改变格子高度。
-fn icon_cell_icon(root: &mut RootView, spec: &IconSpec, is_dir: bool) -> AnyElement {
-    let scale = root.panel.icon_scale;
-    match root.panel.icons.request(IconVariant::Thumb, spec, scale) {
-        Some(image) => div()
-            .w(px(64.0))
-            .h(px(64.0))
-            .flex_shrink_0()
-            .child(icons::icon_element(image, 64.0))
-            .into_any_element(),
-        None => icon_block(is_dir, 40.0),
-    }
 }
 
 fn icon_block(is_dir: bool, size: f32) -> AnyElement {
@@ -3128,11 +3799,11 @@ fn display_location(location: &str) -> String {
 impl RootView {
     /// contextMenu 的目标数据（选中集路径 / 当前目录）。
     pub fn probe_menu_request(&mut self, target: &str, shift: bool) -> Result<MenuRequest, String> {
-        self.panel.menu_request(target, shift)
+        self.active_panel().menu_request(target, shift)
     }
 
     /// 菜单关闭或命令执行后刷新当前目录（Shell 可能已经改了文件系统）。
     pub fn after_menu(&mut self, cx: &mut Context<Self>) {
-        self.panel.refresh_from_shell(cx);
+        self.active_panel_mut().refresh_from_shell(cx);
     }
 }

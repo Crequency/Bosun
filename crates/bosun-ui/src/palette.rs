@@ -1,0 +1,459 @@
+//! 命令面板：Ctrl+Shift+P（命令）与 Ctrl+P（快速跳转）。
+//!
+//! 模糊匹配放在这一层而不是 core：它只服务于 UI 的候选列表，纯函数仍然可以
+//! 被 --self-test 直接断言（fuzzy_score / command_entries 都是 pub）。
+
+use gpui::{
+    div, px, AnyElement, ClickEvent, Context, FocusHandle, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+};
+
+use crate::root::RootView;
+use crate::theme;
+
+/// 面板模式：命令集 / 位置跳转。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaletteMode {
+    Commands,
+    Goto,
+}
+
+impl PaletteMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            // 探针协议（docs/notes-rust-m3.md §5）用单数 command；parse 两种都收。
+            Self::Commands => "command",
+            Self::Goto => "goto",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "commands" | "command" | "cmd" | "" => Some(Self::Commands),
+            "goto" | "paths" | "path" => Some(Self::Goto),
+            _ => None,
+        }
+    }
+
+    pub fn placeholder(self) -> &'static str {
+        match self {
+            Self::Commands => "输入命令（例如 视图 / 页签 / 分栏）",
+            Self::Goto => "输入路径或位置（fs:D:/Temp）",
+        }
+    }
+}
+
+/// 命令面板的状态。不参与会话持久化（打开状态跨启动没有意义）。
+pub struct Palette {
+    pub mode: PaletteMode,
+    pub text: String,
+    pub selected: usize,
+    pub focus: FocusHandle,
+}
+
+impl Palette {
+    pub fn new(mode: PaletteMode, cx: &mut Context<RootView>) -> Self {
+        Self {
+            mode,
+            text: String::new(),
+            selected: 0,
+            focus: cx.focus_handle(),
+        }
+    }
+}
+
+/// 一条命令：id 用于执行，label 显示，shortcut 是右侧提示。
+pub struct Command {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub shortcut: &'static str,
+}
+
+/// 命令集。顺序就是"空查询时的展示顺序"：最常用的排前面。
+pub const COMMANDS: &[Command] = &[
+    Command {
+        id: "view.details",
+        label: "视图：详情",
+        shortcut: "",
+    },
+    Command {
+        id: "view.icons",
+        label: "视图：大图标",
+        shortcut: "",
+    },
+    Command {
+        id: "split.horizontal",
+        label: "分栏：左右切分",
+        shortcut: "Alt+Shift+H",
+    },
+    Command {
+        id: "split.vertical",
+        label: "分栏：上下切分",
+        shortcut: "Alt+Shift+V",
+    },
+    Command {
+        id: "pane.close",
+        label: "关闭当前窗格",
+        shortcut: "Ctrl+Shift+W",
+    },
+    Command {
+        id: "tab.new",
+        label: "新建页签",
+        shortcut: "Ctrl+T",
+    },
+    Command {
+        id: "tab.close",
+        label: "关闭当前页签",
+        shortcut: "Ctrl+W",
+    },
+    Command {
+        id: "tab.next",
+        label: "下一个页签",
+        shortcut: "Ctrl+Tab",
+    },
+    Command {
+        id: "sidebar.left",
+        label: "切换左侧栏",
+        shortcut: "Ctrl+B",
+    },
+    Command {
+        id: "sidebar.right",
+        label: "切换右侧栏",
+        shortcut: "Ctrl+Alt+B",
+    },
+    Command {
+        id: "panel.bottom",
+        label: "切换下栏",
+        shortcut: "Ctrl+J",
+    },
+    Command {
+        id: "panel.output",
+        label: "下栏：输出",
+        shortcut: "",
+    },
+    Command {
+        id: "panel.queue",
+        label: "下栏：操作队列",
+        shortcut: "",
+    },
+    Command {
+        id: "nav.goto",
+        label: "导航到路径…",
+        shortcut: "Ctrl+P",
+    },
+    Command {
+        id: "file.refresh",
+        label: "刷新",
+        shortcut: "F5",
+    },
+    Command {
+        id: "edit.undo",
+        label: "撤销",
+        shortcut: "Ctrl+Z",
+    },
+    Command {
+        id: "settings.open",
+        label: "打开设置（占位）",
+        shortcut: "",
+    },
+    Command {
+        id: "help.about",
+        label: "关于 Bosun（占位）",
+        shortcut: "",
+    },
+];
+
+/// 一条候选结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// 执行标识：命令 id，或 goto:<Location URI>。
+    pub id: String,
+    pub label: String,
+    pub shortcut: String,
+}
+
+/// 子序列模糊匹配：返回得分（越大越靠前），不是子序列则 None。
+///
+/// 打分为三项之和：连续命中 +8、命中词首 +6、间隔每 4 个字符 -1。
+/// 空查询给 0 分（全部候选按原顺序保留），这样 Ctrl+P 刚打开就能看到历史与各窗格位置。
+pub fn fuzzy_score(query: &str, text: &str) -> Option<i32> {
+    let query: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    if query.is_empty() {
+        return Some(0);
+    }
+    let text: Vec<char> = text.chars().flat_map(char::to_lowercase).collect();
+    let mut score = 0i32;
+    let mut next = 0usize;
+    let mut last: Option<usize> = None;
+    for (index, ch) in text.iter().enumerate() {
+        if next >= query.len() {
+            break;
+        }
+        if *ch != query[next] {
+            continue;
+        }
+        if last == Some(index.wrapping_sub(1)) && index > 0 {
+            score += 8;
+        }
+        if index == 0 || !text[index - 1].is_alphanumeric() {
+            score += 6;
+        }
+        if let Some(previous) = last {
+            score -= ((index - previous - 1) / 4) as i32;
+        } else {
+            score -= (index / 4) as i32;
+        }
+        last = Some(index);
+        next += 1;
+    }
+    if next == query.len() {
+        Some(score)
+    } else {
+        None
+    }
+}
+
+/// 命令集的过滤 + 排序（空查询返回全部）。
+pub fn command_entries(query: &str) -> Vec<Entry> {
+    let mut scored: Vec<(i32, usize, Entry)> = COMMANDS
+        .iter()
+        .enumerate()
+        .filter_map(|(index, command)| {
+            fuzzy_score(query, command.label).map(|score| {
+                (
+                    score,
+                    index,
+                    Entry {
+                        id: command.id.to_string(),
+                        label: command.label.to_string(),
+                        shortcut: command.shortcut.to_string(),
+                    },
+                )
+            })
+        })
+        .collect();
+    // 同分按命令表顺序排，避免"每次打开顺序都不一样"。
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, _, entry)| entry).collect()
+}
+
+/// 当前应该显示的候选（命令模式取命令集，跳转模式取各窗格历史/位置）。
+pub fn entries(root: &RootView, palette: &Palette) -> Vec<Entry> {
+    match palette.mode {
+        PaletteMode::Commands => command_entries(&palette.text),
+        PaletteMode::Goto => root.goto_entries(&palette.text),
+    }
+}
+
+pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
+    let Some(palette) = root.palette.as_ref() else {
+        return div().into_any_element();
+    };
+    let mode = palette.mode;
+    let text = palette.text.clone();
+    let selected = palette.selected;
+    let focus = palette.focus.clone();
+    let items = entries(root, palette);
+    let count = items.len();
+    let limit = 10usize;
+    let window_items: Vec<(usize, Entry)> = items
+        .into_iter()
+        .take(limit)
+        .enumerate()
+        .collect();
+
+    let rows = window_items
+        .into_iter()
+        .map(|(index, entry)| {
+            let active = index == selected;
+            div()
+                .id(SharedString::from(format!("palette-item-{index}")))
+                .h(px(26.0))
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px(px(10.0))
+                .rounded_sm()
+                .bg(if active {
+                    theme::palette_selected()
+                } else {
+                    gpui::rgba(0x00000000)
+                })
+                .text_size(px(12.5))
+                .text_color(if active {
+                    theme::text_primary()
+                } else {
+                    theme::text_secondary()
+                })
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::row_hover_background()))
+                .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
+                    root.palette_run_at(index, cx).ok();
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(SharedString::from(entry.label)),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.0))
+                        .text_color(theme::text_tertiary())
+                        .child(SharedString::from(entry.shortcut)),
+                )
+        })
+        .collect::<Vec<_>>();
+
+    let footer = if count == 0 {
+        "没有匹配项".to_string()
+    } else if count > limit {
+        format!("{count} 项匹配，显示前 {limit} 项")
+    } else {
+        format!("{count} 项匹配")
+    };
+
+    div()
+        .id("palette-backdrop")
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .pt(px(72.0))
+        .bg(theme::palette_backdrop())
+        // 点遮罩关闭；卡片自己的点击不会冒到这里的原因是 on_click 只在卡片上，
+        // 而这里只处理"没点到卡片"的情况——GPUI 会从命中元素往上冒泡，所以卡片
+        // 的点击也会走到这里，用一个标记区分不值得，直接保留"点外面关闭"的行为。
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(|root, _event: &gpui::MouseDownEvent, _window, cx| {
+                root.close_palette(cx);
+            }),
+        )
+        .child(
+            div()
+                .id("palette-card")
+                .w(px(560.0))
+                .max_h(px(420.0))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p(px(8.0))
+                .rounded_md()
+                .bg(theme::palette_card())
+                .border_1()
+                .border_color(theme::accent())
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(|_root, _event: &gpui::MouseDownEvent, _window, cx| {
+                        // 卡片内的点击不关闭面板（遮罩那一条在父层，靠这里掐断冒泡）。
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(
+                    div()
+                        .id("palette-input")
+                        .h(px(28.0))
+                        .flex()
+                        .items_center()
+                        .px(px(8.0))
+                        .rounded_sm()
+                        .bg(gpui::rgba(0x1b1b1bff))
+                        .text_size(px(12.5))
+                        .text_color(if text.is_empty() {
+                            theme::text_tertiary()
+                        } else {
+                            theme::text_primary()
+                        })
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .track_focus(&focus)
+                        .on_key_down(cx.listener(|root, event: &KeyDownEvent, window, cx| {
+                            key_down(root, event, window, cx);
+                        }))
+                        .child(SharedString::from(if text.is_empty() {
+                            mode.placeholder().to_string()
+                        } else {
+                            text
+                        })),
+                )
+                .children(rows)
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .pt(px(2.0))
+                        .text_size(px(10.5))
+                        .text_color(theme::text_tertiary())
+                        .child(SharedString::from(format!("{footer} · ↑↓ 选择 · Enter 执行 · Esc 关闭"))),
+                ),
+        )
+        .into_any_element()
+}
+
+/// 面板的键盘处理：打开时它独占键盘（文本输入 + 上下选择）。
+pub fn key_down(
+    root: &mut RootView,
+    event: &KeyDownEvent,
+    window: &mut Window,
+    cx: &mut Context<RootView>,
+) -> bool {
+    // 面板打开时键盘归它：掐断冒泡，否则 root 的全局快捷键会把同一个键再处理一遍。
+    cx.stop_propagation();
+    // 先把面板搬出来：接下来既要改它的查询串，又要调用 root 上会读写 panel 的方法，
+    // 直接借 root.palette 会立刻撞上第二笔可变借用。
+    let Some(mut palette) = root.palette.take() else {
+        return false;
+    };
+    let key = event.keystroke.key.to_ascii_lowercase();
+    let modifiers = event.keystroke.modifiers;
+    let mut keep = true;
+    match key.as_str() {
+        "escape" => keep = false,
+        "enter" => {
+            let index = palette.selected;
+            root.palette = Some(palette);
+            root.palette_run_at(index, cx).ok();
+            // 执行完一般会收起面板：焦点要还给列表，否则接下来的按键没有落点。
+            if root.palette.is_none() {
+                root.focus_active_list(window, cx);
+            }
+            return true;
+        }
+        "up" => palette.selected = palette.selected.saturating_sub(1),
+        "down" => {
+            let count = entries(root, &palette).len();
+            if palette.selected + 1 < count {
+                palette.selected += 1;
+            }
+        }
+        "backspace" => {
+            palette.text.pop();
+            palette.selected = 0;
+        }
+        _ => {
+            if let Some(text) = event.keystroke.key_char.as_ref() {
+                if !modifiers.control && !modifiers.alt {
+                    palette.text.push_str(text);
+                    palette.selected = 0;
+                }
+            }
+            // 其它键一律吃掉：漏到列表就会变成首字母跳转。
+        }
+    }
+    if keep {
+        root.palette = Some(palette);
+    } else {
+        root.focus_active_list(window, cx);
+    }
+    cx.notify();
+    true
+}
