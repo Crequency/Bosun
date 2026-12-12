@@ -22,14 +22,17 @@ use windows::Win32::System::DataExchange::{
     RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
-use windows::Win32::System::Ole::{CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_MOVE};
+use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY, DROPEFFECT_MOVE};
 use windows::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
 
 /// Explorer 用这个名字协商复制/剪切；RegisterClipboardFormatW 进程内幂等。
 pub const DROP_EFFECT_FORMAT: &str = "Preferred DropEffect";
-/// OpenClipboard 的重试预算。300ms 足够跨过一次 Office 的短锁，再长用户已经以为失败了。
-const OPEN_RETRY: usize = 15;
-const OPEN_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(20);
+/// OpenClipboard 的退避预算：首次 + 3 次退避（50 / 100 / 150ms，总计约 300ms）。
+///
+/// 剪贴板是独占资源，别的程序（Office 保存、剪贴板管理器、我们自己的拖放模态循环）
+/// 短暂占用是常态；不重试会让一次 Ctrl+C 莫名其妙地什么都没复制。
+/// 重试仍失败时把**最后一次 Win32 错误码**带出去，否则线上只能看到"被占用"三个字。
+const OPEN_RETRY_DELAYS_MS: [u64; 3] = [50, 100, 150];
 
 /// 剪贴板里这次是"复制"还是"剪切"。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,18 +94,40 @@ impl Default for ClipEffect {
 }
 
 /// 打开剪贴板：带重试，且必须保证有配对的 CloseClipboard。
-fn open_clipboard() -> Result<(), String> {
-    let mut last = String::new();
-    for _ in 0..OPEN_RETRY {
+/// 打开剪贴板（带退避）。失败返回**最后一次 Win32 错误码**，供上层区分语义。
+fn open_clipboard_code() -> Result<(), u32> {
+    let mut last = 0u32;
+    for delay in std::iter::once(0u64).chain(OPEN_RETRY_DELAYS_MS.iter().copied()) {
+        if delay > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
         match unsafe { OpenClipboard(None) } {
             Ok(()) => return Ok(()),
-            Err(err) => {
-                last = format!("0x{:08X}", err.code().0 as u32);
-                std::thread::sleep(OPEN_RETRY_DELAY);
-            }
+            Err(err) => last = err.code().0 as u32,
         }
     }
-    Err(format!("剪贴板被其他程序占用（OpenClipboard 失败 {last}）"))
+    Err(last)
+}
+
+fn open_clipboard() -> Result<(), String> {
+    open_clipboard_code().map_err(|code| {
+        format!(
+            "剪贴板被其他程序占用（OpenClipboard {} 次尝试均失败，最后一次 Win32 错误 0x{code:08X}）",
+            OPEN_RETRY_DELAYS_MS.len() + 1
+        )
+    })
+}
+
+/// 自检用：判断"能不能打开剪贴板"，用来区分"环境占用"与"我们写坏了"。
+///
+/// 打开成功立刻关掉，**不清空**——不能为了探测把用户的剪贴板洗掉。
+/// 返回 Err(错误码) 表示当前环境里剪贴板被别的进程长期持有（远控软件做剪贴板同步时很常见）。
+pub fn can_open() -> Result<(), u32> {
+    open_clipboard_code()?;
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    Ok(())
 }
 
 /// CF_HDROP 的 HGLOBAL 内容：DROPFILES 头 + UTF-16 路径列表（双 NUL 结尾）。
@@ -199,6 +224,57 @@ pub fn set_files(paths: &[String], effect: ClipEffect) -> Result<usize, String> 
     unsafe { let _ = CloseClipboard(); }
     result?;
     Ok(paths.len())
+}
+
+/// 把纯文本写进剪贴板（CF_UNICODETEXT）。
+///
+/// M4 的预览页 `webCommand copyPath` 用的就是它：页面把选中路径发回宿主，
+/// 宿主写系统剪贴板——"复制路径"从来不是让页面自己调 clipboard API
+/// （WebView2 的页面剪贴板权限是另一套，宿主不该依赖它）。
+pub fn set_text(text: &str) -> Result<usize, String> {
+    let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes: Vec<u8> = units.iter().flat_map(|unit| unit.to_ne_bytes()).collect();
+    let memory = hglobal_from(&bytes)?;
+    open_clipboard()?;
+    let result = (|| -> Result<(), String> {
+        unsafe { EmptyClipboard() }.map_err(|err| format!("EmptyClipboard 失败: {err}"))?;
+        unsafe { SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(memory.0))) }
+            .map_err(|err| format!("SetClipboardData(CF_UNICODETEXT) 失败: {err}"))?;
+        Ok(())
+    })();
+    unsafe { let _ = CloseClipboard(); }
+    result?;
+    Ok(text.encode_utf16().count())
+}
+
+/// 读剪贴板里的纯文本（copyPath 的验收用：写完回读，证明字节真的进了系统剪贴板）。
+pub fn read_text() -> Result<String, String> {
+    open_clipboard()?;
+    let outcome = (|| -> Result<String, String> {
+        if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32) }.is_err() {
+            return Ok(String::new());
+        }
+        let handle = unsafe { GetClipboardData(CF_UNICODETEXT.0 as u32) }
+            .map_err(|err| format!("GetClipboardData(CF_UNICODETEXT) 失败: {err}"))?;
+        let pointer = unsafe { GlobalLock(HGLOBAL(handle.0)) } as *const u16;
+        if pointer.is_null() {
+            return Err("GlobalLock(CF_UNICODETEXT) 失败".to_string());
+        }
+        let mut length = 0usize;
+        unsafe {
+            while *pointer.add(length) != 0 {
+                length += 1;
+            }
+        }
+        let slice = unsafe { std::slice::from_raw_parts(pointer, length) };
+        let text = String::from_utf16_lossy(slice);
+        unsafe {
+            let _ = GlobalUnlock(HGLOBAL(handle.0));
+        }
+        Ok(text)
+    })();
+    unsafe { let _ = CloseClipboard(); }
+    outcome
 }
 
 /// 读剪贴板里的文件列表与效果。

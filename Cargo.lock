@@ -483,6 +483,7 @@ version = "1.0.0-alpha.1"
 dependencies = [
  "anyhow",
  "bosun-core",
+ "bosun-preview",
  "bosun-ui",
  "bosun-win",
  "futures",

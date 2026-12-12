@@ -19,6 +19,14 @@ windows = { version = "0.61", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
+    # M4：PDF 封面/页数走 WinRT。Data_Pdf 是 Windows.Data.Pdf，
+    # Storage/Storage_Streams 提供 StorageFile 与 InMemoryRandomAccessStream，
+    # Foundation 是 IAsyncOperation 与 Size 的所在命名空间。
+    "Foundation",
+    "Foundation_Collections",
+    "Data_Pdf",
+    "Storage",
+    "Storage_Streams",
 ] }
 webview2-com = { workspace = true }
 serde_json = { workspace = true }

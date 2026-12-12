@@ -32,6 +32,16 @@ use crate::palette::{self, Entry as PaletteEntry, Palette, PaletteMode};
 use crate::shell::{self, SidebarSide};
 use crate::{status_bar, theme, titlebar};
 
+/// 面板可见时"无活动"的销毁阈值（需求：5 分钟）。
+const PREVIEW_VISIBLE_IDLE: Duration = Duration::from_secs(300);
+/// 面板不可见 / 窗口最小化时的销毁阈值（需求：1 分钟）。
+const PREVIEW_HIDDEN_IDLE: Duration = Duration::from_secs(60);
+/// selection 消息最多带多少项。页面 info 段只显示 12 行，多出来的意义在"还有 N 项"；
+/// 上限是为了避免"全选 10 万项"时把整张表序列化进 PostWebMessage。
+const PREVIEW_SELECTION_LIMIT: usize = 200;
+/// 选择集签名只看前多少项：签名每帧都要算，不能把整个选中集拼成字符串。
+const PREVIEW_SIGNATURE_ITEMS: usize = 32;
+
 /// 分隔条拖动中的状态。起点记的是指针位置而不是"已拖了多少"：越过阈值后窗格
 /// 立刻贴住指针，不会出现拖了 40px 才开始动、位置却对不上的错位感。
 struct ShellDrag {
@@ -129,6 +139,33 @@ pub struct RootView {
     /// 探针显式销毁后挂起自动重建：否则下一帧 render 会立刻把预览面重新创建回来，
     /// "销毁"就永远观察不到（第一次实测就是这样：destroy 返回时新实例已经在加载了）。
     preview_suspended: bool,
+    /// M4：最近一次下发的选择集（重建后原样重放给页面）。
+    preview_items: Value,
+    preview_paths: Vec<String>,
+    preview_index: usize,
+    preview_kind: String,
+    /// 选择集 revision：变了才重新下发（每帧比对签名，不是每帧序列化）。
+    preview_revision: u64,
+    /// 宿主已经拿到的 revision（0 = 新宿主还没拿到，需要重放）。
+    preview_pushed_revision: u64,
+    /// 选择集签名（活动窗格的真值）。签名不变 = 集合没变。
+    preview_signature: u64,
+    /// 探针 webSelection 强制下发的选择集：为 true 时不要被活动窗格的选择覆盖。
+    /// 值里存着"注入时的活动窗格签名"，真实选中集一变就自动失效。
+    preview_forced_selection: Option<u64>,
+    /// 最近一次"真的有活动"的时刻（页面消息/按键、选择集变化）。
+    preview_last_activity: Instant,
+    /// 面板开始不可见（被覆盖层压住 / 窗口最小化）的时刻。None = 当前可见。
+    preview_off_since: Option<Instant>,
+    /// 最近一次空闲销毁：时刻 + 原因（探针 lastIdleDestroy）。
+    preview_idle_destroy: Option<(Instant, String)>,
+    /// 空闲销毁之后挂起自动重建，直到出现新的预览需求。
+    preview_await_activity: bool,
+    /// 上一帧面板是否 active：false → true 是"重新需要预览"的信号。
+    preview_was_active: bool,
+    /// 左侧固定项 + 快速访问的绝对路径（白名单的静态部分）。构造时查一次，
+    /// 不能每帧去问 Shell（每个 SHGetKnownFolderPath 都是注册表访问）。
+    preview_static_roots: Vec<String>,
     _quit_subscription: Subscription,
 }
 
@@ -234,6 +271,19 @@ impl RootView {
 
         // 外壳的「已落盘真值」要在 move 进结构体之前抄一份：宽度门未开时写盘用的就是它。
         let session_shell_saved = session.shell.clone();
+
+        // 预览白名单的静态部分：快速访问六个标准目录 + 左栏固定项。
+        // 放在构造期查一次：SHGetKnownFolderPath 是注册表访问，每帧调 6 次太贵；
+        // 固定项只在用户 pin/unpin 时变，那之后由 preview_allowed_roots 现取 tree.pinned()。
+        let mut preview_static_roots: Vec<String> = bosun_win::places::quick_access_map()
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect();
+        for path in left.tree.pinned() {
+            if !preview_static_roots.contains(path) {
+                preview_static_roots.push(path.clone());
+            }
+        }
         Self {
             title,
             data_dir,
@@ -277,6 +327,20 @@ impl RootView {
             close_progress: 0.0,
             preview: None,
             preview_suspended: false,
+            preview_items: json!([]),
+            preview_paths: Vec::new(),
+            preview_index: 0,
+            preview_kind: String::new(),
+            preview_revision: 0,
+            preview_pushed_revision: 0,
+            preview_signature: u64::MAX,
+            preview_forced_selection: None,
+            preview_last_activity: Instant::now(),
+            preview_off_since: None,
+            preview_idle_destroy: None,
+            preview_await_activity: false,
+            preview_was_active: false,
+            preview_static_roots,
             _quit_subscription: quit_subscription,
         }
     }
@@ -340,8 +404,16 @@ impl RootView {
         (rect, scale, active, covered)
     }
 
-    /// 每帧把几何与可见性推给 WebView 线程。面板收起时**销毁** controller
-    /// （验收项 6：隐藏/展开走销毁-重建，而不是一直挂着占 300MB）。
+    /// 每帧把几何、可见性、白名单、选择集推给 WebView 线程，并执行空闲销毁。
+    ///
+    /// 生命周期（M4-C）：
+    /// - 面板收起（右栏切走 / 折叠）→ 立即销毁，展开时自动重建；
+    /// - 可见但 5 分钟没有活动 → 销毁；被覆盖层压住 / 窗口最小化 1 分钟 → 销毁；
+    /// - 销毁后**挂起自动重建**，直到出现新的预览需求（选择集变化 / 面板重新可见 /
+    ///   探针显式要求），重建的第一帧把最近一次选择集重放给页面。
+    ///
+    /// 为什么销毁后要挂起：否则下一帧 render 立刻把它建回来，"空闲销毁"既省不了内存，
+    /// 探针也永远观察不到销毁状态（spike 实测过）。
     fn sync_preview(
         &mut self,
         window: &mut Window,
@@ -349,16 +421,148 @@ impl RootView {
         content_height: f32,
         cx: &mut Context<Self>,
     ) {
-        let (rect, scale, active, covered) = self.preview_geometry(window, total_width, content_height);
+        let now = Instant::now();
+        let (rect, scale, active, covered) =
+            self.preview_geometry(window, total_width, content_height);
+        // 最小化必须单独判：GPUI 的 is_visible 在最小化时仍可能为 true（WS_VISIBLE 还在），
+        // 只有 IsIconic 才是真值。
+        let minimized = bosun_win::host_window::hwnd_of(window)
+            .map(bosun_win::host_window::is_minimized)
+            .unwrap_or(false);
+        let visible = active && !covered && !minimized;
+
+        // 1) 选择集变化 = 新的预览需求。
+        let panel_signature = self.preview_panel_signature();
+        let forced_active = self.preview_forced_selection == Some(panel_signature);
+        let selection_changed = if forced_active {
+            false
+        } else {
+            if self.preview_forced_selection.is_some() {
+                // 探针强制下发的那份已经过期：真实选中集变了。
+                self.preview_forced_selection = None;
+            }
+            panel_signature != self.preview_signature
+        };
+        if selection_changed {
+            self.refresh_preview_selection(panel_signature);
+            self.preview_last_activity = now;
+            self.preview_await_activity = false;
+        }
+
+        // 2) 页面活动（收发的消息、页面里的按键）也算活动。
+        let page_active = self
+            .preview
+            .as_mut()
+            .map(|host| host.take_activity())
+            .unwrap_or(false);
+        if page_active {
+            self.preview_last_activity = now;
+        }
+
+        // 3) 页面发回的 webCommand：剪贴板 / Shell 只能在 UI 线程做。
+        let commands = self
+            .preview
+            .as_ref()
+            .map(|host| host.take_page_commands())
+            .unwrap_or_default();
+        for command in commands {
+            let name = command
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let paths: Vec<String> = command
+                .get("paths")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            match self.web_command(&name, &paths) {
+                Ok(result) => {
+                    let summary = result
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    self.output.push(format!("预览命令 {name}：{summary}"));
+                }
+                Err(err) => self.output.push(format!("预览命令失败 {name}：{err}")),
+            }
+        }
+
+        // 3b) 页面拦下的主窗快捷键：焦点先回列表，再用主窗同一条快捷键逻辑重放。
+        // 为什么必须回焦：GPUI 的快捷键处理挂在窗口/焦点树上，焦点还在 WebView2 的
+        // 子窗口上时按键根本到不了 root（spike 的"焦点归属"结论）。
+        let forwarded = self
+            .preview
+            .as_ref()
+            .map(|host| host.take_forwarded_keys())
+            .unwrap_or_default();
+        for forward in forwarded {
+            if let Some(host) = self.preview.as_ref() {
+                bosun_win::host_window::focus_window(host.host_hwnd());
+            }
+            self.focus_active_list(window, cx);
+            let modifiers = Modifiers {
+                control: forward.control,
+                shift: forward.shift,
+                alt: forward.alt,
+                ..Modifiers::default()
+            };
+            if self.handle_shortcut_keys(&forward.key, modifiers, window, cx) {
+                cx.notify();
+            }
+        }
+
+        // 4) 不可见状态机：面板收起立刻销毁；最小化/被覆盖只隐藏并起 1 分钟计时。
         if !active {
+            self.preview_off_since = None;
+            self.preview_was_active = false;
             if let Some(mut host) = self.preview.take() {
                 host.destroy();
             }
             return;
         }
-        if self.preview_suspended {
+        if visible {
+            self.preview_off_since = None;
+        } else if self.preview_off_since.is_none() {
+            self.preview_off_since = Some(now);
+        }
+        if !self.preview_was_active {
+            // 面板从收起变成可见：这就是"重新需要预览"。
+            self.preview_await_activity = false;
+            self.preview_last_activity = now;
+        }
+        self.preview_was_active = true;
+
+        // 5) 空闲销毁。可见看"无活动 5 分钟"，不可见看"不可见 1 分钟"。
+        let (idle_for, limit, reason) = match (visible, self.preview_off_since) {
+            (true, _) => (
+                now.saturating_duration_since(self.preview_last_activity),
+                PREVIEW_VISIBLE_IDLE,
+                "visible-idle",
+            ),
+            (false, Some(since)) => (
+                now.saturating_duration_since(since),
+                PREVIEW_HIDDEN_IDLE,
+                if minimized { "minimized" } else { "hidden" },
+            ),
+            (false, None) => (Duration::ZERO, PREVIEW_HIDDEN_IDLE, "hidden"),
+        };
+        if idle_for >= limit && self.preview.is_some() {
+            self.destroy_preview_idle(reason, idle_for);
+        }
+
+        // 6) 挂起中不重建（探针 destroy / 空闲销毁之后都停在这里）。
+        if self.preview_suspended || self.preview_await_activity {
             return;
         }
+
+        // 7) 重建 / 几何 / 白名单 / 选择集。
         if self.preview.is_none() {
             let Some(hwnd) = bosun_win::host_window::hwnd_of(window) else {
                 return;
@@ -369,10 +573,23 @@ impl RootView {
                 url: bosun_preview::webview::DEFAULT_URL.to_string(),
             };
             self.preview = Some(WebViewHost::spawn(hwnd, rect, scale, config));
+            // 新宿主手里没有任何选择集：下一次必然重放。
+            self.preview_pushed_revision = 0;
         }
+        let roots = self.preview_allowed_roots();
         let escape = match self.preview.as_mut() {
             Some(host) => {
-                host.sync(rect, scale, !covered);
+                host.sync(rect, scale, true);
+                host.set_allowed_roots(roots);
+                if self.preview_pushed_revision != self.preview_revision {
+                    host.set_selection(
+                        &self.preview_items,
+                        &self.preview_paths,
+                        self.preview_index,
+                        &self.preview_kind,
+                    );
+                    self.preview_pushed_revision = self.preview_revision;
+                }
                 host.take_escape()
             }
             None => false,
@@ -385,6 +602,154 @@ impl RootView {
             }
             self.focus_active_list(window, cx);
             cx.notify();
+        }
+    }
+
+    /// 活动窗格选中集的**签名**：每帧都要算，所以不能把整个选中集拼成字符串。
+    /// 取项数 + 当前行 + 选中字节数 + 前 32 条路径与大小。
+    fn preview_panel_signature(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let model = &self.active_panel().model;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        model.selected_count().hash(&mut hasher);
+        model.current_row().hash(&mut hasher);
+        model.selected_bytes().hash(&mut hasher);
+        for row in model.selected_rows(PREVIEW_SIGNATURE_ITEMS) {
+            if let Some(entry) = model.entry_at(row) {
+                entry.path.hash(&mut hasher);
+                entry.size.hash(&mut hasher);
+            }
+        }
+        hasher.finish()
+    }
+
+    /// 从活动窗格取一份完整的 selection 快照（只在签名变化时调用）。
+    fn refresh_preview_selection(&mut self, signature: u64) {
+        let (items, paths, index, kind) = {
+            let model = &self.active_panel().model;
+            let rows = model.selected_rows(PREVIEW_SELECTION_LIMIT);
+            let mut items = Vec::with_capacity(rows.len());
+            let mut paths = Vec::with_capacity(rows.len());
+            for row in &rows {
+                let Some(entry) = model.entry_at(*row) else {
+                    continue;
+                };
+                let path = entry.path.to_string();
+                // kind 由宿主算一份（页面也会自己算），"文件夹"必须靠目录标记而不是扩展名。
+                let kind = if entry.is_dir() {
+                    "folder"
+                } else {
+                    bosun_preview::route::kind_for(&entry.name)
+                };
+                items.push(json!({
+                    "path": path,
+                    "name": entry.name.to_string(),
+                    "size": entry.size,
+                    "kind": kind,
+                }));
+                paths.push(path);
+            }
+            let index = model
+                .current_row()
+                .and_then(|current| rows.iter().position(|row| *row == current))
+                .unwrap_or(0);
+            let kind = items
+                .first()
+                .and_then(|item| item.get("kind"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            (Value::Array(items), paths, index, kind)
+        };
+        self.preview_items = items;
+        self.preview_paths = paths;
+        self.preview_index = index;
+        self.preview_kind = kind;
+        self.preview_signature = signature;
+        self.preview_revision = self.preview_revision.wrapping_add(1);
+    }
+
+    /// 路径白名单：当前活动窗格的位置 + 左侧固定项（快速访问 + 用户 pin 的目录）。
+    ///
+    /// 这是预览唯一允许读磁盘的范围。**不要**在这里加"按需放宽"的兜底
+    /// （比如"同盘符都允许"）：那等于把 ADR 0013 的安全边界拆掉。
+    fn preview_allowed_roots(&self) -> Vec<String> {
+        let mut roots = self.preview_static_roots.clone();
+        for path in self.left.tree.pinned() {
+            if !roots.iter().any(|root| root.eq_ignore_ascii_case(path)) {
+                roots.push(path.clone());
+            }
+        }
+        if let Ok(Location::Fs(path)) = Location::parse(self.active_panel().location()) {
+            let text = path.to_string_lossy().to_string();
+            if !roots.iter().any(|root| root.eq_ignore_ascii_case(&text)) {
+                roots.push(text);
+            }
+        }
+        roots
+    }
+
+    /// 空闲销毁。用快速 destroy（不 join 等 6s）：这是 render 里同步做的，
+    /// 线程拆干净与否交给 join_bounded 的上限。
+    fn destroy_preview_idle(&mut self, reason: &str, idle_for: Duration) {
+        let Some(mut host) = self.preview.take() else {
+            return;
+        };
+        let started = Instant::now();
+        host.destroy();
+        let elapsed = started.elapsed();
+        self.preview_idle_destroy = Some((Instant::now(), reason.to_string()));
+        self.preview_await_activity = true;
+        self.preview_pushed_revision = 0;
+        self.output.push(format!(
+            "预览面空闲销毁：{reason}（空闲 {}s，{}ms）",
+            idle_for.as_secs(),
+            elapsed.as_millis()
+        ));
+    }
+
+    /// 预览页命令（页面 webCommand 与探针 webCommand 走同一条路径）。
+    pub fn web_command(&mut self, command: &str, paths: &[String]) -> Result<Value, String> {
+        match command {
+            "copyPath" => {
+                if paths.is_empty() {
+                    return Err("copyPath: 没有路径".to_string());
+                }
+                let text = paths.join("\r\n");
+                let chars = bosun_win::clipboard::set_text(&text)?;
+                // 回读：写完顺手验证字节真的进了系统剪贴板（探针的断言依据）。
+                let readback = bosun_win::clipboard::read_text().unwrap_or_default();
+                Ok(json!({
+                    "command": "copyPath",
+                    "count": paths.len(),
+                    "chars": chars,
+                    "readback": readback,
+                    "summary": format!("已复制 {} 条路径到剪贴板", paths.len()),
+                }))
+            }
+            "open" => {
+                for path in paths {
+                    bosun_win::shell_open::open(path)?;
+                }
+                Ok(json!({
+                    "command": "open",
+                    "count": paths.len(),
+                    "summary": format!("已用默认程序打开 {} 项", paths.len()),
+                }))
+            }
+            "reveal" => {
+                for path in paths {
+                    bosun_win::shell_open::reveal(path)?;
+                }
+                Ok(json!({
+                    "command": "reveal",
+                    "count": paths.len(),
+                    "summary": format!("已在资源管理器中定位 {} 项", paths.len()),
+                }))
+            }
+            other => Err(format!(
+                "未知的预览命令 {other}（支持 copyPath / open / reveal）"
+            )),
         }
     }
 
@@ -410,7 +775,149 @@ impl RootView {
         value["coveredByOverlay"] = json!(covered);
         value["expectedRect"] = json!({"x": rect.x, "y": rect.y, "width": rect.width, "height": rect.height});
         value["expectedScale"] = json!(scale);
+        // 需求 M4-D：ready / url / requests / allowedRoots / deniedCount / selection /
+        // idleMs / lastIdleDestroy。前七项在 WebView 线程侧（probe 里已经合好），
+        // 后两项只有 UI 线程知道（销毁决策在 UI 侧）。
+        value["idleMs"] = json!(self.preview_last_activity.elapsed().as_millis() as u64);
+        value["visibleIdleLimitMs"] = json!(PREVIEW_VISIBLE_IDLE.as_millis() as u64);
+        value["hiddenIdleLimitMs"] = json!(PREVIEW_HIDDEN_IDLE.as_millis() as u64);
+        value["offForMs"] = match self.preview_off_since {
+            Some(since) => json!(since.elapsed().as_millis() as u64),
+            None => json!(null),
+        };
+        value["lastIdleDestroy"] = match self.preview_idle_destroy.as_ref() {
+            Some((at, reason)) => json!({
+                "reason": reason,
+                "agoMs": at.elapsed().as_millis() as u64,
+            }),
+            None => json!(null),
+        };
+        value["awaitActivity"] = json!(self.preview_await_activity);
+        value["suspended"] = json!(self.preview_suspended);
+        value["selectionRevision"] = json!(self.preview_revision);
+        value["pushedRevision"] = json!(self.preview_pushed_revision);
+        value["allowedRootsFromUi"] = json!(self.preview_allowed_roots());
         value
+    }
+
+    /// {"cmd":"webSelection","paths":[…],"index":0,"kind":"image"}：直接下发选择集。
+    ///
+    /// 为什么需要它：验收要证明"页面渲染分组堆叠"，但不能为了截图去真实点选列表
+    /// （全局规则禁止合成键鼠）。这条探针走的是和真实选中完全同一条下发路径，
+    /// 只是数据来源换成了参数；`kind` 可强制（用来触发一次越权 /file 请求）。
+    pub fn web_selection(
+        &mut self,
+        paths: &[String],
+        index: usize,
+        kind: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        let mut items = Vec::with_capacity(paths.len());
+        for path in paths {
+            let meta = std::fs::metadata(path).ok();
+            let name = std::path::Path::new(path)
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.clone());
+            let resolved = match kind {
+                Some(kind) => kind.to_string(),
+                None => {
+                    if meta.as_ref().map(|meta| meta.is_dir()).unwrap_or(false) {
+                        "folder".to_string()
+                    } else {
+                        bosun_preview::route::kind_for(&name).to_string()
+                    }
+                }
+            };
+            items.push(json!({
+                "path": path,
+                "name": name,
+                "size": meta.as_ref().map(|meta| meta.len()).unwrap_or(0),
+                "kind": resolved,
+            }));
+        }
+        self.preview_items = Value::Array(items);
+        self.preview_paths = paths.to_vec();
+        self.preview_index = index.min(self.preview_paths.len().saturating_sub(1));
+        self.preview_kind = kind.map(str::to_string).or_else(|| {
+            self.preview_items
+                .get(0)
+                .and_then(|item| item.get("kind"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        }).unwrap_or_default();
+        self.preview_revision = self.preview_revision.wrapping_add(1);
+        // 记住注入时的面板签名：真实选中集一变，这份强制值自动失效。
+        let panel_signature = self.preview_panel_signature();
+        self.preview_forced_selection = Some(panel_signature);
+        self.preview_signature = panel_signature;
+        self.preview_await_activity = false;
+        self.preview_suspended = false;
+        let bounds = window.bounds();
+        let total_width = f32::from(bounds.size.width);
+        let content_height = (f32::from(bounds.size.height)
+            - theme::TITLEBAR_HEIGHT
+            - theme::STATUS_BAR_HEIGHT)
+            .max(0.0);
+        self.sync_preview(window, total_width, content_height, cx);
+        cx.notify();
+        let selection = self
+            .preview
+            .as_ref()
+            .map(|host| host.selection())
+            .unwrap_or(Value::Null);
+        Ok(json!({
+            "items": self.preview_items,
+            "index": self.preview_index,
+            "kind": self.preview_kind,
+            "mounted": self.preview.is_some(),
+            "revision": self.preview_revision,
+            "selection": selection,
+        }))
+    }
+
+    /// {"cmd":"webEval","script":"…"}：在预览页里执行脚本，回读 JSON 字符串。
+    ///
+    /// 这是**探针**不是输入注入：走的 WebView2 ExecuteScript，与在 devtools 里敲一行等价。
+    /// 页面自己的 window.__bosunTest API（getState / getRequestCount / openPdfFullscreen）
+    /// 因此可以被断言，而不需要合成鼠标点击。
+    pub fn web_eval(
+        &mut self,
+        script: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        let bounds = window.bounds();
+        let total_width = f32::from(bounds.size.width);
+        let content_height = (f32::from(bounds.size.height)
+            - theme::TITLEBAR_HEIGHT
+            - theme::STATUS_BAR_HEIGHT)
+            .max(0.0);
+        self.sync_preview(window, total_width, content_height, cx);
+        let host = self
+            .preview
+            .as_ref()
+            .ok_or_else(|| "preview surface is not mounted".to_string())?;
+        let result = host.execute(script)?;
+        Ok(json!({"result": result}))
+    }
+
+    /// {"cmd":"pdfThumbProbe","path":"…"}：直接渲染封面并报尺寸/耗时。
+    /// 不依赖预览面是否挂载：它验证的是 WinRT 那条路本身。
+    pub fn pdf_thumb_probe(&mut self, path: &str) -> Result<Value, String> {
+        let started = Instant::now();
+        let thumb = bosun_preview::pdf::render_thumb(path, 0, 360)?;
+        Ok(json!({
+            "path": path,
+            "width": thumb.width,
+            "height": thumb.height,
+            "bytes": thumb.png.len(),
+            "pages": thumb.info.pages,
+            "pageWidth": thumb.info.page_width,
+            "pageHeight": thumb.info.page_height,
+            "elapsedMs": started.elapsed().as_millis() as u64,
+        }))
     }
 
     /// {"cmd":"webCapture","path":"..."}：用 WebView2 自己的 CapturePreview 抓页面。
@@ -443,6 +950,8 @@ impl RootView {
     pub fn web_idle(
         &mut self,
         action: &str,
+        key: Option<&str>,
+        modifier: Option<&str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
@@ -464,6 +973,10 @@ impl RootView {
             }
             "rebuild" => {
                 self.preview_suspended = false;
+                self.preview_await_activity = false;
+                // 新宿主必须重放最近一次选择集：把"已下发"的 revision 归零即可。
+                self.preview_pushed_revision = 0;
+                self.preview_last_activity = Instant::now();
                 let bounds = window.bounds();
                 let total_width = f32::from(bounds.size.width);
                 let content_height = (f32::from(bounds.size.height)
@@ -472,10 +985,81 @@ impl RootView {
                     .max(0.0);
                 self.sync_preview(window, total_width, content_height, cx);
                 let alive = self.preview.as_ref().map(|h| h.is_alive()).unwrap_or(false);
+                let selection = self
+                    .preview
+                    .as_ref()
+                    .map(|h| h.selection())
+                    .unwrap_or(Value::Null);
                 Ok(json!({
                     "action": "rebuild",
                     "mounted": self.preview.is_some(),
                     "alive": alive,
+                    "selection": selection,
+                    "pushedRevision": self.preview_pushed_revision,
+                    "revision": self.preview_revision,
+                }))
+            }
+            // 【测试钩子，不是键鼠注入】模拟"页面里按下了一个主窗快捷键"：
+            // 走 AcceleratorKeyPressed 拦下之后同一条共享队列，由 sync_preview 消费重放。
+            "forward" | "forwardkey" => {
+                let key = key.unwrap_or("f").to_ascii_lowercase();
+                let modifiers = parse_modifiers(modifier.unwrap_or("ctrl"));
+                let host = self
+                    .preview
+                    .as_ref()
+                    .ok_or_else(|| "preview surface is not mounted".to_string())?;
+                host.inject_forward_for_test(&key, modifiers.control, modifiers.shift, modifiers.alt);
+                let bounds = window.bounds();
+                let total_width = f32::from(bounds.size.width);
+                let content_height = (f32::from(bounds.size.height)
+                    - theme::TITLEBAR_HEIGHT
+                    - theme::STATUS_BAR_HEIGHT)
+                    .max(0.0);
+                self.sync_preview(window, total_width, content_height, cx);
+                cx.notify();
+                let mut result = self.selection_result();
+                result["action"] = json!("forward");
+                result["key"] = json!(key);
+                result["modifier"] = json!(modifier.unwrap_or("ctrl"));
+                result["filterFocused"] = json!(self.active_panel().filter_focused);
+                result["focusIsWebview"] = self
+                    .preview
+                    .as_ref()
+                    .map(|host| host.probe()["focusIsWebview"].clone())
+                    .unwrap_or(Value::Null);
+                Ok(result)
+            }
+            // 【测试钩子】把空闲计时往前拨，让**真实的空闲判定**立刻成立。
+            // 不等待 5 分钟：判定逻辑本身才是要验证的东西，计时器不是。
+            "idle" => {
+                let before = self.preview.is_some();
+                self.preview_last_activity =
+                    Instant::now() - PREVIEW_VISIBLE_IDLE - Duration::from_secs(1);
+                if self.preview_off_since.is_some() {
+                    self.preview_off_since =
+                        Some(Instant::now() - PREVIEW_HIDDEN_IDLE - Duration::from_secs(1));
+                }
+                let bounds = window.bounds();
+                let total_width = f32::from(bounds.size.width);
+                let content_height = (f32::from(bounds.size.height)
+                    - theme::TITLEBAR_HEIGHT
+                    - theme::STATUS_BAR_HEIGHT)
+                    .max(0.0);
+                self.sync_preview(window, total_width, content_height, cx);
+                let destroyed = before && self.preview.is_none();
+                let last = match self.preview_idle_destroy.as_ref() {
+                    Some((at, reason)) => json!({
+                        "reason": reason,
+                        "agoMs": at.elapsed().as_millis() as u64,
+                    }),
+                    None => json!(null),
+                };
+                Ok(json!({
+                    "action": "idle",
+                    "destroyed": destroyed,
+                    "mounted": self.preview.is_some(),
+                    "awaitActivity": self.preview_await_activity,
+                    "lastIdleDestroy": last,
                 }))
             }
             "hide" => {

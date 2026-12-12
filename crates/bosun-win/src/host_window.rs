@@ -10,6 +10,7 @@
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::WindowsAndMessaging::IsIconic;
 
 /// 取窗口的 Win32 HWND（以 isize 传，见 lib.rs 的约定）。非 Win32 或未建窗时是 None。
 pub fn hwnd_of<T: HasWindowHandle>(window: &T) -> Option<isize> {
@@ -18,6 +19,18 @@ pub fn hwnd_of<T: HasWindowHandle>(window: &T) -> Option<isize> {
         RawWindowHandle::Win32(win32) => Some(win32.hwnd.get() as isize),
         _ => None,
     }
+}
+
+/// 窗口当前是不是最小化（`IsIconic`）。
+///
+/// 为什么不用 GPUI 的 `Window::is_visible()`：它在最小化时**仍然是 true**（Windows 上
+/// `WS_VISIBLE` 不会因为最小化而清掉，gpui 的 visibility 只看合成器是否在出帧）。
+/// 预览面的空闲销毁要求"最小化 1 分钟就销毁"，判据必须是真实的窗口状态。
+pub fn is_minimized(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe { IsIconic(HWND(hwnd as *mut core::ffi::c_void)).as_bool() }
 }
 
 /// 把系统键盘焦点还给宿主窗口（Esc 从 WebView2 回列表时用）。

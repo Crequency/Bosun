@@ -20,6 +20,7 @@ use bosun_core::{
     LayoutNode, Location, LocationError, PaneState, Session, Settings, SortKey, SortSpec,
     SplitDirection, TabState,
 };
+use bosun_preview::route;
 use bosun_ui::shell::SidebarSide;
 use bosun_win::shell_icons::{key_for, IconKey, IconVariant, LruCache};
 
@@ -31,6 +32,9 @@ use crate::runtime::{RuntimeState, UI_BACKEND, VERSION};
 struct Check {
     name: &'static str,
     ok: bool,
+    /// **环境不满足**导致的跳过：不算失败、不改变退出码，但必须显式打印原因。
+    /// 与"跳过"的区别：只有我们能证明外部条件不成立时才允许 skip，写坏了内容仍然是 FAIL。
+    skipped: bool,
     detail: String,
 }
 
@@ -38,6 +42,17 @@ fn check(name: &'static str, ok: bool, detail: impl Into<String>) -> Check {
     Check {
         name,
         ok,
+        skipped: false,
+        detail: detail.into(),
+    }
+}
+
+/// 环境不满足（例如系统剪贴板被远控/剪贴板管理器长期占用）：计入 skipped，不计失败。
+fn skip(name: &'static str, detail: impl Into<String>) -> Check {
+    Check {
+        name,
+        ok: true,
+        skipped: true,
         detail: detail.into(),
     }
 }
@@ -45,26 +60,43 @@ fn check(name: &'static str, ok: bool, detail: impl Into<String>) -> Check {
 /// 跑完全部断言并打印结果。
 pub fn run(_args: &AppArgs, data_dir: &str) -> ExitCode {
     let checks = collect(data_dir);
-    let failed = checks.iter().filter(|check| !check.ok).count();
+    let skipped = checks.iter().filter(|check| check.skipped).count();
+    let failed = checks
+        .iter()
+        .filter(|check| !check.ok && !check.skipped)
+        .count();
+    let passed = checks.len() - skipped - failed;
 
     for (index, check) in checks.iter().enumerate() {
-        let mark = if check.ok { "ok  " } else { "FAIL" };
+        let mark = if check.skipped {
+            "SKIP"
+        } else if check.ok {
+            "ok  "
+        } else {
+            "FAIL"
+        };
         println!(
             "[self-test] {mark} {index:>2}. {} — {}",
             check.name, check.detail
         );
     }
     println!(
-        "[self-test] {}/{} checks passed (dataDir={data_dir})",
-        checks.len() - failed,
+        "[self-test] {passed} passed / {skipped} skipped / {failed} failed of {} (dataDir={data_dir})",
         checks.len()
     );
 
     if failed == 0 {
-        println!("SELF-TEST: ALL PASSED");
+        if skipped == 0 {
+            println!("SELF-TEST: ALL PASSED");
+        } else {
+            println!("SELF-TEST: ALL PASSED ({skipped} skipped)");
+        }
         ExitCode::SUCCESS
     } else {
-        println!("SELF-TEST: FAILED ({failed} of {} failed)", checks.len());
+        println!(
+            "SELF-TEST: FAILED ({failed} failed / {skipped} skipped of {} checks)",
+            checks.len()
+        );
         ExitCode::from(1)
     }
 }
@@ -928,39 +960,76 @@ fn collect(data_dir: &str) -> Vec<Check> {
 
     // 36. 剪贴板：CF_HDROP + Preferred DropEffect 写进去再读回来。
     //     注意副作用：自检会覆盖当前剪贴板（与 Explorer 互通必须用真剪贴板，没有替代品）。
-    let clip_a = undo_src_dir.join("clip-a.txt");
-    let clip_b = undo_src_dir.join("clip-b.txt");
-    let _ = std::fs::write(&clip_a, b"a");
-    let _ = std::fs::write(&clip_b, b"b");
-    let clip_paths = vec![
-        clip_a.to_string_lossy().into_owned(),
-        clip_b.to_string_lossy().into_owned(),
-    ];
-    let clip_wrote = bosun_win::clipboard::set_files(
-        &clip_paths,
-        bosun_win::clipboard::ClipEffect::Move,
-    );
-    let clip_read = bosun_win::clipboard::read_files();
-    let clip_ok = matches!(&clip_wrote, Ok(count) if *count == 2)
-        && matches!(&clip_read, Ok(payload)
-            if payload.paths == clip_paths
-                && payload.effect == bosun_win::clipboard::ClipEffect::Move
-                && payload.effect_reported);
-    checks.push(check(
-        "clipboard: CF_HDROP + Preferred DropEffect 往返",
-        clip_ok,
-        match (&clip_wrote, &clip_read) {
-            (Ok(count), Ok(payload)) => format!(
-                "wrote={count} read={} effect={} reported={} paths={:?}",
-                payload.paths.len(),
-                payload.effect.as_str(),
-                payload.effect_reported,
-                payload.paths
-            ),
-            (Err(err), _) => format!("写剪贴板失败: {err}"),
-            (_, Err(err)) => format!("读剪贴板失败: {err}"),
-        },
-    ));
+    //
+    //     分层语义（不要用"跳过"掩盖真正的 bug）：
+    //     - 剪贴板**打不开**（远控软件 / 剪贴板管理器长期 OpenClipboard，本机 RustDesk + ToDesk
+    //       就是这种）→ SKIP，带 Win32 错误码，不计失败、不改退出码；
+    //     - 打得开但往返内容不对 → FAIL，这是我们的 bug；
+    //     - 往返中途被别的程序抢走（第二次探测也打不开）→ SKIP，理由写"中途被抢占"。
+    let clip_name = "clipboard: CF_HDROP + Preferred DropEffect 往返";
+    match bosun_win::clipboard::can_open() {
+        Err(code) => checks.push(skip(
+            clip_name,
+            format!("环境占用: Win32 0x{code:08X}，可能被远控/剪贴板管理器持有"),
+        )),
+        Ok(()) => {
+            let clip_a = undo_src_dir.join("clip-a.txt");
+            let clip_b = undo_src_dir.join("clip-b.txt");
+            let _ = std::fs::write(&clip_a, b"a");
+            let _ = std::fs::write(&clip_b, b"b");
+            let clip_paths = vec![
+                clip_a.to_string_lossy().into_owned(),
+                clip_b.to_string_lossy().into_owned(),
+            ];
+            let clip_wrote = bosun_win::clipboard::set_files(
+                &clip_paths,
+                bosun_win::clipboard::ClipEffect::Move,
+            );
+            let clip_read = bosun_win::clipboard::read_files();
+            let clip_ok = matches!(&clip_wrote, Ok(count) if *count == 2)
+                && matches!(&clip_read, Ok(payload)
+                    if payload.paths == clip_paths
+                        && payload.effect == bosun_win::clipboard::ClipEffect::Move
+                        && payload.effect_reported);
+            if clip_ok {
+                checks.push(check(
+                    clip_name,
+                    true,
+                    match (&clip_wrote, &clip_read) {
+                        (Ok(count), Ok(payload)) => format!(
+                            "wrote={count} read={} effect={} reported={}",
+                            payload.paths.len(),
+                            payload.effect.as_str(),
+                            payload.effect_reported
+                        ),
+                        _ => String::new(),
+                    },
+                ));
+            } else {
+                let detail = match (&clip_wrote, &clip_read) {
+                    (Ok(count), Ok(payload)) => format!(
+                        "wrote={count} read={} effect={} reported={} paths={:?}",
+                        payload.paths.len(),
+                        payload.effect.as_str(),
+                        payload.effect_reported,
+                        payload.paths
+                    ),
+                    (Err(err), _) => format!("写剪贴板失败: {err}"),
+                    (_, Err(err)) => format!("读剪贴板失败: {err}"),
+                };
+                // 往返失败之后再探一次：如果是环境被抢走，明说是环境，不算我们的失败。
+                match bosun_win::clipboard::can_open() {
+                    Err(code) => checks.push(skip(
+                        clip_name,
+                        format!(
+                            "环境占用: Win32 0x{code:08X}（往返中途被抢占），可能被远控/剪贴板管理器持有；{detail}"
+                        ),
+                    )),
+                    Ok(()) => checks.push(check(clip_name, false, detail)),
+                }
+            }
+        }
+    }
 
     // 37. M3a：分栏树 + 外壳布局的会话往返（新字段读写、旧 schema 回落）。
     let mut layout = LayoutNode::single("p1");
@@ -1553,6 +1622,133 @@ fn collect(data_dir: &str) -> Vec<Check> {
         ),
     ));
 
+    // 57. M4 虚拟主机：路径白名单（根内 / 越权 / `..` 穿越）。
+    //
+    // 这条是安全边界：预览页只能读"当前活动窗格 + 左侧固定项"之下的文件。
+    // 判定必须是纯词法（不依赖文件是否存在），否则 `D:\Temp\a\..\..\Windows` 这类
+    // "先穿越再存在"的路径会绕过前缀比较。
+    let roots = vec!["D:\\Temp\\Bosun-Test\\preview-media".to_string()];
+    let inside = "D:\\Temp\\Bosun-Test\\preview-media\\a-problem.pdf".to_string();
+    let deeper = "D:\\Temp\\Bosun-Test\\preview-media\\sub\\x.png".to_string();
+    let sibling = "D:\\Temp\\Bosun-Test\\preview-media2\\x.png".to_string();
+    let outside = "C:\\Windows\\System32\\drivers\\etc\\hosts".to_string();
+    let traversal = "D:\\Temp\\Bosun-Test\\preview-media\\..\\..\\Windows\\win.ini".to_string();
+    let drive_root = vec!["D:\\".to_string()];
+    let whitelist_ok = route::path_allowed(&inside, &roots)
+        && route::path_allowed(&deeper, &roots)
+        && route::path_allowed("D:\\Temp\\Bosun-Test\\preview-media", &roots)
+        && !route::path_allowed(&sibling, &roots)
+        && !route::path_allowed(&outside, &roots)
+        && !route::path_allowed(&traversal, &roots)
+        && !route::path_allowed("relative\\path.png", &roots)
+        && route::path_allowed("D:\\anything\\x.png", &drive_root);
+    checks.push(check(
+        "web: 路径白名单（根内 / 兄弟目录 / 越权 / .. 穿越）",
+        whitelist_ok,
+        format!(
+            "inside={} deeper={} sibling={} outside={} traversal={} driveRoot={}",
+            route::path_allowed(&inside, &roots),
+            route::path_allowed(&deeper, &roots),
+            route::path_allowed(&sibling, &roots),
+            route::path_allowed(&outside, &roots),
+            route::path_allowed(&traversal, &roots),
+            route::path_allowed("D:\\anything\\x.png", &drive_root)
+        ),
+    ));
+
+    // 58. M4 虚拟主机：Range 解析（视频 seek 依赖 206 + Content-Range）。
+    let range_full = route::parse_range(None, 100);
+    let range_closed = route::parse_range(Some("bytes=10-19"), 100);
+    let range_open = route::parse_range(Some("bytes=90-"), 100);
+    let range_suffix = route::parse_range(Some("bytes=-10"), 100);
+    let range_clamped = route::parse_range(Some("bytes=90-500"), 100);
+    let range_multi = route::parse_range(Some("bytes=0-1,5-6"), 100);
+    let range_beyond = route::parse_range(Some("bytes=100-"), 100);
+    let range_empty = route::parse_range(Some("bytes=-"), 100);
+    let range_ok = range_full == route::RangeOutcome::Full
+        && range_closed == route::RangeOutcome::Partial { start: 10, end: 19 }
+        && range_open == route::RangeOutcome::Partial { start: 90, end: 99 }
+        && range_suffix == route::RangeOutcome::Partial { start: 90, end: 99 }
+        && range_clamped == route::RangeOutcome::Partial { start: 90, end: 99 }
+        && range_multi == route::RangeOutcome::Full
+        && range_beyond == route::RangeOutcome::Unsatisfiable
+        && range_empty == route::RangeOutcome::Full;
+    checks.push(check(
+        "web: Range 解析（闭区间 / 开放结尾 / 后缀 / 越界 416）",
+        range_ok,
+        format!(
+            "closed={range_closed:?} open={range_open:?} suffix={range_suffix:?} beyond={range_beyond:?}"
+        ),
+    ));
+
+    // 59. M4 虚拟主机：/pdfthumb 与 /file 的请求解析（percent-encoded 绝对路径 + query）。
+    let thumb_uri = "https://bosun.local/pdfthumb/D%3A%5CTemp%5CBosun-Test%5Cpreview-media%5Ca-problem.pdf?page=2&w=360";
+    let target = route::parse_target(thumb_uri);
+    let decoded = target
+        .path
+        .strip_prefix("/pdfthumb/")
+        .and_then(route::percent_decode);
+    let file_uri = "https://bosun.local/file/D%3A%5CTemp%5CBosun-Test%5Cpreview-media%5Cg-image.png";
+    let file_target = route::parse_target(file_uri);
+    let file_decoded = file_target
+        .path
+        .strip_prefix("/file/")
+        .and_then(route::percent_decode);
+    let parse_ok = decoded.as_deref()
+        == Some("D:\\Temp\\Bosun-Test\\preview-media\\a-problem.pdf")
+        && target.number("page") == Some(2)
+        && target.number("w") == Some(360)
+        && file_decoded.as_deref() == Some("D:\\Temp\\Bosun-Test\\preview-media\\g-image.png")
+        && route::percent_decode("%zz").is_none()
+        && route::percent_decode("%00").is_none()
+        && route::mime_for("a-problem.pdf") == "application/pdf"
+        && route::kind_for("e-clip.mp4") == "video";
+    checks.push(check(
+        "web: /pdfthumb 与 /file 的 URL 解码 + query 解析",
+        parse_ok,
+        format!(
+            "thumb={decoded:?} page={:?} w={:?} file={file_decoded:?}",
+            target.number("page"),
+            target.number("w")
+        ),
+    ));
+
+    // 60. M4 探针路径规范化：pdfThumbProbe 吃正斜杠与反斜杠两种写法都要出封面。
+    //
+    // 根因：WinRT StorageFile 只接受反斜杠（正斜杠与 \\?\ 前缀都会 E_INVALIDARG，
+    // 报错长得像"路径过长"），而探针入口是"人写的路径"，脚本/编辑器经常给正斜杠。
+    // 这里用自建的最小 PDF 断言两条路都通，不依赖本机任何夹具。
+    let pdf_dir = TempDir::new("web-pdf");
+    let pdf_path = pdf_dir.path.join("minimal.pdf");
+    let wrote = write_minimal_pdf(&pdf_path).is_ok();
+    let native = pdf_path.display().to_string();
+    let slashed = native.replace('\\', "/");
+    let back = bosun_preview::pdf::render_thumb(&native, 0, 120);
+    let forward = bosun_preview::pdf::render_thumb(&slashed, 0, 120);
+    let normalize_ok = bosun_preview::pdf::winrt_path(&slashed) == native
+        && bosun_preview::pdf::winrt_path(&format!("\\\\?\\{native}")) == native;
+    let both_ok = wrote
+        && normalize_ok
+        && back
+            .as_ref()
+            .map(|thumb| thumb.width > 0 && thumb.info.pages == 1)
+            .unwrap_or(false)
+        && forward
+            .as_ref()
+            .map(|thumb| thumb.width > 0 && thumb.info.pages == 1)
+            .unwrap_or(false)
+        && back.as_ref().map(|thumb| (thumb.width, thumb.height)).ok()
+            == forward.as_ref().map(|thumb| (thumb.width, thumb.height)).ok();
+    checks.push(check(
+        "web: pdfThumbProbe 正斜杠/反斜杠路径都能出封面",
+        both_ok,
+        format!(
+            "wrote={wrote} normalize={normalize_ok} back={:?} forward={:?}",
+            back.as_ref().map(|thumb| (thumb.width, thumb.height, thumb.info.pages)),
+            forward.as_ref().map(|thumb| (thumb.width, thumb.height, thumb.info.pages))
+        ),
+    ));
+
     // 菜单对象与宿主窗口必须在退出前收掉：第三方 IContextMenu 在进程退出路径上
 
     // Release 会阻塞（自检实测 45s 仍未退出），显式释放后退出是即时的。
@@ -1580,6 +1776,39 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
+}
+
+/// 自检用的最小 PDF（1 页 200×200pt，含一段文本）。
+///
+/// 为什么自己造而不读仓库夹具：PDF 路径规范化的断言要能在任何机器/CI 上跑，
+/// 不能依赖 D:\Temp\Bosun-Test 这种本机目录。xref 的偏移量是现算的，
+/// 不是抄一段"看起来像 PDF"的字符串——WinRT 的解析器会认真读 xref。
+fn write_minimal_pdf(path: &Path) -> std::io::Result<()> {
+    let mut out = String::from("%PDF-1.4\n");
+    let mut offsets = Vec::new();
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>",
+        "stream\nBT /F1 12 Tf 20 100 Td (Bosun) Tj ET\nendstream",
+    ];
+    for (index, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.push_str(&format!("{} 0 obj\n{}\nendobj\n", index + 1, body));
+    }
+    let xref_at = out.len();
+    out.push_str(&format!(
+        "xref\n0 {}\n0000000000 65535 f \n",
+        objects.len() + 1
+    ));
+    for offset in &offsets {
+        out.push_str(&format!("{offset:010} 00000 n \n"));
+    }
+    out.push_str(&format!(
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF\n",
+        objects.len() + 1
+    ));
+    std::fs::write(path, out)
 }
 
 /// 构造一个不落盘的条目，供排序/模型断言用。

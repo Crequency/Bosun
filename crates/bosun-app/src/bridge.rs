@@ -63,11 +63,20 @@
 //!   {"cmd":"hover","row":3}                     -> 设置悬停行（截图 hover 色，不注入鼠标）
 //!   {"cmd":"toast","text":"已删除 3 项","kind":"success"}
 //!                                                 -> 弹 footer toast（验收 2800ms 超时看 state.toast）
-//!   {"cmd":"webProbe","focus":false}              -> 右侧栏 WebView2 面：ready/几何/URL/消息计数
+//!   {"cmd":"webProbe","focus":false}              -> 右侧栏 WebView2 面：
+//!                                                 ready/url/requests(最近20条)/allowedRoots/
+//!                                                 deniedCount/selection/idleMs/lastIdleDestroy
 //!                                                 focus=true 时额外把焦点移进页面并读 activeElement
 //!   {"cmd":"webCapture","path":"D:/Temp/x.png"}   -> 用 WebView2 自己的 CapturePreview 抓页面
-//!   {"cmd":"webIdle","action":"destroy|rebuild|hide|show|esc"}
-//!                                                 -> 控制器生命周期 / 覆盖层显隐 / Esc 回焦链路
+//!   {"cmd":"webIdle","action":"destroy|rebuild|idle|hide|show|esc|forward","key":"f","modifier":"ctrl"}
+//!                                                 -> 控制器生命周期 / 空闲销毁 / 覆盖层显隐 /
+//!                                                    Esc 回焦 / 页面里的主窗快捷键转发
+//!   {"cmd":"webSelection","paths":[...],"index":0,"kind":"image"}
+//!                                                 -> 直接下发选择集（kind 可强制，用来触发越权 /file/）
+//!   {"cmd":"webEval","script":"..."}               -> 在预览页里执行脚本并回读结果（封面/视频/HTTP 断言用）
+//!   {"cmd":"pdfThumbProbe","path":"D:/x.pdf"}     -> PDF 封面 PNG 尺寸 / 页数 / 耗时（WinRT）
+//!   {"cmd":"webCommand","command":"copyPath","paths":[...]}
+//!                                                 -> 预览页命令（copyPath/open/reveal），与页面 webCommand 同一路径
 //!   {"cmd":"quit"}                                -> {"ok":true} 然后退出
 //!
 //! fileOp* 四条命令**不走主线程**：队列有自己的 STA 工作线程，管道线程直接问它，
@@ -306,9 +315,34 @@ pub enum UiCommand {
         path: String,
         respond: Responder,
     },
-    /// M4 spike：控制器的销毁 / 重建 / 显隐。
+    /// M4：控制器的销毁 / 重建 / 空闲销毁 / 显隐 / 快捷键转发。
     WebIdle {
         action: String,
+        key: Option<String>,
+        modifier: Option<String>,
+        respond: Responder,
+    },
+    /// M4：直接下发选择集。
+    WebSelection {
+        paths: Vec<String>,
+        index: i64,
+        kind: Option<String>,
+        respond: Responder,
+    },
+    /// M4：页面脚本探针（ExecuteScript）。
+    WebEval {
+        script: String,
+        respond: Responder,
+    },
+    /// M4：PDF 封面探针。
+    PdfThumbProbe {
+        path: String,
+        respond: Responder,
+    },
+    /// M4：预览页命令。
+    WebCommand {
+        command: String,
+        paths: Vec<String>,
         respond: Responder,
     },
     Quit {
@@ -592,10 +626,44 @@ pub enum Request {
     WebCapture {
         path: String,
     },
-    /// M4 spike：action = destroy | rebuild | hide | show。
+    /// M4：控制器生命周期 + 空闲销毁。
+    /// action = destroy | rebuild | idle | hide | show | esc | forward（forward 带 key/modifier）。
     #[serde(rename = "webIdle")]
     WebIdle {
         action: String,
+        #[serde(default)]
+        key: Option<String>,
+        #[serde(default)]
+        modifier: Option<String>,
+    },
+    /// M4：直接下发选择集（验证页面渲染，不必真选文件）。
+    /// kind 可强制（例如用 "image" 让页面去请求一个越权路径的 /file/）。
+    #[serde(rename = "webSelection")]
+    WebSelection {
+        #[serde(default)]
+        paths: Vec<String>,
+        #[serde(default)]
+        index: i64,
+        #[serde(default)]
+        kind: Option<String>,
+    },
+    /// M4：在页面里执行一段脚本并回读结果（验证封面/视频/分组/HTTP 状态用），
+    /// 不是键鼠注入：脚本走 WebView2 的 ExecuteScript，与页面上打开的 devtools 等价。
+    #[serde(rename = "webEval")]
+    WebEval {
+        script: String,
+    },
+    /// M4：PDF 封面探针（PNG 尺寸 + 耗时 + 页数），不依赖预览面是否挂载。
+    #[serde(rename = "pdfThumbProbe")]
+    PdfThumbProbe {
+        path: String,
+    },
+    /// M4：预览页命令（copyPath / open / reveal），与页面 webCommand 同一条路径。
+    #[serde(rename = "webCommand")]
+    WebCommand {
+        command: String,
+        #[serde(default)]
+        paths: Vec<String>,
     },
     Quit,
 }
@@ -1368,18 +1436,73 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 commands,
             )
         }
-        Request::WebIdle { action } => {
+        Request::WebIdle {
+            action,
+            key,
+            modifier,
+        } => {
             let action = action.trim().to_ascii_lowercase();
             if !matches!(
                 action.as_str(),
-                "destroy" | "rebuild" | "hide" | "show" | "esc"
+                "destroy" | "rebuild" | "idle" | "hide" | "show" | "esc" | "forward" | "forwardkey"
             ) {
                 return error_json(format!(
-                    "webIdle action must be destroy|rebuild|hide|show|esc, got {action}"
+                    "webIdle action must be destroy|rebuild|idle|hide|show|esc|forward, got {action}"
                 ));
             }
             dispatch(
-                |respond| UiCommand::WebIdle { action, respond },
+                |respond| UiCommand::WebIdle {
+                    action,
+                    key,
+                    modifier,
+                    respond,
+                },
+                commands,
+            )
+        }
+        Request::WebSelection { paths, index, kind } => {
+            if paths.is_empty() {
+                return error_json("webSelection needs paths");
+            }
+            dispatch(
+                |respond| UiCommand::WebSelection {
+                    paths,
+                    index,
+                    kind,
+                    respond,
+                },
+                commands,
+            )
+        }
+        Request::WebEval { script } => {
+            if script.trim().is_empty() {
+                return error_json("webEval needs script");
+            }
+            dispatch(
+                |respond| UiCommand::WebEval { script, respond },
+                commands,
+            )
+        }
+        Request::PdfThumbProbe { path } => {
+            if path.trim().is_empty() {
+                return error_json("pdfThumbProbe needs path");
+            }
+            dispatch(
+                |respond| UiCommand::PdfThumbProbe { path, respond },
+                commands,
+            )
+        }
+        Request::WebCommand { command, paths } => {
+            let command = command.trim().to_string();
+            if command.is_empty() {
+                return error_json("webCommand needs command");
+            }
+            dispatch(
+                |respond| UiCommand::WebCommand {
+                    command,
+                    paths,
+                    respond,
+                },
                 commands,
             )
         }
@@ -1916,9 +2039,60 @@ pub async fn pump(
                 };
                 let _ = respond.send(reply);
             }
-            UiCommand::WebIdle { action, respond } => {
+            UiCommand::WebIdle {
+                action,
+                key,
+                modifier,
+                respond,
+            } => {
                 let reply = match run_root(cx, window, |root, window, cx| {
-                    root.web_idle(&action, window, cx)
+                    root.web_idle(&action, key.as_deref(), modifier.as_deref(), window, cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::WebSelection {
+                paths,
+                index,
+                kind,
+                respond,
+            } => {
+                let index = if index < 0 { 0 } else { index as usize };
+                let reply = match run_root(cx, window, |root, window, cx| {
+                    root.web_selection(&paths, index, kind.as_deref(), window, cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::WebEval { script, respond } => {
+                let reply = match run_root(cx, window, |root, window, cx| {
+                    root.web_eval(&script, window, cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::PdfThumbProbe { path, respond } => {
+                let reply = match run_root(cx, window, |root, _window, _cx| {
+                    root.pdf_thumb_probe(&path)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::WebCommand {
+                command,
+                paths,
+                respond,
+            } => {
+                let reply = match run_root(cx, window, |root, _window, _cx| {
+                    root.web_command(&command, &paths)
                 }) {
                     Ok(Ok(value)) => result_json(value),
                     Ok(Err(err)) | Err(err) => error_json(err),

@@ -30,6 +30,8 @@ pub mod mica;
 pub mod places;
 // M2c：从回收站还原（撤销"删除到回收站"的逆操作，走 Shell 回收站命名空间的还原动词）。
 pub mod recycle;
+// M4：预览页 webCommand 的 open/reveal（ShellExecuteW / explorer /select）。
+pub mod shell_open;
 pub mod shell_icons;
 // M2c：撤销的执行侧（把 bosun-core::undo 的逆操作描述变成队列动作）。
 pub mod undo_ops;
