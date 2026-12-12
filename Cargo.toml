@@ -11,7 +11,8 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+# 发布版本号唯一来源：package.ps1 / CI release 都从这里读，build.rs 把它写进 exe 的版本资源。
+version = "1.0.0-alpha.1"
 edition = "2021"
 
 [workspace.dependencies]

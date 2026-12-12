@@ -1,0 +1,99 @@
+name: release
+
+# 只由 tag 触发（v1.0.0-alpha.1 之类）。日常 push / PR 走 ci.yml（debug 构建 + self-test），
+# 两者故意分开：release 要编 D3D11 shader、跑安装器，比 CI 慢一个数量级。
+on:
+  push:
+    tags:
+      - "v*"
+
+# 上传 Release 资产需要写权限（默认 token 只读）。
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # release 的 target 指纹与 debug 不同，用独立前缀，避免和 ci 互相覆盖缓存。
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-release
+
+      # 版本号唯一来源是 Cargo.toml：tag 与它不一致就直接失败，别把错版本发出去。
+      # 同时把 GPUI_FXC_PATH 探测好写进 GITHUB_ENV —— runner 上不能依赖任何预先设置的变量。
+      - name: 校验版本 + 探测 fxc
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cargoToml = Join-Path $PWD 'Cargo.toml'
+          $inPackage = $false
+          $version = $null
+          foreach ($line in Get-Content -LiteralPath $cargoToml) {
+              if ($line -match '^\s*\[workspace\.package\]\s*$') { $inPackage = $true; continue }
+              if ($line -match '^\s*\[') { $inPackage = $false; continue }
+              if ($inPackage -and $line -match '^\s*version\s*=\s*"([^"]+)"\s*$') { $version = $Matches[1]; break }
+          }
+          if (-not $version) { throw 'Cargo.toml 的 [workspace.package] 里找不到 version' }
+          $tagVersion = '${{ github.ref_name }}' -replace '^v', ''
+          if ($tagVersion -ne $version) {
+              throw "tag '${{ github.ref_name }}' 对应版本 $tagVersion，与 Cargo.toml 的 $version 不一致"
+          }
+          Write-Host "version=$version"
+
+          # vswhere 只用来确认 MSVC 工具链在（rc.exe 编版本资源要用）；fxc 在 Windows SDK 里。
+          $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsPath = if (Test-Path $vswhere) { & $vswhere -latest -products * -property installationPath } else { '' }
+          Write-Host "vsPath=$vsPath"
+
+          $sdkRoots = @(
+              'C:\Program Files (x86)\Windows Kits\10\bin',
+              'C:\Program Files\Windows Kits\10\bin'
+          )
+          $fxc = $null
+          foreach ($root in $sdkRoots) {
+              if (-not (Test-Path $root)) { continue }
+              $fxc = Get-ChildItem $root -Directory |
+                  Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
+                  Sort-Object { [version]$_.Name } -Descending |
+                  ForEach-Object { Join-Path $_.FullName 'x64\fxc.exe' } |
+                  Where-Object { Test-Path $_ } |
+                  Select-Object -First 1
+              if ($fxc) { break }
+          }
+          if (-not $fxc) { throw '找不到 Windows SDK 的 x64 fxc.exe' }
+          Write-Host "GPUI_FXC_PATH=$fxc"
+          "GPUI_FXC_PATH=$fxc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      # windows-latest 镜像自带 Inno Setup 6；万一镜像变更也能自己补上。
+      - name: 确保 Inno Setup 6
+        shell: pwsh
+        run: |
+          $pf86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+          $iscc = @(
+              (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'),
+              (Join-Path $pf86 'Inno Setup 6\ISCC.exe')
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if ($iscc) { Write-Host "ISCC=$iscc"; exit 0 }
+          choco install innosetup --no-progress -y
+          if (-not (Test-Path (Join-Path $pf86 'Inno Setup 6\ISCC.exe'))) { throw 'Inno Setup 6 安装失败' }
+
+      # 构建 + 自检 + 便携 zip + 安装器，全部复用本地脚本（release 与手工出包是同一条路径）。
+      - name: 打包
+        shell: pwsh
+        run: .\scripts\package.ps1
+
+      # 传成草稿 Release：资产先落位，再由人确认发布。
+      # 仓库约定「验证在前、发布在后」——自动把 tag 变成线上发行版等于跳过人工确认。
+      - name: 上传到 Release（草稿）
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: |
+            dist/Bosun-*-win64-portable.zip
+            dist/Bosun-*-win64-setup.exe

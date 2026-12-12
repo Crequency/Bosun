@@ -9,6 +9,10 @@ publish = false
 name = "bosun"
 path = "src/main.rs"
 
+[build-dependencies]
+# exe 的图标与版本资源（build.rs）：winres 生成 .rc 并调用 rc.exe 编进二进制。
+winres = "0.1"
+
 [dependencies]
 gpui = { workspace = true }
 gpui_platform = { workspace = true }
