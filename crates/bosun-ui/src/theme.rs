@@ -17,11 +17,23 @@ pub const TOOLBAR_HEIGHT: f32 = 40.0;
 pub const HEADER_HEIGHT: f32 = 26.0;
 /// 固定行高。旧线是 30；M1 的验收要求 24–28，取 28 兼顾可读性与一屏行数。
 pub const ROW_HEIGHT: f32 = 28.0;
-/// 大图标网格的单元格尺寸（宽 × 高）。
+/// 大图标网格的默认列宽。六档缩放的取值见 `ZOOM_CELL_WIDTHS`：P1 固定用这一档，
+/// Ctrl+滚轮换档是 P2 的事，这里先把"列宽 → 单元高度"的公式立起来。
 pub const ICON_CELL_WIDTH: f32 = 104.0;
-pub const ICON_CELL_HEIGHT: f32 = 92.0;
+/// 默认档的图标边长。必须与 `thumb_icon` 真正画出来的尺寸一致，
+/// 否则 `icon_cell_height` 算出的文本块留白就是个假数字。
+pub const ICON_SIZE: f32 = 64.0;
+/// 网格六档缩放（Qt `zoomStep` 的 5..0 档）：单元格宽 / 图标边长一一对应。
+/// P2 接 Ctrl+滚轮时只该改"当前档位"，栅格几何全部由 `icon_cell_height` 推出来。
+pub const ZOOM_CELL_WIDTHS: [f32; 6] = [72.0, 96.0, 116.0, 140.0, 168.0, 200.0];
+pub const ZOOM_ICON_SIZES: [f32; 6] = [32.0, 40.0, 48.0, 60.0, 72.0, 88.0];
 /// 选中行左侧强调条宽度（与 Qt 版一致）。
 pub const ACCENT_BAR_WIDTH: f32 = 3.0;
+/// 行首 gutter：Qt 的 `pane.gutter = 28`。
+///
+/// 它**不参与行的点击/悬停命中**——Qt 的行 MouseArea 从 `leftMargin: pane.gutter` 起，
+/// 所以左边缘任何高度上都是空白区，可以从最左缘起手框选，不会先选中那一行。
+pub const GUTTER_WIDTH: f32 = 28.0;
 /// 页签栏高度（每个窗格一条）。
 pub const TAB_BAR_HEIGHT: f32 = 30.0;
 /// 侧栏/下栏的标题栏高度。
@@ -55,8 +67,16 @@ pub fn icon_cell_width() -> Pixels {
     px(ICON_CELL_WIDTH)
 }
 
-pub fn icon_cell_height() -> Pixels {
-    px(ICON_CELL_HEIGHT)
+/// 网格单元高度，与 Qt 的 cellHeight = max(cellWidth - 12, iconSize + 38) 同一条公式。
+///
+/// 38 的来源是 Qt 的文本块固定 30（防同排跳动）+ 上下各 4 的留白。列宽会被窗格宽度摊开，
+/// 所以高度必须跟着**实际列宽**算，不能写死一个数——否则窄窗格里会露出半行、宽窗格里白费 20 DIP。
+pub fn icon_cell_height(cell_width: f32, icon_size: f32) -> f32 {
+    (cell_width - 12.0).max(icon_size + 38.0)
+}
+
+pub fn gutter_width() -> Pixels {
+    px(GUTTER_WIDTH)
 }
 
 pub fn accent_bar_width() -> Pixels {
@@ -137,8 +157,25 @@ pub fn row_selected_background() -> Rgba {
 }
 
 /// 行悬停底色。
+///
+/// 侧栏/树/命令面板用的是"白色低透明度叠加"：它们底下是面板色，叠出来就有层次。
 pub fn row_hover_background() -> Rgba {
     rgba(0xffffff12)
+}
+
+/// 文件列表行的悬停底色：Qt 的 `#242424` 实色。
+///
+/// 与 `row_hover_background()` 分开是**故意的**：文件行要能在截图里按 RGB 取值对照 Qt 基线，
+/// 半透明叠加的颜色取出来是随背景变的，没法当验收证据。
+pub fn list_row_hover() -> Rgba {
+    rgb(0x242424)
+}
+
+/// 非活动窗格的选中底色：Qt 的 `#3a3a3a`。
+///
+/// 多窗格时必须一眼看出"这组选中不在我这边"——活动窗格是 `row_selected_background()`。
+pub fn row_selected_inactive() -> Rgba {
+    rgb(0x3a3a3a)
 }
 
 /// 选中/强调色（左侧竖条、框选边框、过滤框焦点）。

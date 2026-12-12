@@ -48,6 +48,14 @@
 //!   {"cmd":"palette","action":"open","mode":"command","text":"视图"}
 //!                                                 -> {"ok":true,"result":{open,mode,text,count,entries}}
 //!   {"cmd":"palette","action":"run","index":0}    -> {"ok":true,"result":{command,label,...}}
+//!   {"cmd":"bandDragProbe","from":[8,y],"steps":40,"stepPx":24}
+//!                                                 -> 等价真实框选：阈值/内容锚点/自动滚动同一条路径
+//!   {"cmd":"clickProbe","x":8,"y":300,"double":false,"ctrl":false}
+//!                                                 -> 走真实按下/松开：阈值/按下即选中/空白延迟清空
+//!   {"cmd":"focusPane","pane":"p1"}          -> 切活动窗格（多窗格断言先切过去再读 state）
+//!   {"cmd":"hover","row":3}                     -> 设置悬停行（截图 hover 色，不注入鼠标）
+//!   {"cmd":"toast","text":"已删除 3 项","kind":"success"}
+//!                                                 -> 弹 footer toast（验收 2800ms 超时看 state.toast）
 //!   {"cmd":"quit"}                                -> {"ok":true} 然后退出
 //!
 //! fileOp* 四条命令**不走主线程**：队列有自己的 STA 工作线程，管道线程直接问它，
@@ -208,6 +216,38 @@ pub enum UiCommand {
     Recycle {
         action: String,
         index: Option<usize>,
+        respond: Responder,
+    },
+    /// P1：等价真实框选。
+    BandDragProbe {
+        from: [f32; 2],
+        steps: usize,
+        step_px: f32,
+        respond: Responder,
+    },
+    /// P1：设置悬停行。
+    Hover {
+        row: Option<usize>,
+        respond: Responder,
+    },
+    /// P1：弹 footer toast。
+    Toast {
+        text: String,
+        kind: String,
+        respond: Responder,
+    },
+    /// P1：切活动窗格。
+    FocusPane {
+        pane: String,
+        respond: Responder,
+    },
+    /// P1：真实按下/松开路径的点击。
+    ClickProbe {
+        x: f32,
+        y: f32,
+        double: bool,
+        ctrl: bool,
+        shift: bool,
         respond: Responder,
     },
     Quit {
@@ -396,7 +436,49 @@ pub enum Request {
         #[serde(default)]
         index: Option<usize>,
     },
+    /// P1：等价一次真实框选（阈值、内容坐标锚点、自动滚动与鼠标路径共用同一批函数）。
+    #[serde(rename = "bandDragProbe")]
+    BandDragProbe {
+        /// 起手点，列表局部坐标（[x, y]）。
+        from: [f32; 2],
+        steps: usize,
+        #[serde(rename = "stepPx", default = "default_band_step")]
+        step_px: f32,
+    },
+    /// P1：设置悬停行（截图 hover 色用；row 省略 = 清除）。
+    Hover {
+        #[serde(default)]
+        row: Option<usize>,
+    },
+    /// P1：弹一条 footer toast。kind = success | error（省略按 success）。
+    Toast {
+        text: String,
+        #[serde(default)]
+        kind: String,
+    },
+    /// P1：把某个窗格设为活动窗格（多窗格断言要先切到那个窗格再看 state）。
+    #[serde(rename = "focusPane")]
+    FocusPane {
+        pane: String,
+    },
+    /// P1：走真实按下/松开路径的点击（x/y 是列表局部坐标）。
+    #[serde(rename = "clickProbe")]
+    ClickProbe {
+        x: f32,
+        y: f32,
+        #[serde(default)]
+        double: bool,
+        #[serde(default)]
+        ctrl: bool,
+        #[serde(default)]
+        shift: bool,
+    },
     Quit,
+}
+
+/// bandDragProbe 的默认步长（DIP）：一行 28 的一半，足够让每步都落在不同行。
+fn default_band_step() -> f32 {
+    24.0
 }
 
 fn ok_json() -> String {
@@ -957,6 +1039,60 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 "generatedMs": snapshot.generated_ms,
             }))
         }
+        Request::BandDragProbe {
+            from,
+            steps,
+            step_px,
+        } => {
+            if steps == 0 {
+                return error_json("bandDragProbe needs steps >= 1");
+            }
+            if !from[0].is_finite() || !from[1].is_finite() {
+                return error_json("bandDragProbe from must be finite numbers");
+            }
+            dispatch(
+                |respond| UiCommand::BandDragProbe {
+                    from,
+                    steps,
+                    step_px,
+                    respond,
+                },
+                commands,
+            )
+        }
+        Request::Hover { row } => dispatch(
+            |respond| UiCommand::Hover { row, respond },
+            commands,
+        ),
+        Request::Toast { text, kind } => {
+            if text.trim().is_empty() {
+                return error_json("toast needs a non-empty text");
+            }
+            dispatch(|respond| UiCommand::Toast { text, kind, respond }, commands)
+        }
+        Request::FocusPane { pane } => {
+            if pane.trim().is_empty() {
+                return error_json("focusPane needs a pane id");
+            }
+            dispatch(|respond| UiCommand::FocusPane { pane, respond }, commands)
+        }
+        Request::ClickProbe {
+            x,
+            y,
+            double,
+            ctrl,
+            shift,
+        } => dispatch(
+            |respond| UiCommand::ClickProbe {
+                x,
+                y,
+                double,
+                ctrl,
+                shift,
+                respond,
+            },
+            commands,
+        ),
         Request::Recycle { action, index } => {
             let action = action.trim().to_ascii_lowercase();
             if !matches!(
@@ -1037,6 +1173,10 @@ pub async fn pump(
                 // state.leftView / tabKinds / drives 不会比外壳状态晚一帧。
                 if let Ok(left) = run_root(cx, window, |root, _window, _cx| root.left_state()) {
                     runtime.set_left_state(left);
+                }
+                // toast 与界面同源：2800ms 的定时器一摘掉它，这里立刻读到 null。
+                if let Ok(toast) = run_root(cx, window, |root, _window, _cx| root.toast_json()) {
+                    runtime.set_toast(toast);
                 }
                 let _ =
                     respond.send(json!({ "ok": true, "state": runtime.snapshot() }).to_string());
@@ -1324,6 +1464,65 @@ pub async fn pump(
             }
             UiCommand::Paste { respond } => {
                 let reply = match run_root(cx, window, |root, _window, cx| root.probe_paste(cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::BandDragProbe {
+                from,
+                steps,
+                step_px,
+                respond,
+            } => {
+                let reply = match run_root(cx, window, |root, _window, cx| {
+                    root.probe_band_drag((from[0], from[1]), steps, step_px, cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::Hover { row, respond } => {
+                let reply = match run_root(cx, window, |root, _window, cx| root.probe_hover(row, cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::Toast {
+                text,
+                kind,
+                respond,
+            } => {
+                let reply = match run_root(cx, window, |root, _window, cx| {
+                    root.probe_toast(&text, &kind, cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::FocusPane { pane, respond } => {
+                let reply = match run_root(cx, window, |root, _window, cx| {
+                    root.probe_focus_pane(&pane, cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::ClickProbe {
+                x,
+                y,
+                double,
+                ctrl,
+                shift,
+                respond,
+            } => {
+                let reply = match run_root(cx, window, |root, window, cx| {
+                    root.probe_click(x, y, double, ctrl, shift, window, cx)
+                }) {
                     Ok(Ok(value)) => result_json(value),
                     Ok(Err(err)) | Err(err) => error_json(err),
                 };

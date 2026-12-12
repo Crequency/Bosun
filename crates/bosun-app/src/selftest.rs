@@ -1154,6 +1154,140 @@ fn collect(data_dir: &str) -> Vec<Check> {
         format!("chain={chain:?} children={child_names:?}"),
     ));
 
+    // 42. P1 框选：4 DIP 阈值（逐轴，不是欧氏距离）+ 自动滚动的速度/单帧上限。
+    //
+    // Qt 的判定是 |dx|<4 && |dy|<4：3.9×3.9 的斜向手抖欧氏距离是 5.5 DIP，
+    // 按距离判会把"点一下"变成框选——那是「轻点空白变框选」这条坑的第二形态。
+    // 自动滚动：速度 = 移出量×12 夹到 ±1200 DIP/s，16ms 一帧，单帧 ≤19.2 DIP。
+    let threshold_ok = !bosun_ui::file_panel::band_threshold_reached(3.9, 0.0)
+        && !bosun_ui::file_panel::band_threshold_reached(0.0, -3.99)
+        && !bosun_ui::file_panel::band_threshold_reached(3.9, 3.9)
+        && bosun_ui::file_panel::band_threshold_reached(4.0, 0.0)
+        && bosun_ui::file_panel::band_threshold_reached(-4.2, 0.5);
+    let speed_ok = (bosun_ui::file_panel::auto_scroll_speed(100.0) - 1200.0).abs() < 0.01
+        && (bosun_ui::file_panel::auto_scroll_speed(-100.0) + 1200.0).abs() < 0.01
+        && (bosun_ui::file_panel::auto_scroll_speed(3.0) - 36.0).abs() < 0.01
+        && bosun_ui::file_panel::auto_scroll_speed(0.0) == 0.0;
+    let step_ok = (bosun_ui::file_panel::auto_scroll_step(100.0) - 19.2).abs() < 0.001
+        && (bosun_ui::file_panel::auto_scroll_step(-100.0) + 19.2).abs() < 0.001
+        && (bosun_ui::file_panel::auto_scroll_step(1.0) - 0.192).abs() < 0.001;
+    checks.push(check(
+        "band: 4 DIP 逐轴阈值 + 自动滚动档位",
+        bosun_ui::file_panel::BAND_THRESHOLD_DIP == 4.0
+            && bosun_ui::file_panel::AUTO_SCROLL_FRAME_MS == 16
+            && threshold_ok
+            && speed_ok
+            && step_ok,
+        format!(
+            "threshold={threshold_ok} speed={speed_ok} step={step_ok} (maxSpeed={} gain={})",
+            bosun_ui::file_panel::AUTO_SCROLL_MAX_SPEED,
+            bosun_ui::file_panel::AUTO_SCROLL_GAIN
+        ),
+    ));
+
+    // 43. P1 空白单击：只清本窗格且延迟 250ms；双击清所有窗格（≥2 拍）。
+    //
+    // 延迟存在的唯一理由是双击：第一下也是单击，直接清会先闪一次再被双击的清空覆盖。
+    let armed = std::time::Instant::now();
+    let early = bosun_ui::file_panel::blank_clear_due(armed, armed + Duration::from_millis(249));
+    let exact = bosun_ui::file_panel::blank_clear_due(armed, armed + Duration::from_millis(250));
+    let single_keeps = !bosun_ui::file_panel::blank_click_clears_all(1);
+    let double_clears_all = bosun_ui::file_panel::blank_click_clears_all(2);
+    checks.push(check(
+        "selection: 空白单击延迟 250ms / 双击清所有窗格",
+        bosun_ui::file_panel::BLANK_CLEAR_DELAY_MS == 250
+            && !early
+            && exact
+            && single_keeps
+            && double_clears_all,
+        format!("early={early} exact={exact} singleKeeps={single_keeps} doubleClearsAll={double_clears_all}"),
+    ));
+
+    // 44. P1 视觉 token：竖条行 == 选中行，颜色/宽度/gutter 与 Qt 基线一致。
+    //
+    // 竖条由 row_chrome 反推，所以"条亮着但行没选中"在结构上不可能出现。
+    let mut token_model = DirModel::new(false, SortSpec::default());
+    token_model.append(vec![
+        fake_entry("alpha.txt", false, 1),
+        fake_entry("beta.txt", false, 2),
+        fake_entry("gamma", true, 0),
+    ]);
+    token_model.finish_load();
+    token_model.select_only(0);
+    token_model.select_range_to(2, true);
+    let bars = bosun_ui::file_panel::accent_bar_rows(&token_model);
+    let selected_rows = token_model.selected_rows(usize::MAX);
+    let active_row = bosun_ui::file_panel::row_chrome(true, false, true);
+    let inactive_row = bosun_ui::file_panel::row_chrome(true, false, false);
+    let hover_row = bosun_ui::file_panel::row_chrome(false, true, true);
+    let plain_row = bosun_ui::file_panel::row_chrome(false, false, true);
+    checks.push(check(
+        "visual: 竖条 == 选中集 + hover/选中/accent 色值",
+        bars == selected_rows
+            && bars == vec![0, 1, 2]
+            && active_row.background == gpui::rgb(0x2f4d76)
+            && inactive_row.background == gpui::rgb(0x3a3a3a)
+            && hover_row.background == gpui::rgb(0x242424)
+            && plain_row.background.a == 0.0
+            && active_row.accent_bar == gpui::rgb(0x4c9aff)
+            && inactive_row.accent_bar.a == 0.0
+            && bosun_ui::theme::ACCENT_BAR_WIDTH == 3.0
+            && bosun_ui::theme::GUTTER_WIDTH == 28.0
+            && (bosun_ui::theme::icon_cell_height(104.0, 64.0) - 102.0).abs() < 0.001
+            && (bosun_ui::theme::icon_cell_height(200.0, 88.0) - 188.0).abs() < 0.001
+            // 六档缩放的表格值（P2 才接 Ctrl+滚轮，这里先钉住 Qt 的取值）
+            && bosun_ui::theme::ZOOM_CELL_WIDTHS == [72.0, 96.0, 116.0, 140.0, 168.0, 200.0]
+            && bosun_ui::theme::ZOOM_ICON_SIZES == [32.0, 40.0, 48.0, 60.0, 72.0, 88.0],
+        format!(
+            "bars={bars:?} selected={selected_rows:?} active={:?} inactive={:?} hover={:?}",
+            active_row.background, inactive_row.background, hover_row.background
+        ),
+    ));
+
+    // 45. P1 footer toast：2800ms 超时、绿/红配色、最大宽 60% 的中间省略。
+    let shown_at = std::time::Instant::now();
+    let toast = bosun_ui::status_bar::Toast::new(
+        "已删除 3 项",
+        bosun_ui::status_bar::ToastKind::Success,
+        shown_at,
+    );
+    let alive = !toast.expired(shown_at + Duration::from_millis(2799));
+    let gone = toast.expired(shown_at + Duration::from_millis(2800));
+    let kind_ok = bosun_ui::status_bar::ToastKind::classify("删除失败：拒绝访问")
+        == bosun_ui::status_bar::ToastKind::Error
+        && bosun_ui::status_bar::ToastKind::classify("已删除 3 项")
+            == bosun_ui::status_bar::ToastKind::Success;
+    let long = "D:\\Temp\\Bosun-Test\\一个很长的文件名.txt";
+    let elided = bosun_ui::status_bar::elide_middle(long, 20);
+    let elide_ok = elided.chars().count() == 20
+        && elided.contains('…')
+        && elided.starts_with("D:\\Temp")
+        && elided.ends_with(".txt");
+    let width_ok = (bosun_ui::status_bar::Toast::max_chars(1200.0) as f32
+        - (1200.0f32 * 0.6 / 7.0).floor())
+        .abs()
+        < 0.5;
+    checks.push(check(
+        "toast: 2800ms 超时 + 绿/红语气 + 中间省略",
+        bosun_ui::status_bar::TOAST_DURATION_MS == 2800
+            && bosun_ui::status_bar::TOAST_HEIGHT == 30.0
+            && bosun_ui::status_bar::TOAST_MAX_WIDTH_RATIO == 0.6
+            && alive
+            && gone
+            && kind_ok
+            && elide_ok
+            && width_ok,
+        format!("alive={alive} gone={gone} kind={kind_ok} elided={elided:?}"),
+    ));
+
+    let grace = bosun_ui::status_bar::ToastKind::Success.color();
+    let warn = bosun_ui::status_bar::ToastKind::Error.color();
+    checks.push(check(
+        "toast: 绿 #6fcf97 / 红 #e06c75",
+        grace == gpui::rgb(0x6fcf97) && warn == gpui::rgb(0xe06c75),
+        format!("ok={grace:?} err={warn:?}"),
+    ));
+
     // 菜单对象与宿主窗口必须在退出前收掉：第三方 IContextMenu 在进程退出路径上
 
     // Release 会阻塞（自检实测 45s 仍未退出），显式释放后退出是即时的。

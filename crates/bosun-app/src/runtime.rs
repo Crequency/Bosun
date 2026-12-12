@@ -58,6 +58,9 @@ pub struct RuntimeState {
     /// M2b2：dropTargetProbe 的成功次数与最近一次落盘耗时。
     drop_probe_count: AtomicUsize,
     last_drop_ms: AtomicU64,
+    /// footer toast 的快照（null = 当前没有 toast）。
+    /// P1：toast 的超时是 2800ms，脚本只能靠 state.toast 断言「它真的没了」。
+    toast: Mutex<Option<Value>>,
 }
 
 impl RuntimeState {
@@ -77,6 +80,7 @@ impl RuntimeState {
             last_invoke_ms: AtomicU64::new(0),
             drop_probe_count: AtomicUsize::new(0),
             last_drop_ms: AtomicU64::new(0),
+            toast: Mutex::new(None),
         }
     }
 
@@ -133,6 +137,15 @@ impl RuntimeState {
 
     pub fn set_last_invoke_ms(&self, ms: u64) {
         self.last_invoke_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// state 命令现取一次 toast 快照（与界面同源，不缓存过期值）。
+    pub fn set_toast(&self, value: Value) {
+        *self.toast.lock().expect("runtime toast poisoned") = if value.is_null() {
+            None
+        } else {
+            Some(value)
+        };
     }
 
     /// 记一次成功的 dropTargetProbe：次数自增，耗时取本次。
@@ -259,6 +272,24 @@ impl RuntimeState {
             "overlay": panel.overlay,
             "renameText": panel.rename_text,
             "confirmCount": panel.confirm_count,
+            // --- P1 交互对齐：阈值 / 延迟 / 悬停 / 竖条与选中集的同源证据 ---
+            "bandThreshold": panel.band_threshold as f64,
+            "blankClearDelayMs": panel.blank_clear_delay_ms,
+            "hoverRow": match panel.hover_row {
+                Some(row) => json!(row),
+                None => Value::Null,
+            },
+            "bandActive": panel.band_active,
+            "filterFocused": panel.filter_focused,
+            "selectedRows": panel.selected_rows,
+            // 竖条行必须与 selectedRows 逐项一致：Qt 的竖条只表示选中，不表示 currentIndex。
+            "accentBarRows": panel.accent_bar_rows,
+            "toast": self
+                .toast
+                .lock()
+                .expect("runtime toast poisoned")
+                .clone()
+                .unwrap_or(Value::Null),
             // --- 旧线同名字段，脚本与人工对照都还在用 ---
             "windowGeometry": window_geometry,
             "windowSize": window_size,

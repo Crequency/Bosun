@@ -72,6 +72,17 @@ pub struct RootView {
     /// 最近一帧的窗口几何（逻辑像素），会话保存用。
     pub(crate) geometry: WindowState,
     last_saved: Instant,
+    /// 空白单击的延迟清除：只清一个窗格，250ms 后才执行。
+    /// 双击空白会先作废它（Qt 的 pendingBlankPaneId / blankClickConsumed）。
+    pending_blank_clear: Option<(String, u64)>,
+    /// 刚刚处理过双击空白：紧随其后的那次 release 不要再排一次单击。
+    blank_click_consumed: bool,
+    /// 框选自动滚动的节拍器归属（哪个窗格在滚）与代号。
+    band_scroll_pane: Option<String>,
+    band_scroll_generation: u64,
+    /// 状态提示 toast（None = 没有）。footer 旁边浮出，2800ms 自动消失。
+    toast: Option<crate::status_bar::Toast>,
+    toast_generation: u64,
     _quit_subscription: Subscription,
 }
 
@@ -149,6 +160,12 @@ impl RootView {
             session_file,
             geometry: WindowState::default(),
             last_saved: Instant::now() - Duration::from_secs(1),
+            pending_blank_clear: None,
+            blank_click_consumed: false,
+            band_scroll_pane: None,
+            band_scroll_generation: 0,
+            toast: None,
+            toast_generation: 0,
             _quit_subscription: quit_subscription,
         }
     }
@@ -179,15 +196,23 @@ impl RootView {
     }
 
     fn poll_all(&mut self, cx: &mut Context<Self>) {
+        // 状态变化既要进下栏 output，也要浮一条 footer toast：
+        // 状态栏右侧那一长行里「已删除 3 项」根本看不见，而文件操作最需要即时反馈。
+        let mut toast: Option<(String, crate::status_bar::ToastKind)> = None;
         for (id, panel) in self.panes.iter_mut() {
             panel.poll_loader(cx);
             panel.poll_icons(cx);
             panel.poll_file_ops(cx);
             let status = panel.metrics().status_message;
             if status.is_some() && self.last_status.get(id) != Some(&status) {
-                self.output.push(status.clone().unwrap_or_default());
+                let text = status.clone().unwrap_or_default();
+                self.output.push(text.clone());
+                toast = Some((text.clone(), crate::status_bar::ToastKind::classify(&text)));
             }
             self.last_status.insert(id.clone(), status);
+        }
+        if let Some((text, kind)) = toast {
+            self.show_toast(text, kind, cx);
         }
         // 左栏：导航树的后台枚举与驱动器快照在这里落地。
         self.left.poll(cx);
@@ -550,6 +575,187 @@ impl RootView {
         window.focus(&focus, cx);
     }
 
+    /// Ctrl+F：把焦点交给活动窗格的过滤框（Qt 的 StandardKey.Find → searchField.forceActiveFocus）。
+    ///
+    /// 这里先落一次 filter_focused 再 notify：state 探针在下一帧之前就可能被读，
+    /// 不能只等 render_pane 那一帧把标记补上。
+    fn focus_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pid = self.active_pane.clone();
+        let focus = self.panel_for(&pid).filter_focus.clone();
+        window.focus(&focus, cx);
+        self.panel_mut_for(&pid).mark_filter_focused();
+        cx.notify();
+    }
+
+    /// 该窗格是不是活动窗格：行的选中底色/竖条要按它分 #2f4d76 / #3a3a3a。
+    pub(crate) fn is_active_pane(&self, pid: &str) -> bool {
+        self.active_pane == pid
+    }
+
+    // ---- 空白单击：延迟清本窗格 / 双击清所有窗格 ----
+
+    /// 空白处单击（松手那一下）：排一个 250ms 后只清本窗格的清除。
+    ///
+    /// 为什么必须延迟：双击的第一下也是单击，直接清会先闪一次再被双击的清空覆盖。
+    pub(crate) fn blank_click_single(&mut self, pid: &str, cx: &mut Context<Self>) {
+        if self.blank_click_consumed {
+            // 这一次 release 属于刚刚处理过的双击，别再排一次单击。
+            self.blank_click_consumed = false;
+            return;
+        }
+        let generation = self.pending_blank_generation();
+        self.pending_blank_clear = Some((pid.to_string(), generation));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(crate::file_panel::BLANK_CLEAR_DELAY_MS))
+                .await;
+            let _ = this.update(cx, |root, cx| root.apply_pending_blank_clear(generation, cx));
+        })
+        .detach();
+    }
+
+    fn pending_blank_generation(&mut self) -> u64 {
+        // 与框选共用一个单调计数器：任何一次手势都让旧的定时器作废。
+        self.band_scroll_generation += 1;
+        self.band_scroll_generation
+    }
+
+    /// 定时器到点：仍然是最新那一次、且期间没有开始新的框选，才真的清。
+    fn apply_pending_blank_clear(&mut self, generation: u64, cx: &mut Context<Self>) {
+        let Some((pid, pending_generation)) = self.pending_blank_clear.clone() else {
+            return;
+        };
+        if pending_generation != generation {
+            return;
+        }
+        self.pending_blank_clear = None;
+        // 延迟期间又开始拖框了：这一下已经不是「单击空白」，不要再补一刀。
+        if self.panel_for(&pid).is_band_active() {
+            return;
+        }
+        if let Some(panel) = self.panes.get_mut(&pid) {
+            panel.clear_selection(cx);
+        }
+    }
+
+    /// 任何一次新的按下都要做的两件事（Qt 的 bandPress 开头）：
+    /// - 作废待办的空白单击：否则「点空白 → 250ms 内点一行」会把刚选中的行清掉；
+    /// - 复位「双击已消费」标记：它只能保护双击之后的那一次 release，
+    ///   留到下一次普通单击会把那次单击的延迟清除吞掉（Qt 同样在按下时复位）。
+    pub(crate) fn begin_pointer_gesture(&mut self) {
+        self.pending_blank_clear = None;
+        self.blank_click_consumed = false;
+    }
+
+    /// 双击空白：清**所有**窗格。这是唯一的跨窗格清除入口——
+    /// 单击刻意不这么做：多选做到一半手滑点了空白，不该把别的窗格一起带走。
+    pub(crate) fn clear_all_pane_selections(&mut self, cx: &mut Context<Self>) {
+        self.pending_blank_clear = None;
+        self.blank_click_consumed = true;
+        for panel in self.panes.values_mut() {
+            panel.clear_selection(cx);
+        }
+    }
+
+    // ---- 框选自动滚动 ----
+
+    /// 框选进入拖动后调用：起一个 16ms 的节拍器。
+    ///
+    /// 指针移出窗格后用户可能手停在那儿，不再产生 move 事件；只有这个定时器能让内容继续滚。
+    /// tick 自己判断该不该停（指针回到窗格内/到顶到底）。
+    pub(crate) fn ensure_band_autoscroll(&mut self, pid: &str, cx: &mut Context<Self>) {
+        if self.band_scroll_pane.as_deref() == Some(pid) {
+            return;
+        }
+        self.band_scroll_pane = Some(pid.to_string());
+        self.band_scroll_generation += 1;
+        let generation = self.band_scroll_generation;
+        let owned = pid.to_string();
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(
+                    crate::file_panel::AUTO_SCROLL_FRAME_MS,
+                ))
+                .await;
+            let keep = this
+                .update(cx, |root, cx| {
+                    root.band_autoscroll_tick(&owned, generation, cx)
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn band_autoscroll_tick(
+        &mut self,
+        pid: &str,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if generation != self.band_scroll_generation {
+            return false;
+        }
+        let keep = self
+            .panes
+            .get_mut(pid)
+            .map(|panel| panel.band_autoscroll_tick())
+            .unwrap_or(false);
+        if keep {
+            cx.notify();
+        } else if self.band_scroll_pane.as_deref() == Some(pid) {
+            self.band_scroll_pane = None;
+        }
+        keep
+    }
+
+    // ---- footer toast ----
+
+    /// 显示一条 toast。同一时刻只有一条（新的顶掉旧的），2800ms 后自动清。
+    pub fn show_toast(
+        &mut self,
+        text: impl Into<String>,
+        kind: crate::status_bar::ToastKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.toast_generation += 1;
+        let generation = self.toast_generation;
+        self.toast = Some(crate::status_bar::Toast::new(text, kind, Instant::now()));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(
+                    crate::status_bar::TOAST_DURATION_MS,
+                ))
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                // 只有还是同一条才摘：期间来的新 toast 有自己的定时器。
+                if root.toast_generation == generation {
+                    if root.toast.take().is_some() {
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn toast_layer(&self) -> AnyElement {
+        let Some(toast) = &self.toast else {
+            return div().into_any_element();
+        };
+        let max_chars = crate::status_bar::Toast::max_chars(self.geometry.width as f32);
+        div()
+            .absolute()
+            .left(px(12.0))
+            // 浮在状态栏上方 8 DIP：toast 高 30，状态栏 26，压在一起会互相盖住。
+            .bottom(px(theme::STATUS_BAR_HEIGHT + 8.0))
+            .child(crate::status_bar::render_toast(toast, max_chars))
+            .into_any_element()
+    }
+
     /// 跳转模式的候选：所有窗格里出现过的位置（页签 + 历史），按模糊分排序。
     pub fn goto_entries(&self, query: &str) -> Vec<PaletteEntry> {
         let mut seen = Vec::new();
@@ -859,11 +1065,38 @@ impl RootView {
                 return Ok(result);
             }
         }
-        let handled = self.active_panel_mut().handle_key(key, modifiers, cx);
+        // 焦点决定这个键归谁：过滤框有焦点时，按键必须先落到过滤框。
+        // 这正是 Qt 的 textInputFocused() 守卫；探针照这条真路走，
+        // 否则"窗口级快捷键把输入框里的按键吞了"这个回归根本测不出来。
+        let filter_focused = self.active_panel().filter_focused;
+        let handled = if filter_focused && !modifiers.control && !modifiers.alt {
+            let normalized = normalize_probe_key(key);
+            let key_char = if normalized.chars().count() == 1 {
+                Some(normalized.clone())
+            } else {
+                None
+            };
+            let event = KeyDownEvent {
+                keystroke: gpui::Keystroke {
+                    modifiers,
+                    key: normalized,
+                    key_char,
+                },
+                is_held: false,
+                prefer_character_input: false,
+            };
+            let pid = self.active_pane.clone();
+            self.panel_mut_for(&pid).filter_key_down(&event, window, cx);
+            true
+        } else {
+            self.active_panel_mut().handle_key(key, modifiers, cx)
+        };
         self.persist_after_action();
         let mut result = self.selection_result();
         result["key"] = json!(key);
         result["handled"] = json!(handled);
+        result["filter"] = json!(self.panel_metrics().filter);
+        result["filterFocused"] = json!(self.panel_metrics().filter_focused);
         // M2c：浮层与状态栏文案也要能被断言，F2 弹输入框不能只靠截图。
         let metrics = self.panel_metrics();
         result["overlay"] = json!(metrics.overlay);
@@ -889,6 +1122,175 @@ impl RootView {
             "modelCount": panel.model.row_count(),
             "sortMs": panel.model.sort_ms(),
         }))
+    }
+
+    /// 探针 bandDragProbe：等价一次真实框选（共用阈值/内容坐标锚点/自动滚动那批函数）。
+    ///
+    /// from 是列表局部坐标；每步指针下移 stepPx，每步后跑一帧自动滚动，
+    /// 所以「拖到视口外 → 内容继续滚 → 选中数继续涨、起点不漂」可以无人值守复现。
+    pub fn probe_band_drag(
+        &mut self,
+        from: (f32, f32),
+        steps: usize,
+        step_px: f32,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        if steps == 0 {
+            return Err("bandDragProbe needs steps >= 1".to_string());
+        }
+        if !step_px.is_finite() || step_px == 0.0 {
+            return Err("bandDragProbe needs a non-zero stepPx".to_string());
+        }
+        let started = Instant::now();
+        let report = self
+            .active_panel_mut()
+            .probe_band_drag(from, steps, step_px);
+        self.persist_after_action();
+        cx.notify();
+        let mut result = self.selection_result();
+        result["thresholdCrossed"] = json!(report.threshold_crossed);
+        result["startContentY"] = json!(report.start_content_y);
+        result["startRow"] = json!(report.start_row);
+        result["startRowAfter"] = json!(report.start_row_after);
+        result["startScreenYBefore"] = json!(report.start_screen_y_before);
+        result["startScreenYAfter"] = json!(report.start_screen_y_after);
+        result["firstRow"] = json!(report.first_row);
+        result["lastRow"] = json!(report.last_row);
+        result["selectedSamples"] = json!(report.selected_samples);
+        result["autoScrollFrames"] = json!(report.auto_scroll_frames);
+        result["scrollOffset"] = json!(report.scroll_offset);
+        result["bandDragMs"] = json!(started.elapsed().as_millis() as u64);
+        Ok(result)
+    }
+
+    /// 探针 focusPane：把某个窗格设为活动窗格。
+    ///
+    /// 多窗格断言必须先切过去：state 的文件列表面板字段读的是**活动窗格**，
+    /// 而切窗格只有真实点击或这个探针两条路（不能为了断言去动用户的鼠标）。
+    pub fn probe_focus_pane(&mut self, pane: &str, cx: &mut Context<Self>) -> Result<Value, String> {
+        if !self.panes.contains_key(pane) {
+            return Err(format!("pane not found: {pane}"));
+        }
+        self.activate_pane(pane, cx);
+        Ok(json!({
+            "activePane": self.active_pane,
+            "paneCount": self.pane_count(),
+            "selectedCount": self.active_panel().model.selected_count(),
+        }))
+    }
+
+    /// 探针 clickProbe：走**真实的按下/松开**路径（含 4 DIP 阈值、按下即选中、
+    /// 空白单击延迟、双击清所有窗格），只是指针位置与修饰键由参数给出。
+    ///
+    /// 为什么要有它：空白单击的 250ms 延迟与双击作废只有把 down/up 真跑一遍才验证得到；
+    /// 直接调 clear_selection 等于把要测的逻辑短路了。
+    pub fn probe_click(
+        &mut self,
+        x: f32,
+        y: f32,
+        double: bool,
+        ctrl: bool,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        let pid = self.active_pane.clone();
+        let origin = self
+            .panel_for(&pid)
+            .list_origin()
+            .ok_or_else(|| "列表还没布局（listBounds 为空）".to_string())?;
+        let focus = self.panel_for(&pid).list_focus.clone();
+        window.focus(&focus, cx);
+        let mut modifiers = Modifiers::default();
+        modifiers.control = ctrl;
+        modifiers.shift = shift;
+        let position = gpui::point(origin.x + px(x), origin.y + px(y));
+        let event_for = |click_count: usize| {
+            (
+                MouseDownEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers,
+                    click_count,
+                    first_mouse: false,
+                },
+                MouseUpEvent {
+                    button: MouseButton::Left,
+                    position,
+                    modifiers,
+                    click_count,
+                },
+            )
+        };
+        // 双击是「两次完整的按下/松开」：第一下会排一次延迟清空，第二下要把它作废。
+        let clicks = if double { vec![1usize, 2] } else { vec![1usize] };
+        // 真实点击还有第三段：GPUI 在 down+up 之后补一个 click 事件（行的 on_click）。
+        // 探针必须把它也跑一遍，否则"on_click 里又改了一次选中集"这种 bug 测不出来。
+        let hit_row = self.panel_for(&pid).row_at_local(x, y);
+        let mut cleared_all = false;
+        let mut scheduled = false;
+        for click_count in clicks {
+            let (down, up) = event_for(click_count);
+            // 与真实监听器同一步：按下先作废旧手势排着的空白单击 + 复位双击消费标记。
+            self.begin_pointer_gesture();
+            let outcome = self.panel_mut_for(&pid).list_mouse_down(&down, cx);
+            if outcome == crate::file_panel::MouseDownOutcome::ClearAllPanes {
+                self.clear_all_pane_selections(cx);
+                cleared_all = true;
+                // 双击已经把整轮处理掉了：第一下排的延迟清除同时被 cancel，探针不要报"已排队"。
+                scheduled = false;
+                continue;
+            }
+            let outcome = self.panel_mut_for(&pid).list_mouse_up(&up, cx);
+            if outcome == crate::file_panel::MouseUpOutcome::BlankClick {
+                self.blank_click_single(&pid, cx);
+                scheduled = true;
+            }
+            if let Some(row) = hit_row {
+                // 与真实 on_click 同一条路（只负责双击打开，不碰选中集）。
+                self.row_click(&pid, row, click_count, cx);
+            }
+        }
+        self.dirty = true;
+        cx.notify();
+        let metrics = self.panel_metrics();
+        Ok(json!({
+            "selectedCount": metrics.selected_count,
+            "selectedRows": metrics.selected_rows,
+            "clearedAll": cleared_all,
+            "blankClearScheduled": scheduled,
+            "bandActive": metrics.band_active,
+            "blankClearDelayMs": metrics.blank_clear_delay_ms,
+        }))
+    }
+
+    /// 探针 hover：直接设悬停行（截图验收要能复现 hover 色，不能靠真实鼠标）。
+    pub fn probe_hover(&mut self, row: Option<usize>, cx: &mut Context<Self>) -> Result<Value, String> {
+        self.active_panel_mut().probe_hover(row, cx)?;
+        Ok(json!({ "hoverRow": self.panel_metrics().hover_row }))
+    }
+
+    /// 探针 toast：验收 footer toast 的配色/超时（state.toast 由 root 的定时器摘掉）。
+    pub fn probe_toast(&mut self, text: &str, kind: &str, cx: &mut Context<Self>) -> Result<Value, String> {
+        let kind = match kind.trim().to_ascii_lowercase().as_str() {
+            "" | "success" | "ok" => crate::status_bar::ToastKind::Success,
+            "error" | "danger" => crate::status_bar::ToastKind::Error,
+            other => return Err(format!("toast kind must be success|error, got {other}")),
+        };
+        self.show_toast(text.to_string(), kind, cx);
+        Ok(self.toast_json())
+    }
+
+    /// state.toast：没有 toast 时是 null（脚本据此断言「2800ms 后已经消失」）。
+    pub fn toast_json(&self) -> Value {
+        match &self.toast {
+            Some(toast) => json!({
+                "text": toast.text,
+                "kind": toast.kind.as_str(),
+                "ageMs": Instant::now().saturating_duration_since(toast.shown_at).as_millis() as u64,
+            }),
+            None => Value::Null,
+        }
     }
 
     pub fn probe_filter(&mut self, text: &str, cx: &mut Context<Self>) -> Result<Value, String> {
@@ -1015,6 +1417,7 @@ impl RootView {
             },
             "paneCount": self.layout.pane_count(),
             "tabCount": self.active_panel().tab_count(),
+            "activeTab": self.active_panel().active_tab_index(),
             "totalTabCount": self.panes.values().map(|panel| panel.tab_count()).sum::<usize>(),
             "activePane": self.active_pane,
             "layout": serde_json::to_value(&self.layout).unwrap_or(Value::Null),
@@ -1311,21 +1714,25 @@ impl RootView {
         }
         let focus = self.panel_for(pid).list_focus.clone();
         window.focus(&focus, cx);
-        if event.click_count() >= 2 {
-            self.panel_mut_for(pid).open_row(row, cx);
+        self.row_click(pid, row, event.click_count(), cx);
+    }
+
+    /// 一次点击的后半段（GPUI 的 click 事件 ≈ Qt 的 onDoubleClicked）。
+    ///
+    /// **选择语义不在这里**：它只发生在 mouse_down / mouse_up 这一对事件里
+    /// （Qt 的 onPressed / onReleased）。两处都改选中集的后果是 Ctrl+单击被 toggle
+    /// 两次、等于什么都没发生——一次点击只能有一条设置选中的路径。
+    pub(crate) fn row_click(
+        &mut self,
+        pid: &str,
+        row: usize,
+        click_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        // 双击才打开（目录进入 / 文件 shell 打开）。
+        if click_count >= 2 && self.panel_mut_for(pid).open_row(row, cx) {
             self.dirty = true;
-            return;
         }
-        let modifiers = event.modifiers();
-        let panel = self.panel_mut_for(pid);
-        if modifiers.shift {
-            panel.select_range(row, modifiers.control, cx);
-        } else if modifiers.control {
-            panel.toggle_row(row, cx);
-        } else {
-            panel.select_only(row, cx);
-        }
-        self.dirty = true;
     }
 
     // ---- M2b2 拖放探针 ----
@@ -1491,8 +1898,22 @@ impl RootView {
                 let index = self.panel_for(&pid).active_tab_index();
                 self.close_tab(&pid, index, cx);
             }
-            ("tab", true, _, _) => {
+            // Ctrl+Shift+Tab = 反向切页签（Ctrl+Tab 走下一个）。
+            ("tab", true, true, _) => {
+                self.active_panel_mut().prev_tab(cx);
+                self.dirty = true;
+            }
+            ("tab", true, false, _) => {
                 self.active_panel_mut().next_tab(cx);
+                self.dirty = true;
+            }
+            // Ctrl+F：Qt 的 StandardKey.Find 把焦点交给过滤框。
+            ("f", true, false, false) => self.focus_filter(window, cx),
+            // Ctrl+Shift+N：新建文件夹（走 file_ops 队列，与右键菜单同一个引擎）。
+            ("n", true, true, false) => {
+                let pid = self.active_pane.clone();
+                // 成败文案已经写进 panel.status_message（toast 会显示），这里只吞掉 Result。
+                let _ = self.panel_mut_for(&pid).create_folder_here(cx);
                 self.dirty = true;
             }
             _ => return false,
@@ -1767,6 +2188,9 @@ impl Render for RootView {
                 session_enabled,
                 &shell_status,
             ));
+        // toast 浮在状态栏上方：绝对定位，不占布局高度（状态栏 therefore 不会被顶上去）。
+        let toast_layer = self.toast_layer();
+        let root = root.child(toast_layer);
         let root = if palette_open {
             root.child(palette_layer)
         } else {

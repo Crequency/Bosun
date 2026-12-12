@@ -7,10 +7,17 @@
 //!   只在"空白区"启动拖框，避免"点一下行顺带清空选中"；
 //! - 框选矩形的**宽度不参与详情视图的命中判断**：纯垂直拖动（start.x == current.x）
 //!   也必须能选中整行。Qt 版踩过 `selectRect.width == 0` 导致拖不出选中的坑。
+//!
+//! 选择语义按 Qt `FilePane.qml:2043-2126` 逐条对齐（P1）：
+//! - **未选中**的行按下即选中，随后拖动是框选；**已选中**的行按下不动选择，
+//!   拖动是拖出文件，没拖动（<4 DIP）才在松手时收缩成单选 / Ctrl 取消；
+//! - Ctrl/Shift 在读**按下那一刻**的修饰键（Qt 的 `ctrlAtPress`），不看松手瞬间；
+//! - 空白单击延迟 250ms 只清本窗格，双击清所有窗格；
+//! - 框选锚点钉在**内容坐标**里，自动滚动时起点不漂。
 
 use std::cell::Cell;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -30,13 +37,109 @@ use gpui::{
     canvas, div, point, px, relative, uniform_list, AnyElement, Bounds, ClickEvent, Context,
     ExternalPaths,
     FileDropEvent, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, ScrollStrategy,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Rgba, ScrollStrategy,
     SharedString, StatefulInteractiveElement, Styled, UniformListScrollHandle, Window,
 };
 
 use crate::icons::{self, IconSpec, IconState};
 use crate::root::RootView;
 use crate::theme;
+
+// ---- 交互常量：全部来自 Qt 版 FilePane.qml / PaneArea.qml ----
+
+/// 框选起手阈值（DIP）：Qt `PaneArea.bandThreshold = 4`。
+pub const BAND_THRESHOLD_DIP: f32 = 4.0;
+/// 空白单击清选中的延迟（毫秒）：Qt `PaneArea.blankClickDelay = 250`。
+pub const BLANK_CLEAR_DELAY_MS: u64 = 250;
+/// 框选自动滚动的节拍（毫秒）：Qt `autoScrollInterval = 16`。
+pub const AUTO_SCROLL_FRAME_MS: u64 = 16;
+/// 速度系数：每移出窗格 1 DIP，每秒多滚这么多 DIP。
+pub const AUTO_SCROLL_GAIN: f32 = 12.0;
+/// 速度上限（DIP/s）：移出很远时也不至于瞬间飞到底。
+pub const AUTO_SCROLL_MAX_SPEED: f32 = 1200.0;
+
+/// 位移是否已越过框选阈值。
+///
+/// 判定必须是**逐轴**的 `|dx| < 4 && |dy| < 4`（Qt `bandMove` 的原样），
+/// 不能改成欧氏距离：3.9×3.9 的斜向手抖欧氏距离是 5.5 DIP，按距离判会把
+/// "点一下"误判成框选——那正是"轻点空白变框选"这条坑的第二形态。
+pub fn band_threshold_reached(dx: f32, dy: f32) -> bool {
+    !(dx.abs() < BAND_THRESHOLD_DIP && dy.abs() < BAND_THRESHOLD_DIP)
+}
+
+/// 框选自动滚动的速度（DIP/s）：移出量 × 12，夹到 ±1200。
+pub fn auto_scroll_speed(overflow: f32) -> f32 {
+    (overflow * AUTO_SCROLL_GAIN).clamp(-AUTO_SCROLL_MAX_SPEED, AUTO_SCROLL_MAX_SPEED)
+}
+
+/// 单帧位移（DIP）：`speed × 16ms`，夹到 ±19.2（1200 × 0.016）。
+///
+/// 直接累加 scroll offset，不用动画：Qt 用 180ms 动画逐帧重启，每帧都被新的目标值
+/// 抹平，看起来一跳一跳。这里只算"这一帧走多远"。
+pub fn auto_scroll_step(overflow: f32) -> f32 {
+    let step = auto_scroll_speed(overflow) * (AUTO_SCROLL_FRAME_MS as f32 / 1000.0);
+    step.clamp(-19.2, 19.2)
+}
+
+/// 空白单击的延迟是否已到执行时刻。
+pub fn blank_clear_due(armed_at: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(armed_at) >= Duration::from_millis(BLANK_CLEAR_DELAY_MS)
+}
+
+/// 空白处第几次点击 → 清哪个范围。1 = 延迟只清本窗格；≥2 = 立即清所有窗格。
+///
+/// 双击的第一下必然先算一次单击，所以单击必须先排队、由双击来作废（Qt 的
+/// `blankClickConsumed`）；探针 state 的 `blankClearDelayMs` 读的就是这条延迟。
+pub fn blank_click_clears_all(click_count: usize) -> bool {
+    click_count >= 2
+}
+
+/// 一行/一格的视觉状态。渲染与探针共用同一份换算，校色只信这一处。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RowChrome {
+    pub background: Rgba,
+    pub accent_bar: Rgba,
+}
+
+/// 行底色 + 左侧竖条，对齐 Qt 委托里的两个 Rectangle。
+///
+/// - 选中：活动窗格 `#2f4d76`、非活动 `#3a3a3a`；
+/// - 未选中但悬停：`#242424`；
+/// - 竖条只在"选中 && 活动窗格"时是 `#4c9aff`（Qt 两个条件都带 `pane.activePane`）。
+pub fn row_chrome(selected: bool, hovered: bool, pane_active: bool) -> RowChrome {
+    let background = if selected {
+        if pane_active {
+            theme::row_selected_background()
+        } else {
+            theme::row_selected_inactive()
+        }
+    } else if hovered {
+        theme::list_row_hover()
+    } else {
+        gpui::rgba(0x00000000)
+    };
+    let accent_bar = if selected && pane_active {
+        theme::accent()
+    } else {
+        gpui::rgba(0x00000000)
+    };
+    RowChrome {
+        background,
+        accent_bar,
+    }
+}
+
+/// 竖条出现的行 = 选中行。
+///
+/// Qt 的坑：竖条曾经由 `list.currentIndex` 驱动，于是"条亮着但行没选中、框选也擦不掉"。
+/// 这里由 `row_chrome` 反推，探针 `state.accentBarRows` 与 `selectedRows` 因此不可能各说各话。
+pub fn accent_bar_rows(model: &DirModel) -> Vec<usize> {
+    model
+        .selected_rows(usize::MAX)
+        .into_iter()
+        .filter(|_| row_chrome(true, false, true).accent_bar.a > 0.0)
+        .collect()
+}
 
 /// 会话恢复/初始化的输入。
 #[derive(Debug, Clone)]
@@ -113,6 +216,20 @@ pub struct PanelMetrics {
     pub confirm_count: usize,
     /// 撤销栈深度（与 state.undoDepth 同源）。
     pub undo_depth: usize,
+    /// 框选起手阈值（DIP），state.bandThreshold 读它。
+    pub band_threshold: f32,
+    /// 空白单击的延迟（毫秒），state.blankClearDelayMs 读它。
+    pub blank_clear_delay_ms: u64,
+    /// 当前悬停行（state.hoverRow）。截图验收靠它复现 hover 色。
+    pub hover_row: Option<usize>,
+    /// 竖条行（state.accentBarRows）：应当与 selectedRows 逐项一致。
+    pub accent_bar_rows: Vec<usize>,
+    /// 选中行（state.selectedRows）：与 accentBarRows 同一次快照。
+    pub selected_rows: Vec<usize>,
+    /// 过滤框是否有焦点（Ctrl+F 的断言点，也是"窗口快捷键别吞输入框按键"的自检位置）。
+    pub filter_focused: bool,
+    /// 框选是否已经越过阈值（state.bandActive）。
+    pub band_active: bool,
 }
 
 impl Default for PanelMetrics {
@@ -139,6 +256,13 @@ impl Default for PanelMetrics {
             rename_text: None,
             confirm_count: 0,
             undo_depth: 0,
+            band_threshold: BAND_THRESHOLD_DIP,
+            blank_clear_delay_ms: BLANK_CLEAR_DELAY_MS,
+            hover_row: None,
+            accent_bar_rows: Vec::new(),
+            selected_rows: Vec::new(),
+            filter_focused: false,
+            band_active: false,
         }
     }
 }
@@ -210,13 +334,91 @@ fn spawn_loader(path: PathBuf) -> Loader {
     Loader { rx, cancel }
 }
 
+/// 一次框选手势。
+///
+/// 坐标分两套，不能混：
+/// - press_local 是按下那一刻的屏幕（列表局部）坐标，只用来判 4 DIP 阈值；
+/// - start_content / current_content 是**内容坐标**（y 里已含滚动量），用来算矩形。
+///   锚点必须钉在内容里：自动滚动每推一帧，同一个屏幕 y 对应的行就换一批；
+///   Qt 早期拿屏幕 y 当起点，于是起点行一路往上漂。
 struct BandDrag {
-    start: Point<Pixels>,
-    current: Point<Pixels>,
+    press_local: Point<f32>,
+    start_content: Point<f32>,
+    current_content: Point<f32>,
+    /// 最近一次指针的列表局部坐标：自动滚动的「移出量」只能由它算。
+    pointer: Point<f32>,
     base: HashSet<u32>,
     prev: Option<(usize, usize)>,
+    /// 按下时是否按着 Ctrl（Qt 的 ctrlAtPress）：叠加还是替换看按下那一刻。
     additive: bool,
+    /// 这次框选是不是从「未选中的行」上起手的：那种情况松手时不能清空选择，
+    /// 选择已经在按下那一笔设好了（Qt 的 bandFromRow）。
+    from_row: bool,
+    /// 位移是否已越过 4 DIP（Qt 的 bandMoved）。没过就是单击。
     moved: bool,
+}
+
+/// 框选的基线：Ctrl（叠加）才继承现有选中集，否则从空集开始。
+///
+/// Qt 的原样（PaneArea.bandPress）：bases[id] = extend ? snapshot[id] : {}。
+/// 行上起手也一样：行已经被按下那一笔选中，但那份「红利」要能被框结果覆盖掉，
+/// 否则从第 1 行往下拖时会带着按下前那批无关的选中。
+fn band_base(snapshot: HashSet<u32>, additive: bool) -> HashSet<u32> {
+    if additive {
+        snapshot
+    } else {
+        HashSet::new()
+    }
+}
+
+impl BandDrag {
+    /// 内容坐标 → 屏幕（列表局部）矩形。每次用当前滚动量现算，锚点因此不会漂。
+    fn screen_rect(&self, scroll: f32) -> (f32, f32, f32, f32) {
+        let x0 = self.start_content.x.min(self.current_content.x);
+        let x1 = self.start_content.x.max(self.current_content.x);
+        let top = self.start_content.y.min(self.current_content.y) - scroll;
+        let bottom = self.start_content.y.max(self.current_content.y) - scroll;
+        (x0, top, x1 - x0, bottom - top)
+    }
+}
+
+/// bandDragProbe 的结果。root 负责把它摊成 JSON。
+#[derive(Debug, Clone, Default)]
+pub struct BandDragProbeReport {
+    /// 位移是否越过了 4 DIP 阈值（没越过就该全程不动选中集）。
+    pub threshold_crossed: bool,
+    /// 起点的内容坐标：全程必须不变，否则就是「起点随自动滚动漂移」那条坑。
+    pub start_content_y: f32,
+    /// 起点行（由内容坐标换算），前后两次都要相等。
+    pub start_row: usize,
+    pub start_row_after: usize,
+    /// 起点在屏幕上的 y：自动滚动后它会变小（内容往上走），这是正常现象。
+    pub start_screen_y_before: f32,
+    pub start_screen_y_after: f32,
+    pub first_row: usize,
+    pub last_row: usize,
+    pub selected_count: usize,
+    /// 选中数按步采样：自动滚动后必须继续增长。
+    pub selected_samples: Vec<usize>,
+    /// 真的推进过的自动滚动帧数（被夹在顶/底时不算）。
+    pub auto_scroll_frames: usize,
+    pub scroll_offset: f32,
+}
+
+/// 按下之后要什么副作用：清空所有窗格的选择只有 RootView 做得到（它才看得见别的窗格）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MouseDownOutcome {
+    None,
+    /// 双击空白：清所有窗格。
+    ClearAllPanes,
+}
+
+/// 松开之后要什么副作用：空白单击的 250ms 延迟清除由 RootView 排表（跨窗格语义在那儿）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MouseUpOutcome {
+    None,
+    /// 空白处单击：只清本窗格，且要等 250ms。
+    BlankClick,
 }
 
 /// 一次右键菜单请求的目标。
@@ -245,11 +447,17 @@ struct PendingMenu {
     at: Option<(i32, i32)>,
 }
 
-/// 鼠标左键按在文件行上：位移超过阈值才升级成系统拖出（Explorer 的手感）。
+/// 鼠标左键按在**已选中**的文件行上：位移超过阈值才升级成系统拖出。
+///
+/// Qt 的规则是「已选中行按下不改选择」：多选状态下要能把整组一起拖走，
+/// 单击的收缩/取消选中留到松手（没拖动）时再判。所以这个结构只在这条路径上出现，
+/// 未选中的行按下会立刻选中并转成框选候选。
 struct RowPress {
     row: usize,
     start: Point<Pixels>,
     started: bool,
+    /// 按下那一刻是否按着 Ctrl（Qt 的 ctrlAtPress）：松手收缩还是取消，看它。
+    ctrl: bool,
 }
 
 /// 外部文件悬停在列表上：目标行（None = 空白区）与当前修饰键暗示的效果。
@@ -307,6 +515,14 @@ pub struct FilePanel {
     band: Option<BandDrag>,
     icon_cols: usize,
     icon_cell_width: f32,
+    /// 网格单元高度：由「实际列宽 + 图标边长」按 Qt 公式现算，每帧在 render_pane 更新。
+    icon_cell_height: f32,
+    /// 悬停行（None = 没有悬停）。由行的 on_hover 与探针 hover 共同写入，
+    /// 渲染只读它——这样截图里的 hover 色与 state.hoverRow 不可能各说各话。
+    hover_row: Option<usize>,
+    /// 过滤框当前是否有焦点：render_pane 每帧抄一份，state.filterFocused 读它。
+    /// 也是"按键该进过滤框还是进列表"的分流依据（Qt 的 textInputFocused() 守卫）。
+    pub(crate) filter_focused: bool,
     /// 最近一帧的 DPI 缩放比：图标/缩略图按它换算物理像素，行渲染里拿不到 Window。
     icon_scale: f32,
     /// 图标与缩略图（后台线程 + LRU）；行只请求视口内的条目。
@@ -394,6 +610,9 @@ impl FilePanel {
             band: None,
             icon_cols: 1,
             icon_cell_width: theme::ICON_CELL_WIDTH,
+            icon_cell_height: theme::icon_cell_height(theme::ICON_CELL_WIDTH, theme::ICON_SIZE),
+            hover_row: None,
+            filter_focused: false,
             icon_scale: 1.0,
             icons: IconState::new(),
             pending_menu: None,
@@ -557,7 +776,7 @@ impl FilePanel {
     pub fn metrics(&self) -> PanelMetrics {
         let offset = self.scroll_offset();
         let row_height = if self.view_mode == "icons" {
-            theme::ICON_CELL_HEIGHT
+            self.icon_cell_height
         } else {
             theme::ROW_HEIGHT
         };
@@ -593,6 +812,13 @@ impl FilePanel {
                 .map(|confirm| confirm.paths.len())
                 .unwrap_or(0),
             undo_depth: bosun_core::undo::depth(),
+            band_threshold: BAND_THRESHOLD_DIP,
+            blank_clear_delay_ms: BLANK_CLEAR_DELAY_MS,
+            hover_row: self.hover_row,
+            accent_bar_rows: accent_bar_rows(&self.model),
+            selected_rows: self.model.selected_rows(usize::MAX),
+            filter_focused: self.filter_focused,
+            band_active: self.band.as_ref().map(|band| band.moved).unwrap_or(false),
         }
     }
 
@@ -637,7 +863,7 @@ impl FilePanel {
     /// state 读到的就是最终值。
     fn scroll_to_model_row_top(&mut self, row: usize) {
         let offset = if self.view_mode == "icons" {
-            ((row / self.icon_cols.max(1)) as f32) * theme::ICON_CELL_HEIGHT
+            ((row / self.icon_cols.max(1)) as f32) * self.icon_cell_height
         } else {
             row as f32 * theme::ROW_HEIGHT
         };
@@ -797,6 +1023,15 @@ impl FilePanel {
         }
         let next = (self.active_tab + 1) % self.tabs.len();
         self.switch_tab(next, cx)
+    }
+
+    /// Ctrl+Shift+Tab：反向切页签。
+    pub fn prev_tab(&mut self, cx: &mut Context<RootView>) -> bool {
+        if self.tabs.len() <= 1 {
+            return false;
+        }
+        let prev = (self.active_tab + self.tabs.len() - 1) % self.tabs.len();
+        self.switch_tab(prev, cx)
     }
 
     fn apply_active_tab(&mut self, cx: &mut Context<RootView>) {
@@ -966,7 +1201,7 @@ impl FilePanel {
         // 切换视图时把"当前行"保留在可视区顶部：像素偏移在两个视图之间没有可比性。
         let top_row = self.model.current_row().unwrap_or_else(|| {
             if self.view_mode == "icons" {
-                ((self.scroll_offset() / theme::ICON_CELL_HEIGHT).floor() as usize)
+                ((self.scroll_offset() / self.icon_cell_height.max(1.0)).floor() as usize)
                     * self.icon_cols.max(1)
             } else {
                 (self.scroll_offset() / theme::ROW_HEIGHT).floor() as usize
@@ -976,7 +1211,7 @@ impl FilePanel {
         // 直接算像素偏移而不是用 deferred 的 scroll_to_item：切视图与随后的滚轮
         // 命令可能落在同一帧里，deferred 会晚一帧生效，把滚轮的结果又顶回顶部。
         let offset = if self.view_mode == "icons" {
-            ((top_row / self.icon_cols.max(1)) as f32) * theme::ICON_CELL_HEIGHT
+            ((top_row / self.icon_cols.max(1)) as f32) * self.icon_cell_height
         } else {
             top_row as f32 * theme::ROW_HEIGHT
         };
@@ -1054,6 +1289,53 @@ impl FilePanel {
         cx.notify();
     }
 
+    /// 框选是否已经越过阈值（延迟清空要据此放弃：延迟期间开始拖框 = 已经不是单击了）。
+    pub(crate) fn is_band_active(&self) -> bool {
+        self.band.as_ref().map(|band| band.moved).unwrap_or(false)
+    }
+
+    /// Ctrl+F 之后立刻把 filterFocused 标记置位：state 探针可能早于下一帧被读。
+    pub(crate) fn mark_filter_focused(&mut self) {
+        self.filter_focused = true;
+    }
+
+    /// 行/格子进入悬停。只在真的换行时 notify：鼠标在 10 万行的列表上划过，
+    /// 每帧重绘整条可见区代价不大，但同一条上反复 notify 会让 GPUI 白跑渲染。
+    pub(crate) fn hover_enter(&mut self, row: usize, cx: &mut Context<RootView>) {
+        if self.hover_row != Some(row) {
+            self.hover_row = Some(row);
+            cx.notify();
+        }
+    }
+
+    /// 离开悬停。只在"离开的就是当前悬停行"时清空：
+    /// GPUI 的 enter/leave 顺序不保证，先来的 leave 不能把刚进的新行擦掉。
+    pub(crate) fn hover_leave(&mut self, row: usize, cx: &mut Context<RootView>) {
+        if self.hover_row == Some(row) {
+            self.hover_row = None;
+            cx.notify();
+        }
+    }
+
+    /// 探针 hover：截图验收要能复现 hover 色，不能靠真实鼠标（那会抢用户的指针）。
+    pub fn probe_hover(
+        &mut self,
+        row: Option<usize>,
+        cx: &mut Context<RootView>,
+    ) -> Result<(), String> {
+        if let Some(row) = row {
+            if row >= self.model.row_count() {
+                return Err(format!(
+                    "row out of range: {row} (modelCount={})",
+                    self.model.row_count()
+                ));
+            }
+        }
+        self.hover_row = row;
+        cx.notify();
+        Ok(())
+    }
+
     pub(crate) fn toggle_row(&mut self, row: usize, cx: &mut Context<RootView>) {
         self.model.toggle_row(row);
         self.dirty = true;
@@ -1104,6 +1386,16 @@ impl FilePanel {
 
     // ---- 几何 ----
 
+    /// 列表局部坐标 → 模型行号（探针照真实点击派发用）。
+    pub(crate) fn row_at_local(&self, x: f32, y: f32) -> Option<usize> {
+        self.hit_test(Point { x, y })
+    }
+
+    /// 列表在窗口里的原点：探针要把「列表局部坐标」换成 MouseEvent 的窗口坐标。
+    pub(crate) fn list_origin(&self) -> Option<Point<Pixels>> {
+        self.list_bounds.get().map(|bounds| bounds.origin)
+    }
+
     fn local_point(&self, window_point: Point<Pixels>) -> Option<Point<f32>> {
         let bounds = self.list_bounds.get()?;
         Some(Point {
@@ -1112,7 +1404,11 @@ impl FilePanel {
         })
     }
 
-    /// 命中测试：返回模型行号；`None` 表示空白（框选起手区）。
+    /// 命中测试：返回模型行号；None 表示空白（框选起手区）。
+    ///
+    /// 详情视图的 gutter 不参与行命中：Qt 的行 MouseArea 从 leftMargin: pane.gutter 起，
+    /// 左侧 28 DIP 永远是面板底色。于是任意一行高度上都能从最左缘起手框选，
+    /// 不会先选中那一行（“单击 gutter 只清当前窗格”那条设计意图也落在这里）。
     fn hit_test(&self, local: Point<f32>) -> Option<usize> {
         let scroll = self.scroll_offset();
         let count = self.model.row_count();
@@ -1123,7 +1419,7 @@ impl FilePanel {
             if local.y < 0.0 || local.x < 0.0 {
                 return None;
             }
-            let row = ((local.y + scroll) / theme::ICON_CELL_HEIGHT).floor();
+            let row = ((local.y + scroll) / self.icon_cell_height.max(1.0)).floor();
             let col = (local.x / self.icon_cell_width.max(1.0)).floor();
             if row < 0.0 || col < 0.0 {
                 return None;
@@ -1135,6 +1431,9 @@ impl FilePanel {
                 None
             }
         } else {
+            if local.x < theme::GUTTER_WIDTH {
+                return None;
+            }
             let content_y = local.y + scroll;
             if content_y < 0.0 {
                 return None;
@@ -1154,13 +1453,12 @@ impl FilePanel {
             return (0, 0);
         }
         let scroll = self.scroll_offset();
-        let (top, height) = if self.view_mode == "icons" {
-            (rect.1 + scroll, rect.3)
-        } else {
-            (rect.1 + scroll, rect.3)
-        };
+        // rect 是屏幕（列表局部）坐标，行区间要的是内容坐标：加一次当前滚动量。
+        // 起点可能已经滚出视口（甚至在视口上方很远），所以这里不能先夹到视口内。
+        let top = rect.1 + scroll;
+        let height = rect.3;
         let row_height = if self.view_mode == "icons" {
-            theme::ICON_CELL_HEIGHT
+            self.icon_cell_height.max(1.0)
         } else {
             theme::ROW_HEIGHT
         };
@@ -1186,7 +1484,7 @@ impl FilePanel {
         }
         let scroll = self.scroll_offset();
         let cols = self.icon_cols.max(1);
-        let row_height = theme::ICON_CELL_HEIGHT;
+        let row_height = self.icon_cell_height.max(1.0);
         let cell_width = self.icon_cell_width.max(1.0);
         let width = self
             .list_bounds
@@ -1249,42 +1547,103 @@ impl FilePanel {
 
     // ---- 鼠标 / 键盘事件 ----
 
-    fn list_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<RootView>) {
-        window.focus(&self.list_focus, cx);
-        // 新手势开始：上一次拖出留下的"吞一次 click"标记到这里就过期。
-        // 不这样做的话，拖出被取消、OLE 又没把 mouse-up 还给 GPUI 时，
-        // 这个标记会一直挂着，把用户下一次正常点击吞掉。
+    /// 左键按下。返回值告诉调用方要不要「清所有窗格」：跨窗格的清除只有 RootView 能做。
+    ///
+    /// 按下这一拍就要定案的三件事（Qt FilePane.qml:2043-2126）：
+    /// 1. 未选中的行**按下即选中**，这一笔随后拖动就是框选（bandFromRow）；
+    /// 2. 已选中的行**按下不改选择**，只是排一个拖出候选；收缩/取消留到松手时判；
+    /// 3. Ctrl/Shift 读的是按下这一刻的修饰键，不能等松手再看。
+    pub(crate) fn list_mouse_down(&mut self, event: &MouseDownEvent, cx: &mut Context<RootView>) -> MouseDownOutcome {
+        // 新手势开始：
+        // - 「吞一次 click」标记到这里过期：拖出被取消、OLE 又没把 mouse-up 还给 GPUI 时，
+        //   它会一直挂着，把用户下一次正常点击吞掉；
+        // - 上一次按下的行也作废：没有配对的 mouse_up 时，残留的按下会在下一次松手时
+        //   去收缩一个早已不相关的行。
         self.suppress_click_row = None;
+        self.drag_press = None;
         if event.button != MouseButton::Left {
-            return;
+            return MouseDownOutcome::None;
         }
         let Some(local) = self.local_point(event.position) else {
-            return;
+            return MouseDownOutcome::None;
         };
-        // 落在行/格子上：交给行自己的 on_click，不在这里启动框选；
-        // 但要把按下点记下来，位移超过阈值就是拖出（见 list_mouse_move）。
+        let scroll = self.scroll_offset();
         if let Some(row) = self.hit_test(local) {
-            self.drag_press = Some(RowPress {
-                row,
-                start: event.position,
-                started: false,
+            let ctrl = event.modifiers.control;
+            if self.model.is_selected_row(row) {
+                // 已选中：按下不动选择。拖动 = 拖出（多选时拖整组），
+                // 没拖动的单击在 mouse_up 里收缩成单选 / Ctrl 取消该项。
+                self.drag_press = Some(RowPress {
+                    row,
+                    start: event.position,
+                    started: false,
+                    ctrl,
+                });
+                return MouseDownOutcome::None;
+            }
+            // 未选中：按下即选中，并转成框选候选（Qt 的 bandFromRow）。
+            if event.modifiers.shift {
+                self.select_range(row, ctrl, cx);
+            } else if ctrl {
+                self.toggle_row(row, cx);
+            } else {
+                self.select_only(row, cx);
+            }
+            self.band = Some(BandDrag {
+                press_local: local,
+                start_content: Point {
+                    x: local.x,
+                    y: local.y + scroll,
+                },
+                current_content: Point {
+                    x: local.x,
+                    y: local.y + scroll,
+                },
+                pointer: local,
+                // 基线：Ctrl 才继承现有选中集。Qt 的原样是「行已经被按下那一笔选中，
+                // 但那份红利要能被框结果覆盖掉」，所以非叠加模式下框外的旧选中一律落选。
+                base: band_base(self.model.selection_snapshot(), ctrl),
+                prev: None,
+                additive: ctrl,
+                from_row: true,
+                moved: false,
             });
-            return;
+            self.dirty = true;
+            cx.notify();
+            return MouseDownOutcome::None;
+        }
+        // 空白：单击只清本窗格，而且要延迟（由 root 排 250ms）；双击清所有窗格。
+        if blank_click_clears_all(event.click_count) {
+            // 第二拍：不启动框选，也不在这里清——交给 root 一次清干净并吞掉随后的 release。
+            self.band = None;
+            return MouseDownOutcome::ClearAllPanes;
         }
         self.band = Some(BandDrag {
-            start: point(px(local.x), px(local.y)),
-            current: point(px(local.x), px(local.y)),
-            base: self.model.selection_snapshot(),
+            press_local: local,
+            start_content: Point {
+                x: local.x,
+                y: local.y + scroll,
+            },
+            current_content: Point {
+                x: local.x,
+                y: local.y + scroll,
+            },
+            pointer: local,
+            base: band_base(self.model.selection_snapshot(), event.modifiers.control),
             prev: None,
             additive: event.modifiers.control,
+            from_row: false,
             moved: false,
         });
         cx.notify();
+        MouseDownOutcome::None
     }
 
-    fn list_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<RootView>) {
+    /// 左键移动。返回 true = 这一帧刚把框选推进到「已越过 4 DIP」，
+    /// 调用方据此启动 16ms 的自动滚动节拍器（指针移出窗格后不会再收到 move 事件）。
+    fn list_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<RootView>) -> bool {
         if self.dragging {
-            return;
+            return false;
         }
 
         // 外部文件拖入：GPUI 把 FileDropEvent::Entered/Pending 翻译成 MouseMove 才派发，
@@ -1303,7 +1662,7 @@ impl FilePanel {
             if changed {
                 cx.notify();
             }
-            return;
+            return false;
         }
         if self.drop_hover.take().is_some() {
             cx.notify();
@@ -1324,36 +1683,144 @@ impl FilePanel {
                     self.dragging = true;
                     self.suppress_click_row = Some(row);
                     self.spawn_drag_out(cx);
-                    return;
+                    return false;
                 }
             }
         }
 
         if self.band.is_none() {
-            return;
+            return false;
         }
         if event.pressed_button != Some(MouseButton::Left) {
-            // 在容器外松手时收不到 mouse_up；这里兜底结束拖框。
-            self.finish_band(false, cx);
-            return;
+            // 在容器外松手时收不到 mouse_up；这里兜底结束拖框（不清选择）。
+            self.band = None;
+            cx.notify();
+            return false;
         }
         let Some(local) = self.local_point(event.position) else {
-            return;
+            return false;
         };
-        let (rect, base, prev) = {
-            let Some(band) = self.band.as_mut() else {
-                return;
+        let scroll = self.scroll_offset();
+        let crossed = {
+            let Some(band) = self.band.as_ref() else {
+                return false;
             };
-            band.current = point(px(local.x), px(local.y));
-            band.moved = true;
-            (band_rect(band), band.base.clone(), band.prev)
+            band_threshold_reached(local.x - band.press_local.x, local.y - band.press_local.y)
+        };
+        {
+            let Some(band) = self.band.as_mut() else {
+                return false;
+            };
+            band.pointer = local;
+            band.current_content = Point {
+                x: local.x,
+                y: local.y + scroll,
+            };
+            if !band.moved {
+                if !crossed {
+                    // 3 DIP 的手抖仍是单击：阈值内一律不动选中集。
+                    // 这就是「轻点空白变框选」那条坑的正解——松手才判单击。
+                    return false;
+                }
+                band.moved = true;
+            }
+        }
+        self.refresh_band(cx);
+        true
+    }
+
+    /// 按当前起点/终点重算矩形并分发选择。每帧都从基线重算，不做增量累加——
+    /// 松开 Alt / 自动滚动改矩形时，选择集自然退回正确状态。
+    fn refresh_band(&mut self, cx: &mut Context<RootView>) {
+        if self.refresh_band_geometry() {
+            self.dirty = true;
+            cx.notify();
+        }
+    }
+
+    /// 不碰 Context 的那一半：自动滚动节拍器在定时器回调里没有 GPUI Context 可借。
+    /// 返回是否真的重算过（没有框选时什么都不做）。
+    fn refresh_band_geometry(&mut self) -> bool {
+        let scroll = self.scroll_offset();
+        let Some((rect, base, prev)) = self.band.as_ref().map(|band| {
+            (band.screen_rect(scroll), band.base.clone(), band.prev)
+        }) else {
+            return false;
         };
         self.apply_band(rect, prev, &base);
         let (first, last) = self.band_row_range(rect);
         if let Some(band) = self.band.as_mut() {
             band.prev = Some((first, last));
         }
-        cx.notify();
+        true
+    }
+
+    /// 框选自动滚动的一帧。返回 false = 该停表了。
+    ///
+    /// 与 Qt 的 autoScrollTick 同构：只看垂直移出量，速度 = 移出量×12 夹到 ±1200，
+    /// 单帧 ≤19.2 DIP，**直接累加 offset**。用动画逐帧重启会被每帧的新目标抹平，
+    /// 看起来一跳一跳；直接累加才是匀速的。
+    pub(crate) fn band_autoscroll_tick(&mut self) -> bool {
+        let Some(band) = self.band.as_ref() else {
+            return false;
+        };
+        if !band.moved {
+            return false;
+        }
+        let pointer_y = band.pointer.y;
+        let height = self.list_height();
+        if height <= 0.0 {
+            return false;
+        }
+        let overflow = if pointer_y < 0.0 {
+            pointer_y
+        } else if pointer_y > height {
+            pointer_y - height
+        } else {
+            0.0
+        };
+        if overflow == 0.0 {
+            // 指针回到窗格内：立刻停，别空转。下一次移出时 move 会重新起表。
+            return false;
+        }
+        let step = auto_scroll_step(overflow);
+        let current = self.scroll_offset();
+        let target = (current + step).clamp(0.0, self.max_scroll_offset());
+        if (target - current).abs() < f32::EPSILON {
+            // 到顶/到底：保持节拍器（内容或指针可能马上变），但不再重算框选。
+            return true;
+        }
+        self.set_scroll_offset(target);
+        {
+            let Some(band) = self.band.as_mut() else {
+                return false;
+            };
+            // 终点也在内容坐标里跟着滚动走：指针没动，框的下沿就该跟着内容一起长。
+            band.current_content = Point {
+                x: band.pointer.x,
+                y: pointer_y + target,
+            };
+        }
+        if self.refresh_band_geometry() {
+            self.dirty = true;
+        }
+        true
+    }
+
+    /// 内容总高按当前视图的行高算：自动滚动的上限必须自己夹，
+    /// 不能指望 scroll handle 在下一帧替你夹——那会让最后一帧多滚出去一截。
+    fn max_scroll_offset(&self) -> f32 {
+        let row_height = if self.view_mode == "icons" {
+            self.icon_cell_height.max(1.0)
+        } else {
+            theme::ROW_HEIGHT
+        };
+        let rows = if self.view_mode == "icons" {
+            self.icon_rows()
+        } else {
+            self.model.row_count()
+        };
+        (rows as f32 * row_height - self.list_height()).max(0.0)
     }
 
     /// 悬停时能确定的效果：Ctrl 强制复制、Shift 强制移动；都不按则留空，
@@ -1369,42 +1836,68 @@ impl FilePanel {
         }
     }
 
-    fn list_mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<RootView>) {
-        // 没触发拖出就是一次普通点击，行自己的 on_click 会处理；
-        // 这里只清掉"待拖出"状态（触发过的由 finish_drag_out 清）。
+    /// 左键松开。返回值 BlankClick = 「在空白处单击了」，由 root 排 250ms 的延迟清除。
+    ///
+    /// 三个分支（Qt onReleased 的两条路径）：
+    /// - 已选中行的单击且没拖动：收缩成单选；按下时按着 Ctrl 就取消该项；
+    /// - 框选拖动过：收尾重算一次矩形；框空了就连当前项一起退掉；
+    /// - 空白/未选中行起手但没拖动：空白要延迟清本窗格，行上起手什么都不做（选择已在按下时设好）。
+    pub(crate) fn list_mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<RootView>) -> MouseUpOutcome {
         if !self.dragging {
-            self.drag_press = None;
-        }
-        if self.band.is_none() {
-            return;
-        }
-        if let Some(local) = self.local_point(event.position) {
-            if let Some(band) = self.band.as_mut() {
-                band.current = point(px(local.x), px(local.y));
+            if let Some(press) = self.drag_press.take() {
+                if !press.started {
+                    // 没拖动 = 单击已经选中的行：Ctrl 取消该项，否则收缩为单选。
+                    if press.ctrl {
+                        self.toggle_row(press.row, cx);
+                    } else {
+                        self.select_only(press.row, cx);
+                    }
+                    self.dirty = true;
+                }
             }
         }
-        let moved = self.band.as_ref().map(|band| band.moved).unwrap_or(false);
-        if moved {
-            let (rect, base, prev) = {
-                let Some(band) = self.band.as_ref() else {
-                    return;
-                };
-                (band_rect(band), band.base.clone(), band.prev)
-            };
-            self.apply_band(rect, prev, &base);
+        if self.band.is_none() {
+            return MouseUpOutcome::None;
         }
-        // 没拖动 = 在空白处单击：清空选中（Ctrl 按下时保留）。
-        self.finish_band(!moved, cx);
-    }
-
-    fn finish_band(&mut self, blank_click: bool, cx: &mut Context<RootView>) {
-        let additive = self.band.as_ref().map(|band| band.additive).unwrap_or(false);
-        self.band = None;
-        if blank_click && !additive {
-            self.model.clear_selection();
+        let scroll = self.scroll_offset();
+        if let Some(local) = self.local_point(event.position) {
+            if let Some(band) = self.band.as_mut() {
+                band.pointer = local;
+                band.current_content = Point {
+                    x: local.x,
+                    y: local.y + scroll,
+                };
+            }
+        }
+        let Some((moved, from_row, additive)) = self
+            .band
+            .as_ref()
+            .map(|band| (band.moved, band.from_row, band.additive))
+        else {
+            return MouseUpOutcome::None;
+        };
+        if moved {
+            // 松手这一下也要按最终矩形重算：自动滚动可能把指针甩出很远，
+            // 而最后一次 move 与 release 之间往往还隔着几行。
+            self.refresh_band(cx);
+            // 框空了（且不是叠加模式）：连「当前项」一起退掉，否则预览会留在上一个文件上。
+            if !additive && self.model.selected_count() == 0 {
+                self.model.clear_selection();
+            }
+            self.band = None;
             self.dirty = true;
+            cx.notify();
+            return MouseUpOutcome::None;
+        }
+        self.band = None;
+        if from_row || additive {
+            // 行上起手：选择已在按下那一笔设好；Ctrl 单击空白是「叠加」，不该减少选择。
+            self.dirty = true;
+            cx.notify();
+            return MouseUpOutcome::None;
         }
         cx.notify();
+        MouseUpOutcome::BlankClick
     }
 
     // ---- 拖出 / 拖入（M2b2） ----
@@ -1786,7 +2279,109 @@ impl FilePanel {
         Ok((first, last, rect))
     }
 
-    fn filter_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<RootView>) {
+    /// 探针 bandDragProbe：等价一次真实框选，只是指针位置由参数生成。
+    ///
+    /// 与鼠标路径共用同一批函数（阈值判定、内容坐标锚点、apply_band、自动滚动），
+    /// 不另写一套几何——否则探针绿了界面还是错的。
+    ///
+    /// from 是列表局部坐标；每一步指针下移 step_px（可为负），每步之后跑一帧自动滚动，
+    /// 因此「拖到视口外 → 内容继续滚 → 选中数继续涨」这条验收可以在无人值守下复现。
+    pub fn probe_band_drag(&mut self, from: (f32, f32), steps: usize, step_px: f32) -> BandDragProbeReport {
+        let scroll = self.scroll_offset();
+        let local = Point {
+            x: from.0,
+            y: from.1,
+        };
+        // 从空白起手：基线是当前选中集，本探针不预先清空（与真实按下同一个语义）。
+        self.band = Some(BandDrag {
+            press_local: local,
+            start_content: Point {
+                x: local.x,
+                y: local.y + scroll,
+            },
+            current_content: Point {
+                x: local.x,
+                y: local.y + scroll,
+            },
+            pointer: local,
+            base: band_base(self.model.selection_snapshot(), false),
+            prev: None,
+            additive: false,
+            from_row: false,
+            moved: false,
+        });
+        let row_height = if self.view_mode == "icons" {
+            self.icon_cell_height.max(1.0)
+        } else {
+            theme::ROW_HEIGHT
+        };
+        let mut report = BandDragProbeReport {
+            start_content_y: local.y + scroll,
+            start_row: ((local.y + scroll) / row_height).floor().max(0.0) as usize,
+            start_screen_y_before: local.y,
+            ..BandDragProbeReport::default()
+        };
+        let total = steps.clamp(1, 4000);
+        let sample_every = (total / 16).max(1);
+        for step in 1..=total {
+            let pointer = Point {
+                x: local.x,
+                y: local.y + step as f32 * step_px,
+            };
+            let scroll_now = self.scroll_offset();
+            let crossed = {
+                let Some(band) = self.band.as_ref() else {
+                    break;
+                };
+                band_threshold_reached(
+                    pointer.x - band.press_local.x,
+                    pointer.y - band.press_local.y,
+                )
+            };
+            let already_moved = self.band.as_ref().map(|band| band.moved).unwrap_or(false);
+            if !already_moved && !crossed {
+                // 阈值内：什么都不做，与真实鼠标完全一致。
+                continue;
+            }
+            report.threshold_crossed = true;
+            if let Some(band) = self.band.as_mut() {
+                band.pointer = pointer;
+                band.current_content = Point {
+                    x: pointer.x,
+                    y: pointer.y + scroll_now,
+                };
+                band.moved = true;
+            }
+            let before_scroll = self.scroll_offset();
+            self.refresh_band_geometry();
+            // 一帧自动滚动：指针在窗外才会真的动。
+            if self.band_autoscroll_tick() && (self.scroll_offset() - before_scroll).abs() > f32::EPSILON {
+                report.auto_scroll_frames += 1;
+            }
+            if step % sample_every == 0 || step == total {
+                report.selected_samples.push(self.model.selected_count());
+            }
+        }
+        let scroll_end = self.scroll_offset();
+        if let Some(band) = self.band.as_ref() {
+            let rect = band.screen_rect(scroll_end);
+            let (first, last) = self.band_row_range(rect);
+            report.first_row = first;
+            report.last_row = last;
+            report.start_content_y = band.start_content.y;
+            report.start_screen_y_after = band.start_content.y - scroll_end;
+        }
+        // 起点行的第二次换算：用的是同一个内容坐标，所以它必须等于 start_row。
+        // 若哪天有人把锚点改回屏幕坐标，这里立刻会不等——这就是这条断言的用处。
+        report.start_row_after = (report.start_content_y / row_height).floor().max(0.0) as usize;
+        report.selected_count = self.model.selected_count();
+        report.scroll_offset = scroll_end;
+        self.band = None;
+        self.dirty = true;
+        report
+    }
+
+    pub(crate) fn filter_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<RootView>) {
         let mut handled = true;
         match event.keystroke.key.as_str() {
             "backspace" => {
@@ -2211,6 +2806,27 @@ impl FilePanel {
         })
     }
 
+    /// Ctrl+Shift+N：在当前目录新建文件夹，走 IFileOperation 队列。
+    ///
+    /// Qt 版先弹一个可输入名字的对话框；本期的 F2 重命名框是唯一的自绘输入控件，
+    /// 把它扩展成通用输入框会把「没有 IME、没有选区」的限制扩散到创建流程，
+    /// 所以这里按 Explorer 的默认名建「新建文件夹」，重名补 (2)/(3)，建完能直接 F2 改名。
+    pub fn create_folder_here(&mut self, cx: &mut Context<RootView>) -> Result<String, String> {
+        let dir = self
+            .path_text()
+            .ok_or_else(|| "当前页签不是文件系统目录".to_string())?;
+        let name = unique_folder_name(Path::new(&dir), "新建文件夹");
+        let target = Path::new(&dir).join(&name);
+        let outcome = file_ops::submit(file_ops::Op::create_folder(dir, name.clone()));
+        self.status_message = Some(match &outcome {
+            Ok(_) => format!("已新建文件夹：{name}"),
+            Err(err) => format!("新建文件夹失败：{err}"),
+        });
+        self.dirty = true;
+        cx.notify();
+        outcome.map(|_| target.to_string_lossy().into_owned())
+    }
+
     /// Alt+Enter：属性对话框。复用 context_menu 的 properties verb（不另造一套 Shell 调用）。
     ///
     /// 为什么用 Task 延后一帧：属性对话框自带模态消息循环，不能在 GPUI 的事件派发里
@@ -2241,6 +2857,23 @@ impl FilePanel {
         })
         .detach();
     }
+}
+
+/// 不撞名的文件夹名：新建文件夹 → 新建文件夹 (2) → (3)…（Explorer 的命名方式）。
+///
+/// 为什么不让 IFileOperation 去撞名：NewItem 不吃 FOF_RENAMEONCOLLISION，
+/// 撞名时 PT_SHELL_EXTENSIONS 的行为是实现细节，自己算一遍是唯一确定的做法。
+fn unique_folder_name(dir: &Path, base: &str) -> String {
+    let mut candidate = base.to_string();
+    let mut index = 2;
+    while dir.join(&candidate).exists() {
+        candidate = format!("{base} ({index})");
+        index += 1;
+        if index > 1000 {
+            break;
+        }
+    }
+    candidate
 }
 
 /// 状态栏文案：IFileOperation 一条操作的结果（成功/取消/失败 + 耗时 + 真实落成的名字）。
@@ -2295,14 +2928,6 @@ fn show_properties(paths: &[String]) -> Result<(), String> {
         }
     };
     bosun_win::context_menu::invoke_queried(id)
-}
-
-fn band_rect(band: &BandDrag) -> (f32, f32, f32, f32) {
-    let x0 = f32::from(band.start.x);
-    let y0 = f32::from(band.start.y);
-    let x1 = f32::from(band.current.x);
-    let y1 = f32::from(band.current.y);
-    (x0.min(x1), y0.min(y1), (x1 - x0).abs(), (y1 - y0).abs())
 }
 
 fn normalize_key(raw: &str) -> String {
@@ -2507,8 +3132,12 @@ pub fn render_pane(
         // 图标列数按**窗格宽度**算：四栏时每格只有 600 宽，不能再用整窗宽。
         let usable = (rect.width - 16.0).max(theme::ICON_CELL_WIDTH);
         panel.icon_cols = (usable / theme::ICON_CELL_WIDTH).floor().max(1.0) as usize;
+        // 列宽会被窗格宽度摊开，单元高度必须跟着实际列宽按 Qt 公式现算：
+        // 写死 92 在窄窗格（列宽被压到 72）里会露出半行，在宽窗格里又浪费 20 DIP。
         panel.icon_cell_width = usable / panel.icon_cols as f32;
+        panel.icon_cell_height = theme::icon_cell_height(panel.icon_cell_width, theme::ICON_SIZE);
         filter_focused = panel.filter_focus.is_focused(window);
+        panel.filter_focused = filter_focused;
     }
 
     let pid_key = SharedString::from(pid);
@@ -2602,8 +3231,11 @@ pub fn render_pane(
         .into_any_element()
     };
 
+    // 框选矩形由**内容坐标**换算回屏幕：自动滚动每推一帧，矩形的顶边就跟着内容一起走，
+    // 起点因此不会漂（Qt 早期拿屏幕 y 当起点，起点行会一路往上跑）。
     let band_overlay = root.panel_for(pid).band.as_ref().map(|band| {
-        let (x, y, width, height) = band_rect(band);
+        let scroll_now = root.panel_for(pid).scroll_offset();
+        let (x, y, width, height) = band.screen_rect(scroll_now);
         div()
             .absolute()
             .left(px(x))
@@ -2639,9 +3271,10 @@ pub fn render_pane(
         if let Some(row) = hover.row {
             let (top, height) = if view_mode == "icons" {
                 let grid_row = row / icon_cols;
+                let cell_height = root.panel_for(pid).icon_cell_height;
                 (
-                    grid_row as f32 * theme::ICON_CELL_HEIGHT - scroll_offset,
-                    theme::ICON_CELL_HEIGHT,
+                    grid_row as f32 * cell_height - scroll_offset,
+                    cell_height,
                 )
             } else {
                 (row as f32 * theme::ROW_HEIGHT - scroll_offset, theme::ROW_HEIGHT)
@@ -2758,15 +3391,29 @@ pub fn render_pane(
                         let pid = pid_key.clone();
                         move |root, event: &MouseDownEvent, window, cx| {
                             root.activate_pane(pid.as_ref(), cx);
+                            // 新手势开始：作废上一轮排着的空白单击（否则它会把刚选的清掉）。
+                            root.begin_pointer_gesture();
                             window.focus(&root.panel_for(pid.as_ref()).list_focus.clone(), cx);
-                            root.panel_mut_for(pid.as_ref()).list_mouse_down(event, window, cx);
+                            let outcome = {
+                                root.panel_mut_for(pid.as_ref())
+                                    .list_mouse_down(event, cx)
+                            };
+                            if outcome == MouseDownOutcome::ClearAllPanes {
+                                // 双击空白只在这里做得到：它要清的是**所有**窗格。
+                                root.clear_all_pane_selections(cx);
+                            }
                         }
                     }),
                 )
                 .on_mouse_move(cx.listener({
                     let pid = pid_key.clone();
                     move |root, event: &MouseMoveEvent, _window, cx| {
-                        root.panel_mut_for(pid.as_ref()).list_mouse_move(event, cx);
+                        let dragging_band =
+                            root.panel_mut_for(pid.as_ref()).list_mouse_move(event, cx);
+                        if dragging_band {
+                            // 指针移出窗格后不会再产生 move 事件，只有 16ms 节拍器能让内容继续滚。
+                            root.ensure_band_autoscroll(pid.as_ref(), cx);
+                        }
                     }
                 }))
                 .on_mouse_up(
@@ -2774,7 +3421,13 @@ pub fn render_pane(
                     cx.listener({
                         let pid = pid_key.clone();
                         move |root, event: &MouseUpEvent, _window, cx| {
-                            root.panel_mut_for(pid.as_ref()).list_mouse_up(event, cx);
+                            let outcome = {
+                                root.panel_mut_for(pid.as_ref()).list_mouse_up(event, cx)
+                            };
+                            if outcome == MouseUpOutcome::BlankClick {
+                                // 空白单击：延迟 250ms 只清本窗格（双击会把它作废）。
+                                root.blank_click_single(pid.as_ref(), cx);
+                            }
                         }
                     }),
                 )
@@ -3659,104 +4312,139 @@ fn render_details_row(
     let type_text = data.type_text.clone();
     let size_text = data.size_text.clone();
     let pid_key = SharedString::from(pid);
+    let active_pane = root.is_active_pane(pid);
+    let hovered = root.panel_for(pid).hover_row == Some(row);
+    let chrome = row_chrome(selected, hovered, active_pane);
 
-    let mut element = div()
+    // 外层只负责 gutter 的左内边距：gutter 里没有可交互元素，
+    // 所以左边缘任何高度上都是"空白区"，可以起手框选（Qt 的行 MouseArea 也是从 gutter 起）。
+    div()
         .id(SharedString::from(format!("file-row-{pid}-{row}")))
         .h(theme::row_height())
         .w_full()
-        .flex()
-        .flex_row()
-        .items_center()
-        .pl(px(12.0))
-        .bg(if selected {
-            theme::row_selected_background()
-        } else {
-            gpui::rgba(0x00000000)
-        })
-        .cursor_pointer()
-        .on_click(cx.listener({
-            let pid = pid_key.clone();
-            move |root, event: &ClickEvent, window, cx| {
-                root.row_clicked_for(pid.as_ref(), row, event, window, cx);
-            }
-        }))
+        .pl(theme::gutter_width())
         .child(
             div()
-                .w(theme::accent_bar_width())
-                .h_full()
-                .flex_shrink_0()
-                .bg(if selected {
-                    theme::accent()
-                } else {
-                    gpui::rgba(0x00000000)
-                }),
-        )
-        .child(icon)
-        .child(
-            div()
+                .id(SharedString::from(format!("file-row-hit-{pid}-{row}")))
+                .relative()
                 .flex_1()
                 .min_w(px(0.0))
-                .pl(px(6.0))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .text_size(px(12.5))
-                .text_color(name_color)
-                .child(name),
-        )
-        .child(
-            div()
-                .w(px(150.0))
-                .flex_shrink_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .text_size(px(12.0))
-                .text_color(if hidden {
-                    theme::text_hidden()
-                } else {
-                    theme::text_secondary()
-                })
-                .child(modified),
-        )
-        .child(
-            div()
-                .w(px(100.0))
-                .flex_shrink_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .text_size(px(12.0))
-                .text_color(if hidden {
-                    theme::text_hidden()
-                } else {
-                    theme::text_tertiary()
-                })
-                .child(type_text),
-        )
-        .child(
-            div()
-                .w(px(90.0))
-                .pr(px(12.0))
-                .flex_shrink_0()
+                .h_full()
                 .flex()
-                .justify_end()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .text_size(px(12.0))
-                .text_color(if hidden {
-                    theme::text_hidden()
-                } else {
-                    theme::text_secondary()
-                })
-                .child(size_text),
-        );
-
-    if !selected {
-        element = element.hover(|style| style.bg(theme::row_hover_background()));
-    }
-    element.into_any_element()
+                .flex_row()
+                .items_center()
+                .cursor_pointer()
+                .on_click(cx.listener({
+                    let pid = pid_key.clone();
+                    move |root, event: &ClickEvent, window, cx| {
+                        root.row_clicked_for(pid.as_ref(), row, event, window, cx);
+                    }
+                }))
+                // 悬停只记「哪一行」这一个事实（颜色由 row_chrome 推）：
+                // 这样截图里的 hover 色与 state.hoverRow 不可能各说各话。
+                .on_hover(cx.listener({
+                    let pid = pid_key.clone();
+                    move |root, hovered: &bool, _window, cx| {
+                        if *hovered {
+                            root.panel_mut_for(pid.as_ref()).hover_enter(row, cx);
+                        } else {
+                            root.panel_mut_for(pid.as_ref()).hover_leave(row, cx);
+                        }
+                    }
+                }))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(0.0))
+                        .w_full()
+                        .h_full()
+                        .bg(chrome.background),
+                )
+                // 左侧 3 DIP 竖条只表达"这一行被选中"，不表达 currentIndex：
+                // 旧线用 currentIndex 驱动它，出现过"条亮着但行没选中、框选也擦不掉"。
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(0.0))
+                        .w(theme::accent_bar_width())
+                        .h_full()
+                        .bg(chrome.accent_bar),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .h_full()
+                        .w_full()
+                        .pl(px(10.0))
+                        .pr(px(30.0))
+                        .child(icon)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .pl(px(6.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(12.5))
+                                .text_color(name_color)
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .w(px(150.0))
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(12.0))
+                                .text_color(if hidden {
+                                    theme::text_hidden()
+                                } else {
+                                    theme::text_secondary()
+                                })
+                                .child(modified),
+                        )
+                        .child(
+                            div()
+                                .w(px(100.0))
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(12.0))
+                                .text_color(if hidden {
+                                    theme::text_hidden()
+                                } else {
+                                    theme::text_tertiary()
+                                })
+                                .child(type_text),
+                        )
+                        .child(
+                            div()
+                                .w(px(90.0))
+                                .pr(px(12.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .justify_end()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(12.0))
+                                .text_color(if hidden {
+                                    theme::text_hidden()
+                                } else {
+                                    theme::text_secondary()
+                                })
+                                .child(size_text),
+                        ),
+                ),
+        )
+        .into_any_element()
 }
 
 fn render_icon_row(
@@ -3768,10 +4456,11 @@ fn render_icon_row(
 ) -> AnyElement {
     let panel = root.panel_for(pid);
     let cell_width = panel.icon_cell_width;
+    let cell_height = panel.icon_cell_height;
     let count = panel.model.row_count();
     let first = grid_row * cols;
     let mut row = div()
-        .h(theme::icon_cell_height())
+        .h(px(cell_height))
         .w_full()
         .flex()
         .flex_row()
@@ -3806,7 +4495,10 @@ fn render_icon_cell(
     };
     let icon = root.thumb_icon(pid, &data.spec, data.is_dir);
     let pid_key = SharedString::from(pid);
-    let mut cell = div()
+    let active_pane = root.is_active_pane(pid);
+    let hovered = root.panel_for(pid).hover_row == Some(index);
+    let chrome = row_chrome(selected, hovered, active_pane);
+    div()
         .id(SharedString::from(format!("file-cell-{pid}-{index}")))
         // 用户要求：大图标格是直角、格子之间要留间距。
         // 宽度里扣掉左右 4px 的 margin，网格列宽计算不用改。
@@ -3818,15 +4510,21 @@ fn render_icon_cell(
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .bg(if selected {
-            theme::row_selected_background()
-        } else {
-            gpui::rgba(0x00000000)
-        })
+        .bg(chrome.background)
         .on_click(cx.listener({
             let pid = pid_key.clone();
             move |root, event: &ClickEvent, window, cx| {
                 root.row_clicked_for(pid.as_ref(), index, event, window, cx);
+            }
+        }))
+        .on_hover(cx.listener({
+            let pid = pid_key.clone();
+            move |root, hovered: &bool, _window, cx| {
+                if *hovered {
+                    root.panel_mut_for(pid.as_ref()).hover_enter(index, cx);
+                } else {
+                    root.panel_mut_for(pid.as_ref()).hover_leave(index, cx);
+                }
             }
         }))
         .child(icon)
@@ -3841,11 +4539,8 @@ fn render_icon_cell(
                 .text_color(name_color)
                 .text_center()
                 .child(name),
-        );
-    if !selected {
-        cell = cell.hover(|style| style.bg(theme::row_hover_background()));
-    }
-    cell.into_any_element()
+        )
+        .into_any_element()
 }
 
 fn icon_block(is_dir: bool, size: f32) -> AnyElement {
