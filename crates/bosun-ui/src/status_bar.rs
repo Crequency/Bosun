@@ -1,9 +1,12 @@
-//! 状态栏：数据目录（`--path` 隔离的可见证据）+ 项目数/选中数/选中总大小
-//! + 外壳状态（窗格/页签/队列/左右下三块的开合）。
+//! 状态栏：**三段式**（toast / 当前路径 / 版本），照 Qt 的 footer 重排。
 //!
-//! 数字与探针同源：文件面板数字来自 `FilePanel::metrics()`，队列数字来自
-//! `bosun_win::file_ops::snapshot()`（与 `state.fileOps` 同一个快照），所以
-//! "界面上看到的"和 `{"cmd":"state"}` 的字段不会各说各话。
+//! 为什么不用原来那条"项目数 · 详情 · 窗格 1 · 页签 2 · 队列 0 · 侧栏 左开…"长文本：
+//! 它把三种不同寿命的信息塞在同一行——操作反馈（几秒就没）、当前位置（随时变）、
+//! 版本（永远不变）——结果是反馈被挤在行尾看不见。Qt 的结论是拆成三段，
+//! 并且把"项目数/选中数"这类统计留给下栏输出，不占状态栏。
+//!
+//! 数据与探针同源：toast 来自 root 的 `toast`（与 `state.toast` 同一对象），
+//! 路径来自活动页签 location，版本来自 `runtime::VERSION`。
 
 use std::time::{Duration, Instant};
 
@@ -11,7 +14,6 @@ use gpui::{
     div, px, AnyElement, InteractiveElement, IntoElement, ParentElement, Rgba, SharedString, Styled,
 };
 
-use crate::file_panel::PanelMetrics;
 use crate::theme;
 
 // ---- footer toast ----
@@ -161,95 +163,51 @@ pub fn render_toast(toast: &Toast, max_chars: usize) -> AnyElement {
         .into_any_element()
 }
 
-/// 外壳状态：由 root 每帧填好再交给状态栏，避免状态栏自己反查视图。
+/// 状态栏三段。Qt 的 footer 也是这三段（toast / 路径 / 版本）：
+///
+/// - 左段 toast：最近一次操作反馈，绿成功 / 红失败；没有 toast 时留空（不写"就绪"占位，
+///   否则每次操作完都会闪一下没意义的字）；
+/// - 中段当前路径：中间省略 + 0.55 透明。路径的区分度常在尾部（盘符/末级目录），
+///   尾部省略等于先丢掉最有用的信息，所以这里用 `elide_middle`；
+/// - 右段版本："Bosun 版本 · GPUI x"。GPUI 版本是产物的一部分，写死在二进制里
+///   而不是运行时探测——探针要能用它断言"跑的是新线"。
 pub struct ShellStatus {
-    pub pane_count: usize,
-    pub tab_count: usize,
-    pub left_visible: bool,
-    pub right_visible: bool,
-    pub panel_visible: bool,
-    pub left_view: String,
-    /// 活动页签类型的 fs / thispc / recycle：状态栏据此换文案（虚拟页签没有"项目"）。
-    pub tab_kind: &'static str,
+    /// 活动窗格的位置，可读形式（fs: 去掉前缀；thispc:/recycle: 保留成页面名）。
+    pub path: SharedString,
+    /// 版本行（右段）。
+    pub version: SharedString,
+    /// 当前 toast（左段）：文案 + 是否失败。
+    pub toast: Option<(String, bool)>,
+    /// 路径段最多显示多少个字符（由窗口宽换算，root 每帧算好）。
+    pub path_chars: usize,
 }
 
-fn open_mark(visible: bool) -> &'static str {
-    if visible {
-        "开"
-    } else {
-        "关"
-    }
-}
+/// 版本行里固定写死的后端部分。改 GPUI 版本必须同步这里（Cargo.toml 锁 `=0.3.0`）。
+pub const BACKEND_LABEL: &str = "GPUI 0.3.0";
 
-pub fn render(
-    mica: bool,
-    data_dir: SharedString,
-    metrics: &PanelMetrics,
-    session_enabled: bool,
-    shell: &ShellStatus,
-) -> AnyElement {
-    let mut summary = format!("{} 个项目", metrics.entry_count);
-    // 上面这段只在 fs 页签有意义；虚拟页签在下面清空。
-    if metrics.model_count != metrics.entry_count {
-        summary.push_str(&format!(" · 显示 {}", metrics.model_count));
-    }
-    if metrics.selected_count > 0 {
-        summary.push_str(&format!(
-            " · {} 项已选 · {}",
-            metrics.selected_count,
-            bosun_core::entry::format_size(metrics.selected_bytes)
-        ));
-    }
-    if metrics.loading {
-        summary.push_str(" · 载入中…");
-    }
-    if let Some(error) = &metrics.error {
-        summary.push_str(&format!(" · {error}"));
-    }
-
-    // 虚拟页签（此电脑/回收站）没有"项目/视图"这些概念：文案换成页面名，
-    // 否则状态栏会对着一个驱动器列表说"0 个项目 · 详情"。
-    let virtual_page = match shell.tab_kind {
-        "thispc" => Some("此电脑"),
-        "recycle" => Some("回收站"),
-        _ => None,
-    };
-    // 虚拟页签没有「项目」可言：正文不写摘要，页面名由 mode 那一段承担。
-    if virtual_page.is_some() {
-        summary.clear();
-    }
-    let mode = match virtual_page {
-        Some(page) => page,
-        None => {
-            if metrics.view_mode == "icons" {
-                "大图标"
+/// 三段式状态栏。
+pub fn render(mica: bool, shell: &ShellStatus) -> AnyElement {
+    let toast_segment = match &shell.toast {
+        Some((text, failed)) => {
+            let color = if *failed {
+                ToastKind::Error.color()
             } else {
-                "详情"
-            }
+                ToastKind::Success.color()
+            };
+            div()
+                .flex_shrink_0()
+                .max_w(px(320.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(
+                    div()
+                        .text_color(color)
+                        .child(SharedString::from(elide_middle(text, 24))),
+                )
+                .into_any_element()
         }
+        None => div().flex_shrink_0().into_any_element(),
     };
-    // 拖放结果（复制/移动 + 重名改名）在这里露出来；它是最近一次操作的状态，
-    // 下一次拖放覆盖，不参与会话持久化。
-    if let Some(message) = &metrics.status_message {
-        summary.push_str(&format!(" · {message}"));
-    }
-    let queue = bosun_win::file_ops::snapshot();
-    let queued = queue.pending + usize::from(queue.running.is_some());
-    // 左栏三个视图（会话里存 nav/thispc/recycle 三个槽位，见 root.rs 的映射）。
-    let left_view = match shell.left_view.as_str() {
-        "thispc" => "此电脑",
-        "recycle" => "快速访问",
-        _ => "目录树",
-    };
-    let right = format!(
-        "{summary} · {mode} · 窗格 {} · 页签 {} · 队列 {queued} · 侧栏 左{}({left_view}) 右{} 下{}{}",
-        shell.pane_count,
-        shell.tab_count,
-        open_mark(shell.left_visible),
-        open_mark(shell.right_visible),
-        open_mark(shell.panel_visible),
-        if session_enabled { "" } else { " · 会话隔离" }
-    );
 
     div()
         .id("status-bar")
@@ -257,20 +215,33 @@ pub fn render(
         .flex()
         .flex_row()
         .items_center()
-        .justify_between()
         .gap_2()
         .px(px(12.0))
         .bg(theme::status_bar_background(mica))
         .text_size(px(12.0))
         .text_color(theme::text_secondary())
+        // 三段按"左固定 / 中弹性 / 右固定"排。中段必须 min_w(0)：否则长路径会把
+        // 右段的版本挤出窗口（flex 的默认 min-width 是内容宽）。
+        .child(toast_segment)
         .child(
             div()
+                .flex_1()
                 .min_w(px(0.0))
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .text_ellipsis()
-                .child(data_dir),
+                // 0.55 透明：路径是"我在哪"的旁证，不该和选中数一样抢视线（Qt 同值）。
+                .opacity(0.55)
+                .child(SharedString::from(elide_middle(
+                    &shell.path,
+                    shell.path_chars.max(8),
+                ))),
         )
-        .child(div().whitespace_nowrap().child(right))
+        .child(
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_color(theme::text_secondary())
+                .child(shell.version.clone()),
+        )
         .into_any_element()
 }

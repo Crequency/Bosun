@@ -40,6 +40,13 @@
 //!                                                 -> {"ok":true,"result":{count,effect,paths,ms}}
 //!   {"cmd":"clipboard","action":"get"}            -> {"ok":true,"result":{count,paths,effect,effectReported,...}}
 //!   {"cmd":"paste"}                               -> {"ok":true,"result":{effect,count,opIds,target,ms}}
+//!   {"cmd":"shell","action":"toggleSidebar","target":"left|right"}
+//!   {"cmd":"shell","action":"setWidth","target":"left|right","value":320}
+//!   {"cmd":"shell","action":"clickTab","view":"tree"}      -> 与真实页签点击同一条处理器
+//!   {"cmd":"shell","action":"clickTool","view":"preview"}  -> 图标栏工具（内容区开合）
+//!   {"cmd":"shell","action":"captionHover","target":"close"} // auto|none|min|max|close
+//!   {"cmd":"shell","action":"hittest","x":4,"y":4}        -> 真实 WM_NCHITTEST 返回值
+//!   {"cmd":"shell","action":"close"}                      -> 走真实关闭路径（会退出）
 //!   {"cmd":"layout","action":"toggle","target":"left|right|panel"}
 //!                                                 -> {"ok":true,"result":{left,right,panel,paneCount,...}}
 //!   {"cmd":"layout","action":"size","target":"left","value":320}
@@ -75,7 +82,9 @@ use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedSender;
 use futures::StreamExt;
-use gpui::{px, size, AnyWindowHandle, AppContext, AsyncApp, Context, Window, WindowHandle};
+use gpui::{
+    px, size, AnyWindowHandle, AppContext, AsyncApp, Context, Entity, Window, WindowHandle,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use windows::core::PCWSTR;
@@ -208,6 +217,16 @@ pub enum UiCommand {
         action: String,
         target: String,
         value: Option<f64>,
+        respond: Responder,
+    },
+    /// P3：侧栏语义 + 窗口观感（图标栏开合 / 宽度 / caption 悬停 / 命中测试）。
+    Shell {
+        action: String,
+        target: String,
+        value: Option<f64>,
+        view: Option<String>,
+        x: Option<i32>,
+        y: Option<i32>,
         respond: Responder,
     },
     /// M3a：命令面板（打开/关闭/执行第 N 项）。
@@ -492,6 +511,21 @@ pub enum Request {
     #[serde(rename = "focusPane")]
     FocusPane {
         pane: String,
+    },
+    /// P3：侧栏语义 + 窗口观感。hittest 用 x/y（客户区物理像素）；
+    /// clickTab / clickTool 用 view；其余用 target/value。
+    Shell {
+        action: String,
+        #[serde(default)]
+        target: String,
+        #[serde(default)]
+        value: Option<f64>,
+        #[serde(default)]
+        view: Option<String>,
+        #[serde(default)]
+        x: Option<i32>,
+        #[serde(default)]
+        y: Option<i32>,
     },
     /// P1：走真实按下/松开路径的点击（x/y 是列表局部坐标）。
     #[serde(rename = "clickProbe")]
@@ -1024,6 +1058,46 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 commands,
             )
         }
+        Request::Shell {
+            action,
+            target,
+            value,
+            view,
+            x,
+            y,
+        } => {
+            let action = action.trim().to_ascii_lowercase();
+            if !matches!(
+                action.as_str(),
+                "togglesidebar"
+                    | "toggle"
+                    | "setwidth"
+                    | "clicktab"
+                    | "clicktool"
+                    | "captionhover"
+                    | "hittest"
+                    | "close"
+            ) {
+                return error_json(format!(
+                    "shell action must be toggleSidebar|setWidth|clickTab|clickTool|captionHover|hittest|close, got {action}"
+                ));
+            }
+            if action == "setwidth" && value.is_none() {
+                return error_json("shell setWidth needs value");
+            }
+            dispatch(
+                |respond| UiCommand::Shell {
+                    action,
+                    target,
+                    value,
+                    view,
+                    x,
+                    y,
+                    respond,
+                },
+                commands,
+            )
+        }
         Request::Palette {
             action,
             mode,
@@ -1215,8 +1289,25 @@ pub async fn pump(
 ) {
     let window: AnyWindowHandle = window.into();
 
+    // P3：先采壁纸亮度再建第一帧。surfaceAlpha 决定所有面板的 alpha，
+    // 晚一步设就会有一帧"按默认 0.50 画"的闪烁。
+    sample_wallpaper(&runtime);
+
+    // P3：补 8 DIP 缩放边框（GPUI 只算上边那一小条，左右下仍是系统的 1px）。
+    let installed = cx
+        .update_window(window, |_, window, _| {
+            hwnd_of(window)
+                .map(bosun_win::window_chrome::install_hittest)
+                .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    runtime.set_resize_border_installed(installed);
+
     apply_background(cx, window, &runtime);
     refresh_metrics(cx, window, &runtime);
+
+    start_caption_poll(cx, window, runtime.clone());
+    register_close_fade(cx, window);
 
     // 用户点窗口关闭按钮时不走 quit 命令，所以收尾挂在这里：右键菜单的 COM 对象与宿主
     // 窗口必须在进程退出前释放 —— 第三方 IContextMenu 在退出路径上 Release 会阻塞
@@ -1247,6 +1338,10 @@ pub async fn pump(
                 // toast 与界面同源：2800ms 的定时器一摘掉它，这里立刻读到 null。
                 if let Ok(toast) = run_root(cx, window, |root, _window, _cx| root.toast_json()) {
                     runtime.set_toast(toast);
+                }
+                // P3 的侧栏/窗口观感快照：state.sidebar / widthReady / captionHover 走这里。
+                if let Ok(shell) = run_root(cx, window, |root, _window, _cx| root.shell_state()) {
+                    runtime.set_shell_state(shell);
                 }
                 let _ =
                     respond.send(json!({ "ok": true, "state": runtime.snapshot() }).to_string());
@@ -1501,6 +1596,28 @@ pub async fn pump(
                 }) {
                     Ok(Ok(value)) => result_json(value),
                     Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::Shell {
+                action,
+                target,
+                value,
+                view,
+                x,
+                y,
+                respond,
+            } => {
+                let reply = match action.as_str() {
+                    // 命中测试与关闭都必须在窗口线程上做（SendMessage / PostMessage）。
+                    "hittest" => shell_hittest(cx, window, x.unwrap_or(0), y.unwrap_or(0)),
+                    "close" => shell_close(cx, window),
+                    _ => match run_root(cx, window, |root, _window, cx| {
+                        root.probe_shell(&action, &target, value, view.as_deref(), cx)
+                    }) {
+                        Ok(Ok(value)) => result_json(value),
+                        Ok(Err(err)) | Err(err) => error_json(err),
+                    },
                 };
                 let _ = respond.send(reply);
             }
@@ -1835,6 +1952,166 @@ fn apply_background(cx: &mut AsyncApp, window: AnyWindowHandle, runtime: &Runtim
     });
 }
 
+
+/// P3：启动时采样壁纸亮度 → surfaceAlpha。
+///
+/// 失败（纯色壁纸 / 解码不了 / SPI 拒绝）时回落 0.50，并把 `source: "unknown"` 写进
+/// state：这样「0.5 是默认值」和「采样成功但恰好 0.5」在断言里分得开。
+fn sample_wallpaper(runtime: &RuntimeState) {
+    let sample = bosun_win::wallpaper::sample();
+    let (alpha, wallpaper) = match &sample {
+        Some(sample) => (
+            sample.surface_alpha,
+            json!({
+                "path": sample.path,
+                "luminance": sample.luminance,
+                "surfaceAlpha": sample.surface_alpha,
+                "source": sample.source,
+            }),
+        ),
+        None => (
+            bosun_win::wallpaper::ALPHA_UNKNOWN,
+            json!({
+                "path": Value::Null,
+                "luminance": Value::Null,
+                "surfaceAlpha": bosun_win::wallpaper::ALPHA_UNKNOWN,
+                "source": "unknown",
+            }),
+        ),
+    };
+    bosun_ui::theme::set_surface_alpha(alpha);
+    eprintln!("[bosun] wallpaper: {wallpaper}");
+    runtime.set_wallpaper(wallpaper);
+}
+
+/// P3：caption 悬停的 60ms 采样循环。
+///
+/// 为什么只能轮询：caption 按钮在 NC 区，GPUI 的 enter/leave 与元素级 hover 都不会触发
+/// （见 titlebar 模块头）。采样本身是一条 GetCursorPos + WindowFromPoint，成本可以忽略；
+/// 60ms 的间隔足以跟上人手移动，也不会让空转的窗口一直唤醒 CPU。
+fn start_caption_poll(
+    cx: &mut AsyncApp,
+    window: AnyWindowHandle,
+    runtime: std::sync::Arc<RuntimeState>,
+) {
+    cx.spawn(async move |cx: &mut AsyncApp| loop {
+        let sampled = cx.update_window(window, |_, window, _| {
+            hwnd_of(window).and_then(bosun_win::window_chrome::caption_hover)
+        });
+        let sampled = match sampled {
+            Ok(value) => value,
+            // 窗口没了：循环自己退出，不要留一条永远失败的采样。
+            Err(_) => break,
+        };
+        runtime.record_caption_poll();
+        let _ = run_root(cx, window, |root, _window, cx| {
+            root.set_caption_hover(sampled, cx)
+        });
+        cx.background_executor()
+            .timer(Duration::from_millis(bosun_ui::theme::CAPTION_POLL_MS))
+            .await;
+    })
+    .detach();
+}
+
+/// P3：关闭过渡（Qt 的 130ms 淡出）。
+///
+/// 做法：首次 close 被 `on_window_should_close` 拦下（返回 false），起一个 16ms 的淡出循环；
+/// 淡完再投一次 WM_CLOSE，这次放行。
+///
+/// 为什么用 **Entity** 而不是 `AnyWindowHandle::update`：窗口关闭消息是在平台消息循环里
+/// 派发的，此刻窗口可能正被 `update_window_erased` 从 map 里取出（实测报 `window not found`），
+/// 于是这一条整段失效、窗口秒关。Entity 的 update 只碰实体表，不依赖窗口 map。
+fn register_close_fade(cx: &mut AsyncApp, handle: AnyWindowHandle) {
+    let _ = cx.update_window(handle, |root_view, window, cx| {
+        let hwnd = hwnd_of(window);
+        let entity: Option<Entity<RootView>> = root_view.downcast::<RootView>().ok();
+        window.on_window_should_close(cx, move |_window, cx| {
+            let Some(entity) = entity.clone() else {
+                return true;
+            };
+            // 已在淡出 / 视图没了：放行，让窗口真的关掉。
+            if entity.update(cx, |root, cx| root.begin_close(cx)) {
+                return true;
+            }
+            let Some(hwnd) = hwnd else {
+                return true;
+            };
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                // 进度按**真实时间**算，不按拍数：GPUI 的定时器分辨率会随帧率浮动，
+                // 按拍数整数累加实测能拖成 400ms+。按 elapsed 算就永远是 130ms。
+                let started = Instant::now();
+                loop {
+                    let progress = (started.elapsed().as_millis() as f32
+                        / bosun_ui::theme::CLOSE_FADE_MS)
+                        .min(1.0);
+                    let _ = entity.update(cx, |root, cx| root.set_close_progress(progress, cx));
+                    if progress >= 1.0 {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(10))
+                        .await;
+                }
+                // 淡完再投一次 WM_CLOSE：这一次 begin_close 已返回 true，钩子放行。
+                let handle = windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void);
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        Some(handle),
+                        windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                        windows::Win32::Foundation::WPARAM(0),
+                        windows::Win32::Foundation::LPARAM(0),
+                    );
+                }
+            })
+            .detach();
+            false
+        });
+    });
+}
+
+/// P3：读一次真实的 WM_NCHITTEST 返回值（探针断言 8 DIP 边框与 caption 优先级）。
+fn shell_hittest(cx: &mut AsyncApp, window: AnyWindowHandle, x: i32, y: i32) -> String {
+    let result = cx.update_window(window, |_, window, _| {
+        let hwnd = hwnd_of(window)?;
+        let code = bosun_win::window_chrome::hittest_probe(hwnd, x, y)?;
+        Some((code, bosun_win::window_chrome::hittest_name(code)))
+    });
+    match result {
+        Ok(Some((code, hit))) => result_json(json!({
+            "x": x,
+            "y": y,
+            "result": code,
+            "hit": hit,
+        })),
+        Ok(None) => error_json("hittest failed"),
+        Err(err) => error_json(format!("window is gone: {err}")),
+    }
+}
+
+/// P3：走真实关闭路径（等价于点 caption 关闭按钮）。
+///
+/// 投 WM_CLOSE 而不是直接 remove_window：这样 should_close 钩子会拦下第一次并播淡出，
+/// 探针才能真正测到关闭过渡，而不是绕过它。
+fn shell_close(cx: &mut AsyncApp, window: AnyWindowHandle) -> String {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+
+    let posted = cx
+        .update_window(window, |_, window, _| {
+            let Some(hwnd) = hwnd_of(window) else {
+                return false;
+            };
+            let handle = windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void);
+            unsafe { PostMessageW(Some(handle), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok()
+        })
+        .unwrap_or(false);
+    if posted {
+        result_json(json!({ "closing": true }))
+    } else {
+        error_json("close failed")
+    }
+}
 /// 刷新 state 依赖的几何：逻辑像素来自 GPUI，物理像素来自 GetWindowRect。
 fn refresh_metrics(cx: &mut AsyncApp, window: AnyWindowHandle, runtime: &RuntimeState) {
     let _ = cx.update_window(window, |_, window, _| {

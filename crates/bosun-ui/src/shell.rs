@@ -1,8 +1,17 @@
-//! 工作区外壳：左侧栏 / 右侧栏 / 下栏，以及它们的分隔条。
+//! 工作区外壳：左侧栏 / 右侧栏（含常驻图标栏）/ 下栏，以及它们的分隔条。
 //!
 //! 宽度与可见性的真值在 bosun_core::ShellLayout 里（可被自检覆盖），这里只画。
 //! 所有尺寸由 root 在 render 里算好后传进来：外壳与中央分栏区必须用同一份视口尺寸，
 //! 否则拖动分隔条时两边的"可用宽度"会互相打架。
+//!
+//! P3 的侧栏语义（Qt `RightSidebar.qml` + 设计意图 #7「边栏开关就是工具图标本身」）：
+//! - **右栏常驻 36 DIP 图标栏**：点已激活的工具图标 = 收起内容区，点别的 = 切换并展开。
+//!   不设独立开关按钮——收起之后图标还在，永远有点得回来的地方。
+//! - **左栏没有图标栏**：它的开关是三个视图页签本身（点已激活页签 = 收起，
+//!   点别的 = 切换并展开），所以左栏收起后是整条消失，不留空条。
+//! - **宽度语义**：右栏总宽 = 36 + 内容宽；内容 min 150 / max min(720, 窗宽×60%)。
+//! - **收起 = 三宽度一起收 0**（`SidebarWidths::COLLAPSED`）：Qt 的 SplitView 在
+//!   `visible: false` 时不会把子项摘掉，只收 preferred 会留一条空条。
 
 use bosun_core::{ShellTarget, SPLITTER_SIZE};
 use gpui::{
@@ -22,6 +31,127 @@ pub const LEFT_VIEWS: [(&str, &str); 3] = [
 ];
 /// 下栏的两个页签。
 pub const BOTTOM_TABS: [(&str, &str); 2] = [("output", "输出"), ("queue", "队列")];
+
+/// 右侧图标栏的工具表。目前只有预览一项（M4 接 WebView2）。
+///
+/// 用数组而不是写死一个按钮：Qt 同样是"往 tools 里追一项、往 StackLayout 里加一个内容项"，
+/// 后续加属性/版本历史/终端不该动这一层的结构。
+pub const RIGHT_TOOLS: [(&str, &str); 1] = [("preview", "预览")];
+
+/// 侧栏两侧：左栏只有内容，右栏多一条常驻图标栏。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarSide {
+    Left,
+    Right,
+}
+
+impl SidebarSide {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+
+    /// 这一侧的常驻图标栏宽度：右栏 36，左栏没有。
+    pub fn rail_width(self) -> f32 {
+        match self {
+            Self::Left => 0.0,
+            Self::Right => theme::SHELL_RAIL_WIDTH,
+        }
+    }
+}
+
+/// 侧栏内容列的"三宽度"（preferred / min / max）。
+///
+/// 为什么保留这个概念：Qt 的 SplitView 必须同时写三个宽度才能真的收掉，
+/// 只写 preferred 会留一条空条。GPUI 里宽度是我们自己给的，但这三个数仍是
+/// "这一侧能占多宽"的唯一口径——渲染读 preferred，state 拿 min/max 断言，
+/// 收起时三个必须同时为 0（自检就是钉这个）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SidebarWidths {
+    pub preferred: f32,
+    pub min: f32,
+    pub max: f32,
+}
+
+impl SidebarWidths {
+    /// 收起态：三个宽度一起归零。
+    pub const COLLAPSED: Self = Self {
+        preferred: 0.0,
+        min: 0.0,
+        max: 0.0,
+    };
+
+    pub fn is_collapsed(&self) -> bool {
+        self.preferred == 0.0 && self.min == 0.0 && self.max == 0.0
+    }
+}
+
+/// 右栏内容宽的范围：min 150 / max min(720, 窗宽×60%)。
+///
+/// 窄窗时 `窗宽×60%` 可能小于 150（720 宽的小窗给 150 就是 20%），
+/// 那就以下限为准——否则 clamp 的 min > max 会 panic，内容区也会窄到不可用。
+pub fn right_content_range(window_width: f32) -> (f32, f32) {
+    let max = (window_width * theme::RIGHT_CONTENT_MAX_RATIO).min(theme::RIGHT_CONTENT_MAX);
+    (theme::RIGHT_CONTENT_MIN, max.max(theme::RIGHT_CONTENT_MIN))
+}
+
+/// 右栏内容宽夹取。探针、拖分隔条、渲染前都走它，不存在绕过的口子。
+pub fn clamp_right_content(value: f32, window_width: f32) -> f32 {
+    let (min, max) = right_content_range(window_width);
+    if !value.is_finite() {
+        return min;
+    }
+    value.clamp(min, max)
+}
+
+/// 一侧的宽度真值。`content` 是**内容列**宽度：左栏就是整条，右栏不含 rail。
+pub fn sidebar_widths(
+    side: SidebarSide,
+    visible: bool,
+    content: f32,
+    window_width: f32,
+) -> SidebarWidths {
+    if !visible {
+        return SidebarWidths::COLLAPSED;
+    }
+    match side {
+        SidebarSide::Left => {
+            let min = bosun_core::layout::LEFT_WIDTH_MIN as f32;
+            let max = bosun_core::layout::LEFT_WIDTH_MAX as f32;
+            let preferred = if content.is_finite() {
+                content.clamp(min, max)
+            } else {
+                min
+            };
+            SidebarWidths {
+                preferred,
+                min,
+                max,
+            }
+        }
+        SidebarSide::Right => {
+            let (min, max) = right_content_range(window_width);
+            SidebarWidths {
+                preferred: clamp_right_content(content, window_width),
+                min,
+                max,
+            }
+        }
+    }
+}
+
+/// 这一侧在横向布局里实际占的宽度（含常驻 rail；收起时右栏仍占 rail）。
+pub fn sidebar_total_width(
+    side: SidebarSide,
+    visible: bool,
+    content: f32,
+    window_width: f32,
+) -> f32 {
+    let widths = sidebar_widths(side, visible, content, window_width);
+    side.rail_width() + widths.preferred
+}
 
 fn placeholder(title: &str, hint: &str) -> AnyElement {
     div()
@@ -49,11 +179,14 @@ fn placeholder(title: &str, hint: &str) -> AnyElement {
         .into_any_element()
 }
 
-/// 左侧栏：三个视图按钮 + 折叠按钮 + 占位内容。
+/// 左侧栏：三个视图按钮（页签本身就是开关）+ 正文。
+///
+/// 与 Qt 一致的点击语义：点**已激活**的页签收起整条左栏，点别的页签切换并展开。
+/// 所以这里没有独立的折叠按钮——那个按钮会让"图标/页签就是开关"这条设计出现两个入口。
 pub fn left_sidebar(root: &mut RootView, width: f32, cx: &mut Context<RootView>) -> AnyElement {
     let mica = root.mica();
 
-    // 三个视图按钮 + 折叠按钮。当前视图的高亮来自 shell.left.view（会话里的槽位值），
+    // 当前视图的高亮来自 shell.left.view（会话里的槽位值），
     // 与探针 state.leftView 同源（映射在 root.rs 的 view_of_session）。
     let current = crate::root::view_of_session(&root.shell.left.view);
     let mut header = div()
@@ -90,30 +223,13 @@ pub fn left_sidebar(root: &mut RootView, width: f32, cx: &mut Context<RootView>)
                 .cursor_pointer()
                 .hover(|style| style.bg(theme::row_hover_background()))
                 .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
-                    root.set_left_view(key, cx);
+                    // 页签即开关：已激活的那一个再点一次就收起整条左栏。
+                    root.click_left_tab(key, cx);
                 }))
                 .child(SharedString::from(label)),
         );
     }
-    header = header.child(div().flex_1()).child(
-        div()
-            .id("left-sidebar-collapse")
-            .w(px(20.0))
-            .h(px(20.0))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_sm()
-            .text_size(px(12.0))
-            .text_color(theme::text_secondary())
-            .cursor_pointer()
-            .hover(|style| style.bg(theme::row_hover_background()))
-            .on_click(cx.listener(|root, _event: &ClickEvent, _window, cx| {
-                root.toggle_shell(ShellTarget::Left, cx);
-            }))
-            .child(SharedString::from("«")),
-    );
+    header = header.child(div().flex_1());
 
     // 正文交给左栏模块按当前视图渲染；三个视图各自的滚动位置由它持有。
     let body = crate::left_sidebar::render(root, cx);
@@ -132,59 +248,141 @@ pub fn left_sidebar(root: &mut RootView, width: f32, cx: &mut Context<RootView>)
         .into_any_element()
 }
 
-/// 右侧栏：预览占位（M4 换成 WebView2 面）。
-pub fn right_sidebar(root: &mut RootView, width: f32, cx: &mut Context<RootView>) -> AnyElement {
-    let mica = root.mica();
-    let header = div()
-        .id("right-sidebar-header")
-        .h(theme::shell_header_height())
+/// 一个图标栏按钮：30×30 的命中区，选中态画在按钮外框上。
+///
+/// 图标不用字体字符（三种视图的驱动/文件夹图标已经证明字体字形在不同机器上会缺字），
+/// 而是两个嵌套方块画一个"右侧分栏"的示意：外框 + 右侧实心列 = 预览面板。
+fn rail_button(
+    tool: &'static str,
+    active: bool,
+    expanded: bool,
+    cx: &mut Context<RootView>,
+) -> AnyElement {
+    // 选中态只在内容区展开时亮：收起后图标是"我还能点回来"的入口，亮着会让人以为内容还在。
+    let highlighted = active && expanded;
+    div()
+        .id(SharedString::from(format!("rail-tool-{tool}")))
+        .w(px(30.0))
+        .h(px(30.0))
         .flex_shrink_0()
         .flex()
-        .flex_row()
         .items_center()
-        .justify_between()
-        .px(px(8.0))
+        .justify_center()
+        .rounded(px(4.0))
+        .bg(if highlighted {
+            theme::rail_active_background()
+        } else {
+            gpui::rgba(0x00000000)
+        })
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::row_hover_background()))
+        .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
+            root.click_right_tool(tool, cx);
+        }))
         .child(
             div()
-                .text_size(px(11.0))
-                .text_color(theme::text_secondary())
-                .child(SharedString::from("预览")),
-        )
-        .child(
-            div()
-                .id("right-sidebar-collapse")
-                .w(px(20.0))
-                .h(px(20.0))
-                .flex_shrink_0()
+                .w(px(15.0))
+                .h(px(15.0))
                 .flex()
-                .items_center()
-                .justify_center()
-                .rounded_sm()
-                .text_size(px(12.0))
-                .text_color(theme::text_secondary())
-                .cursor_pointer()
-                .hover(|style| style.bg(theme::row_hover_background()))
-                .on_click(cx.listener(|root, _event: &ClickEvent, _window, cx| {
-                    root.toggle_shell(ShellTarget::Right, cx);
-                }))
-                .child(SharedString::from("»")),
-        );
+                .flex_row()
+                .rounded(px(2.0))
+                .border_1()
+                .border_color(if highlighted {
+                    theme::accent()
+                } else {
+                    theme::text_secondary()
+                })
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .w(px(5.0))
+                        .h_full()
+                        .bg(if highlighted {
+                            theme::accent()
+                        } else {
+                            theme::text_secondary()
+                        }),
+                ),
+        )
+        .into_any_element()
+}
 
-    div()
-        .id("right-sidebar")
-        .w(px(width))
+/// 右侧栏：内容区（可收起）+ 常驻的 36 DIP 图标栏。
+///
+/// rail 放在**窗口最右侧**（RowLayout 的内容在前、rail 在后），与 Qt 一致：
+/// 收起后接近窗口边缘的那一条永远在，点一下就能把内容区拉回来。
+pub fn right_sidebar(
+    root: &mut RootView,
+    content_width: f32,
+    expanded: bool,
+    cx: &mut Context<RootView>,
+) -> AnyElement {
+    let mica = root.mica();
+    let active_tool = RIGHT_TOOLS
+        .iter()
+        .map(|(key, _)| *key)
+        .find(|key| *key == root.shell.right.view.as_str())
+        .unwrap_or("preview");
+
+    let mut rail = div()
+        .id("right-rail")
+        .w(px(theme::SHELL_RAIL_WIDTH))
         .h_full()
         .flex_shrink_0()
         .flex()
         .flex_col()
+        .items_center()
+        .pt(px(8.0))
+        .gap(px(2.0))
+        // rail 比内容区深一档：Qt 用 Qt.rgba(0,0,0,0.14) 压在面板色上。
+        .bg(gpui::rgba(0x00000024));
+    for (key, _title) in RIGHT_TOOLS {
+        rail = rail.child(rail_button(key, active_tool == key, expanded, cx));
+    }
+
+    let content = if expanded {
+        let header = div()
+            .id("right-sidebar-header")
+            .h(theme::shell_header_height())
+            .flex_shrink_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .px(px(8.0))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme::text_secondary())
+                    .child(SharedString::from("预览")),
+            );
+        div()
+            .id("right-sidebar-content")
+            .w(px(content_width))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .bg(theme::sidebar_background(mica))
+            .child(header)
+            .child(placeholder("预览面板", "M4 接入 WebView2：文档 / 图片 / 媒体预览"))
+            .into_any_element()
+    } else {
+        // 收起时**什么都不画**：宽度一起收 0，绝不留一条空条（Qt 的坑）。
+        div().w(px(0.0)).h_full().into_any_element()
+    };
+
+    div()
+        .id("right-sidebar")
+        .h_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_row()
         .overflow_hidden()
-        .bg(theme::sidebar_background(mica))
-        .child(header)
-        .child(placeholder("预览面板", "M4 接入 WebView2：文档 / 图片 / 媒体预览"))
+        .child(content)
+        .child(rail)
         .into_any_element()
 }
 
-/// 下栏：输出 / 队列两个页签。
 pub fn bottom_panel(root: &mut RootView, height: f32, cx: &mut Context<RootView>) -> AnyElement {
     let mica = root.mica();
     let active = root.shell.panel.active_tab.min(BOTTOM_TABS.len() - 1);

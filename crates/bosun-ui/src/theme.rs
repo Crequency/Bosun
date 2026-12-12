@@ -2,13 +2,39 @@
 //!
 //! 数值直接取自旧线 QML（`#1b1b1b` / `#151515` / `#2f4d76` / `#4c9aff` 等），
 //! 目的是新线截图能与旧基线直接对比；等 M5 做设置窗口时再抽成主题表。
+//!
+//! P3 起有一类数值**不在本文件定义**：caption 按钮 46×48、标题栏 48、缩放边框 8 DIP。
+//! 它们的命中判定在 `bosun_win::window_chrome`（窗口过程在那边），如果这里再抄一份，
+//! "画出来的按钮"和"点得到的按钮"迟早错位。所以这里只做转发。
 
 use gpui::{px, rgb, rgba, Pixels, Rgba};
 
 /// 标题栏高度（逻辑像素）。旧线 QML 的 captionRow 也是 48。
-pub const TITLEBAR_HEIGHT: f32 = 48.0;
+pub const TITLEBAR_HEIGHT: f32 = bosun_win::window_chrome::TITLEBAR_HEIGHT_DIP;
 /// 标题栏按钮宽度：48 高配 46 宽，和 Win11 原生 caption 按钮的比例一致。
-pub const CAPTION_BUTTON_WIDTH: f32 = 46.0;
+pub const CAPTION_BUTTON_WIDTH: f32 = bosun_win::window_chrome::CAPTION_BUTTON_WIDTH_DIP;
+/// 窗口四边缩放热区（DIP）：命中在 `bosun_win::window_chrome`，这里只给界面/探针引用。
+pub const RESIZE_BORDER_DIP: f32 = bosun_win::window_chrome::RESIZE_BORDER_DIP;
+/// caption 悬停采样间隔（毫秒）：NC 区收不到 enter/leave，只能轮询。
+pub const CAPTION_POLL_MS: u64 = bosun_win::window_chrome::CAPTION_POLL_MS;
+/// 关闭过渡时长（毫秒）：Qt 的 130ms 淡出。
+pub const CLOSE_FADE_MS: f32 = 130.0;
+
+// ---- P3 侧栏语义（Qt RightSidebar.qml 的进退场规则） ----
+
+/// 右侧工具图标栏宽度（DIP）。**常驻**：收起只收内容区，图标本身就是开关。
+pub const SHELL_RAIL_WIDTH: f32 = 36.0;
+/// 右栏内容宽下限（DIP）。再窄预览区什么都放不下。
+pub const RIGHT_CONTENT_MIN: f32 = 150.0;
+/// 右栏内容宽上限（DIP）：窗宽 60% 与 720 取小。
+pub const RIGHT_CONTENT_MAX: f32 = 720.0;
+/// 右栏内容宽占窗宽的比重上限。
+pub const RIGHT_CONTENT_MAX_RATIO: f32 = 0.6;
+/// 首帧布局完成后多久才允许把侧栏宽度写回会话（毫秒）。
+/// Qt 踩过的坑：首帧布局把 minimumWidth 当用户拖动结果写盘，从此锁死在最窄。
+pub const SHELL_WIDTH_GATE_MS: u64 = 700;
+/// 拖动分隔条停手多久才落盘（毫秒）。拖动中每帧只改内存。
+pub const SHELL_WIDTH_COMMIT_MS: u64 = 400;
 /// 状态栏高度。
 pub const STATUS_BAR_HEIGHT: f32 = 26.0;
 /// 文件面板顶部工具条（路径 + 过滤框）。
@@ -172,6 +198,29 @@ pub fn shell_header_height() -> Pixels {
     px(SHELL_HEADER_HEIGHT)
 }
 
+/// 当前生效的 surfaceAlpha（0.35–0.65）。
+///
+/// 真值在 `bosun_win::wallpaper` 的原子变量里：启动时采样一次壁纸亮度就算完，
+/// 界面每帧只读。放那边是因为公式与 SPI 调用都属平台层，bosun-ui 不该再有一份。
+pub fn surface_alpha() -> f32 {
+    bosun_win::wallpaper::surface_alpha()
+}
+
+/// 写入启动采样结果（`RootView` 与 state 都读同一个值）。
+pub fn set_surface_alpha(value: f32) {
+    bosun_win::wallpaper::set_surface_alpha(value);
+}
+
+/// 不透明底色（0xRRGGBB）+ 运行时 alpha → 半透明色。
+///
+/// 早先这些底色是 `rgba(0x1b1b1bcc)` 这样的字面量。P3 起 alpha 是变量
+/// （壁纸越亮，面板越不透明），所以必须现算——写死任何一个字节
+/// 都等于把"按壁纸亮度调透明度"这条设计废掉。
+fn translucent(hex: u32, alpha: f32) -> Rgba {
+    let alpha = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+    rgba((hex << 8) | alpha)
+}
+
 /// 标题栏底色：开着 Mica 时必须透明，否则系统 backdrop 被盖住。
 pub fn titlebar_background(mica: bool) -> Rgba {
     if mica {
@@ -181,32 +230,32 @@ pub fn titlebar_background(mica: bool) -> Rgba {
     }
 }
 
-/// 内容区底色：Mica 下用半透明深色（~80%），让材质透出来但文字仍然可读。
+/// 内容区底色：Mica 下用 `surfaceAlpha` 半透明，让材质透出来但文字仍然可读。
 ///
 /// 这里**不能**用 `rgb()` 不透明色：整个窗口的 D3D11 表面已按 alpha 预乘合成，
 /// 只要任何一层铺满不透明色，Mica 就被彻底盖住（M0 第一次验收就是这么失败的）。
-/// 0xcc ≈ 80%：壁纸细节能透出，正文对比度还能接受。
 pub fn panel_background(mica: bool) -> Rgba {
     if mica {
-        rgba(0x1b1b1bcc)
+        translucent(0x1b1b1b, surface_alpha())
     } else {
         rgb(0x1b1b1b)
     }
 }
 
 /// 状态栏底色。Mica 下同样必须半透明，否则窗口底部会形成一条"实心"横带。
+/// 比面板略实一点（+0.06）：状态栏要压住底下滚上来的内容，不能全透。
 pub fn status_bar_background(mica: bool) -> Rgba {
     if mica {
-        rgba(0x1b1b1bdc)
+        translucent(0x161616, (surface_alpha() + 0.06).min(0.80))
     } else {
         rgb(0x151515)
     }
 }
 
-/// 工具条/列标题的底色：比面板略亮一档，用来分隔内容。
+/// 工具条/列标题的底色：比面板略亮一档（+0.10 alpha），用来分隔内容。
 pub fn chrome_background(mica: bool) -> Rgba {
     if mica {
-        rgba(0x242424b3)
+        translucent(0x242424, (surface_alpha() + 0.10).min(0.85))
     } else {
         rgb(0x232323)
     }
@@ -325,9 +374,12 @@ pub fn splitter_hover() -> Rgba {
 }
 
 /// 侧栏/下栏的底色：比中央内容略深，一眼能分出"这是壳不是内容"。
+///
+/// alpha 与面板同一档（Qt 的 Rectangle 也用同一个 surfaceAlpha）：壳与内容靠 RGB
+/// 深浅区分，不靠透明度——两档 alpha 叠在一起会让 Mica 的层次看起来忽深忽浅。
 pub fn sidebar_background(mica: bool) -> Rgba {
     if mica {
-        rgba(0x1f1f1fdc)
+        translucent(0x1f1f1f, surface_alpha())
     } else {
         rgb(0x1f1f1f)
     }
@@ -351,4 +403,9 @@ pub fn palette_selected() -> Rgba {
 /// 侧栏/下栏里"当前项"的底色。
 pub fn shell_active_background() -> Rgba {
     rgba(0x4c9aff2b)
+}
+
+/// 右侧图标栏里"当前工具"的底色：Qt 的 `#2b3a4d` 实色，压在比内容区深一档的 rail 上。
+pub fn rail_active_background() -> Rgba {
+    rgb(0x2b3a4d)
 }

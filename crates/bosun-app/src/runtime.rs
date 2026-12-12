@@ -61,6 +61,16 @@ pub struct RuntimeState {
     /// footer toast 的快照（null = 当前没有 toast）。
     /// P1：toast 的超时是 2800ms，脚本只能靠 state.toast 断言「它真的没了」。
     toast: Mutex<Option<Value>>,
+    /// P3：外壳语义与窗口观感的快照（`state.sidebar` / `widthReady` / `captionHover` /
+    /// `surfaceAlpha` / `src`）。挂在顶层是为了让脚本按 state.sidebar 直接断言。
+    shell_state: Mutex<Option<Value>>,
+    /// P3：壁纸采样结果（亮度、解码路径、路径）。surfaceAlpha 从哪来必须有据可查，
+    /// 否则 0.5 的默认值和"采样成功但恰好 0.5"分不开。
+    wallpaper: Mutex<Option<Value>>,
+    /// P3：8 DIP 缩放边框的窗口过程是否装上（false = 仍是 GPUI 的默认命中）。
+    resize_border_installed: AtomicBool,
+    /// P3：caption 悬停采样的轮询次数：为 0 说明 60ms 循环根本没跑起来。
+    caption_polls: AtomicUsize,
 }
 
 impl RuntimeState {
@@ -81,6 +91,10 @@ impl RuntimeState {
             drop_probe_count: AtomicUsize::new(0),
             last_drop_ms: AtomicU64::new(0),
             toast: Mutex::new(None),
+            shell_state: Mutex::new(None),
+            wallpaper: Mutex::new(None),
+            resize_border_installed: AtomicBool::new(false),
+            caption_polls: AtomicUsize::new(0),
         }
     }
 
@@ -146,6 +160,27 @@ impl RuntimeState {
         } else {
             Some(value)
         };
+    }
+
+    /// P3：外壳语义快照与 layoutSummary 同一次 State 命令落地。
+    pub fn set_shell_state(&self, value: Value) {
+        *self.shell_state.lock().expect("runtime shell_state poisoned") = Some(value);
+    }
+
+    /// P3：壁纸采样结果（`sample()` 的输出）。
+    pub fn set_wallpaper(&self, value: Value) {
+        *self.wallpaper.lock().expect("runtime wallpaper poisoned") = Some(value);
+    }
+
+    /// P3：缩放边框窗口过程是否安装成功。
+    pub fn set_resize_border_installed(&self, installed: bool) {
+        self.resize_border_installed
+            .store(installed, Ordering::Relaxed);
+    }
+
+    /// P3：caption 悬停采样次数（自增）。
+    pub fn record_caption_poll(&self) {
+        self.caption_polls.fetch_add(1, Ordering::Relaxed);
     }
 
     /// 记一次成功的 dropTargetProbe：次数自增，耗时取本次。
@@ -309,6 +344,15 @@ impl RuntimeState {
                 .expect("runtime toast poisoned")
                 .clone()
                 .unwrap_or(Value::Null),
+            // --- P3 窗口观感：壁纸采样 → surfaceAlpha 的证据链 ---
+            "wallpaper": self
+                .wallpaper
+                .lock()
+                .expect("runtime wallpaper poisoned")
+                .clone()
+                .unwrap_or(Value::Null),
+            "resizeBorderInstalled": self.resize_border_installed.load(Ordering::Relaxed),
+            "captionPolls": self.caption_polls.load(Ordering::Relaxed),
             // --- 旧线同名字段，脚本与人工对照都还在用 ---
             "windowGeometry": window_geometry,
             "windowSize": window_size,
@@ -323,6 +367,20 @@ impl RuntimeState {
             .clone()
         {
             if let (Value::Object(target), Value::Object(extra)) = (&mut state, left) {
+                for (key, value) in extra {
+                    target.insert(key, value);
+                }
+            }
+        }
+        // P3 的外壳语义同样按顶层合并：`state.sidebar.left.width` 这类断言不该走
+        // layoutSummary 那条历史路径（旧脚本还在读它）。
+        if let Some(shell) = self
+            .shell_state
+            .lock()
+            .expect("runtime shell_state poisoned")
+            .clone()
+        {
+            if let (Value::Object(target), Value::Object(extra)) = (&mut state, shell) {
                 for (key, value) in extra {
                     target.insert(key, value);
                 }

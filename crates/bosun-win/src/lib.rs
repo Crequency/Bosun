@@ -31,4 +31,8 @@ pub mod recycle;
 pub mod shell_icons;
 // M2c：撤销的执行侧（把 bosun-core::undo 的逆操作描述变成队列动作）。
 pub mod undo_ops;
+// P3：壁纸亮度采样（SPI_GETDESKWALLPAPER → 平均亮度 → surfaceAlpha）。
+pub mod wallpaper;
+// P3：无边框窗口的 NC 语义（caption 悬停采样 + 8 DIP 缩放边框）。
+pub mod window_chrome;
 pub mod wgc;

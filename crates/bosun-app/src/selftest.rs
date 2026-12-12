@@ -20,6 +20,7 @@ use bosun_core::{
     LayoutNode, Location, LocationError, PaneState, Session, Settings, SortKey, SortSpec,
     SplitDirection, TabState,
 };
+use bosun_ui::shell::SidebarSide;
 use bosun_win::shell_icons::{key_for, IconKey, IconVariant, LruCache};
 
 use crate::args::AppArgs;
@@ -1384,6 +1385,85 @@ fn collect(data_dir: &str) -> Vec<Check> {
         format!("ok={grace:?} err={warn:?}"),
     ));
 
+    // 51. P3 侧栏折叠：三宽度（preferred/min/max）必须一起归零。
+    //
+    // Qt 的坑是「只把 visible 设 false，SplitView 还留着一条空条」。GPUI 里没有 SplitView，
+    // 但渲染读的就是这三个数，所以这条断言等价于「收起后界面上没有空条」。
+    let left_open = bosun_ui::shell::sidebar_widths(SidebarSide::Left, true, 260.0, 1280.0);
+    let left_closed = bosun_ui::shell::sidebar_widths(SidebarSide::Left, false, 260.0, 1280.0);
+    let right_open = bosun_ui::shell::sidebar_widths(SidebarSide::Right, true, 300.0, 1280.0);
+    let right_closed = bosun_ui::shell::sidebar_widths(SidebarSide::Right, false, 300.0, 1280.0);
+    let collapse_ok = left_closed.is_collapsed()
+        && right_closed.is_collapsed()
+        && left_closed.preferred == 0.0
+        && left_closed.min == 0.0
+        && left_closed.max == 0.0
+        // 展开态仍要有真实宽度：否则钳制那条断言会因为「全是 0」而假过。
+        && (left_open.preferred - 260.0).abs() < 0.001
+        && (right_open.preferred - 300.0).abs() < 0.001;
+    checks.push(check(
+        "shell: 收起时三宽度一起归零（无空条）",
+        collapse_ok,
+        format!(
+            "left {:?}/{:?} right {:?}/{:?}",
+            left_open, left_closed, right_open, right_closed
+        ),
+    ));
+
+    // 52. P3 右栏宽度语义：内容 150..min(720, 窗宽×60%)，总宽再加 36 DIP 的图标栏。
+    let narrow_ok = bosun_ui::shell::clamp_right_content(10.0, 1280.0) == 150.0;
+    let wide_ok = bosun_ui::shell::clamp_right_content(900.0, 1280.0) == 720.0;
+    let ratio_ok = bosun_ui::shell::clamp_right_content(900.0, 1000.0) == 600.0;
+    let pass_ok = (bosun_ui::shell::clamp_right_content(400.0, 1280.0) - 400.0).abs() < 0.001;
+    // 窄窗（720 宽）时 60% = 432 > 150，上限就跟着窗宽走；连窗宽都不给 150 时才落到下限。
+    let tiny_ok = bosun_ui::shell::clamp_right_content(900.0, 200.0) == 150.0;
+    let total_ok = (bosun_ui::shell::sidebar_total_width(SidebarSide::Right, true, 300.0, 1280.0)
+        - (300.0 + bosun_ui::theme::SHELL_RAIL_WIDTH))
+        .abs()
+        < 0.001
+        && (bosun_ui::shell::sidebar_total_width(SidebarSide::Right, false, 300.0, 1280.0)
+            - bosun_ui::theme::SHELL_RAIL_WIDTH)
+            .abs()
+            < 0.001;
+    checks.push(check(
+        "shell: 右栏内容 150..min(720,60%) + 常驻 36 DIP rail",
+        narrow_ok && wide_ok && ratio_ok && pass_ok && tiny_ok && total_ok,
+        format!(
+            "narrow={narrow_ok} wide={wide_ok} ratio={ratio_ok} passthrough={pass_ok} tiny={tiny_ok} total={total_ok}"
+        ),
+    ));
+
+    // 53. P3 surfaceAlpha：0.35 + 0.30 × 亮度（未知 0.50），亮度来自 16×16 灰度采样。
+    //
+    // 没有换壁纸的能力（那会改用户的桌面），所以用位图直接验证公式与采样：
+    // 纯黑/纯白/中灰三张图分别应得到 0.35 / 0.65 / 约 0.50。
+    let black = vec![0u8, 0, 0, 255].repeat(16 * 16);
+    let white = vec![255u8, 255, 255, 255].repeat(16 * 16);
+    let mid = vec![128u8, 128, 128, 255].repeat(16 * 16);
+    let luma_black = bosun_win::wallpaper::luminance_of_rgba(16, 16, &black);
+    let luma_white = bosun_win::wallpaper::luminance_of_rgba(16, 16, &white);
+    let luma_mid = bosun_win::wallpaper::luminance_of_rgba(16, 16, &mid);
+    let alpha_black = bosun_win::wallpaper::alpha_for_luminance(luma_black);
+    let alpha_white = bosun_win::wallpaper::alpha_for_luminance(luma_white);
+    let alpha_mid = bosun_win::wallpaper::alpha_for_luminance(luma_mid);
+    let formula_ok = (bosun_win::wallpaper::alpha_for_luminance(-1.0)
+        - bosun_win::wallpaper::ALPHA_UNKNOWN)
+        .abs()
+        < 0.0001
+        && (bosun_win::wallpaper::alpha_for_luminance(0.5) - 0.5).abs() < 0.0001
+        && (alpha_black - 0.35).abs() < 0.01
+        && (alpha_white - 0.65).abs() < 0.01
+        // 128/255 = 0.502 → 0.35 + 0.30×0.502 ≈ 0.5006（量化误差容许 0.01）
+        && (alpha_mid - 0.50).abs() < 0.01
+        && alpha_black < alpha_mid
+        && alpha_mid < alpha_white;
+    checks.push(check(
+        "surfaceAlpha: 0.35 + 0.30×壁纸亮度（未知 0.50）",
+        formula_ok,
+        format!(
+            "luma {luma_black:.3}/{luma_mid:.3}/{luma_white:.3} → alpha {alpha_black:.3}/{alpha_mid:.3}/{alpha_white:.3}"
+        ),
+    ));
     // 菜单对象与宿主窗口必须在退出前收掉：第三方 IContextMenu 在进程退出路径上
 
     // Release 会阻塞（自检实测 45s 仍未退出），显式释放后退出是即时的。

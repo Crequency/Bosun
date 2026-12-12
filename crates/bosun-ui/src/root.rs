@@ -22,9 +22,11 @@ use gpui::{
 };
 use serde_json::{json, Value};
 
+use bosun_win::window_chrome::CaptionPart;
+
 use crate::file_panel::{self, FilePanel, PanelInit, PanelMetrics};
 use crate::palette::{self, Entry as PaletteEntry, Palette, PaletteMode};
-use crate::shell;
+use crate::shell::{self, SidebarSide};
 use crate::{status_bar, theme, titlebar};
 
 /// 分隔条拖动中的状态。起点记的是指针位置而不是"已拖了多少"：越过阈值后窗格
@@ -86,6 +88,28 @@ pub struct RootView {
     /// 状态提示 toast（None = 没有）。footer 旁边浮出，2800ms 自动消失。
     toast: Option<crate::status_bar::Toast>,
     toast_generation: u64,
+    /// 首帧渲染时刻：侧栏宽度的 700ms 门从这里起算（Qt 的 sidebarWidthReady）。
+    ///
+    /// 为什么需要它：首帧时的宽度是「布局引擎给的最小值」，那时候写盘会把最窄宽度
+    /// 当成用户拖动结果，从此锁死（Qt 踩过，见 audit 踩坑表）。
+    first_frame_at: Option<Instant>,
+    /// **已经落盘**的外壳。门未开或正在拖分隔条时，会话里写的是这一份，
+    /// 不是内存里那份 —— 否则「不落盘」就只是句空话。
+    shell_saved: ShellLayout,
+    /// 当前宽度是否已经写进会话（探针 state.widthWritten）。
+    width_written: bool,
+    /// 拖动停手 400ms 后落盘的约期。拖动中每帧只改内存，停手才写一次。
+    shell_commit_at: Option<Instant>,
+    /// 约期代号：新一次拖动让旧约作废（否则旧约会在新拖动中途落盘）。
+    shell_commit_generation: u64,
+    /// caption 悬停（None/Min/Max/Close）。NC 区收不到 enter/leave，靠 60ms 采样。
+    caption_hover: CaptionPart,
+    /// 探针强制值：Some 时不再跟随真实光标（截图验收用，不注入鼠标）。
+    caption_hover_forced: Option<CaptionPart>,
+    /// 关闭过渡：起点。None = 没在关（首次 close 被拦下后置 Some）。
+    closing: Option<Instant>,
+    /// 关闭淡出进度 0..1（整棵内容树按它调 opacity）。
+    close_progress: f32,
     _quit_subscription: Subscription,
 }
 
@@ -97,7 +121,12 @@ impl RootView {
         session_file: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let session = session.normalized();
+        let mut session = session.normalized();
+        // 右栏内容宽的精确值在侧车里：core 的 sanitized() 会把 right.width 夹到
+        // 240..600（旧 schema 的区间），150..720 这条路只能在 UI 侧持久化。
+        if let Some(width) = session_file.as_deref().and_then(read_shell_sidecar) {
+            session.shell.right.width = width;
+        }
         let mut panes = BTreeMap::new();
         for pane in &session.panes {
             panes.insert(pane.id.clone(), FilePanel::new(PanelInit::from_pane(pane), cx));
@@ -144,6 +173,8 @@ impl RootView {
             session_file.as_deref(),
         );
 
+        // 外壳的「已落盘真值」要在 move 进结构体之前抄一份：宽度门未开时写盘用的就是它。
+        let session_shell_saved = session.shell.clone();
         Self {
             title,
             data_dir,
@@ -171,6 +202,15 @@ impl RootView {
             scroll_ticker_generation: 0,
             toast: None,
             toast_generation: 0,
+            first_frame_at: None,
+            shell_saved: session_shell_saved,
+            width_written: false,
+            shell_commit_at: None,
+            shell_commit_generation: 0,
+            caption_hover: CaptionPart::None,
+            caption_hover_forced: None,
+            closing: None,
+            close_progress: 0.0,
             _quit_subscription: quit_subscription,
         }
     }
@@ -241,6 +281,12 @@ impl RootView {
             self.left.mark_reveal();
             cx.notify();
         }
+        // 700ms 门到期：只靠 render 里的 tick 不行——空闲时 GPUI 不出帧，
+        // 宽度会永远停在内存里（实测 widthWritten 一直 false）。轮询循环是常驻的，
+        // 这里推一把 notify，让下一次 render 走正常的节流落盘。
+        if self.shell_gate_tick() {
+            cx.notify();
+        }
         while self.output.len() > 200 {
             self.output.remove(0);
         }
@@ -257,8 +303,11 @@ impl RootView {
     }
 
     /// 立即落盘。写失败只报错，不 panic：会话不是核心数据，丢一次也不能让进程崩。
-    pub fn save_session(&self) {
-        let Some(path) = &self.session_file else {
+    ///
+    /// 宽度**不是**无条件写：首帧 700ms 内与拖动分隔条中途都只改内存，
+    /// 落盘用的是 `shell_saved`（上一次真正确认过的宽度）。见 `shell_for_disk`。
+    pub fn save_session(&mut self) {
+        let Some(path) = self.session_file.clone() else {
             return;
         };
         // 按布局树的叶子顺序写窗格：reconcile 按"集合相等"校验，顺序不是硬性的，
@@ -273,19 +322,79 @@ impl RootView {
         if panes.is_empty() {
             panes.push(self.pane_state());
         }
+        let shell = self.shell_for_disk();
+        // 宽度解冻的那一次才算「写进去了」：state.widthWritten 与磁盘内容同源。
+        if self.width_writable() {
+            self.shell_saved = shell.clone();
+            self.width_written = true;
+        }
         let session = Session {
             window: self.geometry.clone(),
             layout: self.layout.clone(),
             panes,
             active_pane: self.active_pane.clone(),
-            shell: self.shell.clone(),
+            shell,
         };
-        if let Err(err) = session.save(path) {
+        if let Err(err) = session.save(&path) {
             eprintln!("[bosun] session save failed ({}): {err}", path.display());
         }
+        self.save_shell_sidecar();
         // 左栏的滚动位置与固定项不在 session schema 里（见 left_sidebar 模块头），
         // 与会话同一次落盘，重启才能接着看。
         self.left.save();
+    }
+
+    /// 落盘用的外壳快照。
+    ///
+    /// 两个窗口期内宽度不许写：
+    /// 1. 首帧后 700ms 内（首帧布局给的是最小值，写了就锁死最窄）；
+    /// 2. 拖分隔条期间与停手 400ms 内（每帧写盘没有意义，而且会把中间值当成终值）。
+    /// 这两段一律回退到 `shell_saved`——「不落盘」必须是磁盘上的事实，不能只是说法。
+    fn shell_for_disk(&self) -> ShellLayout {
+        if self.width_writable() {
+            self.shell.clone()
+        } else {
+            self.shell_saved.clone()
+        }
+    }
+
+    /// 宽度当前是否允许写盘。
+    pub fn width_writable(&self) -> bool {
+        self.width_ready() && self.shell_drag.is_none() && self.shell_commit_at.is_none()
+    }
+
+    /// 首帧布局完成 700ms 之后才允许写宽度。
+    pub fn width_ready(&self) -> bool {
+        match self.first_frame_at {
+            Some(start) => start.elapsed() >= Duration::from_millis(theme::SHELL_WIDTH_GATE_MS),
+            None => false,
+        }
+    }
+
+    /// 右栏内容宽不在 core 的 `clamp_right`（240..600）区间里：150..min(720, 60%)。
+    ///
+    /// core 的 ShellLayout 还是旧的 240..600，本轮边界不允许改 core，所以右栏宽度在
+    /// UI 侧夹取，并通过 `shell.json` 侧车持久化精确值（session 里的 right.width 会被
+    /// core 在加载时夹掉，那只是兼容字段，不是真值）。
+    fn save_shell_sidecar(&self) {
+        let Some(session_file) = self.session_file.as_deref() else {
+            return;
+        };
+        let Some(dir) = session_file.parent() else {
+            return;
+        };
+        let path = dir.join("shell.json");
+        let payload = json!({ "rightContentWidth": self.shell_for_disk().right.width });
+        let text = match serde_json::to_string_pretty(&payload) {
+            Ok(text) => text,
+            Err(err) => {
+                eprintln!("[bosun] shell sidecar encode failed: {err}");
+                return;
+            }
+        };
+        if let Err(err) = std::fs::write(&path, text) {
+            eprintln!("[bosun] shell sidecar write failed ({}): {err}", path.display());
+        }
     }
 
     fn persist_after_action(&mut self) {
@@ -450,6 +559,12 @@ impl RootView {
 
     // ---- 外壳 ----
 
+    /// 当前窗口宽（逻辑像素）。右栏内容宽的 60% 上限要用它；
+    /// 用上一帧的窗口几何就够：GPUI 在 resize 后会重绘一帧。
+    fn window_width(&self) -> f32 {
+        self.geometry.width as f32
+    }
+
     pub(crate) fn toggle_shell(&mut self, target: ShellTarget, cx: &mut Context<Self>) {
         self.shell.toggle(target);
         self.output.push(format!(
@@ -457,6 +572,48 @@ impl RootView {
             shell_target_label(target),
             if self.shell.visible_of(target) { "展开" } else { "收起" }
         ));
+        self.dirty = true;
+        cx.notify();
+    }
+
+    /// 点左侧栏的视图页签。
+    ///
+    /// Qt 的语义（设计意图 #7「边栏开关就是工具图标本身」）：点**已激活**的那个页签
+    /// 收起整条左栏，点别的页签切换并展开。所以左栏没有独立的折叠按钮，
+    /// 页签同时承担「切换视图」和「开关侧栏」两件事。
+    pub(crate) fn click_left_tab(&mut self, view: &str, cx: &mut Context<Self>) {
+        let view = normalize_left_view(view);
+        let same = self.shell.left.visible && view_of_session(&self.shell.left.view) == view;
+        if same {
+            self.shell.left.visible = false;
+            self.output.push("左侧栏：收起".to_string());
+        } else {
+            self.set_left_view(view, cx);
+            if !self.shell.left.visible {
+                self.shell.left.visible = true;
+                self.output.push("左侧栏：展开".to_string());
+            }
+        }
+        self.dirty = true;
+        cx.notify();
+    }
+
+    /// 点右侧图标栏的工具图标。
+    ///
+    /// 与左栏同一条规则，但作用对象是**内容区**：图标栏常驻，收起只收内容区，
+    /// 图标本身就是那个开关（所以没有独立开关按钮）。
+    pub(crate) fn click_right_tool(&mut self, tool: &str, cx: &mut Context<Self>) {
+        if self.shell.right.view == tool {
+            self.shell.right.visible = !self.shell.right.visible;
+            self.output.push(format!(
+                "右侧栏：{}",
+                if self.shell.right.visible { "展开" } else { "收起" }
+            ));
+        } else {
+            self.shell.right.view = tool.to_string();
+            self.shell.right.visible = true;
+            self.output.push("右侧栏：展开".to_string());
+        }
         self.dirty = true;
         cx.notify();
     }
@@ -487,21 +644,33 @@ impl RootView {
         cx.notify();
     }
 
+    /// 写入外壳尺寸。右栏走 UI 侧的夹取（150..min(720, 60%)），
+    /// 左栏/下栏仍交给 core 的 clamp（本轮不改 core）。
     pub(crate) fn set_shell_size(
         &mut self,
         target: ShellTarget,
         value: f64,
         cx: &mut Context<Self>,
     ) {
-        self.shell.set_width(target, value);
+        self.apply_shell_size(target, value);
         self.dirty = true;
         cx.notify();
+    }
+
+    fn apply_shell_size(&mut self, target: ShellTarget, value: f64) {
+        match target {
+            ShellTarget::Right => {
+                let width = shell::clamp_right_content(value as f32, self.window_width());
+                self.shell.right.width = width as f64;
+            }
+            _ => self.shell.set_width(target, value),
+        }
     }
 
     /// 双击分隔条：回到该区域的默认宽度/高度（与 VSCode 的 double-click reset 一致）。
     pub(crate) fn reset_shell_size(&mut self, target: ShellTarget, cx: &mut Context<Self>) {
         let default = ShellLayout::default().width_of(target);
-        self.shell.set_width(target, default);
+        self.apply_shell_size(target, default);
         self.dirty = true;
         self.save_session();
         cx.notify();
@@ -518,6 +687,9 @@ impl RootView {
             start: event.position,
             start_size: self.shell.width_of(target),
         });
+        // 新一次拖动让上一次的「停手落盘」约作废：否则旧约会在这次拖动中途写盘。
+        self.shell_commit_at = None;
+        self.shell_commit_generation = self.shell_commit_generation.wrapping_add(1);
         cx.notify();
     }
 
@@ -534,17 +706,253 @@ impl RootView {
             ShellTarget::Right => drag.start_size - dx,
             ShellTarget::Panel => drag.start_size - dy,
         };
-        self.shell.set_width(target, value);
+        // 拖动中每帧**只改内存**：写盘延到停手 400ms（见 end_shell_drag）。
+        // Qt 的分隔条也是这个节奏：每帧写会话既没意义也磨盘。
+        self.apply_shell_size(target, value);
         self.dirty = true;
         cx.notify();
     }
 
+    /// 松手：不同步落盘，而是约 400ms 后写一次（拖动期间的每一帧都不该写盘）。
     fn end_shell_drag(&mut self, cx: &mut Context<Self>) {
-        if self.shell_drag.take().is_some() {
+        if self.shell_drag.take().is_none() {
+            return;
+        }
+        self.dirty = true;
+        self.shell_commit_generation = self.shell_commit_generation.wrapping_add(1);
+        let generation = self.shell_commit_generation;
+        self.shell_commit_at = Some(Instant::now());
+        // 为什么需要一个定时器而不是「下一帧再写」：停手后可能再也没有帧
+        // （用户不动鼠标、画面也没有别的变化），那一笔宽度就永远停在内存里，重启即丢。
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(theme::SHELL_WIDTH_COMMIT_MS))
+                .await;
+            let _ = this.update(cx, |root, cx| root.commit_shell_width(generation, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// 门到期检查：返回 true 表示「刚刚解冻，需要一次落盘」。
+    ///
+    /// 为什么放在轮询循环里而不是只放在 render：GPUI 空闲时不出帧（只有 notify 才重绘），
+    /// 「首帧后 700ms」这个时刻没有别的东西会唤醒它，于是 widthWritten 会永远是 false。
+    fn shell_gate_tick(&mut self) -> bool {
+        if self.shell_drag.is_some() || self.shell_commit_at.is_some() {
+            return false;
+        }
+        if self.width_ready() && !self.width_written {
             self.dirty = true;
+            return true;
+        }
+        false
+    }
+
+    /// 停手 400ms 到点：解冻宽度并落盘一次。代号不符说明用户又拖了，这一笔作废。
+    fn commit_shell_width(&mut self, generation: u64, cx: &mut Context<Self>) {
+        if generation != self.shell_commit_generation || self.shell_drag.is_some() {
+            return;
+        }
+        self.shell_commit_at = None;
+        self.dirty = true;
+        if self.width_ready() {
             self.save_session();
             cx.notify();
         }
+    }
+
+    // ---- P3：窗口观感（caption 悬停 / 关闭过渡 / surfaceAlpha 透传） ----
+
+    /// 真实光标采样落地（app 以 60ms 节奏调用）。
+    ///
+    /// 探针设了强制值时忽略真实光标：验收不允许注入鼠标，所以必须有一个
+    /// 「假装停在关闭按钮上」的入口，而它走的还是同一条渲染路径。
+    pub fn set_caption_hover(&mut self, hover: Option<CaptionPart>, cx: &mut Context<Self>) {
+        if self.caption_hover_forced.is_some() {
+            return;
+        }
+        let next = hover.unwrap_or(CaptionPart::None);
+        if next != self.caption_hover {
+            self.caption_hover = next;
+            cx.notify();
+        }
+    }
+
+    /// 探针强制 caption 悬停。None = 恢复跟随真实光标。
+    pub fn force_caption_hover(&mut self, hover: Option<CaptionPart>, cx: &mut Context<Self>) {
+        self.caption_hover_forced = hover;
+        self.caption_hover = hover.unwrap_or(CaptionPart::None);
+        cx.notify();
+    }
+
+    pub fn caption_hover(&self) -> CaptionPart {
+        self.caption_hover
+    }
+
+    /// 关闭过渡的第一步。
+    ///
+    /// 返回 true = 已经在淡出（这次 close 放行，让窗口真的关掉）；
+    /// false = 第一次（调用方拦下这次 close 并起 130ms 淡出）。
+    pub fn begin_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.closing.is_some() {
+            return true;
+        }
+        self.closing = Some(Instant::now());
+        self.close_progress = 0.0;
+        // 拦截关闭的这一刻就落一次会话：淡出期间进程可能被强杀，别只等 quit 回调。
+        self.save_session();
+        cx.notify();
+        false
+    }
+
+    pub fn set_close_progress(&mut self, progress: f32, cx: &mut Context<Self>) {
+        self.close_progress = progress.clamp(0.0, 1.0);
+        cx.notify();
+    }
+
+    /// `state.sidebar` / `widthReady` / `captionHover` / `surfaceAlpha` 的唯一来源。
+    ///
+    /// 三宽度直接来自 `shell::sidebar_widths`（渲染同一条公式），所以「收起时宽度 0」
+    /// 不可能只在 state 里成立、界面上却留着空条。
+    pub fn shell_state(&self) -> Value {
+        let window_width = self.window_width();
+        let left = shell::sidebar_widths(
+            SidebarSide::Left,
+            self.shell.left.visible,
+            self.shell.left.width as f32,
+            window_width,
+        );
+        let right = shell::sidebar_widths(
+            SidebarSide::Right,
+            self.shell.right.visible,
+            self.shell.right.width as f32,
+            window_width,
+        );
+        let caption_hover = match self.caption_hover {
+            CaptionPart::None => Value::Null,
+            part => json!(part.as_str()),
+        };
+        let forced = match self.caption_hover_forced {
+            None => Value::Null,
+            Some(part) => json!(part.as_str()),
+        };
+        json!({
+            "sidebar": {
+                "left": {
+                    "width": left.preferred,
+                    "visible": self.shell.left.visible,
+                    "railWidth": SidebarSide::Left.rail_width(),
+                    "total": shell::sidebar_total_width(
+                        SidebarSide::Left,
+                        self.shell.left.visible,
+                        self.shell.left.width as f32,
+                        window_width,
+                    ),
+                    "preferred": left.preferred,
+                    "min": left.min,
+                    "max": left.max,
+                    "view": view_of_session(&self.shell.left.view),
+                },
+                "right": {
+                    "width": right.preferred,
+                    "visible": self.shell.right.visible,
+                    "railWidth": SidebarSide::Right.rail_width(),
+                    "total": shell::sidebar_total_width(
+                        SidebarSide::Right,
+                        self.shell.right.visible,
+                        self.shell.right.width as f32,
+                        window_width,
+                    ),
+                    "preferred": right.preferred,
+                    "min": right.min,
+                    "max": right.max,
+                    "tool": self.shell.right.view,
+                },
+            },
+            "widthReady": self.width_ready(),
+            "widthWritten": self.width_written,
+            "widthGateMs": theme::SHELL_WIDTH_GATE_MS,
+            "widthCommitMs": theme::SHELL_WIDTH_COMMIT_MS,
+            "dragging": self.shell_drag.is_some(),
+            "captionHover": caption_hover,
+            "captionHoverForced": forced,
+            "captionPollMs": theme::CAPTION_POLL_MS,
+            "surfaceAlpha": theme::surface_alpha(),
+            "resizeBorder": theme::RESIZE_BORDER_DIP,
+            "titlebarHeight": theme::TITLEBAR_HEIGHT,
+            "captionButton": [theme::CAPTION_BUTTON_WIDTH, theme::TITLEBAR_HEIGHT],
+            "closing": self.closing.is_some(),
+            "closeProgress": self.close_progress,
+            "closeFadeMs": theme::CLOSE_FADE_MS,
+        })
+    }
+
+    /// `shell` 探针：P3 的侧栏语义与窗口观感。
+    ///
+    /// 与界面共用同一批函数：`clickTab` / `clickTool` 走的就是真实点击处理器，
+    /// 不是「探针专用分支」——否则测过的和用户点到的会是两套代码。
+    pub fn probe_shell(
+        &mut self,
+        action: &str,
+        target: &str,
+        value: Option<f64>,
+        view: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        let action = action.trim().to_ascii_lowercase();
+        match action.as_str() {
+            "togglesidebar" | "toggle" => {
+                let side = parse_sidebar_side(target)?;
+                match side {
+                    SidebarSide::Left => self.toggle_shell(ShellTarget::Left, cx),
+                    SidebarSide::Right => self.toggle_shell(ShellTarget::Right, cx),
+                }
+            }
+            "setwidth" => {
+                let side = parse_sidebar_side(target)?;
+                let value = value.ok_or_else(|| "shell setWidth needs value".to_string())?;
+                match side {
+                    SidebarSide::Left => self.set_shell_size(ShellTarget::Left, value, cx),
+                    SidebarSide::Right => self.set_shell_size(ShellTarget::Right, value, cx),
+                }
+            }
+            "clicktab" => {
+                let view = view.ok_or_else(|| "shell clickTab needs view".to_string())?;
+                self.click_left_tab(view, cx);
+            }
+            "clicktool" => {
+                let tool = view.unwrap_or(target);
+                if tool.trim().is_empty() {
+                    return Err("shell clickTool needs a tool id".to_string());
+                }
+                let tool = tool.trim().to_string();
+                self.click_right_tool(&tool, cx);
+            }
+            "captionhover" => {
+                if target.eq_ignore_ascii_case("auto") {
+                    self.force_caption_hover(None, cx);
+                } else {
+                    let part = CaptionPart::parse(target).ok_or_else(|| {
+                        format!("captionHover must be auto|none|min|max|close, got {target}")
+                    })?;
+                    self.force_caption_hover(Some(part), cx);
+                }
+            }
+            other => {
+                return Err(format!(
+                    "shell action must be toggleSidebar|setWidth|clickTab|clickTool|captionHover, got {other}"
+                ))
+            }
+        }
+        // 探针写宽度也走同一条 700ms 门：门内只改内存（state.widthWritten 会说实话）。
+        // 回包同时带上 layoutSummary：脚本可以在**一次回包**里比较
+        // `result.sidebar.left.view` 与 `result.layoutSummary.left.view`（两者同源）。
+        let mut value = self.shell_state();
+        if let Value::Object(map) = &mut value {
+            map.insert("layoutSummary".to_string(), self.layout_summary());
+        }
+        Ok(value)
     }
 
     // ---- 命令面板 ----
@@ -1566,13 +1974,29 @@ impl RootView {
         }
     }
 
+    /// 状态栏中段的路径：fs 页签去掉 scheme 前缀，虚拟位置给页面名。
+    fn status_path(&self) -> SharedString {
+        let location = self.active_panel().location();
+        let text = match location_kind(location) {
+            "fs" => location.strip_prefix("fs:").unwrap_or(location).to_string(),
+            "thispc" => "此电脑".to_string(),
+            "recycle" => "回收站".to_string(),
+            _ => location.to_string(),
+        };
+        SharedString::from(text)
+    }
     /// `state.layoutSummary`：左右宽度/可见性、下栏高度/可见/活动页签、窗格与页签数。
+    ///
+    /// **对外只有三个视图名**：tree / quickaccess / thispc。
+    /// `shell.left.view` 存的是会话槽位（nav/thispc/recycle，见 `session_view_of`），
+    /// 那是**只用于落盘**的内部表示；把它漏进 state 会让脚本按 `nav`/`recycle` 断言，
+    /// 而 `sidebar.left.view` 又是 tree/quickaccess，两处字段各说各话（P3 修过一次）。
     pub fn layout_summary(&self) -> Value {
         json!({
             "left": {
                 "width": self.shell.left.width,
                 "visible": self.shell.left.visible,
-                "view": self.shell.left.view,
+                "view": view_of_session(&self.shell.left.view),
             },
             "right": {
                 "width": self.shell.right.width,
@@ -2143,16 +2567,20 @@ pub const LEFT_TABS: [(&str, &str); 3] = [
     ("thispc", "此电脑"),
 ];
 
-/// 探针/界面的视图名 → 规范名。老名字（nav/quicknav）当作目录树。
+/// 探针/界面的视图名 → 规范名。
+///
+/// 对外只有 tree / quickaccess / thispc 三个值。旧名字作为**输入别名**保留
+/// （`nav`→tree、`recycle`/`quicknav`→quickaccess），但回显永远是规范名——
+/// 否则脚本传 `recycle` 会拿到仓库里那套会话槽位词汇。
 pub fn normalize_left_view(view: &str) -> &'static str {
-    match view.trim() {
-        "quickaccess" => "quickaccess",
+    match view.trim().to_ascii_lowercase().as_str() {
+        "quickaccess" | "recycle" | "quicknav" => "quickaccess",
         "thispc" => "thispc",
         _ => "tree",
     }
 }
 
-/// 视图名 → 会话里存的槽位值。
+/// 视图名 → 会话里存的槽位值。**只用于写盘**，任何对外字段都要先过 `view_of_session`。
 fn session_view_of(view: &str) -> &'static str {
     match view {
         "thispc" => "thispc",
@@ -2161,7 +2589,7 @@ fn session_view_of(view: &str) -> &'static str {
     }
 }
 
-/// 会话槽位值 → 视图名。
+/// 会话槽位值 → 视图名。**所有对外字段（state / 探针回包 / 界面高亮）都过它**。
 pub fn view_of_session(value: &str) -> &'static str {
     match value {
         "thispc" => "thispc",
@@ -2178,6 +2606,28 @@ pub fn location_kind(location: &str) -> &'static str {
         Ok(Location::RecycleBin) => "recycle",
         Ok(Location::Search(_)) => "search",
         Err(_) => "unknown",
+    }
+}
+
+/// 探针里的 left|right → 侧栏侧。中文/别名一并认，免得脚本里两种写法都能过。
+fn parse_sidebar_side(raw: &str) -> Result<SidebarSide, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "left" | "leftsidebar" | "nav" => Ok(SidebarSide::Left),
+        "right" | "rightsidebar" | "preview" => Ok(SidebarSide::Right),
+        other => Err(format!("shell target must be left|right, got {other}")),
+    }
+}
+
+/// 读 `shell.json` 侧车里的右栏内容宽。缺失/坏值一律 None（回落会话值）。
+fn read_shell_sidecar(session_file: &std::path::Path) -> Option<f64> {
+    let dir = session_file.parent()?;
+    let text = std::fs::read_to_string(dir.join("shell.json")).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let width = value.get("rightContentWidth")?.as_f64()?;
+    if width.is_finite() && width > 0.0 {
+        Some(width)
+    } else {
+        None
     }
 }
 
@@ -2226,13 +2676,25 @@ impl Render for RootView {
         };
 
         let mica = self.mica;
-        let metrics = self.panel_metrics();
-        let session_enabled = self.session_file.is_some();
 
         // 首帧给列表焦点：否则全局快捷键没有派发起点（见 RootView::focus_initialized）。
         if !self.focus_initialized {
             self.focus_initialized = true;
             self.focus_active_list(window, cx);
+        }
+
+        // 700ms 门：首帧时刻从这里起算；门开了才允许把侧栏宽度写回会话。
+        // 门刚开的那一刻补一次 dirty：否则「宽度改了但之后再也没有操作」时，
+        // 新宽度要等到下一次无关的落盘才被带上（甚至永远不带）。
+        if self.first_frame_at.is_none() {
+            self.first_frame_at = Some(Instant::now());
+        }
+        if self.width_ready()
+            && !self.width_written
+            && self.shell_drag.is_none()
+            && self.shell_commit_at.is_none()
+        {
+            self.dirty = true;
         }
 
         // 真实交互（点选/滚轮/键盘/拖分隔条）只置 dirty，落盘在这里节流：
@@ -2250,16 +2712,32 @@ impl Render for RootView {
         let total_width = f32::from(bounds.size.width);
         let total_height = f32::from(bounds.size.height);
         let content_height = (total_height - theme::TITLEBAR_HEIGHT - theme::STATUS_BAR_HEIGHT).max(0.0);
+        // 三侧宽度只在 render 里算一次：中央区与外壳必须用同一份数，否则拖分隔条时
+        // 两边的「可用宽度」会互相打架（M3a 的教训）。
+        let left_width = shell::sidebar_widths(
+            SidebarSide::Left,
+            self.shell.left.visible,
+            self.shell.left.width as f32,
+            total_width,
+        );
+        let right_width = shell::sidebar_widths(
+            SidebarSide::Right,
+            self.shell.right.visible,
+            self.shell.right.width as f32,
+            total_width,
+        );
         let left_reserve = if self.shell.left.visible {
-            self.shell.left.width as f32 + SPLITTER_SIZE
+            left_width.preferred + SPLITTER_SIZE
         } else {
             0.0
         };
-        let right_reserve = if self.shell.right.visible {
-            self.shell.right.width as f32 + SPLITTER_SIZE
-        } else {
-            0.0
-        };
+        // 右栏的 rail 常驻：内容区收起时它仍占 36 DIP，分隔条只在内容区展开时出现。
+        let right_reserve = theme::SHELL_RAIL_WIDTH
+            + if self.shell.right.visible {
+                right_width.preferred + SPLITTER_SIZE
+            } else {
+                0.0
+            };
         let center_width = (total_width - left_reserve - right_reserve).max(1.0);
         let panel_reserve = if self.shell.panel.visible {
             self.shell.panel.height as f32 + SPLITTER_SIZE
@@ -2274,14 +2752,20 @@ impl Render for RootView {
             cx,
         );
 
+        // 状态栏三段：toast / 当前路径 / 版本。路径的字符预算取窗口一半——
+        // 再长就只剩省略号，再短会把工作目录截得认不出来。
         let shell_status = status_bar::ShellStatus {
-            pane_count: self.pane_count(),
-            tab_count: self.active_panel().tab_count(),
-            left_visible: self.shell.left.visible,
-            right_visible: self.shell.right.visible,
-            panel_visible: self.shell.panel.visible,
-            left_view: self.shell.left.view.clone(),
-            tab_kind: location_kind(self.active_panel().location()),
+            path: self.status_path(),
+            version: SharedString::from(format!(
+                "Bosun {} · {}",
+                env!("CARGO_PKG_VERSION"),
+                status_bar::BACKEND_LABEL
+            )),
+            toast: self
+                .toast
+                .as_ref()
+                .map(|toast| (toast.text.clone(), toast.kind == status_bar::ToastKind::Error)),
+            path_chars: ((total_width * 0.5) / 7.0).max(8.0) as usize,
         };
 
         let mut content = div()
@@ -2294,11 +2778,7 @@ impl Render for RootView {
 
         if self.shell.left.visible {
             content = content
-                .child(shell::left_sidebar(
-                    self,
-                    self.shell.left.width as f32,
-                    cx,
-                ))
+                .child(shell::left_sidebar(self, left_width.preferred, cx))
                 .child(shell::sidebar_splitter(self, ShellTarget::Left, cx));
         }
 
@@ -2330,15 +2810,16 @@ impl Render for RootView {
         }
         content = content.child(center_column);
 
+        // 右栏永远渲染（rail 常驻）；内容区是否展开由 right_sidebar 自己决定画不画。
         if self.shell.right.visible {
-            content = content
-                .child(shell::sidebar_splitter(self, ShellTarget::Right, cx))
-                .child(shell::right_sidebar(
-                    self,
-                    self.shell.right.width as f32,
-                    cx,
-                ));
+            content = content.child(shell::sidebar_splitter(self, ShellTarget::Right, cx));
         }
+        content = content.child(shell::right_sidebar(
+            self,
+            right_width.preferred,
+            self.shell.right.visible,
+            cx,
+        ));
 
         let palette_open = self.palette.is_some();
         let palette_layer = if palette_open {
@@ -2369,15 +2850,9 @@ impl Render for RootView {
                     root.handle_shortcut(event, window, cx);
                 },
             ))
-            .child(titlebar::render(mica, self.title.clone()))
+            .child(titlebar::render(mica, self.title.clone(), self.caption_hover))
             .child(content)
-            .child(status_bar::render(
-                mica,
-                self.data_dir.clone(),
-                &metrics,
-                session_enabled,
-                &shell_status,
-            ));
+            .child(status_bar::render(mica, &shell_status));
         // toast 浮在状态栏上方：绝对定位，不占布局高度（状态栏 therefore 不会被顶上去）。
         let toast_layer = self.toast_layer();
         let root = root.child(toast_layer);
@@ -2386,6 +2861,15 @@ impl Render for RootView {
         } else {
             root
         };
-        root.into_any_element()
+        // 关闭过渡：整棵内容树按进度淡出。窗口底本来就是半透明的，淡到 0 就只剩系统材质，
+        // 然后再真正销毁窗口（130ms，Qt 同值）。不关闭时 opacity 恒为 1，不影响像素。
+        let opacity = 1.0 - self.close_progress;
+        div()
+            .id("bosun-fade-layer")
+            .size_full()
+            .opacity(opacity)
+            .child(root)
+            .into_any_element()
     }
 }
+
