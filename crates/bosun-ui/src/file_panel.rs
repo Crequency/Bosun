@@ -4443,6 +4443,9 @@ fn render_scrollbar(root: &mut RootView, pid: &str, cx: &mut Context<RootView>) 
             cx.listener({
                 let pid = pid_key.clone();
                 move |root, event: &MouseDownEvent, _window, cx| {
+                    // 滚动条压在列表上，事件会冒泡到 file-list-area 的按下处理，
+                    // 那里会把按下当成框选起点——拖滑块就等于拖框选。这里必须截断。
+                    cx.stop_propagation();
                     let panel = root.panel_mut_for(pid.as_ref());
                     let local_y = panel.scrollbar_local_y(event.position);
                     panel.scrollbar_press(local_y);
@@ -4453,6 +4456,8 @@ fn render_scrollbar(root: &mut RootView, pid: &str, cx: &mut Context<RootView>) 
         .on_mouse_move(cx.listener({
             let pid = pid_key.clone();
             move |root, event: &MouseMoveEvent, _window, cx| {
+                // 同上：拖动中不能把 move 交给列表的 band 逻辑。
+                cx.stop_propagation();
                 let panel = root.panel_mut_for(pid.as_ref());
                 let local_y = panel.scrollbar_local_y(event.position);
                 panel.scrollbar_drag_to(local_y);
@@ -4466,6 +4471,7 @@ fn render_scrollbar(root: &mut RootView, pid: &str, cx: &mut Context<RootView>) 
             cx.listener({
                 let pid = pid_key.clone();
                 move |root, _event: &MouseUpEvent, _window, cx| {
+                    cx.stop_propagation();
                     root.panel_mut_for(pid.as_ref()).scrollbar_release();
                     cx.notify();
                 }
