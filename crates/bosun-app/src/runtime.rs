@@ -77,6 +77,14 @@ pub struct RuntimeState {
     /// M5a：面板通透度是否跟随壁纸（appearance.wallpaperTint 的**实际生效值**）。
     /// 关掉时 surfaceAlpha 固定 0.50，但采样结果仍然留在 state.wallpaper 里。
     wallpaper_tint: AtomicBool,
+    /// M6：图标字体是否真的注册进了文本系统（false = 界面会是回退字体的豆腐块）。
+    icon_font_ready: AtomicBool,
+    /// M6：字体在 GPUI 文本系统里的**可解析性**探针（家族是否在名单里、解析结果、字形宽度）。
+    /// "add_fonts 返回 Ok" 不等于"家族能被解析"——这两件事分开报，否则豆腐块无从定位。
+    icon_font_probe: Mutex<Option<Value>>,
+    /// M6：窗口样式位快照（`state.windowStyle`）。由 bridge 在装样式后写入，
+    /// 与 `window_chrome` 现读的样式是同一次调用的返回值，不是另算一遍。
+    window_style: Mutex<Option<Value>>,
 }
 
 impl RuntimeState {
@@ -103,7 +111,30 @@ impl RuntimeState {
             caption_polls: AtomicUsize::new(0),
             settings_state: Mutex::new(None),
             wallpaper_tint: AtomicBool::new(true),
+            icon_font_ready: AtomicBool::new(false),
+            icon_font_probe: Mutex::new(None),
+            window_style: Mutex::new(None),
         }
+    }
+
+    /// M6：记录图标字体是否注册成功（注册在 bridge 的启动路径里做一次）。
+    pub fn set_icon_font_ready(&self, ready: bool) {
+        self.icon_font_ready.store(ready, Ordering::Relaxed);
+    }
+
+    /// M6：把当前的 UI 缩放比传给图标子系统（位图按设备像素光栅化）。
+    pub fn set_icon_font_scale(&self, scale: f32) {
+        bosun_ui::icon_font::set_scale_factor(scale);
+    }
+
+    /// M6：记录图标字体的光栅化自检结果。
+    pub fn set_icon_font_probe(&self, probe: Option<Value>) {
+        *self.icon_font_probe.lock().expect("runtime icon_font_probe poisoned") = probe;
+    }
+
+    /// M6：记录窗口样式位快照。
+    pub fn set_window_style(&self, style: Option<Value>) {
+        *self.window_style.lock().expect("runtime window_style poisoned") = style;
     }
 
     pub fn set_mica_enabled(&self, enabled: bool) {
@@ -264,9 +295,51 @@ impl RuntimeState {
         // 撤销栈同理：undoState 与 state.undoDepth 读的是同一份快照。
         let undo = bosun_core::undo::state();
 
+        // M6：最大化状态与 caption 字形。**真值在窗口过程里**（WM_SIZE 维护的原子量），
+        // 这里只读：标题栏画什么、这里报什么、命中判定按什么，是同一次读取的同一个值。
+        let maximized = bosun_win::window_chrome::is_maximized();
+        let glyph = |slot: &str| bosun_ui::icon_font::caption_glyph(slot, maximized);
+        let window_style = self
+            .window_style
+            .lock()
+            .expect("runtime window_style poisoned")
+            .clone()
+            .unwrap_or(Value::Null);
+
+        // 图标字体：表本身（state_json）+ 文本系统里的可解析性（probe）。
+        // 两个来源合并成一个对象，脚本只看 state.iconFont 就能区分
+        // "字体给进去了"（ready）与"家族真的能解析成字形"（familyInSystem / advanceClosePx）。
+        let mut icon_font_json = bosun_ui::icon_font::state_json(
+            self.icon_font_ready.load(Ordering::Relaxed),
+        );
+        let probe = self
+            .icon_font_probe
+            .lock()
+            .expect("runtime icon_font_probe poisoned")
+            .clone();
+        if let (Some(probe), Some(target)) = (probe, icon_font_json.as_object_mut()) {
+            if let Some(source) = probe.as_object() {
+                for (key, value) in source {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+        }
+
         let mut state = json!({
             // --- 新线字段：探针协议按这些断言 ---
             "windowRect": window_rect,
+            // --- M6 窗口状态与图标 ---
+            // maximized 与 titlebar 现读的是同一个原子量（window_chrome::is_maximized），
+            // captionGlyph 是"最大化/还原那一颗"当前画的图标名（max | restore）。
+            "maximized": maximized,
+            "captionGlyph": glyph("max"),
+            "captionGlyphs": {
+                "min": glyph("min"),
+                "max": glyph("max"),
+                "close": glyph("close"),
+            },
+            "iconFont": icon_font_json,
+            "windowStyle": window_style,
             "dpiScale": self.dpi_scale() as f64,
             "micaEnabled": self.mica_enabled(),
             // 诚实标注实际起作用的材质：DWM Mica 在 GPUI 的 DComp 窗口上不出图，

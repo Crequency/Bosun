@@ -12,6 +12,10 @@
 //! - **宽度语义**：右栏总宽 = 36 + 内容宽；内容 min 150 / max min(720, 窗宽×60%)。
 //! - **收起 = 三宽度一起收 0**（`SidebarWidths::COLLAPSED`）：Qt 的 SplitView 在
 //!   `visible: false` 时不会把子项摘掉，只收 preferred 会留一条空条。
+//!
+//! M6 起左栏的三个页签、右栏图标栏的工具、下栏的关闭按钮都改用 Fluent 单色字形
+//! （`icon_font`）。页签仍以"文字 + 图标"出现：这三项是**名词**（目录树/快速访问/此电脑），
+//! 纯图标对第一次用的人不可猜；图标在这里只负责"一眼扫出是哪一个"。
 
 use bosun_core::{ShellTarget, SPLITTER_SIZE};
 use gpui::{
@@ -19,6 +23,7 @@ use gpui::{
     MouseButton, MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled,
 };
 
+use crate::icon_font;
 use crate::root::RootView;
 use crate::theme;
 
@@ -235,13 +240,26 @@ pub fn left_sidebar(root: &mut RootView, width: f32, cx: &mut Context<RootView>)
         .px(px(6.0));
     for (key, label) in LEFT_VIEWS {
         let active = current == key;
+        // 每个视图一个固定字形：目录树=文件夹、快速访问=时钟、此电脑=桌面。
+        let icon_name = match key {
+            "tree" => "folder",
+            "quickaccess" => "clock",
+            _ => "desktop",
+        };
+        let icon_color = if active {
+            theme::text_primary()
+        } else {
+            theme::icon_color()
+        };
         header = header.child(
             div()
                 .id(SharedString::from(format!("left-view-{key}")))
                 .h(px(20.0))
                 .px(px(6.0))
                 .flex()
+                .flex_row()
                 .items_center()
+                .gap_1()
                 .flex_shrink_0()
                 .rounded_sm()
                 .bg(if active {
@@ -261,6 +279,11 @@ pub fn left_sidebar(root: &mut RootView, width: f32, cx: &mut Context<RootView>)
                     // 页签即开关：已激活的那一个再点一次就收起整条左栏。
                     root.click_left_tab(key, cx);
                 }))
+                .child(icon_font::icon(
+                    icon_name,
+                    icon_font::SIZE_NAV,
+                    icon_color,
+                ))
                 .child(SharedString::from(label)),
         );
     }
@@ -283,10 +306,11 @@ pub fn left_sidebar(root: &mut RootView, width: f32, cx: &mut Context<RootView>)
         .into_any_element()
 }
 
-/// 一个图标栏按钮：30×30 的命中区，选中态画在按钮外框上。
+/// 一个图标栏按钮：30×30 的命中区，选中态画在按钮底板上。
 ///
-/// 图标不用字体字符（三种视图的驱动/文件夹图标已经证明字体字形在不同机器上会缺字），
-/// 而是两个嵌套方块画一个"右侧分栏"的示意：外框 + 右侧实心列 = 预览面板。
+/// 图标用 Fluent 的 `eye`（预览）。早先这里用"外框 + 右侧实心列"两个方块拼示意图形，
+/// 原因是当时的字符图标靠系统字体、缺字；现在字体随二进制走（见 `icon_font`），
+/// 真字形比自拼的方块清楚得多。
 fn rail_button(
     tool: &'static str,
     active: bool,
@@ -314,31 +338,15 @@ fn rail_button(
         .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
             root.click_right_tool(tool, cx);
         }))
-        .child(
-            div()
-                .w(px(15.0))
-                .h(px(15.0))
-                .flex()
-                .flex_row()
-                .rounded(px(2.0))
-                .border_1()
-                .border_color(if highlighted {
-                    theme::accent()
-                } else {
-                    theme::text_secondary()
-                })
-                .child(div().flex_1())
-                .child(
-                    div()
-                        .w(px(5.0))
-                        .h_full()
-                        .bg(if highlighted {
-                            theme::accent()
-                        } else {
-                            theme::text_secondary()
-                        }),
-                ),
-        )
+        .child(icon_font::icon(
+            "eye",
+            icon_font::SIZE_RAIL,
+            if highlighted {
+                theme::accent()
+            } else {
+                theme::icon_color()
+            },
+        ))
         .into_any_element()
 }
 
@@ -469,14 +477,16 @@ pub fn bottom_panel(root: &mut RootView, height: f32, cx: &mut Context<RootView>
             .items_center()
             .justify_center()
             .rounded_sm()
-            .text_size(px(12.0))
-            .text_color(theme::text_secondary())
             .cursor_pointer()
             .hover(|style| style.bg(theme::row_hover_background()))
             .on_click(cx.listener(|root, _event: &ClickEvent, _window, cx| {
                 root.toggle_shell(ShellTarget::Panel, cx);
             }))
-            .child(SharedString::from("×")),
+            .child(icon_font::icon(
+                "close",
+                icon_font::SIZE_TAB_CLOSE,
+                theme::icon_color(),
+            )),
     );
 
     let body = if active == 0 {

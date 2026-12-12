@@ -23,6 +23,8 @@ pub mod drag_drop;
 pub mod drives;
 pub mod file_ops;
 pub mod gdi;
+// M6：图标字形光栅化（Fluent System Icons 的 GDI 路径，见模块头的实测原因）。
+pub mod glyph_font;
 // M4 spike：WebView2 的父窗口句柄（GPUI 顶层 HWND 的唯一转换点）。
 pub mod host_window;
 pub mod mica;

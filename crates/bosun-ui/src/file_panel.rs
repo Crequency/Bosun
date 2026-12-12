@@ -43,6 +43,7 @@ use gpui::{
 };
 
 use crate::file_icons;
+use crate::icon_font;
 use crate::icons::{self, IconSpec, IconState};
 use crate::root::RootView;
 use crate::theme;
@@ -4689,19 +4690,21 @@ fn render_tab_bar(root: &mut RootView, pid: &str, cx: &mut Context<RootView>) ->
                         .items_center()
                         .justify_center()
                         .rounded_sm()
-                        .text_size(px(12.0))
-                        .text_color(theme::text_secondary())
                         .cursor_pointer()
                         .hover(|style| style.bg(theme::hover_background()))
                         .on_click(cx.listener({
                             let pid = pid_key.clone();
                             move |root, _event: &ClickEvent, _window, cx| {
-                                // × 在页签里面：不掐断冒泡会连带触发外层页签的切换。
+                                // 关闭字形在页签里面：不掐断冒泡会连带触发外层页签的切换。
                                 cx.stop_propagation();
                                 root.close_tab(pid.as_ref(), index, cx);
                             }
                         }))
-                        .child(SharedString::from("×")),
+                        .child(icon_font::icon(
+                            "close",
+                            icon_font::SIZE_TAB_CLOSE,
+                            theme::icon_color(),
+                        )),
                 ),
         );
     }
@@ -4751,7 +4754,9 @@ fn render_toolbar(
     let can_up = panel.can_go_up();
     let can_split = root.pane_count() < bosun_core::MAX_PANES;
 
-    let nav_button = |label: &'static str, id: &'static str, enabled: bool| {
+    // 后退/前进/上一级：Fluent 的单色箭头字形（原来是 ←→↑ 字符，跟正文字体走、粗细不一）。
+    // 不可用时换灰色字形，**不给光标**——按钮还在，但看得出来点不动。
+    let nav_button = |glyph: &'static str, id: &'static str, enabled: bool| {
         let mut button = div()
             .id(SharedString::from(format!("{id}-{pid}")))
             .w(px(22.0))
@@ -4761,21 +4766,28 @@ fn render_toolbar(
             .items_center()
             .justify_center()
             .rounded_sm()
-            .text_size(px(12.0))
             .text_color(if enabled {
-                theme::text_secondary()
+                theme::icon_color()
             } else {
-                theme::text_tertiary()
+                theme::icon_disabled_color()
             });
         if enabled {
             button = button
                 .cursor_pointer()
                 .hover(|style| style.bg(theme::row_hover_background()));
         }
-        button.child(SharedString::from(label))
+        button.child(icon_font::icon(
+            glyph,
+            icon_font::SIZE_TOOLBAR,
+            if enabled {
+                theme::icon_color()
+            } else {
+                theme::icon_disabled_color()
+            },
+        ))
     };
 
-    let mut back = nav_button("←", "nav-back", can_back);
+    let mut back = nav_button("back", "nav-back", can_back);
     if can_back {
         back = back.on_click(cx.listener({
             let pid = pid_key.clone();
@@ -4784,7 +4796,7 @@ fn render_toolbar(
             }
         }));
     }
-    let mut forward = nav_button("→", "nav-forward", can_forward);
+    let mut forward = nav_button("forward", "nav-forward", can_forward);
     if can_forward {
         forward = forward.on_click(cx.listener({
             let pid = pid_key.clone();
@@ -4793,7 +4805,7 @@ fn render_toolbar(
             }
         }));
     }
-    let mut up = nav_button("↑", "nav-up", can_up);
+    let mut up = nav_button("up", "nav-up", can_up);
     if can_up {
         up = up.on_click(cx.listener({
             let pid = pid_key.clone();
@@ -4803,17 +4815,26 @@ fn render_toolbar(
         }));
     }
 
+    // 分栏按钮：图标表示"分隔线的方向"（左右分栏 = 一条竖线），文字只是给第一次用的人兜底。
     let split_button = |label: &'static str,
+                        glyph: &'static str,
                         id: &'static str,
                         direction: SplitDirection,
                         cx: &mut Context<RootView>| {
+        let color = if can_split {
+            theme::icon_color()
+        } else {
+            theme::icon_disabled_color()
+        };
         let mut button = div()
             .id(SharedString::from(format!("{id}-{pid}")))
             .h(px(22.0))
             .px(px(7.0))
             .flex_shrink_0()
             .flex()
+            .flex_row()
             .items_center()
+            .gap_1()
             .rounded_sm()
             .text_size(px(11.5))
             .text_color(if can_split {
@@ -4833,7 +4854,9 @@ fn render_toolbar(
                     }
                 }));
         }
-        button.child(SharedString::from(label))
+        button
+            .child(icon_font::icon(glyph, icon_font::SIZE_TOOLBAR, color))
+            .child(SharedString::from(label))
     };
 
     let mut toolbar = div()
@@ -4860,14 +4883,34 @@ fn render_toolbar(
                 .text_color(theme::text_secondary())
                 .child(display_location(&location_text)),
         )
-        .child(split_button("左右", "split-horizontal", SplitDirection::Horizontal, cx))
-        .child(split_button("上下", "split-vertical", SplitDirection::Vertical, cx));
+        .child(split_button(
+            "左右",
+            "split-side-by-side",
+            "split-horizontal",
+            SplitDirection::Horizontal,
+            cx,
+        ))
+        .child(split_button(
+            "上下",
+            "split-stacked",
+            "split-vertical",
+            SplitDirection::Vertical,
+            cx,
+        ));
 
     if !narrow {
         toolbar = toolbar
-            .child(view_mode_button("详情", "details", view_mode, pid, cx))
+            .child(view_mode_button(
+                "详情",
+                "view-details",
+                "details",
+                view_mode,
+                pid,
+                cx,
+            ))
             .child(view_mode_button(
                 "大图标",
+                "view-grid",
                 "icons",
                 view_mode,
                 pid,
@@ -4913,6 +4956,18 @@ fn render_toolbar(
                             cx.notify();
                         }
                     }))
+                    // 放大镜在框内左侧：过滤框是"搜索这一栏"的入口，图标说明它的用途；
+                    // 空态文案保留文字，避免只剩一个没有名字的输入框。
+                    .child(icon_font::icon(
+                        "search",
+                        12.0,
+                        if filter_focused {
+                            theme::accent()
+                        } else {
+                            theme::icon_color()
+                        },
+                    ))
+                    .child(div().w(px(4.0)).flex_shrink_0())
                     .child(if filter_text.is_empty() {
                         SharedString::from("过滤")
                     } else {
@@ -5315,6 +5370,7 @@ fn confirm_overlay(
 
 fn view_mode_button(
     label: &'static str,
+    glyph: &'static str,
     mode: &'static str,
     current: &'static str,
     pid: &str,
@@ -5322,15 +5378,22 @@ fn view_mode_button(
 ) -> AnyElement {
     let active = current == mode;
     let pid_key = SharedString::from(pid);
+    let color = if active {
+        theme::accent()
+    } else {
+        theme::icon_color()
+    };
     div()
         .id(match mode {
             "icons" => "view-mode-icons",
             _ => "view-mode-details",
         })
         .h(px(24.0))
-        .px(px(10.0))
+        .px(px(9.0))
         .flex()
+        .flex_row()
         .items_center()
+        .gap_1()
         .rounded_md()
         .bg(if active {
             theme::view_mode_active_background()
@@ -5352,6 +5415,7 @@ fn view_mode_button(
                 root.save_session();
             }
         }))
+        .child(icon_font::icon(glyph, icon_font::SIZE_TOOLBAR, color))
         .child(label)
         .into_any_element()
 }

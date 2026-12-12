@@ -45,6 +45,12 @@ pub struct LeftSidebar {
     pub view: String,
     pub tree: NavTree,
     pub drives: Vec<DriveInfo>,
+    /// 左栏的 Material 图标缓存（目录树的 folder/folder-open）。
+    ///
+    /// 缓存必须挂在长生命周期上：`uniform_list` 的行渲染闭包每帧都会重建，
+    /// 现解析 SVG 会变成"每帧每行一次"。与 `file_panel` 里每窗格一份的做法同构，
+    /// 只是左栏只有一条树，挂在这里就够。
+    pub nav_icons: crate::file_icons::MaterialIcons,
     /// 上次看到的驱动器缓存代次：变了就把新快照抄进来。
     drives_gen: u64,
     scroll: BTreeMap<String, UniformListScrollHandle>,
@@ -89,6 +95,7 @@ impl LeftSidebar {
             view: crate::root::view_of_session(session_view).to_string(),
             tree,
             drives: Vec::new(),
+            nav_icons: crate::file_icons::MaterialIcons::new(),
             drives_gen: u64::MAX,
             scroll: BTreeMap::new(),
             pending_scroll: sidecar.scroll,

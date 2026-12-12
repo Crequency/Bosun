@@ -358,6 +358,24 @@ pub fn hover_background() -> Rgba {
     rgba(0xffffff14)
 }
 
+/// caption 字形的常态颜色。
+///
+/// 与正文的 `text_primary` 同值但**单独命名**：图标字体的笔画比正文细，
+/// 以后若要按材质/壁纸亮度单独调 caption 的对比度，改这里不会牵动全站文字。
+pub fn caption_glyph_color() -> Rgba {
+    rgb(0xe8e8e8)
+}
+
+/// 图标（Fluent 单色字形）的常态颜色：与次要文字同色，压在工具条/页签上不抢视线。
+pub fn icon_color() -> Rgba {
+    rgb(0x9a9a9a)
+}
+
+/// 图标在"不可用/禁用"时的颜色。
+pub fn icon_disabled_color() -> Rgba {
+    rgb(0x5a5f64)
+}
+
 /// 关闭按钮的悬停色，与系统 caption 一致。
 pub fn close_hover_background() -> Rgba {
     rgb(0xc42b1c)

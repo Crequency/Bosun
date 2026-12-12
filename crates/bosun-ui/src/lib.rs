@@ -7,6 +7,8 @@
 
 pub mod file_icons;
 pub mod file_panel;
+// M6：图标字体（Fluent System Icons）+ 语义名 → 码位。控件图标一律走它，单色、跟主题色。
+pub mod icon_font;
 pub mod icons;
 // M3b：左侧栏三视图（导航树 / 此电脑 / 回收站）+ 容器状态。
 pub mod left_sidebar;

@@ -46,6 +46,9 @@
 //!   {"cmd":"shell","action":"clickTool","view":"preview"}  -> 图标栏工具（内容区开合）
 //!   {"cmd":"shell","action":"captionHover","target":"close"} // auto|none|min|max|close
 //!   {"cmd":"shell","action":"hittest","x":4,"y":4}        -> 真实 WM_NCHITTEST 返回值
+//!   {"cmd":"shell","action":"captionClick","target":"max"} -> 真实窗口消息点一次 caption 按钮
+//!                                                 （WM_NCLBUTTONDOWN/UP，wParam=命中码；close 不开放）
+//!   {"cmd":"shell","action":"style"}                      -> 当前窗口样式位（WS_CAPTION 等在不在）
 //!   {"cmd":"shell","action":"close"}                      -> 走真实关闭路径（会退出）
 //!   {"cmd":"layout","action":"toggle","target":"left|right|panel"}
 //!                                                 -> {"ok":true,"result":{left,right,panel,paneCount,...}}
@@ -1224,10 +1227,13 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                     | "clicktool"
                     | "captionhover"
                     | "hittest"
+                    | "captionclick"
+                    | "style"
+                    | "window"
                     | "close"
             ) {
                 return error_json(format!(
-                    "shell action must be toggleSidebar|setWidth|clickTab|clickTool|captionHover|hittest|close, got {action}"
+                    "shell action must be toggleSidebar|setWidth|clickTab|clickTool|captionHover|hittest|captionClick|style|window|close, got {action}"
                 ));
             }
             if action == "setwidth" && value.is_none() {
@@ -1586,6 +1592,20 @@ pub async fn pump(
 ) {
     let window: AnyWindowHandle = window.into();
 
+    // M6：图标字体必须在任何图标被排版之前进文本系统。
+    //
+    // 时机取这里而不是 main：本函数在窗口任务返回后立刻跑，早于绝大多数帧；
+    // 即使某一帧已经按回退字体画过，add_fonts 会 bump font_generation 让缓存失效，
+    // 下一帧就重排成真字形。注册失败不阻断启动——界面退化成豆腐块，但 state.iconFont.ready
+    // 会报 false，自动化能直接抓到。
+    match bosun_ui::icon_font::register() {
+        Ok(()) => runtime.set_icon_font_ready(true),
+        Err(err) => {
+            runtime.set_icon_font_ready(false);
+            eprintln!("[bosun] 图标字体注册失败：{err}");
+        }
+    }
+
     // P3：先采壁纸亮度再建第一帧。surfaceAlpha 决定所有面板的 alpha，
     // 晚一步设就会有一帧"按默认 0.50 画"的闪烁。
     sample_wallpaper(&runtime);
@@ -1600,11 +1620,29 @@ pub async fn pump(
         .unwrap_or(false);
     runtime.set_resize_border_installed(installed);
 
+    // M6：窗口样式补成"标准可缩放窗口"（WS_CAPTION 等）。
+    //
+    // 必须在 install_hittest **之后**：改样式会触发 WM_NCCALCSIZE/WM_SIZE，
+    // 那时窗口过程已经挂上，客户区与最大化状态才会按我们的口径重算一遍。
+    let style = cx
+        .update_window(window, |_, window, _| {
+            hwnd_of(window)
+                .and_then(bosun_win::window_chrome::install_system_style)
+                .map(style_json)
+        })
+        .unwrap_or(None);
+    runtime.set_window_style(style);
+
     apply_environment(cx, window, &runtime);
     refresh_metrics(cx, window, &runtime);
 
     start_caption_poll(cx, window, runtime.clone());
     register_close_fade(cx, window);
+
+    // 图标字体的注册发生在窗口创建之后：**首帧很可能已经画过了**（那时字体还没进 GDI，
+    // 图标位图取不到 → 空占位）。而标题栏没有别的东西会让它重绘，于是 caption 三键会一直空着。
+    // 注册 + 样式都装好之后，这里显式要一帧：新的一帧会重新走 icon()，这次能拿到位图。
+    let _ = run_root(cx, window, |_root, _window, cx| cx.notify());
 
     // 用户点窗口关闭按钮时不走 quit 命令，所以收尾挂在这里：右键菜单的 COM 对象与宿主
     // 窗口必须在进程退出前释放 —— 第三方 IContextMenu 在退出路径上 Release 会阻塞
@@ -1619,6 +1657,7 @@ pub async fn pump(
         match command {
             UiCommand::State { respond } => {
                 refresh_metrics(cx, window, &runtime);
+                runtime.set_icon_font_probe(Some(bosun_ui::icon_font::render_probe()));
                 if let Ok(metrics) = run_root(cx, window, |root, _window, _cx| root.panel_metrics()) {
                     runtime.set_panel(metrics);
                 }
@@ -1912,8 +1951,11 @@ pub async fn pump(
                 respond,
             } => {
                 let reply = match action.as_str() {
-                    // 命中测试与关闭都必须在窗口线程上做（SendMessage / PostMessage）。
+                    // 命中测试、探针点击与关闭都必须在窗口线程上做（SendMessage / PostMessage）。
                     "hittest" => shell_hittest(cx, window, x.unwrap_or(0), y.unwrap_or(0)),
+                    "captionclick" => shell_caption_click(cx, window, &target),
+                    "style" => shell_style(cx, window, &runtime),
+                    "window" => shell_window(cx, window),
                     "close" => shell_close(cx, window),
                     _ => match run_root(cx, window, |root, _window, cx| {
                         root.probe_shell(&action, &target, value, view.as_deref(), cx)
@@ -2543,6 +2585,100 @@ fn shell_hittest(cx: &mut AsyncApp, window: AnyWindowHandle, x: i32, y: i32) -> 
     }
 }
 
+/// M6：用真实窗口消息点一次 caption 按钮（min / max）。
+///
+/// 走 `WM_NCLBUTTONDOWN` + `WM_NCLBUTTONUP`（wParam = 命中码），由我们自己的窗口过程
+/// 执行 `WM_SYSCOMMAND`——与用户点击同一条代码路径，只是消息由 SendMessage 送来。
+/// 这正是"最大化后能不能靠点最大化还原"的可测化形式：`maximizedBefore/After` 是硬证据，
+/// 不需要人眼看。close 不开放（SC_CLOSE 会真的走关闭过渡并退出进程）。
+fn shell_caption_click(cx: &mut AsyncApp, window: AnyWindowHandle, target: &str) -> String {
+    let part = match bosun_win::window_chrome::CaptionPart::parse(target) {
+        Some(part) => part,
+        None => return error_json(format!("captionClick target must be min|max, got {target}")),
+    };
+    let result = cx.update_window(window, |_, window, _| {
+        let hwnd = hwnd_of(window)?;
+        bosun_win::window_chrome::caption_click(hwnd, part)
+    });
+    match result {
+        Ok(Some(click)) => result_json(json!({
+            "part": click.part.as_str(),
+            "sysCommand": click.syscommand(),
+            "sysCommandCode": click.code,
+            "maximizedBefore": click.maximized_before,
+            "maximizedAfter": click.maximized_after,
+            "maximized": bosun_win::window_chrome::is_maximized(),
+        })),
+        Ok(None) => error_json("captionClick refused: only min|max, and the window must exist"),
+        Err(err) => error_json(format!("window is gone: {err}")),
+    }
+}
+
+
+
+/// 窗口样式位 → state / 探针的 JSON。
+///
+/// `bosun-win` 只返回结构体（该 crate 不做序列化，与 wallpaper / drives 一致），
+/// 所以"怎么写成 JSON"只在这里出现一次，`state.windowStyle` 与 `shell style` 共用。
+fn style_json(report: bosun_win::window_chrome::StyleReport) -> serde_json::Value {
+    json!({
+        "style": format!("0x{:08X}", report.style),
+        "exStyle": format!("0x{:08X}", report.ex_style),
+        // 注意：`state.windowStyle` 来自只读快照，不报"这次调用有没有改样式"
+        // （那个值只对 install 调用有意义，混在一起会让人以为样式没生效）。
+        "flags": report.style_flags(),
+        "exFlags": report.ex_style_flags(),
+    })
+}
+
+/// M6：窗口侧事实（IsZoomed / 缓存的最大化 / 客户区 / DPI / 三者是否一致）。
+///
+/// 为什么需要它：`hittest` 只回答"窗口过程怎么说"，而这条链上有三个"最大化":
+/// 系统的 `IsZoomed`、窗口过程的原子量（标题栏与 state 读它）、GPUI 的 `window.is_maximized()`。
+/// 三者只要有一个不同步，"点最大化还原不回来"就会复现，而单看 `state.maximized` 看不出来。
+fn shell_window(cx: &mut AsyncApp, window: AnyWindowHandle) -> String {
+    let probed = cx.update_window(window, |_, window, _| {
+        let hwnd = hwnd_of(window)?;
+        let probe = bosun_win::window_chrome::window_probe(hwnd)?;
+        Some((probe, window.is_maximized()))
+    });
+    match probed {
+        Ok(Some((probe, gpui_maximized))) => result_json(json!({
+            "isZoomed": probe.is_zoomed,
+            "cachedMaximized": probe.cached_maximized,
+            "gpuiMaximized": gpui_maximized,
+            "agree": probe.is_zoomed == probe.cached_maximized && probe.is_zoomed == gpui_maximized,
+            "client": { "width": probe.client_width, "height": probe.client_height },
+            "dpi": probe.dpi,
+            // caption 按钮几何按 DPI 现算，与命中判定同一个常量（不在这里再抄一次 46/48）。
+            "captionButtonWidth": (bosun_win::window_chrome::CAPTION_BUTTON_WIDTH_DIP
+                * probe.dpi as f32 / 96.0).round() as i32,
+            "captionButtonHeight": (bosun_win::window_chrome::TITLEBAR_HEIGHT_DIP
+                * probe.dpi as f32 / 96.0).round() as i32,
+        })),
+        Ok(None) => error_json("window probe failed"),
+        Err(err) => error_json(format!("window is gone: {err}")),
+    }
+}
+
+/// M6：读当前窗口样式位（`WS_CAPTION` / `WS_MAXIMIZEBOX` / `WS_EX_NOREDIRECTIONBITMAP` …）。
+///
+/// 这一条是为了让"最小化/最大化有没有系统过渡、Snap Layouts 面板会不会弹"这类
+/// **只能人眼确认**的问题至少有一个可读的样式前提：DWM 只给标准窗口播过渡。
+fn shell_style(cx: &mut AsyncApp, window: AnyWindowHandle, runtime: &RuntimeState) -> String {
+    let report = cx.update_window(window, |_, window, _| {
+        hwnd_of(window).and_then(bosun_win::window_chrome::style_snapshot)
+    });
+    match report {
+        Ok(Some(report)) => {
+            runtime.set_window_style(Some(style_json(report)));
+            result_json(style_json(report))
+        }
+        Ok(None) => error_json("style probe failed: no window handle or no style"),
+        Err(err) => error_json(format!("window is gone: {err}")),
+    }
+}
+
 /// P3：走真实关闭路径（等价于点 caption 关闭按钮）。
 ///
 /// 投 WM_CLOSE 而不是直接 remove_window：这样 should_close 钩子会拦下第一次并播淡出，
@@ -2580,6 +2716,12 @@ fn refresh_metrics(cx: &mut AsyncApp, window: AnyWindowHandle, runtime: &Runtime
             maximized: window.is_maximized(),
         }));
 
+        // 窗口过程自己也在 WM_SIZE 里维护同一个值；这里兜底同步一次，防止
+        // SetWindowPos 改样式的那一轮没有被当成"尺寸变化"派发。
+        bosun_win::window_chrome::set_maximized(window.is_maximized());
+        // 图标位图按设备像素光栅化：缩放比在这里同步（首帧之前就已生效）。
+        runtime.set_icon_font_scale(window.scale_factor());
+
         let rect = hwnd_of(window)
             .and_then(bosun_win::gdi::window_rect)
             .map(|rect| RectPx {
@@ -2589,6 +2731,11 @@ fn refresh_metrics(cx: &mut AsyncApp, window: AnyWindowHandle, runtime: &Runtime
                 height: rect.height,
             });
         runtime.set_window_rect(rect);
+        // 样式位随 state 一起刷新：`state.windowStyle` 不需要单独一条探针去问。
+        let style = hwnd_of(window)
+            .and_then(bosun_win::window_chrome::style_snapshot)
+            .map(style_json);
+        runtime.set_window_style(style);
     });
 }
 

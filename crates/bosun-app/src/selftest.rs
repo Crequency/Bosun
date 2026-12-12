@@ -1817,6 +1817,86 @@ fn collect(data_dir: &str) -> Vec<Check> {
         ));
     }
 
+    // 65. 图标字体：码位表的自洽性 + 字体真的被编进二进制。
+    //     码位不是"填一个像样的十六进制"就对：这里同时钉住"每一条都落在 Unicode 私用区"、
+    //     "regular 与 filled 成对且不相等"（等宽替换的前提）、以及关键码位与
+    //     assets/fonts/FluentSystemIcons-Resizable.json 的实测值一致（dismiss = 0xE6D3 等）。
+    //     升级字体后码位被上游重排，这一条会先红，界面随后才会出现豆腐块。
+    {
+        use bosun_ui::icon_font;
+        let names = icon_font::names();
+        let all_private = names.iter().all(|name| {
+            [false, true].iter().all(|filled| {
+                icon_font::codepoint(name, *filled)
+                    .map(|code| (0xE000..=0xF8FF).contains(&code))
+                    .unwrap_or(false)
+            })
+        });
+        let pairs_differ = names
+            .iter()
+            .all(|name| icon_font::codepoint(name, false) != icon_font::codepoint(name, true));
+        let key_codes = icon_font::codepoint("close", false) == Some(0xE6D3)
+            && icon_font::codepoint("min", false) == Some(0xF1A3)
+            && icon_font::codepoint("max", false) == Some(0xF133)
+            && icon_font::codepoint("restore", false) == Some(0xF149)
+            && icon_font::codepoint("search", false) == Some(0xEFD7);
+        let glyph_ok = icon_font::glyph("close")
+            .map(|text| text.to_string().chars().count() == 1)
+            .unwrap_or(false);
+        let font_ok = icon_font::font_len() > 1_000_000 && icon_font::font_magic_ok();
+        checks.push(check(
+            "iconFont: 语义名 → 码位映射（私用区 / 成对 / 关键码位 / 字体已编入）",
+            all_private
+                && pairs_differ
+                && key_codes
+                && glyph_ok
+                && font_ok
+                && !icon_font::has("no-such-icon"),
+            format!(
+                "family={} glyphs={} fontBytes={} magic={} private={} pairs={} key={}",
+                icon_font::FAMILY,
+                names.len(),
+                icon_font::font_len(),
+                icon_font::font_magic_ok(),
+                all_private,
+                pairs_differ,
+                key_codes,
+            ),
+        ));
+    }
+
+    // 66. 最大化状态 → caption 字形切换（"最大化时显示 restore、还原时显示 max"）。
+    //     字形由 `caption_glyph` 单点决定，标题栏与 state.captionGlyph 都读它；
+    //     状态本身由窗口过程的原子量承载，这里连带的读写往返也一并钉住——
+    //     它一旦读不回来，标题栏就会永远画 max。
+    {
+        use bosun_ui::icon_font;
+        use bosun_win::window_chrome;
+        window_chrome::set_maximized(false);
+        let normal = icon_font::caption_glyph("max", window_chrome::is_maximized());
+        let normal_state_read = !window_chrome::is_maximized();
+        window_chrome::set_maximized(true);
+        let zoomed = icon_font::caption_glyph("max", window_chrome::is_maximized());
+        let zoomed_state_read = window_chrome::is_maximized();
+        window_chrome::set_maximized(false);
+        let stable = icon_font::caption_glyph("min", true) == "min"
+            && icon_font::caption_glyph("close", true) == "close"
+            && icon_font::caption_glyph("max", true) != icon_font::caption_glyph("max", false);
+        let registered = icon_font::has(normal) && icon_font::has(zoomed);
+        checks.push(check(
+            "caption: 最大化/还原切换字形（max ⇄ restore，min/close 恒定）",
+            normal == "max"
+                && zoomed == "restore"
+                && normal_state_read
+                && zoomed_state_read
+                && stable
+                && registered,
+            format!(
+                "normal={normal} maximized={zoomed} stateRead=(false:{normal_state_read},true:{zoomed_state_read}) stable={stable} registered={registered}"
+            ),
+        ));
+    }
+
     // 菜单对象与宿主窗口必须在退出前收掉：第三方 IContextMenu 在进程退出路径上
 
     // Release 会阻塞（自检实测 45s 仍未退出），显式释放后退出是即时的。

@@ -12,6 +12,18 @@
 //!
 //! `rows()` 内部对"已展开的节点"是递归的，但递归深度 = 用户展开的深度而不是目录树
 //! 深度，且每一层都只来自后台线程已经交回来的结果，所以它不会退化成"遍历整盘"。
+//!
+//! ## 图标与展开交互（M6）
+//!
+//! 目录行不再画小三角，改用 Material 的 `folder` / `folder-open`（assets/icons/material，
+//! 与中央列表的文件图标同一套，保留 SVG 自身颜色）。交互分两个命中区，各管一件事：
+//!
+//! - **点文件夹图标 = 展开/折叠**（`nav-folder-<row>`，stop_propagation）；
+//! - **点行内其它地方 = 导航到该目录**（当前页签/新页签，与以前一致）。
+//!
+//! 这样"看层级"和"进目录"不再抢同一个点击：Win11 资源管理器也是这两件事分给两个目标，
+//! 而且折叠态的 folder / 展开态的 folder-open 本身就是状态指示器——不需要额外的三角。
+//! 层级的可辨性靠缩进（每层 `INDENT`）+ 图标列固定宽度，不靠箭头。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -27,13 +39,20 @@ use gpui::{
     UniformListScrollHandle,
 };
 
+use crate::file_icons;
+use crate::icon_font;
 use crate::root::RootView;
 use crate::theme;
 
 /// 树行高。左侧栏比中央列表紧凑：22 与状态栏/页头同一档。
 pub const NAV_ROW_HEIGHT: f32 = 22.0;
 /// 每层缩进。
-const INDENT: f32 = 12.0;
+///
+/// 从 12 提到 14：小三角去掉之后，树里唯一能表达"这是第几层"的就是这段留白 +
+/// 16 px 的文件夹图标；12 会让图标几乎贴住上一层的图标，层级看不出来。
+const INDENT: f32 = 14.0;
+/// 目录/快捷项图标边长（逻辑像素）。16 是 Material folder 在树行高（22）里不挤的最大值。
+const NAV_ICON: f32 = 16.0;
 /// 展开深度上限：防止 junction/symlink 环被用户一路点下去时无限展开。
 /// 它与"整盘预枚举"无关 —— 这里限的是**手动展开**的层数。
 const MAX_DEPTH: usize = 32;
@@ -555,7 +574,7 @@ fn render_rows(root: &mut RootView, cx: &mut Context<RootView>, mode: RowsMode) 
         list_id,
         count,
         cx.processor(
-            move |root, range: std::ops::Range<usize>, _window, cx| {
+            move |root, range: std::ops::Range<usize>, window, cx| {
                 // 行数据每帧现算：它只包含"可见节点"，成本与展开深度成正比，
                 // 与磁盘上有多少目录无关。
                 let rows = if mode == RowsMode::Tree {
@@ -563,11 +582,14 @@ fn render_rows(root: &mut RootView, cx: &mut Context<RootView>, mode: RowsMode) 
                 } else {
                     root.left.tree.rows(RowsMode::QuickAccess)
                 };
+                // Material 图标按**设备像素**光栅化：DPI 缩放比在这里抄一份（uni-list 的
+                // 行渲染闭包拿不到 Window，与 file_panel 的 icon_scale 同一做法）。
+                let scale = window.scale_factor();
                 let mut items = Vec::with_capacity(range.len());
                 for index in range {
                     let row = rows.get(index).cloned();
                     if let Some(row) = row {
-                        items.push(render_row(root, index, &row, cx));
+                        items.push(render_row(root, index, &row, scale, cx));
                     }
                 }
                 items
@@ -580,9 +602,10 @@ fn render_rows(root: &mut RootView, cx: &mut Context<RootView>, mode: RowsMode) 
 }
 
 fn render_row(
-    _root: &mut RootView,
+    root: &mut RootView,
     index: usize,
     row: &NavRow,
+    scale: f32,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
     let is_section = row.kind == RowKind::Section;
@@ -617,60 +640,10 @@ fn render_row(
         element = element.hover(|style| style.bg(theme::row_hover_background()));
     }
 
-    // 展开箭头：只有目录才有。点箭头只展开/折叠，不导航（两个动作分开，别互相打断）。
-    if let Some(expanded) = row.expanded {
-        let arrow = if row.loading {
-            "…"
-        } else if expanded {
-            "▾"
-        } else {
-            "▸"
-        };
-        let path = row.path.clone();
-        element = element.child(
-            div()
-                .id(SharedString::from(format!("nav-arrow-{index}")))
-                .w(px(12.0))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(theme::text_tertiary())
-                .cursor_pointer()
-                .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
-                    // 箭头吃掉这次点击：否则同一帧里父行的"导航"也会跟着触发。
-                    cx.stop_propagation();
-                    root.nav_toggle(&path, cx);
-                }))
-                .child(SharedString::from(arrow)),
-        );
-    } else {
-        element = element.child(div().w(px(12.0)).flex_shrink_0());
-    }
-
-    // 类型图标用字符而不是真图标：左栏要的是"扫一眼分得清"，不是像素级还原。
-    let glyph = match row.kind {
-        RowKind::Place => "▣",
-        RowKind::Quick => "◆",
-        RowKind::Pinned => "★",
-        RowKind::Drive => "▤",
-        RowKind::Dir => "▸",
-        _ => "",
-    };
-    if !glyph.is_empty() {
-        element = element.child(
-            div()
-                .w(px(10.0))
-                .flex_shrink_0()
-                .text_size(px(9.0))
-                .text_color(if row.kind == RowKind::Drive {
-                    theme::accent()
-                } else {
-                    theme::text_tertiary()
-                })
-                .child(SharedString::from(glyph)),
-        );
-    }
+    // 图标列：固定 16 px，所有行（含段标题/提示）都占同一格，
+    // 于是"标签起点"只由层级缩进决定，不会被图标有无推来推去。
+    // 目录行的文件夹图标就是展开指示器，也是展开/折叠的命中区（见 render_row_icon）。
+    element = element.child(render_row_icon(root, row, index, scale, cx));
 
     element = element.child(
         div()
@@ -714,6 +687,89 @@ fn render_row(
     }
 
     element.into_any_element()
+}
+
+/// 一行左侧的图标 + （目录行时）展开命中区。
+///
+/// 为什么目录的展开/折叠落在**图标**上而不是整行：整行已经是"导航到该目录"的命中区，
+/// 一个点击不能同时表达两个意图。图标独立成一个小命中区（16×16，比 12 px 的三角更好点中），
+/// 点击时 `stop_propagation`，行上的导航就不会跟着触发——与 Qt 线"箭头只管展开"是同一条语义，
+/// 只是把箭头换成了本身就表达状态的文件夹图标（folder / folder-open）。
+fn render_row_icon(
+    root: &mut RootView,
+    row: &NavRow,
+    index: usize,
+    scale: f32,
+    cx: &mut Context<RootView>,
+) -> AnyElement {
+    let body = match row.kind {
+        RowKind::Dir => {
+            let expanded = row.expanded.unwrap_or(false);
+            let choice = file_icons::match_icon(&row.label, "", true, expanded);
+            let image = {
+                let renderer = cx.svg_renderer();
+                root.left
+                    .nav_icons
+                    .image(&renderer, choice.icon, NAV_ICON, scale)
+            };
+            match image {
+                // Material 保留 SVG 自身颜色（folder 是琥珀色）：树里"这是目录"靠形状+颜色，
+                // 与下面 Fluent 单色字号的控制类图标区分得开。
+                Some(image) => file_icons::icon_element(image, NAV_ICON),
+                // SVG 坏了也不能让行少一个图标位：退回同族的单色字形。
+                None => icon_font::icon("folder", NAV_ICON, theme::icon_color()),
+            }
+        }
+        RowKind::Place => {
+            // 虚拟位置：此电脑 / 回收站（target 前缀判别，比按 label 文案判更稳）。
+            let name = if row.target.starts_with("recycle") {
+                "delete"
+            } else {
+                "desktop"
+            };
+            icon_font::icon(name, NAV_ICON, theme::icon_color())
+        }
+        RowKind::Quick | RowKind::Pinned => {
+            // 它们确实都是目录：与树上同一张 folder，多一种图标只是多一种噪音。
+            let choice = file_icons::match_icon(&row.label, "", true, false);
+            let image = {
+                let renderer = cx.svg_renderer();
+                root.left
+                    .nav_icons
+                    .image(&renderer, choice.icon, NAV_ICON, scale)
+            };
+            match image {
+                Some(image) => file_icons::icon_element(image, NAV_ICON),
+                None => icon_font::icon("folder", NAV_ICON, theme::icon_color()),
+            }
+        }
+        RowKind::Drive => icon_font::icon("hard-drive", NAV_ICON, theme::icon_color()),
+        // 段标题与提示行只占位：不画图标，但不能不占位（否则标签会比节点更靠左）。
+        _ => div().w(px(NAV_ICON)).into_any_element(),
+    };
+
+    let mut cell = div()
+        .id(SharedString::from(format!("nav-icon-{index}")))
+        .w(px(NAV_ICON))
+        .h(px(NAV_ICON))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center();
+
+    // 只有"可展开的目录"才把点击接到展开/折叠上：快速访问与固定项是叶子。
+    if row.kind == RowKind::Dir && row.expanded.is_some() {
+        let path = row.path.clone();
+        cell = cell
+            .cursor_pointer()
+            .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
+                // 吃掉这次点击：否则同一帧里外层行的"导航"也会触发，用户会以为点图标进目录了。
+                cx.stop_propagation();
+                root.nav_toggle(&path, cx);
+            }));
+    }
+
+    cell.child(body).into_any_element()
 }
 
 /// 探针/自检用的窄入口：祖先链的归一化 key（纯函数，可离线断言）。
