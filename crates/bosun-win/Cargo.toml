@@ -7,6 +7,8 @@ publish = false
 
 [dependencies]
 windows = { workspace = true }
+# 宿主窗口句柄：WebView2 的父窗口就是 GPUI 的顶层 HWND（见 host_window.rs）。
+raw-window-handle = { workspace = true }
 # #[implement(IDataObject)] / #[implement(IDropSource)] 的展开直接引用
 # `::windows_core`，只依赖 windows 是不够的；版本必须与 windows 0.62.2 内部那份一致。
 windows-core = "0.62.2"

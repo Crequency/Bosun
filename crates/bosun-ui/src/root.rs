@@ -25,6 +25,8 @@ use serde_json::{json, Value};
 
 use bosun_win::window_chrome::CaptionPart;
 
+use bosun_preview::webview::{RectPx, WebViewConfig, WebViewHost};
+
 use crate::file_panel::{self, FilePanel, PanelInit, PanelMetrics};
 use crate::palette::{self, Entry as PaletteEntry, Palette, PaletteMode};
 use crate::shell::{self, SidebarSide};
@@ -121,6 +123,12 @@ pub struct RootView {
     closing: Option<Instant>,
     /// 关闭淡出进度 0..1（整棵内容树按它调 opacity）。
     close_progress: f32,
+    /// M4 spike：右侧栏的 WebView2 预览面。None = 没创建（面板收起 / 还没首帧）。
+    /// 它不是 GPUI 元素，而是一个真实子窗口；几何每帧由 sync_preview 推给 WebView 线程。
+    pub(crate) preview: Option<WebViewHost>,
+    /// 探针显式销毁后挂起自动重建：否则下一帧 render 会立刻把预览面重新创建回来，
+    /// "销毁"就永远观察不到（第一次实测就是这样：destroy 返回时新实例已经在加载了）。
+    preview_suspended: bool,
     _quit_subscription: Subscription,
 }
 
@@ -267,6 +275,8 @@ impl RootView {
             caption_hover_forced: None,
             closing: None,
             close_progress: 0.0,
+            preview: None,
+            preview_suspended: false,
             _quit_subscription: quit_subscription,
         }
     }
@@ -285,6 +295,273 @@ impl RootView {
 
     pub fn data_dir(&self) -> SharedString {
         self.data_dir.clone()
+    }
+
+    // ---- M4 spike：右侧栏的 WebView2 预览面 ------------------------------------
+    //
+    // 预览面是 SubWindow（真实 HWND），不是 GPUI 元素：GPUI 只负责给出「它该占哪块
+    // 矩形」。矩形与 render 里的布局用同一份宽度真值算，避免侧栏拖动时两边各说各话。
+    // 坐标系是 GPUI 顶层窗口的客户区，单位物理像素（WebView2 的 BoundsMode 已设为
+    // RAW_PIXELS，见 bosun-preview::webview 的注释）。
+
+    /// 预览面的目标矩形 + 是否需要挂载 + 是否被覆盖层压住。
+    ///
+    /// 「被覆盖层压住」必须单独区分：命令面板/设置窗口是 GPUI 的 DComp 内容，
+    /// 而 WebView2 是**子窗口**，DComp 内容永远盖不住子窗口。所以覆盖层打开时
+    /// 只能把预览面隐藏，否则会看到设置窗口被预览面咬掉一块。
+    fn preview_geometry(
+        &self,
+        window: &Window,
+        total_width: f32,
+        content_height: f32,
+    ) -> (RectPx, f32, bool, bool) {
+        let scale = window.scale_factor();
+        let widths = shell::sidebar_widths(
+            SidebarSide::Right,
+            self.shell.right.visible,
+            self.shell.right.width as f32,
+            total_width,
+        );
+        let header = f32::from(theme::shell_header_height());
+        let width = widths.preferred;
+        let height = (content_height - header).max(0.0);
+        let x = total_width - theme::SHELL_RAIL_WIDTH - width;
+        let y = theme::TITLEBAR_HEIGHT + header;
+        let rect = RectPx::new(x, y, width, height, scale);
+        let active = self.shell.right.visible
+            && self.shell.right.view.as_str() == "preview"
+            && width > 1.0
+            && height > 1.0
+            && !rect.is_empty();
+        let covered = self.palette.is_some()
+            || self.settings_ui.is_some()
+            || self.closing.is_some()
+            || self.close_progress > 0.0;
+        (rect, scale, active, covered)
+    }
+
+    /// 每帧把几何与可见性推给 WebView 线程。面板收起时**销毁** controller
+    /// （验收项 6：隐藏/展开走销毁-重建，而不是一直挂着占 300MB）。
+    fn sync_preview(
+        &mut self,
+        window: &mut Window,
+        total_width: f32,
+        content_height: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let (rect, scale, active, covered) = self.preview_geometry(window, total_width, content_height);
+        if !active {
+            if let Some(mut host) = self.preview.take() {
+                host.destroy();
+            }
+            return;
+        }
+        if self.preview_suspended {
+            return;
+        }
+        if self.preview.is_none() {
+            let Some(hwnd) = bosun_win::host_window::hwnd_of(window) else {
+                return;
+            };
+            let config = WebViewConfig {
+                // 用户数据放测试/数据目录下：绝不写用户真实的 Edge profile。
+                user_data_dir: PathBuf::from(self.data_dir.as_ref()).join("webview2"),
+                url: bosun_preview::webview::DEFAULT_URL.to_string(),
+            };
+            self.preview = Some(WebViewHost::spawn(hwnd, rect, scale, config));
+        }
+        let escape = match self.preview.as_mut() {
+            Some(host) => {
+                host.sync(rect, scale, !covered);
+                host.take_escape()
+            }
+            None => false,
+        };
+        if escape {
+            // Esc 离开页面：先把系统焦点还给 GPUI 的顶层窗口，再把 GPUI 内部焦点
+            // 交给活动窗格的列表。只做后者的话键盘仍然落在 WebView2 的子窗口上。
+            if let Some(host) = self.preview.as_ref() {
+                bosun_win::host_window::focus_window(host.host_hwnd());
+            }
+            self.focus_active_list(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// {"cmd":"webProbe"} 的主线程侧：先同步几何，再读 WebView 线程的实时快照。
+    pub fn probe_web(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Value {
+        let bounds = window.bounds();
+        let total_width = f32::from(bounds.size.width);
+        let content_height = (f32::from(bounds.size.height)
+            - theme::TITLEBAR_HEIGHT
+            - theme::STATUS_BAR_HEIGHT)
+            .max(0.0);
+        self.sync_preview(window, total_width, content_height, cx);
+        let (rect, scale, active, covered) = self.preview_geometry(window, total_width, content_height);
+        let mut value = match self.preview.as_ref() {
+            Some(host) => host.probe(),
+            None => json!({
+                "threadAlive": false,
+                "ready": false,
+                "reason": "preview surface is not mounted",
+            }),
+        };
+        value["panelActive"] = json!(active);
+        value["coveredByOverlay"] = json!(covered);
+        value["expectedRect"] = json!({"x": rect.x, "y": rect.y, "width": rect.width, "height": rect.height});
+        value["expectedScale"] = json!(scale);
+        value
+    }
+
+    /// {"cmd":"webCapture","path":"..."}：用 WebView2 自己的 CapturePreview 抓页面。
+    /// 为什么不用 WGC 抓主窗口：WGC 抓的是窗口项，子窗口/合成内容是否包含在内本身
+    /// 就是要验证的东西；两条路各抓一张，正好能区分「页面没渲染」与「子窗口没叠上」。
+    pub fn web_capture(
+        &mut self,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        let bounds = window.bounds();
+        let total_width = f32::from(bounds.size.width);
+        let content_height = (f32::from(bounds.size.height)
+            - theme::TITLEBAR_HEIGHT
+            - theme::STATUS_BAR_HEIGHT)
+            .max(0.0);
+        self.sync_preview(window, total_width, content_height, cx);
+        let host = self
+            .preview
+            .as_ref()
+            .ok_or_else(|| "preview surface is not mounted".to_string())?;
+        host.capture(path)
+    }
+
+    /// {"cmd":"webIdle","action":"destroy|rebuild"}：控制器生命周期探针。
+    ///
+    /// destroy 会等 WebView 线程真的 Close + DestroyWindow 完再返回，
+    /// 这样进程/句柄快照的「销毁后」时间点才是确定的。
+    pub fn web_idle(
+        &mut self,
+        action: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        match action {
+            "destroy" => {
+                self.preview_suspended = true;
+                let Some(mut host) = self.preview.take() else {
+                    return Err("no preview host to destroy".to_string());
+                };
+                let started = Instant::now();
+                host.destroy_blocking();
+                let teardown = host.teardown_state();
+                Ok(json!({
+                    "action": "destroy",
+                    "elapsedMs": started.elapsed().as_millis() as u64,
+                    "alive": false,
+                    "teardown": teardown,
+                }))
+            }
+            "rebuild" => {
+                self.preview_suspended = false;
+                let bounds = window.bounds();
+                let total_width = f32::from(bounds.size.width);
+                let content_height = (f32::from(bounds.size.height)
+                    - theme::TITLEBAR_HEIGHT
+                    - theme::STATUS_BAR_HEIGHT)
+                    .max(0.0);
+                self.sync_preview(window, total_width, content_height, cx);
+                let alive = self.preview.as_ref().map(|h| h.is_alive()).unwrap_or(false);
+                Ok(json!({
+                    "action": "rebuild",
+                    "mounted": self.preview.is_some(),
+                    "alive": alive,
+                }))
+            }
+            "hide" => {
+                let (rect, scale, _, _) = {
+                    let bounds = window.bounds();
+                    let total_width = f32::from(bounds.size.width);
+                    let content_height = (f32::from(bounds.size.height)
+                        - theme::TITLEBAR_HEIGHT
+                        - theme::STATUS_BAR_HEIGHT)
+                        .max(0.0);
+                    self.preview_geometry(window, total_width, content_height)
+                };
+                if let Some(host) = self.preview.as_mut() {
+                    host.sync(rect, scale, false);
+                }
+                Ok(json!({"action": "hide", "visible": false}))
+            }
+            "show" => {
+                let (rect, scale, _, _) = {
+                    let bounds = window.bounds();
+                    let total_width = f32::from(bounds.size.width);
+                    let content_height = (f32::from(bounds.size.height)
+                        - theme::TITLEBAR_HEIGHT
+                        - theme::STATUS_BAR_HEIGHT)
+                        .max(0.0);
+                    self.preview_geometry(window, total_width, content_height)
+                };
+                if let Some(host) = self.preview.as_mut() {
+                    host.sync(rect, scale, true);
+                }
+                Ok(json!({"action": "show", "visible": true}))
+            }
+            // 【测试钩子，不是键鼠注入】把 WebView2 线程侧的 Esc 计数加一，
+            // 走的是 AcceleratorKeyPressed 处理器同一条共享状态路径。
+            // 真实按键由人工点一下页面再按 Esc 验证（全局规则禁止合成输入）。
+            "esc" => {
+                if let Some(host) = self.preview.as_ref() {
+                    host.inject_escape_for_test();
+                }
+                let bounds = window.bounds();
+                let total_width = f32::from(bounds.size.width);
+                let content_height = (f32::from(bounds.size.height)
+                    - theme::TITLEBAR_HEIGHT
+                    - theme::STATUS_BAR_HEIGHT)
+                    .max(0.0);
+                self.sync_preview(window, total_width, content_height, cx);
+                // sync_preview 里的焦点回给 GPUI 是同步的；再让出一帧做重绘。
+                cx.notify();
+                Ok(json!({"action": "esc", "focusAfter": "gpui-list"}))
+            }
+            other => Err(format!("unknown webIdle action: {other}")),
+        }
+    }
+
+    /// webProbe 的焦点子探针：把焦点移进页面，再读 document.activeElement。
+    pub fn web_focus_probe(&self) -> Result<Value, String> {
+        let host = self
+            .preview
+            .as_ref()
+            .ok_or_else(|| "preview surface is not mounted".to_string())?;
+        host.focus_webview();
+        let script = r#"(function(){
+            var el = document.querySelector('[data-bosun-probe]') || document.querySelector('input,textarea,[contenteditable]');
+            var created = false;
+            if (!el) {
+                el = document.createElement('input');
+                el.id = '__bosunProbeInput';
+                el.setAttribute('data-bosun-probe', '1');
+                document.body.appendChild(el);
+                created = true;
+            }
+            el.focus();
+            if (el.value !== undefined) { el.value = 'bosun-typed'; }
+            return JSON.stringify({active: (document.activeElement && (document.activeElement.id || document.activeElement.tagName)) || '', created: created, value: (el.value === undefined ? '' : el.value), title: document.title, htmlLen: document.documentElement.outerHTML.length, bodyChildren: document.body ? document.body.children.length : 0, stackChildren: (document.getElementById('stack') ? document.getElementById('stack').children.length : -1)});
+        })()"#;
+        let result = host.execute(script)?;
+        // MoveFocus 之后焦点是异步落地的：脚本里读到的 activeElement 已经能说明问题，
+        // 但 HWND 级的 GetFocus 要等 WebView2 处理完消息，所以这里再采一次。
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let mut value = json!({"focusScript": result});
+        if let Some(host) = self.preview.as_ref() {
+            let probe = host.probe();
+            value["focusIsWebviewAfterMove"] = probe["focusIsWebview"].clone();
+            value["focusClassAfterMove"] = probe["focusClass"].clone();
+        }
+        Ok(value)
     }
 
     /// 每个窗格一条轮询：返回是否有任何一个还在忙（决定下一次轮询间隔）。
@@ -3077,6 +3354,10 @@ impl Render for RootView {
             0.0
         };
         let pane_height = (content_height - panel_reserve).max(1.0);
+
+        // M4 spike：把右侧栏预览面的几何推给 WebView2 子窗口。放在 render 里做，
+        // 是因为侧栏宽度/窗口 resize/覆盖层开关都必然走一次 render，天然同帧。
+        self.sync_preview(window, total_width, content_height, cx);
 
         let center = self.render_center(
             Rect::new(0.0, 0.0, center_width, pane_height),

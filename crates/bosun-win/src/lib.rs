@@ -23,6 +23,8 @@ pub mod drag_drop;
 pub mod drives;
 pub mod file_ops;
 pub mod gdi;
+// M4 spike：WebView2 的父窗口句柄（GPUI 顶层 HWND 的唯一转换点）。
+pub mod host_window;
 pub mod mica;
 // M3b：已知文件夹（左侧栏"快速访问"六个标准目录，走 SHGetKnownFolderPath）。
 pub mod places;

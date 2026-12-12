@@ -13,3 +13,7 @@
 //!
 //! 为什么单独成 crate：它是唯一需要 WebView2 运行时与 COM apartment 的模块，
 //! 隔离出来才能保证 `bosun-ui` 的单元测试不依赖 WebView2 安装。
+
+// M4 spike：WebView2 宿主。验证目标是「子窗口能否稳定叠在 GPUI 的 DComp 表面上」，
+// 不是完整预览；完整实现的入口会在这条结论之后才排期。
+pub mod webview;

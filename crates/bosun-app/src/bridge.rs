@@ -63,6 +63,11 @@
 //!   {"cmd":"hover","row":3}                     -> 设置悬停行（截图 hover 色，不注入鼠标）
 //!   {"cmd":"toast","text":"已删除 3 项","kind":"success"}
 //!                                                 -> 弹 footer toast（验收 2800ms 超时看 state.toast）
+//!   {"cmd":"webProbe","focus":false}              -> 右侧栏 WebView2 面：ready/几何/URL/消息计数
+//!                                                 focus=true 时额外把焦点移进页面并读 activeElement
+//!   {"cmd":"webCapture","path":"D:/Temp/x.png"}   -> 用 WebView2 自己的 CapturePreview 抓页面
+//!   {"cmd":"webIdle","action":"destroy|rebuild|hide|show|esc"}
+//!                                                 -> 控制器生命周期 / 覆盖层显隐 / Esc 回焦链路
 //!   {"cmd":"quit"}                                -> {"ok":true} 然后退出
 //!
 //! fileOp* 四条命令**不走主线程**：队列有自己的 STA 工作线程，管道线程直接问它，
@@ -289,6 +294,21 @@ pub enum UiCommand {
         page: Option<String>,
         key: Option<String>,
         value: Option<Value>,
+        respond: Responder,
+    },
+    /// M4 spike：WebView2 预览面（真实子窗口）的实时探针。
+    WebProbe {
+        focus: bool,
+        respond: Responder,
+    },
+    /// M4 spike：用 WebView2 自己的 CapturePreview 抓页面。
+    WebCapture {
+        path: String,
+        respond: Responder,
+    },
+    /// M4 spike：控制器的销毁 / 重建 / 显隐。
+    WebIdle {
+        action: String,
         respond: Responder,
     },
     Quit {
@@ -559,6 +579,23 @@ pub enum Request {
         key: Option<String>,
         #[serde(default)]
         value: Option<Value>,
+    },
+    /// M4 spike：WebView2 预览面探针。focus=true 时额外把焦点移进页面，
+    /// 用 document.activeElement 证明「键盘真的能进 WebView2」。
+    #[serde(rename = "webProbe")]
+    WebProbe {
+        #[serde(default)]
+        focus: bool,
+    },
+    /// M4 spike：用 CapturePreview 抓 WebView2 自己的画面（PNG）。
+    #[serde(rename = "webCapture")]
+    WebCapture {
+        path: String,
+    },
+    /// M4 spike：action = destroy | rebuild | hide | show。
+    #[serde(rename = "webIdle")]
+    WebIdle {
+        action: String,
     },
     Quit,
 }
@@ -1312,6 +1349,40 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 commands,
             )
         }
+        Request::WebProbe { focus } => {
+            dispatch(|respond| UiCommand::WebProbe { focus, respond }, commands)
+        }
+        Request::WebCapture { path } => {
+            if path.trim().is_empty() {
+                return error_json("webCapture needs path");
+            }
+            let path = PathBuf::from(path);
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            dispatch(
+                |respond| UiCommand::WebCapture {
+                    path: path.display().to_string(),
+                    respond,
+                },
+                commands,
+            )
+        }
+        Request::WebIdle { action } => {
+            let action = action.trim().to_ascii_lowercase();
+            if !matches!(
+                action.as_str(),
+                "destroy" | "rebuild" | "hide" | "show" | "esc"
+            ) {
+                return error_json(format!(
+                    "webIdle action must be destroy|rebuild|hide|show|esc, got {action}"
+                ));
+            }
+            dispatch(
+                |respond| UiCommand::WebIdle { action, respond },
+                commands,
+            )
+        }
         Request::Quit => dispatch(|respond| UiCommand::Quit { respond }, commands),
     }
 }
@@ -1818,6 +1889,40 @@ pub async fn pump(
                 // 打开/切换/恢复默认都可能改变"窗口材质"与"面板通透度"：这两个只在
                 // 窗口层能落地（DWM + 壁纸采样），所以在回包之前重新套一遍。
                 apply_environment(cx, window, &runtime);
+                let _ = respond.send(reply);
+            }
+            UiCommand::WebProbe { focus, respond } => {
+                let reply = match run_root(cx, window, |root, window, cx| {
+                    let mut value = root.probe_web(window, cx);
+                    if focus {
+                        // 焦点子探针失败不影响主探针：主探针的 ready/bounds 仍然可用。
+                        if let Ok(extra) = root.web_focus_probe() {
+                            value["focus"] = extra;
+                        }
+                    }
+                    value
+                }) {
+                    Ok(value) => result_json(value),
+                    Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::WebCapture { path, respond } => {
+                let reply = match run_root(cx, window, |root, window, cx| {
+                    root.web_capture(&path, window, cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::WebIdle { action, respond } => {
+                let reply = match run_root(cx, window, |root, window, cx| {
+                    root.web_idle(&action, window, cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
                 let _ = respond.send(reply);
             }
             UiCommand::Quit { respond } => {

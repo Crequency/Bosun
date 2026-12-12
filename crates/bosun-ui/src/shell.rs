@@ -179,6 +179,41 @@ fn placeholder(title: &str, hint: &str) -> AnyElement {
         .into_any_element()
 }
 
+/// 右侧栏的预览承载区。
+///
+/// 真正的画面是**叠在 GPUI 之上的 WebView2 子窗口**（M4 spike，见
+/// bosun-preview::webview）：它不是 GPUI 元素，这里画的只是子窗口盖住之前的
+/// 底色与提示。底色必须与侧栏一致——WebView2 冷启动要 300–600ms，
+/// 这段空白期如果露出 Mica/桌面，看起来就像"预览区黑了一块"。
+fn preview_surface(mica: bool) -> AnyElement {
+    div()
+        .id("preview-surface")
+        .flex_1()
+        .min_h(px(0.0))
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_1()
+        .bg(theme::sidebar_background(mica))
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(theme::text_secondary())
+                .child(SharedString::from("WebView2 预览面")),
+        )
+        .child(
+            div()
+                .text_size(px(10.5))
+                .text_color(theme::text_tertiary())
+                .text_center()
+                .px(px(10.0))
+                .child(SharedString::from("M4 spike：载入中 / 收起右栏即销毁")),
+        )
+        .into_any_element()
+}
+
 /// 左侧栏：三个视图按钮（页签本身就是开关）+ 正文。
 ///
 /// 与 Qt 一致的点击语义：点**已激活**的页签收起整条左栏，点别的页签切换并展开。
@@ -364,7 +399,7 @@ pub fn right_sidebar(
             .overflow_hidden()
             .bg(theme::sidebar_background(mica))
             .child(header)
-            .child(placeholder("预览面板", "M4 接入 WebView2：文档 / 图片 / 媒体预览"))
+            .child(preview_surface(mica))
             .into_any_element()
     } else {
         // 收起时**什么都不画**：宽度一起收 0，绝不留一条空条（Qt 的坑）。

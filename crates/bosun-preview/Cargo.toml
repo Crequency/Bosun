@@ -6,3 +6,21 @@ description = "Bosun 预览子系统占位（WebView2 宿主 / PDF / 视频，M4
 publish = false
 
 [dependencies]
+# 这里刻意用 windows 0.61 而不是工作区的 0.62：webview2-com 0.38.2 的 COM 类型
+# 来自 0.61，混用两份会得到不兼容的 HWND/IStream。特性按 package 合并，
+# 0.61 的 Variant 特性不会污染 0.62（bosun-core 的 Into 推断靠这一点）。
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+webview2-com = { workspace = true }
+serde_json = { workspace = true }
+# 虚拟主机的页面字节直接来自 web/preview（前端原样复用，不复制一份）。
+# include_str! 的路径相对本文件，指向仓库根的 web/preview。
