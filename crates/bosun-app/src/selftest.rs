@@ -1246,8 +1246,9 @@ fn collect(data_dir: &str) -> Vec<Check> {
     ));
 
     // 45. P2 滚轮：一格 = 84px，且 Lines→angle 的换算能把系统行数还原成刻度。
-    let notch = bosun_ui::file_panel::wheel_base_px(-120.0);
-    let notch_up = bosun_ui::file_panel::wheel_base_px(120.0);
+    let tuning = bosun_ui::file_panel::ScrollTuning::default();
+    let notch = bosun_ui::file_panel::wheel_base_px(-120.0, &tuning);
+    let notch_up = bosun_ui::file_panel::wheel_base_px(120.0, &tuning);
     checks.push(check(
         "scroll: 一格滚轮 = 84px（120 × 0.7）",
         (notch - 84.0).abs() < 0.001
@@ -1272,10 +1273,10 @@ fn collect(data_dir: &str) -> Vec<Check> {
     let mut reverse = bosun_ui::file_panel::WheelSpeed::new();
     reverse.feed(84.0, 0.0);
     let reverse_reset = reverse.feed(-84.0, 20.0);
-    let slow_gain = bosun_ui::file_panel::wheel_gain_for_speed(slow.speed());
-    let fast_gain = bosun_ui::file_panel::wheel_gain_for_speed(fast.speed());
-    let slow_ms = bosun_ui::file_panel::wheel_duration_for_speed(slow.speed());
-    let fast_ms = bosun_ui::file_panel::wheel_duration_for_speed(fast.speed());
+    let slow_gain = bosun_ui::file_panel::wheel_gain_for_speed(slow.speed(), &tuning);
+    let fast_gain = bosun_ui::file_panel::wheel_gain_for_speed(fast.speed(), &tuning);
+    let slow_ms = bosun_ui::file_panel::wheel_duration_for_speed(slow.speed(), &tuning);
+    let fast_ms = bosun_ui::file_panel::wheel_duration_for_speed(fast.speed(), &tuning);
     checks.push(check(
         "scroll: EMA 速度倍率边界（慢 1.0× / 快 3.0× / 归零）",
         (slow_gain - 1.0).abs() < 0.01
@@ -1464,6 +1465,94 @@ fn collect(data_dir: &str) -> Vec<Check> {
             "luma {luma_black:.3}/{luma_mid:.3}/{luma_white:.3} → alpha {alpha_black:.3}/{alpha_mid:.3}/{alpha_white:.3}"
         ),
     ));
+    // 54. M5a 设置：定义表与默认表逐项对齐，且 24 项都能往返落盘。
+    //
+    // 设置窗口是**按定义表画的**：表里少一项就画不出来，多一项就是死键；
+    // 所以这里不只看 defaults().len()，而是把 SETTING_DEFS 的键逐个拿去查默认值。
+    let defaults = Settings::defaults();
+    let defs_complete = bosun_core::settings::SETTING_DEFS.iter().all(|def| {
+        defaults.get(def.key).is_some()
+            && bosun_core::settings::definition(def.key).map(|found| found.key) == Some(def.key)
+    });
+    let mut roundtrip = Settings::defaults();
+    let mut roundtrip_ok = roundtrip
+        .set_clamped("scroll.wheelStep", json!(1.35))
+        .is_ok()
+        && roundtrip
+            .set_clamped("view.showHidden", json!(true))
+            .is_ok()
+        && roundtrip
+            .set_clamped("preview.backend", json!("native"))
+            .is_ok();
+    let temp = TempDir::new("settings");
+    let settings_path = temp.path.join("settings.json");
+    roundtrip_ok = roundtrip_ok && roundtrip.save(&settings_path).is_ok();
+    let reloaded = Settings::load(&settings_path);
+    roundtrip_ok = roundtrip_ok
+        && reloaded.get("scroll.wheelStep").and_then(|v| v.as_f64()) == Some(1.35)
+        && reloaded.bool_value("view.showHidden")
+        && reloaded.text_value("preview.backend") == "native"
+        // 其余 21 项没有被动过，必须仍是默认值（写文件不能顺手改别的键）。
+        && reloaded.get("appearance.mica") == Some(&json!(true));
+    checks.push(check(
+        "settings: 定义表 24 项与默认表对齐 + JSON 往返",
+        defs_complete && roundtrip_ok,
+        format!(
+            "defs={} saved={} wheelStep={} showHidden={} backend={}",
+            bosun_core::settings::SETTING_DEFS.len(),
+            settings_path.is_file(),
+            reloaded.number_value("scroll.wheelStep"),
+            reloaded.bool_value("view.showHidden"),
+            reloaded.text_value("preview.backend")
+        ),
+    ));
+
+    // 55. M5a 设置：恢复默认把 24 项全部改回来（含写错过的类型也被纠正）。
+    let mut reset = reloaded.clone();
+    reset.reset_to_defaults();
+    let reset_ok = reset == Settings::defaults()
+        && !reset.bool_value("view.showHidden")
+        && (reset.number_value("scroll.wheelStep") - 0.7).abs() < 0.0001
+        && reset.text_value("preview.backend") == "web";
+    checks.push(check(
+        "settings: 恢复默认回到旧线 24 项默认值",
+        reset_ok,
+        format!(
+            "showHidden={} wheelStep={} backend={} mica={}",
+            reset.bool_value("view.showHidden"),
+            reset.number_value("scroll.wheelStep"),
+            reset.text_value("preview.backend"),
+            reset.bool_value("appearance.mica")
+        ),
+    ));
+
+    // 56. M5a 设置：数值钳制到定义表的区间，越界不 panic、不写坏值。
+    let mut clamped = Settings::defaults();
+    let wheel_high = clamped.set_clamped("scroll.wheelStep", json!(9.0)).unwrap_or_default();
+    let wheel_low = clamped.set_clamped("scroll.wheelStep", json!(-1.0)).unwrap_or_default();
+    let zoom_high = clamped.set_clamped("view.zoomLevel", json!(99)).unwrap_or_default();
+    let zoom_low = clamped.set_clamped("view.zoomLevel", json!(-9)).unwrap_or_default();
+    let fade_low = clamped.set_clamped("scroll.fadeDelay", json!(1)).unwrap_or_default();
+    let idle_high = clamped.set_clamped("scroll.idleOpacity", json!(4.0)).unwrap_or_default();
+    let bad_choice = clamped.set_clamped("view.mode", json!("grid")).is_err();
+    let bad_type = clamped.set_clamped("view.showHidden", json!(3)).is_err();
+    let bad_key = clamped.set_clamped("no.such.key", json!(true)).is_err();
+    checks.push(check(
+        "settings: 数值钳制到区间 + 非法值报错",
+        wheel_high == json!(2.0)
+            && wheel_low == json!(0.3)
+            && zoom_high == json!(5)
+            && zoom_low == json!(-2)
+            && fade_low == json!(300)
+            && idle_high == json!(1.0)
+            && bad_choice
+            && bad_type
+            && bad_key,
+        format!(
+            "wheel {wheel_high}/{wheel_low} zoom {zoom_high}/{zoom_low} fade {fade_low} idle {idle_high} errors={bad_choice}/{bad_type}/{bad_key}"
+        ),
+    ));
+
     // 菜单对象与宿主窗口必须在退出前收掉：第三方 IContextMenu 在进程退出路径上
 
     // Release 会阻塞（自检实测 45s 仍未退出），显式释放后退出是即时的。

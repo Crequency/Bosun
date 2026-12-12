@@ -16,6 +16,7 @@ mod bridge;
 mod runtime;
 mod selftest;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -76,6 +77,17 @@ fn main() -> ExitCode {
     }
     let session = session.normalized();
     let window_state = session.window.sanitized();
+
+    // 设置：与旧线同一个位置（数据目录下的 settings.json）。--path 隔离时自然落在测试目录，
+    // 不会碰用户的真实设置；读取时就地校正（缺项补默认、坏值夹紧），坏文件不会让程序起不来。
+    let settings_file = PathBuf::from(&data_dir).join("settings.json");
+    let settings = bosun_core::Settings::load(&settings_file);
+    eprintln!(
+        "[bosun] settings={} file={} mica={}",
+        settings.len(),
+        settings_file.display(),
+        settings.mica()
+    );
     eprintln!(
         "[bosun] session={:?} restored={restored}",
         session_file
@@ -93,6 +105,8 @@ fn main() -> ExitCode {
             let root_data_dir = data_dir.clone();
             let root_session_file = session_file.clone();
             let root_session = session.clone();
+            let root_settings = settings.clone();
+            let root_settings_file = settings_file.clone();
             let window_task = cx.open_window(options, move |_, cx| {
                 cx.new(move |cx| {
                     RootView::new(
@@ -100,6 +114,9 @@ fn main() -> ExitCode {
                         root_data_dir.clone().into(),
                         root_session.clone(),
                         root_session_file.clone(),
+                        root_settings.clone(),
+                        Some(root_settings_file.clone()),
+                        restored,
                         cx,
                     )
                 })

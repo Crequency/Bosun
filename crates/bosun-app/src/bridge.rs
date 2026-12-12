@@ -283,6 +283,14 @@ pub enum UiCommand {
         shift: bool,
         respond: Responder,
     },
+    /// M5a：设置窗口与 24 项设置（open/close/page/set/get/defaults）。
+    Settings {
+        action: String,
+        page: Option<String>,
+        key: Option<String>,
+        value: Option<Value>,
+        respond: Responder,
+    },
     Quit {
         respond: Responder,
     },
@@ -538,6 +546,19 @@ pub enum Request {
         ctrl: bool,
         #[serde(default)]
         shift: bool,
+    },
+    /// M5a：设置。
+    ///
+    /// `value` 用 JSON 原值（bool / number / string 都合法），类型校验在
+    /// `Settings::set_clamped` 里做——协议层不做第二套类型判断。
+    Settings {
+        action: String,
+        #[serde(default)]
+        page: Option<String>,
+        #[serde(default)]
+        key: Option<String>,
+        #[serde(default)]
+        value: Option<Value>,
     },
     Quit,
 }
@@ -1259,6 +1280,38 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 commands,
             )
         }
+        Request::Settings {
+            action,
+            page,
+            key,
+            value,
+        } => {
+            let action = action.trim().to_ascii_lowercase();
+            if !matches!(
+                action.as_str(),
+                "open" | "close" | "page" | "set" | "get" | "defaults"
+            ) {
+                return error_json(format!(
+                    "settings action must be open|close|page|set|get|defaults, got {action}"
+                ));
+            }
+            if action == "set" && (key.is_none() || value.is_none()) {
+                return error_json("settings set needs key and value");
+            }
+            if action == "page" && page.is_none() {
+                return error_json("settings page needs page");
+            }
+            dispatch(
+                |respond| UiCommand::Settings {
+                    action,
+                    page,
+                    key,
+                    value,
+                    respond,
+                },
+                commands,
+            )
+        }
         Request::Quit => dispatch(|respond| UiCommand::Quit { respond }, commands),
     }
 }
@@ -1303,7 +1356,7 @@ pub async fn pump(
         .unwrap_or(false);
     runtime.set_resize_border_installed(installed);
 
-    apply_background(cx, window, &runtime);
+    apply_environment(cx, window, &runtime);
     refresh_metrics(cx, window, &runtime);
 
     start_caption_poll(cx, window, runtime.clone());
@@ -1342,6 +1395,12 @@ pub async fn pump(
                 // P3 的侧栏/窗口观感快照：state.sidebar / widthReady / captionHover 走这里。
                 if let Ok(shell) = run_root(cx, window, |root, _window, _cx| root.shell_state()) {
                     runtime.set_shell_state(shell);
+                }
+                // M5a：设置窗口状态与 24 项快照同一次落地（state.settingsOpen / settingsPage / settings）。
+                if let Ok(settings) =
+                    run_root(cx, window, |root, _window, _cx| root.settings_state())
+                {
+                    runtime.set_settings_state(settings);
                 }
                 let _ =
                     respond.send(json!({ "ok": true, "state": runtime.snapshot() }).to_string());
@@ -1743,6 +1802,24 @@ pub async fn pump(
                 };
                 let _ = respond.send(reply);
             }
+            UiCommand::Settings {
+                action,
+                page,
+                key,
+                value,
+                respond,
+            } => {
+                let reply = match run_root(cx, window, |root, window, cx| {
+                    root.probe_settings(&action, page.as_deref(), key.as_deref(), value, window, cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                // 打开/切换/恢复默认都可能改变"窗口材质"与"面板通透度"：这两个只在
+                // 窗口层能落地（DWM + 壁纸采样），所以在回包之前重新套一遍。
+                apply_environment(cx, window, &runtime);
+                let _ = respond.send(reply);
+            }
             UiCommand::Quit { respond } => {
                 // quit 前最后落一次会话：探针 quit 是自动化里唯一的优雅退出路径。
                 let _ = run_root(cx, window, |root, _window, _cx| root.save_session());
@@ -1933,23 +2010,59 @@ fn context_menu_command(
 ///
 /// 顺序不能反：先让 DWM 接受（micaEnabled 报生效值），再切 UI 底色；
 /// 失败时保持不透明深色，至少不会出现"黑字配黑底"。
-fn apply_background(cx: &mut AsyncApp, window: AnyWindowHandle, runtime: &RuntimeState) {
-    let hwnd = cx
-        .update_window(window, |_, window, _| hwnd_of(window))
-        .ok()
-        .flatten();
-
-    let mica = match hwnd {
-        Some(hwnd) => bosun_win::mica::apply_system_backdrop(hwnd, true),
-        None => false,
+/// 把"窗口层"的设置作用到真实窗口：DWM 背景材质 + 面板通透度。
+///
+/// 为什么这两个不在 RootView 里做：前者是 DWM 调用（要 HWND），后者要么复用壁纸采样、
+/// 要么现采一次，两者都只有 app 层拿得到。启动时与每条 settings 命令之后都走这**一个**
+/// 入口，所以"设置里改的"与"实际生效的"不可能各说各话——state.micaEnabled /
+/// state.wallpaperTint / state.shellState.surfaceAlpha 三个值都从这里写。
+fn apply_environment(cx: &mut AsyncApp, window: AnyWindowHandle, runtime: &RuntimeState) {
+    let (mica_wanted, tint) = match run_root(cx, window, |root, _window, _cx| {
+        (
+            root.settings().mica(),
+            root.settings().bool_value("appearance.wallpaperTint"),
+        )
+    }) {
+        Ok(values) => values,
+        // 窗口/视图还没就绪：下一次命令再套。
+        Err(_) => return,
     };
-    runtime.set_mica_enabled(mica);
 
-    let _ = cx.update_window(window, |view, _, app| {
-        if let Ok(root) = view.downcast::<RootView>() {
-            root.update(app, |root, cx| root.set_mica(mica, cx));
+    // 面板通透度：开着按壁纸亮度；关掉固定 0.50（ALPHA_UNKNOWN 正是这个值）。
+    if tint {
+        let alpha = runtime
+            .wallpaper()
+            .and_then(|wallpaper| wallpaper.get("surfaceAlpha").and_then(Value::as_f64))
+            .map(|alpha| alpha as f32);
+        match alpha {
+            Some(alpha) => bosun_ui::theme::set_surface_alpha(alpha),
+            // 还没有采样结果：现采一次（失败会自己回落 0.50 并记 source=unknown）。
+            None => sample_wallpaper(runtime),
         }
-    });
+    } else {
+        bosun_ui::theme::set_surface_alpha(bosun_win::wallpaper::ALPHA_UNKNOWN);
+    }
+    runtime.set_wallpaper_tint(tint);
+
+    // DWM 背景材质：开 → MAINWINDOW；关 → NONE（材质真的撤掉，不是只记一个 bool）。
+    //
+    // `micaEnabled` 的语义是"窗口此刻有没有 Mica"，不是"这次 DWM 调用成不成功"：
+    // 撤材质那条路即使 `DwmSetWindowAttribute` 成功，生效值也必须报 false。
+    let applied = match cx.update_window(window, |_, window, _| hwnd_of(window)) {
+        Ok(Some(hwnd)) => {
+            if mica_wanted {
+                bosun_win::mica::apply_system_backdrop(hwnd, true)
+            } else {
+                if !bosun_win::mica::clear_system_backdrop(hwnd) {
+                    eprintln!("[bosun] DWM 拒绝撤掉背景材质（Win10？），窗口仍是系统默认底");
+                }
+                false
+            }
+        }
+        _ => false,
+    };
+    runtime.set_mica_enabled(applied);
+    let _ = run_root(cx, window, |root, _window, cx| root.set_mica(applied, cx));
 }
 
 

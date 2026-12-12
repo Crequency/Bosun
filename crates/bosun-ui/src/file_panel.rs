@@ -85,9 +85,72 @@ pub fn auto_scroll_step(overflow: f32) -> f32 {
 
 // ---- P2 滚动系统：数值与行为逐条照 Qt SmoothScrollBar.qml ----
 
-/// 滚动条从"活跃"回到"静置"所需的完整窗口（1200ms 淡出延迟 + 160ms 过渡 + 64ms 余量）。
-pub fn scroll_fade_window_ms() -> u128 {
-    (theme::SCROLL_FADE_DELAY_MS + theme::SCROLL_FADE_MS as u64 + 64) as u128
+/// 滚动参数的**运行期真值**（M5a 起从 settings 读，不再是硬编码常量）。
+///
+/// 为什么要做成一个 Copy 的值对象、而不是每处现读 `Settings`：滚轮路径一拍要用其中
+/// 5 个数值，每拍去查 24 项的 BTreeMap 没有必要；更关键的是渲染、探针与自检必须
+/// 读同一份数——三处各读一次 settings 迟早会出现"探针说 84px、界面走了 120px"。
+///
+/// `Default` 取自 `theme` 的常量（= settings.json 的默认值），所以任何还没接上设置
+/// 的路径（例如自检）行为与本轮之前完全一致。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollTuning {
+    pub smooth: bool,
+    pub wheel_step: f32,
+    pub adaptive: bool,
+    pub speed_low: f32,
+    pub speed_high: f32,
+    pub duration_slow: f32,
+    pub duration_fast: f32,
+    pub idle_opacity: f32,
+    pub fade_delay_ms: u64,
+}
+
+impl Default for ScrollTuning {
+    fn default() -> Self {
+        Self::from_theme()
+    }
+}
+
+impl ScrollTuning {
+    /// 默认值 = theme 常量（与 settings.json 的默认表逐项相同）。
+    pub fn from_theme() -> Self {
+        Self {
+            smooth: true,
+            wheel_step: theme::WHEEL_STEP,
+            adaptive: true,
+            speed_low: theme::WHEEL_SPEED_LOW,
+            speed_high: theme::WHEEL_SPEED_HIGH,
+            duration_slow: theme::SCROLL_DURATION_SLOW_MS,
+            duration_fast: theme::SCROLL_DURATION_FAST_MS,
+            idle_opacity: theme::SCROLL_IDLE_OPACITY,
+            fade_delay_ms: theme::SCROLL_FADE_DELAY_MS,
+        }
+    }
+
+    pub fn from_settings(settings: &bosun_core::Settings) -> Self {
+        Self {
+            smooth: settings.bool_value("scroll.smooth"),
+            wheel_step: settings.number_value("scroll.wheelStep") as f32,
+            adaptive: settings.bool_value("scroll.adaptive"),
+            speed_low: settings.number_value("scroll.speedLow") as f32,
+            speed_high: settings.number_value("scroll.speedHigh") as f32,
+            duration_slow: settings.number_value("scroll.durationSlow") as f32,
+            duration_fast: settings.number_value("scroll.durationFast") as f32,
+            idle_opacity: settings.number_value("scroll.idleOpacity") as f32,
+            fade_delay_ms: settings.number_value("scroll.fadeDelay").max(0.0) as u64,
+        }
+    }
+
+    /// 一格滚轮（angleDelta=120）折算的基准像素：120 × wheelStep。默认 84。
+    pub fn wheel_notch_px(&self) -> f32 {
+        120.0 * self.wheel_step
+    }
+}
+
+/// 滚动条从"活跃"回到"静置"所需的完整窗口（回落延迟 + 160ms 过渡 + 64ms 余量）。
+pub fn scroll_fade_window_ms(tuning: &ScrollTuning) -> u128 {
+    (tuning.fade_delay_ms + theme::SCROLL_FADE_MS as u64 + 64) as u128
 }
 
 /// OutCubic 缓动（Qt 的 `Easing.OutCubic`）。平滑滚动与透明度过渡共用。
@@ -103,29 +166,41 @@ pub fn smoothstep(k: f32) -> f32 {
 }
 
 /// 速度（px/ms）→ 归一化 0..1。区间取 settings 的 `scroll.speedLow/High`。
-pub fn speed_norm(speed: f32) -> f32 {
-    let span = (theme::WHEEL_SPEED_HIGH - theme::WHEEL_SPEED_LOW).max(0.001);
-    ((speed - theme::WHEEL_SPEED_LOW) / span).clamp(0.0, 1.0)
+pub fn speed_norm(speed: f32, tuning: &ScrollTuning) -> f32 {
+    let span = (tuning.speed_high - tuning.speed_low).max(0.001);
+    ((speed - tuning.speed_low) / span).clamp(0.0, 1.0)
 }
 
-/// 每格位移倍率：1.0× ~ 3.0×。
-pub fn wheel_gain_for_speed(speed: f32) -> f32 {
-    let k = smoothstep(speed_norm(speed));
+/// 每格位移倍率：1.0× ~ 3.0×。`scroll.adaptive` 关掉时恒为 1.0×（不做速度放大）。
+pub fn wheel_gain_for_speed(speed: f32, tuning: &ScrollTuning) -> f32 {
+    if !tuning.adaptive {
+        return theme::WHEEL_GAIN_MIN;
+    }
+    let k = smoothstep(speed_norm(speed, tuning));
     theme::WHEEL_GAIN_MIN + (theme::WHEEL_GAIN_MAX - theme::WHEEL_GAIN_MIN) * k
 }
 
-/// 平滑滚动时长（ms）：200 → 90。慢滚留顺滑感，快滚不拖手。
-pub fn wheel_duration_for_speed(speed: f32) -> f32 {
-    let k = smoothstep(speed_norm(speed));
-    theme::SCROLL_DURATION_SLOW_MS + (theme::SCROLL_DURATION_FAST_MS - theme::SCROLL_DURATION_SLOW_MS) * k
+/// 平滑滚动时长（ms）：durationSlow → durationFast。慢滚留顺滑感，快滚不拖手。
+///
+/// `scroll.adaptive` 关掉时固定用 durationSlow；`scroll.smooth` 关掉时返回 0
+/// （调用方直接落位，不排动画）。
+pub fn wheel_duration_for_speed(speed: f32, tuning: &ScrollTuning) -> f32 {
+    if !tuning.smooth {
+        return 0.0;
+    }
+    if !tuning.adaptive {
+        return tuning.duration_slow;
+    }
+    let k = smoothstep(speed_norm(speed, tuning));
+    tuning.duration_slow + (tuning.duration_fast - tuning.duration_slow) * k
 }
 
 /// 一格滚轮（angleDelta 语义：向上为正）→ 基准像素增量（向下为正）。
 ///
-/// Qt：`pixels = -angleDelta × wheelStep`，所以 −120 一格 = +84（向下 84 像素）。
+/// Qt：`pixels = -angleDelta × wheelStep`，所以 −120 一格 = +84（默认 wheelStep=0.7）。
 /// 速度倍率在 `WheelSpeed` 外面乘，这条换算全程不变。
-pub fn wheel_base_px(angle: f32) -> f32 {
-    -angle * theme::WHEEL_STEP
+pub fn wheel_base_px(angle: f32, tuning: &ScrollTuning) -> f32 {
+    -angle * tuning.wheel_step
 }
 
 /// GPUI 的 `ScrollDelta::Lines` → angleDelta。Windows 后端把一格当成系统设置的
@@ -336,6 +411,8 @@ pub struct PanelInit {
     pub selected: Vec<String>,
     pub sort: SortSpec,
     pub show_hidden: bool,
+    /// 滚动参数（来自 settings）。默认值 = theme 常量 = settings.json 的默认表。
+    pub tuning: ScrollTuning,
     /// 该窗格的全部页签（非活动页签的状态原样保留，切回去时恢复）。
     pub tabs: Vec<TabState>,
     pub active_tab: usize,
@@ -351,6 +428,7 @@ impl Default for PanelInit {
             selected: Vec::new(),
             sort: SortSpec::default(),
             show_hidden: false,
+            tuning: ScrollTuning::default(),
             tabs: Vec::new(),
             active_tab: 0,
         }
@@ -367,6 +445,7 @@ impl PanelInit {
             selected: pane.selected.clone(),
             sort: pane.sort_spec(),
             show_hidden: false,
+            tuning: ScrollTuning::default(),
             tabs: pane.tabs.clone(),
             active_tab: pane.active_tab,
         }
@@ -701,11 +780,14 @@ struct RenameBox {
     path: String,
 }
 
-/// Shift+Delete 的确认浮层。
+/// 删除确认浮层（Delete 与 Shift+Delete 共用）。
 struct ConfirmDelete {
     paths: Vec<String>,
     /// 默认焦点在"取消"：永久删除不可撤销，误触的代价不对称。
     cancel_focused: bool,
+    /// true = 永久删除（不进回收站）；false = 移到回收站（可还原）。
+    /// 两种确认共用一套焦点/按键逻辑，只有文案与落盘参数不同。
+    permanent: bool,
 }
 
 /// 平滑滚动动画：从 from 到 to，按 OutCubic 插值。
@@ -783,6 +865,12 @@ pub struct FilePanel {
     last_zoom_anchor: Option<usize>,
     /// 滚轮速度估计器（EMA）。
     wheel: WheelSpeed,
+    /// 滚动/淡出参数（M5a：来自 settings，改完立即影响滚动）。
+    tuning: ScrollTuning,
+    /// Delete 是否先弹确认（settings `files.confirmTrash`）。
+    confirm_trash: bool,
+    /// Shift+Delete 是否先弹确认（settings `files.permanentDeleteConfirm`）。
+    permanent_delete_confirm: bool,
     /// 面板时钟：滚轮时间戳与淡出计时都从这里取，避免每处各调 Instant::now。
     clock: Instant,
     /// 正在跑的平滑滚动（None = 静止）。
@@ -884,6 +972,7 @@ impl FilePanel {
         }
         let view_mode = if zoom_level == -1 { "details" } else { "icons" };
         let (_cell_width, icon_size, cell_height) = theme::zoom_geometry(zoom_level);
+        let tuning = init.tuning;
         let mut panel = Self {
             model: DirModel::new(init.show_hidden, init.sort),
             scroll: UniformListScrollHandle::new(),
@@ -896,6 +985,11 @@ impl FilePanel {
             pending_zoom_anchor: None,
             last_zoom_anchor: None,
             wheel: WheelSpeed::new(),
+            // 初值取默认参数：设置由 RootView 在构造后立刻推送（apply_panel_settings），
+            // 首帧之前就已经是用户的取值，不会闪一帧默认参数。
+            tuning,
+            confirm_trash: false,
+            permanent_delete_confirm: true,
             clock: Instant::now(),
             scroll_anim: None,
             scrollbar: ScrollBarState {
@@ -903,10 +997,10 @@ impl FilePanel {
                 dragging: false,
                 grab_offset: 0.0,
                 // 初始就是静置：首帧不该有一条亮着的滚动条。
-                last_poke: Instant::now() - Duration::from_millis(theme::SCROLL_FADE_DELAY_MS),
-                alpha: theme::SCROLL_IDLE_OPACITY,
-                fade_from: theme::SCROLL_IDLE_OPACITY,
-                fade_to: theme::SCROLL_IDLE_OPACITY,
+                last_poke: Instant::now() - Duration::from_millis(tuning.fade_delay_ms),
+                alpha: tuning.idle_opacity,
+                fade_from: tuning.idle_opacity,
+                fade_to: tuning.idle_opacity,
                 fade_started: Instant::now(),
                 last_pointer_y: 0.0,
             },
@@ -1111,7 +1205,8 @@ impl FilePanel {
             scroll_row: (offset / row_height).floor().max(0.0) as usize,
             zoom_level: self.zoom_level,
             grid_cell: self.grid_cell_text(),
-            wheel_step_px: theme::WHEEL_NOTCH_PX,
+            // 一格 = 120 × wheelStep：settings 改完这里立刻跟着变（断言读的就是它）。
+            wheel_step_px: self.tuning.wheel_notch_px(),
             scrollbar_visible: scrollbar.visible,
             scrollbar_thumb: scrollbar.thumb_height,
             scrollbar_alpha: self.scrollbar.alpha,
@@ -1546,6 +1641,54 @@ impl FilePanel {
         }
     }
 
+    // ---- M5a：设置项的作用点（全部由 RootView 推送，窗口自己不读 settings.json） ----
+
+    /// 换滚动参数。静置透明度变了要**立刻**反映到滚动条上：设置窗口是"实时生效"的，
+    /// 等下一次滚动才生效就成了"看起来没反应"。
+    pub fn set_tuning(&mut self, tuning: ScrollTuning) {
+        if self.tuning == tuning {
+            return;
+        }
+        self.tuning = tuning;
+        let idle = !self.scrollbar.hovered && !self.scrollbar.dragging && self.scroll_anim.is_none();
+        if idle {
+            self.scrollbar.alpha = tuning.idle_opacity;
+            self.scrollbar.fade_from = tuning.idle_opacity;
+            self.scrollbar.fade_to = tuning.idle_opacity;
+        }
+        self.dirty = true;
+    }
+
+    pub fn tuning(&self) -> ScrollTuning {
+        self.tuning
+    }
+
+    /// `view.showHidden`：改模型可见集，不重新枚举目录（隐藏项一直在 entries 里）。
+    pub fn set_show_hidden(&mut self, enabled: bool, cx: &mut Context<RootView>) {
+        if self.model.show_hidden() == enabled {
+            return;
+        }
+        self.model.set_show_hidden(enabled);
+        self.dirty = true;
+        cx.notify();
+    }
+
+    /// `view.foldersFirst`：目录优先分组。
+    pub fn set_folders_first(&mut self, enabled: bool, cx: &mut Context<RootView>) {
+        if self.model.sort_spec().folders_first == enabled {
+            return;
+        }
+        self.model.set_folders_first(enabled);
+        self.dirty = true;
+        cx.notify();
+    }
+
+    /// 删除确认策略（`files.confirmTrash` / `files.permanentDeleteConfirm`）。
+    pub fn set_delete_policy(&mut self, confirm_trash: bool, permanent_confirm: bool) {
+        self.confirm_trash = confirm_trash;
+        self.permanent_delete_confirm = permanent_confirm;
+    }
+
     pub fn header_sort(&mut self, key: SortKey, cx: &mut Context<RootView>) {
         let current = self.model.sort_spec();
         let descending = if current.key == key {
@@ -1745,8 +1888,9 @@ impl FilePanel {
     /// 滚动条透明度：活跃（悬停/拖动/滚动/1200ms 内）→ 1.0，否则 0.35。
     /// 过渡 160ms（Qt Behavior on opacity）。返回是否还要继续跑节拍。
     fn scrollbar_frame(&mut self, now: Instant) -> bool {
+        let tuning = self.tuning;
         let idle_for = now.saturating_duration_since(self.scrollbar.last_poke);
-        let fading = idle_for.as_millis() < theme::SCROLL_FADE_DELAY_MS as u128;
+        let fading = idle_for.as_millis() < tuning.fade_delay_ms as u128;
         let active = self.scrollbar.hovered
             || self.scrollbar.dragging
             || self.scroll_anim.is_some()
@@ -1754,7 +1898,7 @@ impl FilePanel {
         let target = if active {
             theme::SCROLL_ACTIVE_OPACITY
         } else {
-            theme::SCROLL_IDLE_OPACITY
+            tuning.idle_opacity
         };
         // 目标变了就重开一段过渡（Qt 的 Behavior on opacity）。
         if (target - self.scrollbar.fade_to).abs() > f32::EPSILON {
@@ -1778,7 +1922,7 @@ impl FilePanel {
         self.scroll_anim.is_some()
             || self.scrollbar.hovered
             || self.scrollbar.dragging
-            || idle_for.as_millis() < scroll_fade_window_ms()
+            || idle_for.as_millis() < scroll_fade_window_ms(&self.tuning)
     }
 
     /// 有没有理由继续跑 16ms 节拍（render_pane 据此起/续定时器）。
@@ -1787,8 +1931,8 @@ impl FilePanel {
         self.scroll_anim.is_some()
             || self.scrollbar.hovered
             || self.scrollbar.dragging
-            || self.scrollbar.alpha != theme::SCROLL_IDLE_OPACITY
-            || idle_for.as_millis() < scroll_fade_window_ms()
+            || (self.scrollbar.alpha - self.tuning.idle_opacity).abs() > f32::EPSILON
+            || idle_for.as_millis() < scroll_fade_window_ms(&self.tuning)
     }
 
     /// 滚轮：`angle` 按 Qt 的 angleDelta 语义（一格 120，向上为正），`pixel_delta`
@@ -1797,10 +1941,11 @@ impl FilePanel {
     /// 这一拍的位移 = 基准（84/格）× 速度倍率（1.0–3.0）。倍率只改"走多远"，
     /// 不改"往哪走"——方向永远由输入符号决定。
     pub fn wheel(&mut self, angle: f32, pixel_delta: f32) -> WheelReport {
+        let tuning = self.tuning;
         let base = if pixel_delta != 0.0 {
             -pixel_delta * theme::WHEEL_PIXEL_STEP
         } else {
-            wheel_base_px(angle)
+            wheel_base_px(angle, &tuning)
         };
         let before = self.scroll_offset();
         if base == 0.0 {
@@ -1812,17 +1957,25 @@ impl FilePanel {
                 step_px: 0.0,
                 gain: theme::WHEEL_GAIN_MIN,
                 speed: self.wheel.speed(),
-                duration_ms: wheel_duration_for_speed(self.wheel.speed()),
+                duration_ms: wheel_duration_for_speed(self.wheel.speed(), &tuning),
                 reset: false,
             };
         }
         let reset = self.wheel.feed(base, self.now_ms());
         let speed = self.wheel.speed();
-        let gain = wheel_gain_for_speed(speed);
-        let duration = wheel_duration_for_speed(speed);
+        let gain = wheel_gain_for_speed(speed, &tuning);
+        let duration = wheel_duration_for_speed(speed, &tuning);
         let step = base * gain;
         let target = before + step;
-        self.animate_to(target, duration);
+        if tuning.smooth {
+            self.animate_to(target, duration);
+        } else {
+            // `scroll.smooth = false`：一格就落位一格，不排动画（Qt 关平滑就是这个手感）。
+            // 时长报 0 让探针能区分"动画 0ms 走完"与"根本没动画"。
+            self.scroll_anim = None;
+            self.set_scroll_offset(target);
+            self.poke_scrollbar();
+        }
         self.dirty = true;
         WheelReport {
             before,
@@ -1922,8 +2075,15 @@ impl FilePanel {
         let viewport = self.list_height();
         let step = (viewport * theme::SCROLL_PAGE_FRACTION).max(theme::SCROLL_PAGE_MIN);
         let target = self.scroll_offset() + direction as f32 * step;
-        let duration = wheel_duration_for_speed(self.wheel.speed());
-        self.animate_to(target, duration);
+        let tuning = self.tuning;
+        let duration = wheel_duration_for_speed(self.wheel.speed(), &tuning);
+        if tuning.smooth {
+            self.animate_to(target, duration);
+        } else {
+            self.scroll_anim = None;
+            self.set_scroll_offset(target.clamp(0.0, self.max_scroll_offset()));
+            self.poke_scrollbar();
+        }
         self.dirty = true;
     }
 
@@ -3127,9 +3287,21 @@ impl FilePanel {
             "space" if modifiers.control => self.model.toggle_row(
                 self.model.current_row().unwrap_or(0),
             ),
-            // ---- M2c：日常快捷键 ----
-            "delete" if modifiers.shift => self.ask_permanent_delete(cx),
-            "delete" => self.trash_selection(cx),
+            // ---- M2c：日常快捷键（M5a 起确认与否由 settings 决定） ----
+            "delete" if modifiers.shift => {
+                if self.permanent_delete_confirm {
+                    self.ask_permanent_delete(cx)
+                } else {
+                    self.permanent_delete_now(cx)
+                }
+            }
+            "delete" => {
+                if self.confirm_trash {
+                    self.ask_trash(cx)
+                } else {
+                    self.trash_selection(cx)
+                }
+            }
             "f2" => self.open_rename_box(cx),
             "f5" => {
                 // 不报条目数：begin_load 已经把模型清空了，此刻读出来一定是 0
@@ -3187,7 +3359,10 @@ impl FilePanel {
             .unwrap_or_default()
     }
 
-    /// Delete（本期不确认）：进回收站，退路是 Ctrl+Z。
+    /// Delete：进回收站，退路是 Ctrl+Z。
+    ///
+    /// 默认不确认（settings 的 `files.confirmTrash` 默认 false）：回收站可还原，
+    /// 多一次确认只会打断连续删除；打开后走 ask_trash 的同一套浮层。
     fn trash_selection(&mut self, cx: &mut Context<RootView>) {
         let paths = self.action_paths();
         if paths.is_empty() {
@@ -3203,6 +3378,24 @@ impl FilePanel {
         cx.notify();
     }
 
+    /// `files.confirmTrash` 打开时的 Delete：先确认再进回收站。
+    fn ask_trash(&mut self, cx: &mut Context<RootView>) {
+        let paths = self.action_paths();
+        if paths.is_empty() {
+            self.status_message = Some("删除：没有选中项".to_string());
+            cx.notify();
+            return;
+        }
+        self.status_message = None;
+        self.confirm_delete = Some(ConfirmDelete {
+            paths,
+            cancel_focused: true,
+            permanent: false,
+        });
+        self.dirty = true;
+        cx.notify();
+    }
+
     /// Shift+Delete：永久删除不可撤销，先弹确认（默认焦点在"取消"）。
     fn ask_permanent_delete(&mut self, cx: &mut Context<RootView>) {
         let paths = self.action_paths();
@@ -3215,7 +3408,31 @@ impl FilePanel {
         self.confirm_delete = Some(ConfirmDelete {
             paths,
             cancel_focused: true,
+            permanent: true,
         });
+        self.dirty = true;
+        cx.notify();
+    }
+
+    /// 关掉确认后的 Shift+Delete：直接永久删除，但必须留一句红字状态。
+    ///
+    /// 文案里带"无法"是**故意的**：toast 的红/绿按失败词表分类（status_bar::ToastKind），
+    /// 不含这些词就会被当成功显示成绿色——"不可恢复"这件事不能是绿色。
+    fn permanent_delete_now(&mut self, cx: &mut Context<RootView>) {
+        let paths = self.action_paths();
+        if paths.is_empty() {
+            self.status_message = Some("永久删除：没有选中项".to_string());
+            cx.notify();
+            return;
+        }
+        let count = paths.len();
+        self.status_message =
+            Some(
+                match file_ops::submit(file_ops::Op::delete(paths, true)) {
+                    Ok(_) => format!("正在永久删除 {count} 项（不可恢复，无法从回收站还原）"),
+                    Err(err) => format!("永久删除失败：{err}"),
+                },
+            );
         self.dirty = true;
         cx.notify();
     }
@@ -3240,7 +3457,7 @@ impl FilePanel {
 
     pub(crate) fn cancel_confirm(&mut self, cx: &mut Context<RootView>) {
         if self.confirm_delete.take().is_some() {
-            self.status_message = Some("已取消永久删除".to_string());
+            self.status_message = Some("已取消删除".to_string());
             self.dirty = true;
             cx.notify();
         }
@@ -3251,16 +3468,20 @@ impl FilePanel {
             return;
         };
         if confirm.cancel_focused {
-            self.status_message = Some("已取消永久删除".to_string());
+            self.status_message = Some("已取消删除".to_string());
         } else {
             let count = confirm.paths.len();
-            self.status_message =
-                Some(
-                    match file_ops::submit(file_ops::Op::delete(confirm.paths, true)) {
-                        Ok(_) => format!("正在永久删除 {count} 项（不可撤销）"),
-                        Err(err) => format!("永久删除失败：{err}"),
-                    },
-                );
+            self.status_message = Some(if confirm.permanent {
+                match file_ops::submit(file_ops::Op::delete(confirm.paths, true)) {
+                    Ok(_) => format!("正在永久删除 {count} 项（不可恢复，无法从回收站还原）"),
+                    Err(err) => format!("永久删除失败：{err}"),
+                }
+            } else {
+                match file_ops::submit(file_ops::Op::delete(confirm.paths, false)) {
+                    Ok(_) => format!("已删除 {count} 项到回收站 · Ctrl+Z 可还原"),
+                    Err(err) => format!("删除失败：{err}"),
+                }
+            });
         }
         self.dirty = true;
         cx.notify();
@@ -4837,10 +5058,31 @@ fn confirm_overlay(
     } else {
         theme::divider()
     };
+    // 永久删除用危险色强调"不可逆"；移到回收站只是普通动作（可还原），不该染成红色。
+    let delete_accent = if confirm.permanent {
+        theme::danger()
+    } else {
+        theme::accent()
+    };
     let delete_border = if confirm.cancel_focused {
         theme::divider()
     } else {
-        theme::danger()
+        delete_accent
+    };
+    let title = if confirm.permanent {
+        format!("永久删除 {} 项？", confirm.paths.len())
+    } else {
+        format!("删除 {} 项到回收站？", confirm.paths.len())
+    };
+    let subtitle = if confirm.permanent {
+        "这些项目不进回收站，删除后无法通过 Ctrl+Z 还原。"
+    } else {
+        "这些项目会进回收站，可以用 Ctrl+Z 或在回收站里还原。"
+    };
+    let accept_label = if confirm.permanent {
+        "永久删除"
+    } else {
+        "移到回收站"
     };
     div()
         .id("confirm-overlay")
@@ -4863,23 +5105,18 @@ fn confirm_overlay(
                 .rounded_lg()
                 .bg(theme::chrome_background(mica))
                 .border_1()
-                .border_color(theme::danger())
+                .border_color(delete_accent)
                 .child(
                     div()
                         .text_size(px(13.0))
                         .text_color(theme::text_primary())
-                        .child(SharedString::from(format!(
-                            "永久删除 {} 项？",
-                            confirm.paths.len()
-                        ))),
+                        .child(SharedString::from(title)),
                 )
                 .child(
                     div()
                         .text_size(px(12.0))
                         .text_color(theme::text_secondary())
-                        .child(SharedString::from(
-                            "这些项目不进回收站，删除后无法通过 Ctrl+Z 还原。",
-                        )),
+                        .child(SharedString::from(subtitle)),
                 )
                 .child(
                     div()
@@ -4922,7 +5159,7 @@ fn confirm_overlay(
                                 .border_1()
                                 .border_color(delete_border)
                                 .text_size(px(12.0))
-                                .text_color(theme::danger())
+                                .text_color(delete_accent)
                                 .on_click(cx.listener({
                                     let pid = pid_key.clone();
                                     move |root, _event: &ClickEvent, _window, cx| {
@@ -4930,9 +5167,13 @@ fn confirm_overlay(
                                     }
                                 }))
                                 .child(SharedString::from(if confirm.cancel_focused {
-                                    "永久删除"
+                                    accept_label
                                 } else {
-                                    "永久删除（Enter）"
+                                    // Enter 触发当前焦点，两个分支的提示要跟着变。
+                                    match accept_label {
+                                        "永久删除" => "永久删除（Enter）",
+                                        _ => "移到回收站（Enter）",
+                                    }
                                 })),
                         ),
                 )

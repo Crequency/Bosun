@@ -71,6 +71,12 @@ pub struct RuntimeState {
     resize_border_installed: AtomicBool,
     /// P3：caption 悬停采样的轮询次数：为 0 说明 60ms 循环根本没跑起来。
     caption_polls: AtomicUsize,
+    /// M5a：设置窗口与 24 项设置的快照（state.settingsOpen / settingsPage / settings）。
+    /// 挂在顶层是因为脚本按 state.settingsPage 直接断言，与 M3b 的 leftView 同一条约定。
+    settings_state: Mutex<Option<Value>>,
+    /// M5a：面板通透度是否跟随壁纸（appearance.wallpaperTint 的**实际生效值**）。
+    /// 关掉时 surfaceAlpha 固定 0.50，但采样结果仍然留在 state.wallpaper 里。
+    wallpaper_tint: AtomicBool,
 }
 
 impl RuntimeState {
@@ -95,6 +101,8 @@ impl RuntimeState {
             wallpaper: Mutex::new(None),
             resize_border_installed: AtomicBool::new(false),
             caption_polls: AtomicUsize::new(0),
+            settings_state: Mutex::new(None),
+            wallpaper_tint: AtomicBool::new(true),
         }
     }
 
@@ -170,6 +178,30 @@ impl RuntimeState {
     /// P3：壁纸采样结果（`sample()` 的输出）。
     pub fn set_wallpaper(&self, value: Value) {
         *self.wallpaper.lock().expect("runtime wallpaper poisoned") = Some(value);
+    }
+
+    /// 当前壁纸采样结果（M5a：切回"跟随壁纸"时要从这里取回亮度，而不是重新采样）。
+    pub fn wallpaper(&self) -> Option<Value> {
+        self.wallpaper
+            .lock()
+            .expect("runtime wallpaper poisoned")
+            .clone()
+    }
+
+    /// M5a：设置快照与其它 State 字段同一次落地。
+    pub fn set_settings_state(&self, value: Value) {
+        *self
+            .settings_state
+            .lock()
+            .expect("runtime settings_state poisoned") = Some(value);
+    }
+
+    pub fn set_wallpaper_tint(&self, enabled: bool) {
+        self.wallpaper_tint.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn wallpaper_tint(&self) -> bool {
+        self.wallpaper_tint.load(Ordering::Relaxed)
     }
 
     /// P3：缩放边框窗口过程是否安装成功。
@@ -353,6 +385,8 @@ impl RuntimeState {
                 .unwrap_or(Value::Null),
             "resizeBorderInstalled": self.resize_border_installed.load(Ordering::Relaxed),
             "captionPolls": self.caption_polls.load(Ordering::Relaxed),
+            // --- M5a 设置：是否跟随壁纸（暂时性证据链，与 shell.surfaceAlpha 对照看） ---
+            "wallpaperTint": self.wallpaper_tint(),
             // --- 旧线同名字段，脚本与人工对照都还在用 ---
             "windowGeometry": window_geometry,
             "windowSize": window_size,
@@ -381,6 +415,19 @@ impl RuntimeState {
             .clone()
         {
             if let (Value::Object(target), Value::Object(extra)) = (&mut state, shell) {
+                for (key, value) in extra {
+                    target.insert(key, value);
+                }
+            }
+        }
+        // M5a 的设置三项（settingsOpen / settingsPage / settings）同样挂在顶层。
+        if let Some(settings) = self
+            .settings_state
+            .lock()
+            .expect("runtime settings_state poisoned")
+            .clone()
+        {
+            if let (Value::Object(target), Value::Object(extra)) = (&mut state, settings) {
                 for (key, value) in extra {
                     target.insert(key, value);
                 }

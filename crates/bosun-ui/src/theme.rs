@@ -409,3 +409,71 @@ pub fn shell_active_background() -> Rgba {
 pub fn rail_active_background() -> Rgba {
     rgb(0x2b3a4d)
 }
+
+// ---- M5a 设置窗口（覆盖层 Dialog，数值取自 Qt SettingsWindow.qml 的 contentItem） ----
+
+/// 遮罩：Qt 的 `#4d000000`。比命令面板的遮罩更暗——设置是模态的，底层不该抢注意力；
+/// 但这层是**半透明**的：改 displayHidden / 缩放的实时效果要能从底下看见。
+pub fn settings_backdrop() -> Rgba {
+    // GPUI 的 rgba 是 0xRRGGBBAA（Qt 的 #AARRGGBB 要换序）。
+    rgba(0x0000004d)
+}
+
+/// 对话框本体：`#F21E1E20`（不透明，否则底下的文件列表会把文字搅乱）。
+pub fn settings_panel() -> Rgba {
+    rgba(0x1e1e20f2)
+}
+
+/// 对话框描边：`#26FFFFFF`。
+pub fn settings_panel_border() -> Rgba {
+    rgba(0xffffff26)
+}
+
+/// 左侧分类列：`#12FFFFFF`。
+pub fn settings_column() -> Rgba {
+    rgba(0xffffff12)
+}
+
+/// 一个设置项卡片的底色/描边：`#0AFFFFFF` / `#1AFFFFFF`。
+pub fn settings_card() -> Rgba {
+    rgba(0xffffff0a)
+}
+pub fn settings_card_border() -> Rgba {
+    rgba(0xffffff1a)
+}
+
+/// 分类列里当前项的底色：`#2b3a4d`（与右栏当前工具同色）。
+pub fn settings_page_active() -> Rgba {
+    rgb(0x2b3a4d)
+}
+
+/// 分类标题与设置项标题的白：`#F5F5F7` / `#E6E6E6`。
+pub fn settings_title() -> Rgba {
+    rgb(0xf5f5f7)
+}
+pub fn settings_row_title() -> Rgba {
+    rgb(0xe6e6e6)
+}
+
+/// 控件的"值"文本：`#B8BDC2`。
+pub fn settings_value() -> Rgba {
+    rgb(0xb8bdc2)
+}
+
+/// 关掉的开关底色（Qt Fluent 的天地色：#3f3f46）。
+pub fn switch_off() -> Rgba {
+    rgb(0x3f3f46)
+}
+
+/// 开关滑块/步进按钮的圆角块底色。
+pub fn switch_knob() -> Rgba {
+    rgb(0xf5f5f7)
+}
+
+/// 风险提示红字：Qt 的 `#E5484D`。
+///
+/// 与 `danger()`（0xff8a80，错误横幅用的浅红）**分开**：这一句是"关掉之后后果不可逆"
+/// 的唯一提示位，要能在同一张卡片里比正文更抢眼。
+pub fn settings_risk() -> Rgba {
+    rgb(0xe5484d)
+}

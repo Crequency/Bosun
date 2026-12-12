@@ -11,9 +11,10 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use bosun_core::settings::{SettingPage, SETTING_DEFS};
 use bosun_core::{
-    LayoutNode, Location, PaneState, Rect, Session, ShellLayout, ShellTarget, SplitDirection,
-    WindowState, MAX_PANES, SPLITTER_SIZE,
+    LayoutNode, Location, PaneState, Rect, Session, Settings, ShellLayout, ShellTarget,
+    SplitDirection, WindowState, MAX_PANES, SPLITTER_SIZE,
 };
 use gpui::{
     div, px, AnyElement, Context, InteractiveElement, IntoElement, KeyDownEvent, Modifiers,
@@ -61,6 +62,16 @@ pub struct RootView {
     /// 回收站页签的数据源。回收站是**中央区页签**（location recycle:），
     /// 状态挂在这里：多个 recycle: 页签共用一份，与资源管理器同一语义。
     pub(crate) recycle: crate::recycle_view::RecycleState,
+    /// M5a：24 项设置（扁平点号键，与 settings.json 一一对应）。
+    pub(crate) settings: Settings,
+    /// settings.json 的落盘路径（None = 只读内存，不写盘）。
+    settings_file: Option<PathBuf>,
+    /// 上一次写进去的内容：内容没变就不重复写（滚动/选中每 150ms 会走一次落盘）。
+    settings_saved: Settings,
+    /// 设置窗口（None = 关闭）。**覆盖层 Dialog**，不是独立窗口。
+    pub(crate) settings_ui: Option<crate::settings_window::SettingsWindow>,
+    /// 还没把焦点交给设置窗口（命令面板入口拿不到 Window，下一帧 render 补）。
+    settings_focus_pending: bool,
     /// 上一帧看到的各窗格状态栏文案：变了才往 output 追加一行，避免轮询刷屏。
     last_status: BTreeMap<String, Option<String>>,
     shell_drag: Option<ShellDrag>,
@@ -119,9 +130,18 @@ impl RootView {
         data_dir: SharedString,
         session: Session,
         session_file: Option<PathBuf>,
+        settings: Settings,
+        settings_file: Option<PathBuf>,
+        session_restored: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut session = session.normalized();
+        // M5a：设置先校正再建窗格——showHidden / foldersFirst / 滚动参数在构造时就生效，
+        // 否则首帧会先按默认设置画一遍再跳变（400ms 内能看出来）。
+        let settings = settings.normalized();
+        let show_hidden = settings.show_hidden();
+        let folders_first = settings.bool_value("view.foldersFirst");
+        let tuning = crate::file_panel::ScrollTuning::from_settings(&settings);
         // 右栏内容宽的精确值在侧车里：core 的 sanitized() 会把 right.width 夹到
         // 240..600（旧 schema 的区间），150..720 这条路只能在 UI 侧持久化。
         if let Some(width) = session_file.as_deref().and_then(read_shell_sidecar) {
@@ -129,10 +149,41 @@ impl RootView {
         }
         let mut panes = BTreeMap::new();
         for pane in &session.panes {
-            panes.insert(pane.id.clone(), FilePanel::new(PanelInit::from_pane(pane), cx));
+            let mut init = PanelInit::from_pane(pane);
+            init.show_hidden = show_hidden;
+            init.sort.folders_first = folders_first;
+            init.tuning = tuning;
+            panes.insert(pane.id.clone(), FilePanel::new(init, cx));
         }
         if panes.is_empty() {
-            panes.insert("p1".to_string(), FilePanel::new(PanelInit::default(), cx));
+            let mut init = PanelInit::default();
+            init.show_hidden = show_hidden;
+            init.sort.folders_first = folders_first;
+            init.tuning = tuning;
+            panes.insert("p1".to_string(), FilePanel::new(init, cx));
+        }
+        // 视图默认值只在**没有会话可恢复**时套用：会话里每个窗格自己的档位是 P2 的语义，
+        // 被全局默认值覆盖等于重启后把用户调好的缩放全部冲掉。
+        if !session_restored {
+            let zoom = settings.int_value("view.zoomLevel") as i32;
+            let target = if settings.view_mode() == "icons" {
+                if zoom < 0 {
+                    crate::theme::ZOOM_DEFAULT
+                } else {
+                    zoom
+                }
+            } else {
+                -1
+            };
+            for panel in panes.values_mut() {
+                panel.set_zoom_level(target, cx);
+            }
+        }
+        // 删除确认策略不来自会话，直接按设置推给所有窗格。
+        let confirm_trash = settings.bool_value("files.confirmTrash");
+        let permanent_confirm = settings.bool_value("files.permanentDeleteConfirm");
+        for panel in panes.values_mut() {
+            panel.set_delete_policy(confirm_trash, permanent_confirm);
         }
         let active_pane = if panes.contains_key(&session.active_pane) {
             session.active_pane.clone()
@@ -187,6 +238,11 @@ impl RootView {
             palette: None,
             left,
             recycle: crate::recycle_view::RecycleState::new(),
+            settings_saved: settings.clone(),
+            settings,
+            settings_file,
+            settings_ui: None,
+            settings_focus_pending: false,
             last_status: BTreeMap::new(),
             shell_drag: None,
             dirty: false,
@@ -342,6 +398,9 @@ impl RootView {
         // 左栏的滚动位置与固定项不在 session schema 里（见 left_sidebar 模块头），
         // 与会话同一次落盘，重启才能接着看。
         self.left.save();
+        // settings.json 跟着会话的节流一起写：视图/缩放是窗格改的，只有这里能把
+        // `view.*` 的真值带回设置文件（内容没变时 persist_settings 直接返回）。
+        self.persist_settings();
     }
 
     /// 落盘用的外壳快照。
@@ -529,7 +588,18 @@ impl RootView {
         init.active_tab = 0;
         init.selected = Vec::new();
         init.scroll_offset = 0.0;
+        // 新窗格继承全局设置（隐藏项/目录优先/滚动手感/删除确认）：否则切分出来的窗格
+        // 会回到默认设置，看起来像"设置只对老窗格生效"。
+        init.show_hidden = self.settings.bool_value("view.showHidden");
+        init.sort.folders_first = self.settings.bool_value("view.foldersFirst");
+        init.tuning = self.scroll_tuning();
         self.panes.insert(new_id.clone(), FilePanel::new(init, cx));
+        if let Some(panel) = self.panes.get_mut(&new_id) {
+            panel.set_delete_policy(
+                self.settings.bool_value("files.confirmTrash"),
+                self.settings.bool_value("files.permanentDeleteConfirm"),
+            );
+        }
         self.active_pane = new_id;
         self.dirty = true;
         self.save_session();
@@ -1000,6 +1070,241 @@ impl RootView {
         cx.notify();
     }
 
+    // ---- M5a：设置（覆盖层 Dialog + 24 项实时生效） ----
+
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    pub fn settings_file(&self) -> Option<&PathBuf> {
+        self.settings_file.as_ref()
+    }
+
+    pub fn settings_open(&self) -> bool {
+        self.settings_ui.is_some()
+    }
+
+    /// 设置快照：`view.mode` / `view.zoomLevel` 用**活动窗格的真值**覆盖。
+    ///
+    /// 为什么要有这层覆盖：Ctrl+滚轮、Ctrl+=、工具栏按钮换视图走的是 FilePanel，
+    /// 不经过设置窗口，但它们改的是同一件事。设置窗口/探针/settings.json 必须看到
+    /// 窗格的真值，否则会出现"设置里写着 列表/-1，界面上是网格档 3"这种自相矛盾。
+    pub fn settings_snapshot(&self) -> Settings {
+        let mut snapshot = self.settings.clone();
+        let panel = self.active_panel();
+        snapshot.set("view.zoomLevel", json!(panel.zoom_level()));
+        snapshot.set("view.mode", json!(panel.view_mode()));
+        snapshot
+    }
+
+    pub fn scroll_tuning(&self) -> crate::file_panel::ScrollTuning {
+        crate::file_panel::ScrollTuning::from_settings(&self.settings)
+    }
+
+    /// 把"对所有窗格生效"的设置推下去（视图类的两项只作用于活动窗格，不在这里）。
+    fn apply_panel_settings(&mut self, cx: &mut Context<Self>) {
+        let tuning = self.scroll_tuning();
+        let show_hidden = self.settings.bool_value("view.showHidden");
+        let folders_first = self.settings.bool_value("view.foldersFirst");
+        let confirm_trash = self.settings.bool_value("files.confirmTrash");
+        let permanent_confirm = self.settings.bool_value("files.permanentDeleteConfirm");
+        for panel in self.panes.values_mut() {
+            panel.set_tuning(tuning);
+            panel.set_show_hidden(show_hidden, cx);
+            panel.set_folders_first(folders_first, cx);
+            panel.set_delete_policy(confirm_trash, permanent_confirm);
+        }
+    }
+
+    /// 写一项设置：夹紧 → 作用到界面 → 落盘。返回**实际生效的值**（钳制之后）。
+    pub fn set_setting(
+        &mut self,
+        key: &str,
+        value: Value,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        let applied = self.settings.set_clamped(key, value)?;
+        match key {
+            "view.mode" => {
+                let mode = self.settings.text_value("view.mode");
+                self.active_panel_mut().set_view_mode(&mode, cx)?;
+            }
+            "view.zoomLevel" => {
+                let level = self.settings.int_value("view.zoomLevel") as i32;
+                self.active_panel_mut().set_zoom_level(level, cx);
+            }
+            "sidebar.width" => {
+                // 侧栏宽度与拖分隔条写的是同一个字段（shell.left.width），
+                // 所以"改设置"和"拖分隔条"不会各存一份宽度。
+                let width = self.settings.number_value("sidebar.width");
+                self.set_shell_size(ShellTarget::Left, width, cx);
+            }
+            // 其余项要么对所有窗格生效，要么只是存值（占位项）。
+            _ => self.apply_panel_settings(cx),
+        }
+        self.persist_settings();
+        self.dirty = true;
+        cx.notify();
+        Ok(applied)
+    }
+
+    /// 恢复默认：24 项回默认值，所有生效点重新套一遍，并立刻落盘。
+    pub fn reset_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings.reset_to_defaults();
+        self.apply_panel_settings(cx);
+        let mode = self.settings.text_value("view.mode");
+        if let Err(err) = self.active_panel_mut().set_view_mode(&mode, cx) {
+            eprintln!("[bosun] 恢复默认时设置视图失败：{err}");
+        }
+        let level = self.settings.int_value("view.zoomLevel") as i32;
+        self.active_panel_mut().set_zoom_level(level, cx);
+        let width = self.settings.number_value("sidebar.width");
+        self.set_shell_size(ShellTarget::Left, width, cx);
+        self.persist_settings();
+        self.dirty = true;
+        cx.notify();
+    }
+
+    /// 落盘 settings.json（内容没变就不写）。
+    ///
+    /// 放在 save_session 里也调一次：视图/缩放是**窗格**改的，只有在这里同步之后
+    /// settings.json 里的 `view.*` 才不会停留在上一次设置窗口操作时的旧值。
+    fn persist_settings(&mut self) {
+        let snapshot = self.settings_snapshot();
+        if snapshot == self.settings_saved {
+            return;
+        }
+        self.settings = snapshot.clone();
+        if let Some(path) = self.settings_file.clone() {
+            if let Err(err) = snapshot.save(&path) {
+                eprintln!("[bosun] settings save failed ({}): {err}", path.display());
+            }
+        }
+        self.settings_saved = snapshot;
+    }
+
+    pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_ui.is_none() {
+            self.settings_ui = Some(crate::settings_window::SettingsWindow::new(cx));
+        }
+        // 焦点必须交给对话框：文件列表会先把 Esc 当"取消"吃掉。
+        if let Some(ui) = self.settings_ui.as_ref() {
+            window.focus(&ui.focus, cx);
+        }
+        self.settings_focus_pending = false;
+        cx.notify();
+    }
+
+    /// 没有 Window 时打开设置（命令面板入口）：焦点由下一次 render 补。
+    pub fn open_settings_without_window(&mut self, cx: &mut Context<Self>) {
+        if self.settings_ui.is_none() {
+            self.settings_ui = Some(crate::settings_window::SettingsWindow::new(cx));
+        }
+        self.settings_focus_pending = true;
+        cx.notify();
+    }
+
+    pub fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_ui.take().is_some() {
+            self.focus_active_list(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_ui.is_some() {
+            self.close_settings(window, cx);
+        } else {
+            self.open_settings(window, cx);
+        }
+    }
+
+    /// `state.settingsOpen` / `settingsPage` / `settings`（24 项快照）的唯一数据源。
+    pub fn settings_state(&self) -> Value {
+        let snapshot = self.settings_snapshot();
+        json!({
+            "settingsOpen": self.settings_ui.is_some(),
+            "settingsPage": self
+                .settings_ui
+                .as_ref()
+                .map(|ui| ui.page.key())
+                .unwrap_or("appearance"),
+            "settingsPages": SettingPage::ALL
+                .iter()
+                .map(|page| json!({
+                    "key": page.key(),
+                    "label": page.label(),
+                    "subtitle": page.subtitle(),
+                }))
+                .collect::<Vec<_>>(),
+            // 24 项快照：脚本按 state.settings["scroll.wheelStep"] 直接断言。
+            "settings": serde_json::to_value(&snapshot).unwrap_or(Value::Null),
+            // 哪几项只是占位（只存值不生效）也一并给出，汇报与断言都不靠猜。
+            "settingsApplied": SETTING_DEFS
+                .iter()
+                .map(|def| json!({ "key": def.key, "applied": def.applied }))
+                .collect::<Vec<_>>(),
+            "settingsFile": self
+                .settings_file
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
+        })
+    }
+
+    /// 探针 `settings`：open / close / page / set / get / defaults。
+    pub fn probe_settings(
+        &mut self,
+        action: &str,
+        page: Option<&str>,
+        key: Option<&str>,
+        value: Option<Value>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        let action = action.trim().to_ascii_lowercase();
+        let mut changed: Option<String> = None;
+        match action.as_str() {
+            "open" => self.open_settings(window, cx),
+            "close" => self.close_settings(window, cx),
+            "page" => {
+                let raw = page.ok_or_else(|| "settings page 需要 page".to_string())?;
+                let parsed = SettingPage::parse(raw)
+                    .ok_or_else(|| format!("未知设置分类：{raw}"))?;
+                // 分类只能在打开的窗口里切；没打开就先打开，省掉一步协议往返。
+                if self.settings_ui.is_none() {
+                    self.open_settings(window, cx);
+                }
+                if let Some(ui) = self.settings_ui.as_mut() {
+                    ui.page = parsed;
+                    ui.open_dropdown = None;
+                }
+                cx.notify();
+            }
+            "set" => {
+                let key = key.ok_or_else(|| "settings set 需要 key".to_string())?;
+                let value = value.ok_or_else(|| "settings set 需要 value".to_string())?;
+                self.set_setting(key, value, cx)?;
+                changed = Some(key.to_string());
+            }
+            "get" => {}
+            "defaults" => {
+                self.reset_settings(cx);
+                changed = Some("*".to_string());
+            }
+            other => {
+                return Err(format!(
+                    "settings action 必须是 open|close|page|set|get|defaults，收到 {other}"
+                ))
+            }
+        }
+        let mut result = self.settings_state();
+        if let Some(changed) = changed {
+            result["changed"] = json!(changed);
+        }
+        Ok(result)
+    }
+
     /// 该窗格是不是活动窗格：行的选中底色/竖条要按它分 #2f4d76 / #3a3a3a。
     pub(crate) fn is_active_pane(&self, pid: &str) -> bool {
         self.active_pane == pid
@@ -1372,8 +1677,10 @@ impl RootView {
                 Ok(json!({ "command": id, "handled": handled }))
             }
             "settings.open" => {
-                self.output.push("设置窗口：M5 接入".to_string());
-                Ok(json!({ "command": id, "placeholder": true }))
+                // 命令面板的入口与 Ctrl+, 是同一个动作，只是这里拿不到 &mut Window：
+                // 焦点由 render 里的 settings_focus_pending 补一次（见 open_settings）。
+                self.open_settings_without_window(cx);
+                Ok(json!({ "command": id, "settingsOpen": true }))
             }
             "help.about" => {
                 self.output.push("Bosun · Rust + GPUI（M3a）".to_string());
@@ -1633,6 +1940,19 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
         let modifiers = parse_modifiers(modifier);
+        // 设置窗口打开时键盘先归它（Esc 关闭、←/→ 换分类），与真实按键同一条逻辑。
+        if self.settings_ui.is_some() && crate::settings_window::key_down(self, key, window, cx) {
+            let mut result = self.selection_result();
+            result["key"] = json!(key);
+            result["handled"] = json!(true);
+            result["settingsOpen"] = json!(self.settings_open());
+            result["settingsPage"] = json!(self
+                .settings_ui
+                .as_ref()
+                .map(|ui| ui.page.key())
+                .unwrap_or("appearance"));
+            return Ok(result);
+        }
         // 带 Ctrl/Alt 的键先交给外壳快捷键：与真实按键同一段逻辑。
         if (modifiers.control || modifiers.alt) && self.palette.is_none() {
             let normalized = normalize_probe_key(key);
@@ -2452,6 +2772,13 @@ impl RootView {
             // 面板打开时键盘归它；它内部会 stop_propagation，避免同一键被处理两次。
             return palette::key_down(self, event, window, cx);
         }
+        // 设置窗口是覆盖层 Dialog：Esc/←/→ 先归它，否则 Esc 会被文件列表吃掉。
+        if self.settings_ui.is_some()
+            && crate::settings_window::key_down(self, &event.keystroke.key, window, cx)
+        {
+            cx.stop_propagation();
+            return true;
+        }
         self.handle_shortcut_keys(
             &event.keystroke.key,
             event.keystroke.modifiers,
@@ -2474,6 +2801,11 @@ impl RootView {
             root.toggle_shell(target, cx);
         };
         match (key.as_str(), modifiers.control, modifiers.shift, modifiers.alt) {
+            // Ctrl+, 打开/关闭设置（Qt 的 StandardKey.Preferences）。键名两种都认：
+            // 真实按键是 ","，探针/脚本习惯写 "comma"。
+            (",", true, false, _) | ("comma", true, false, _) => {
+                self.toggle_settings(window, cx);
+            }
             ("b", true, false, true) => toggle(self, ShellTarget::Right, cx),
             ("b", true, false, false) => toggle(self, ShellTarget::Left, cx),
             ("j", true, false, _) => toggle(self, ShellTarget::Panel, cx),
@@ -2828,6 +3160,20 @@ impl Render for RootView {
             div().into_any_element()
         };
 
+        // 设置窗口：盖在整个工作区之上的覆盖层（主界面仍在下面，实时看效果）。
+        let settings_layer = if self.settings_ui.is_some() {
+            // 从命令面板打开时没有 Window 可用，焦点在这里补一次。
+            if self.settings_focus_pending {
+                self.settings_focus_pending = false;
+                if let Some(ui) = self.settings_ui.as_ref() {
+                    window.focus(&ui.focus, cx);
+                }
+            }
+            crate::settings_window::render(self, total_width, total_height, cx)
+        } else {
+            div().into_any_element()
+        };
+
         let root = div()
             .id("bosun-root")
             .relative()
@@ -2858,6 +3204,11 @@ impl Render for RootView {
         let root = root.child(toast_layer);
         let root = if palette_open {
             root.child(palette_layer)
+        } else {
+            root
+        };
+        let root = if self.settings_ui.is_some() {
+            root.child(settings_layer)
         } else {
             root
         };

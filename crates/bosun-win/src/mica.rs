@@ -72,3 +72,27 @@ pub fn apply_system_backdrop(hwnd: isize, dark: bool) -> bool {
 
     true
 }
+
+/// DWMSBT_NONE：不画系统材质（Win11 的"背景效果 = 无"）。
+const DWMSBT_NONE: u32 = 1;
+
+/// 撤掉背景材质（appearance.mica = false）。
+///
+/// 只把 backdrop 设成 NONE，不碰圆角与暗色模式：撤材质不该顺手改窗口的其它观感。
+/// 返回 false 表示 DWM 拒绝（Win10 / 未开合成）——上层照旧把"实际生效值"写进 state。
+pub fn clear_system_backdrop(hwnd: isize) -> bool {
+    let hwnd = HWND(hwnd as *mut core::ffi::c_void);
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let backdrop = DWMSBT_NONE;
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            &backdrop as *const _ as *const core::ffi::c_void,
+            std::mem::size_of_val(&backdrop) as u32,
+        )
+        .is_ok()
+    }
+}

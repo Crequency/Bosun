@@ -244,6 +244,16 @@ impl DirModel {
         self.rebuild();
     }
 
+    /// 目录优先是**分组**而不是排序键（见 sort 模块头），所以它要单独一个入口：
+    /// 走 set_sort 会顺带把"按名称/时间"那一项也重置掉。
+    pub fn set_folders_first(&mut self, enabled: bool) {
+        if self.sort.folders_first == enabled {
+            return;
+        }
+        self.sort.folders_first = enabled;
+        self.rebuild();
+    }
+
     // ---- 选中 ----
 
     pub fn clear_selection(&mut self) {

@@ -1,18 +1,456 @@
-//! `settings.json` 的结构体表示。
+//! `settings.json` 的结构体表示 + M5a 的设置定义表。
 //!
 //! **兼容性是硬约束**（plan-rust-rewrite §0.2）：旧文件是**扁平点号键**的 JSON 对象，
 //! 例如 `{"appearance.mica": true, "view.mode": "details", ...}`，由 C++ 的
 //! `SettingsStore::save()` 按 key 直插 QJsonObject 写出。所以这里不能改成嵌套对象，
 //! 否则升级到 v1.0.0-alpha 就会丢掉用户 24 项设置。
 //!
-//! 类型化 getter 只覆盖 M0 实际用到的键；其余键由 `values` 原样携带，M5 补 UI 时再加。
+//! 这里同时是**设置的唯一真相表**（`SETTING_DEFS`）：分类、控件类型、取值范围、
+//! 是否真的接上了生效点，全在这一处定义。设置窗口只负责按这张表画控件，
+//! 探针与自检也只按这张表断言——三处各写一份范围迟早会互相漂移。
+//!
+//! 类型化 getter 不认识的键不会被丢弃（`set` 允许未知键，前向兼容优先），
+//! 但 UI 的写入口 `set_clamped` 只认表内 24 项：写错键名应该是错误，而不是静默存进去。
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 /// 一个设置值。旧线只有 bool/int/double/string 四种，这里用 JSON 值原样承载。
 pub type SettingsValue = serde_json::Value;
+
+/// 7 个分类（Qt `SettingsWindow.qml` 的 pages）。左栏顺序就是这里的顺序。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingPage {
+    Appearance,
+    View,
+    Scroll,
+    Sidebar,
+    Files,
+    Search,
+    Advanced,
+}
+
+impl SettingPage {
+    /// 左栏从上到下的顺序。设置窗口与探针的 `settingsPage` 都按它枚举。
+    pub const ALL: [Self; 7] = [
+        Self::Appearance,
+        Self::View,
+        Self::Scroll,
+        Self::Sidebar,
+        Self::Files,
+        Self::Search,
+        Self::Advanced,
+    ];
+
+    /// 探针/state 用的机器名（也是 `page` 命令的入参）。
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Appearance => "appearance",
+            Self::View => "view",
+            Self::Scroll => "scroll",
+            Self::Sidebar => "sidebar",
+            Self::Files => "files",
+            Self::Search => "search",
+            Self::Advanced => "advanced",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "外观",
+            Self::View => "视图",
+            Self::Scroll => "滚动",
+            Self::Sidebar => "侧栏与预览",
+            Self::Files => "文件操作",
+            Self::Search => "搜索",
+            Self::Advanced => "高级",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::Appearance => "窗口背景与面板通透度",
+            Self::View => "当前窗格的显示方式与排序",
+            Self::Scroll => "滚轮与动画手感",
+            Self::Sidebar => "导航栏宽度与预览行为",
+            Self::Files => "删除与确认",
+            Self::Search => "结果规模",
+            Self::Advanced => "日志与诊断",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "appearance" | "外观" => Some(Self::Appearance),
+            "view" | "视图" => Some(Self::View),
+            "scroll" | "滚动" => Some(Self::Scroll),
+            // 侧栏与预览：旧任务书里也叫 sidebar / preview 两个词，两个都收。
+            "sidebar" | "preview" | "侧栏" | "侧栏与预览" => Some(Self::Sidebar),
+            "files" | "文件操作" => Some(Self::Files),
+            "search" | "搜索" => Some(Self::Search),
+            "advanced" | "高级" => Some(Self::Advanced),
+            _ => None,
+        }
+    }
+}
+
+/// 控件类型。三种：开关 / 数值步进 / 枚举下拉（任务书 B 节）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SettingKind {
+    Bool,
+    /// min..max 闭区间，step 是步进粒度，decimals=0 时按整数存（旧文件里是 int）。
+    Number {
+        min: f64,
+        max: f64,
+        step: f64,
+        decimals: u8,
+        unit: &'static str,
+    },
+    /// options 是落盘值，labels 是界面显示名（长度必须与 options 相同）。
+    Choice {
+        options: &'static [&'static str],
+        labels: &'static [&'static str],
+    },
+}
+
+/// 一项设置的定义。
+pub struct SettingDef {
+    pub key: &'static str,
+    pub page: SettingPage,
+    pub label: &'static str,
+    pub hint: &'static str,
+    pub kind: SettingKind,
+    /// M5a 是否**真的接上了生效点**。false = 只保存取值，设置窗口会标「占位」，
+    /// 汇报里也必须如实列为未生效项——不能让"能改"看起来像"已生效"。
+    pub applied: bool,
+    /// 关掉该项时的红字风险提示（空串 = 没有这一行）。
+    pub risk_when_off: &'static str,
+}
+
+macro_rules! num {
+    ($min:expr, $max:expr, $step:expr, $dec:expr, $unit:expr) => {
+        SettingKind::Number {
+            min: $min,
+            max: $max,
+            step: $step,
+            decimals: $dec,
+            unit: $unit,
+        }
+    };
+}
+
+const VIEW_MODE_OPTIONS: &[&str] = &["details", "icons"];
+const VIEW_MODE_LABELS: &[&str] = &["详细信息", "图标"];
+const PREVIEW_OPTIONS: &[&str] = &["web", "native"];
+const PREVIEW_LABELS: &[&str] = &["WebView2（默认）", "原生（回退）"];
+
+/// 24 项设置的定义表（顺序即写入顺序，与旧线 `definitions()` 一致）。
+pub const SETTING_DEFS: [SettingDef; 24] = [
+    SettingDef {
+        key: "appearance.mica",
+        page: SettingPage::Appearance,
+        label: "Mica / 亚克力背景",
+        hint: "从壁纸取色做半透明背景。关闭后立即撤掉 DWM 材质，面板退回不透明纯色。",
+        kind: SettingKind::Bool,
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: "appearance.wallpaperTint",
+        page: SettingPage::Appearance,
+        label: "面板透明度跟随壁纸",
+        hint: "按壁纸亮度自动调整面板不透明度；关闭后固定 0.50。",
+        kind: SettingKind::Bool,
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: "view.mode",
+        page: SettingPage::View,
+        label: "当前视图",
+        hint: "作用到当前活动窗格；新切分的窗格从这里继承。",
+        kind: SettingKind::Choice {
+            options: VIEW_MODE_OPTIONS,
+            labels: VIEW_MODE_LABELS,
+        },
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: "view.zoomLevel",
+        page: SettingPage::View,
+        label: "缩放档",
+        hint: "−1 为列表，0–5 为网格大小，−2 为双栏（Ctrl+滚轮也能改）。",
+        kind: num!(-2.0, 5.0, 1.0, 0, ""),
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: "view.rememberZoomPerFolder",
+        page: SettingPage::View,
+        label: "按文件夹记住缩放",
+        hint: "为每个文件夹单独保留缩放档。本轮未实现：档位只按窗格记住，本项仅保存取值。",
+        kind: SettingKind::Bool,
+        applied: false,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: "view.showHidden",
+        page: SettingPage::View,
+        label: "显示隐藏文件",
+        hint: "全局开关，对所有窗格立即生效。",
+        kind: SettingKind::Bool,
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: "view.foldersFirst",
+        page: SettingPage::View,
+        label: "文件夹排在前面",
+        hint: "排序时文件夹永远在前，不随名称顺序沉底。",
+        kind: SettingKind::Bool,
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: "scroll.smooth",
+        page: SettingPage::Scroll,
+        label: "平滑滚动",
+        hint: "关闭后滚轮一格直接落位，不做动画。",
+        kind: SettingKind::Bool,
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: "scroll.wheelStep",
+        page: SettingPage::Scroll,
+        label: "滚轮单格位移",
+        hint: "一格 = 120 × 该值像素；0.7 即 84px。",
+        kind: num!(0.3, 2.0, 0.05, 2, ""),
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: "scroll.adaptive",
+        page: SettingPage::Scroll,
+        label: "速度自适应",
+        hint: "快速连滚时缩短动画、加大步长，慢慢滚时更细腻。",
+        kind: SettingKind::Bool,
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: "scroll.speedLow",
+        page: SettingPage::Scroll,
+        label: "慢速区间上限",
+        hint: "像素/毫秒，低于此速度按最长动画时间滚动。",
+        kind: num!(0.1, 2.0, 0.1, 1, "px/ms"),
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: "scroll.speedHigh",
+        page: SettingPage::Scroll,
+        label: "快速区间下限",
+        hint: "像素/毫秒，高于此速度按最短动画时间滚动。",
+        kind: num!(1.0, 6.0, 0.1, 1, "px/ms"),
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: "scroll.durationSlow",
+        page: SettingPage::Scroll,
+        label: "慢速动画时长",
+        hint: "毫秒。",
+        kind: num!(60.0, 600.0, 10.0, 0, "ms"),
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: "scroll.durationFast",
+        page: SettingPage::Scroll,
+        label: "快速动画时长",
+        hint: "毫秒。",
+        kind: num!(30.0, 400.0, 10.0, 0, "ms"),
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: "scroll.idleOpacity",
+        page: SettingPage::Scroll,
+        label: "滚动条静置透明度",
+        hint: "停在原处时滚动条的可见程度。",
+        kind: num!(0.1, 1.0, 0.05, 2, ""),
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: "scroll.fadeDelay",
+        page: SettingPage::Scroll,
+        label: "静置回落延迟",
+        hint: "毫秒，滚完多久后滚动条开始变淡。",
+        kind: num!(300.0, 3000.0, 100.0, 0, "ms"),
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: "sidebar.width",
+        page: SettingPage::Sidebar,
+        label: "侧栏宽度",
+        hint: "立即改左栏宽度；会话里记住的是同一份宽度。",
+        kind: num!(180.0, 480.0, 4.0, 0, "DIP"),
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: "preview.videoFrames",
+        page: SettingPage::Sidebar,
+        label: "视频帧预览",
+        hint: "用 ffmpeg 抽一帧当缩略图。M4 接预览后生效；本轮只保存取值。",
+        kind: SettingKind::Bool,
+        applied: false,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: "preview.backend",
+        page: SettingPage::Sidebar,
+        label: "预览后端",
+        hint: "默认 WebView2，可切回原生工具栈。M4 接预览后生效；本轮只保存取值。",
+        kind: SettingKind::Choice {
+            options: PREVIEW_OPTIONS,
+            labels: PREVIEW_LABELS,
+        },
+        applied: false,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: "files.confirmTrash",
+        page: SettingPage::Files,
+        label: "删除到回收站时二次确认",
+        hint: "默认关闭：回收站可还原，多一次确认会打断操作。",
+        kind: SettingKind::Bool,
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: "files.permanentDeleteConfirm",
+        page: SettingPage::Files,
+        label: "永久删除时二次确认",
+        hint: "Shift+Delete 不经过回收站，建议保持开启。",
+        kind: SettingKind::Bool,
+        applied: true,
+        risk_when_off: "永久删除不可撤销：关闭确认后，文件会被直接删除，无法从回收站恢复。",
+    },
+    SettingDef {
+        key: "search.resultLimit",
+        page: SettingPage::Search,
+        label: "搜索结果上限",
+        hint: "最多显示多少条结果。搜索面板尚未接入，本轮只保存取值。",
+        kind: num!(50.0, 2000.0, 50.0, 0, ""),
+        applied: false,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: "advanced.logRetentionDays",
+        page: SettingPage::Advanced,
+        label: "日志保留天数",
+        hint: "超过天数的日志在启动时清理。日志模块未接入，本轮只保存取值。",
+        kind: num!(1.0, 30.0, 1.0, 0, "天"),
+        applied: false,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: "advanced.crashHelper",
+        page: SettingPage::Advanced,
+        label: "崩溃看门狗",
+        hint: "程序异常退出时自动重新拉起并记录崩溃信息。M6 才实现，本轮只保存取值。",
+        kind: SettingKind::Bool,
+        applied: false,
+        risk_when_off: "",
+    },
+];
+
+/// 按键取定义；不在表内的键返回 None（旧线同样只认这 24 个键）。
+pub fn definition(key: &str) -> Option<&'static SettingDef> {
+    SETTING_DEFS.iter().find(|def| def.key == key)
+}
+
+/// 某一分类的全部设置项（设置窗口按它逐行画）。
+pub fn definitions_of(page: SettingPage) -> impl Iterator<Item = &'static SettingDef> {
+    SETTING_DEFS.iter().filter(move |def| def.page == page)
+}
+
+/// 步进吸附 + 夹紧 + 按 decimals 决定存的 JSON 类型。
+///
+/// 为什么要吸附而不是只夹紧：界面上给的是步进按钮，落盘值必须正好落在步进格上，
+/// 否则"点一下 0.70 → 0.75 → 0.800000000011"这种浮点尾巴会写进用户文件。
+pub fn snap_number(raw: f64, min: f64, max: f64, step: f64, decimals: u8) -> SettingsValue {
+    let step = if step > 0.0 { step } else { 1.0 };
+    let low = min.min(max);
+    let high = max.max(min);
+    let snapped = if raw.is_finite() { raw.clamp(low, high) } else { low };
+    let steps = ((snapped - low) / step).round();
+    let value = (low + steps * step).clamp(low, high);
+    if decimals == 0 {
+        SettingsValue::from(value.round() as i64)
+    } else {
+        let factor = 10f64.powi(decimals as i32);
+        SettingsValue::from((value * factor).round() / factor)
+    }
+}
+
+/// 把一个外来值校正成该设置项的合法值；类型不对时返回原因（不静默改成默认值）。
+fn coerce(def: &SettingDef, value: &SettingsValue) -> Result<SettingsValue, String> {
+    match def.kind {
+        SettingKind::Bool => match value {
+            SettingsValue::Bool(flag) => Ok(SettingsValue::Bool(*flag)),
+            SettingsValue::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "on" | "yes" => Ok(SettingsValue::Bool(true)),
+                "false" | "0" | "off" | "no" => Ok(SettingsValue::Bool(false)),
+                other => Err(format!("{} 需要布尔值，收到 {other:?}", def.key)),
+            },
+            other => Err(format!("{} 需要布尔值，收到 {other}", def.key)),
+        },
+        SettingKind::Number {
+            min,
+            max,
+            step,
+            decimals,
+            ..
+        } => {
+            let raw = match value {
+                SettingsValue::Number(number) => number.as_f64(),
+                SettingsValue::String(text) => text.trim().parse::<f64>().ok(),
+                SettingsValue::Bool(flag) => Some(if *flag { 1.0 } else { 0.0 }),
+                _ => None,
+            }
+            .ok_or_else(|| format!("{} 需要数值，收到 {value}", def.key))?;
+            if !raw.is_finite() {
+                return Err(format!("{} 需要有限数值，收到 {raw}", def.key));
+            }
+            Ok(snap_number(raw, min, max, step, decimals))
+        }
+        SettingKind::Choice { options, .. } => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| format!("{} 需要字符串，收到 {value}", def.key))?
+                .trim();
+            options
+                .iter()
+                .find(|option| option.eq_ignore_ascii_case(text))
+                .map(|option| SettingsValue::String((*option).to_string()))
+                .ok_or_else(|| {
+                    format!(
+                        "{} 只接受 {}，收到 {text:?}",
+                        def.key,
+                        options.join(" / ")
+                    )
+                })
+        }
+    }
+}
 
 /// settings.json 的全部内容。
 ///
@@ -72,6 +510,46 @@ impl Settings {
         self.values.insert(key.to_string(), value);
     }
 
+    /// UI 与探针的唯一写入口：表内键 + 类型校验 + 步进吸附 + 夹紧。
+    ///
+    /// 返回**实际落盘的值**（钳制之后），调用方据此回报探针；写错键名是错误而不是静默成功。
+    pub fn set_clamped(
+        &mut self,
+        key: &str,
+        value: SettingsValue,
+    ) -> Result<SettingsValue, String> {
+        let def = definition(key).ok_or_else(|| format!("未知设置项：{key}"))?;
+        let fixed = coerce(def, &value)?;
+        self.values.insert(key.to_string(), fixed.clone());
+        Ok(fixed)
+    }
+
+    /// 恢复默认：直接换掉整张表（未知键一并清掉——恢复默认就该回到旧线那 24 项）。
+    pub fn reset_to_defaults(&mut self) {
+        *self = Self::defaults();
+    }
+
+    /// 校正一份可能来自旧文件/手改文件的设置：缺项补默认、坏值夹到合法区间、未知键保留。
+    ///
+    /// 只改内存，不回写文件：读盘时悄悄重写用户文件会让人以为"自己改的值没了"。
+    pub fn normalized(&self) -> Self {
+        let mut out = Self::defaults();
+        for (key, value) in &self.values {
+            match definition(key) {
+                Some(def) => {
+                    if let Ok(fixed) = coerce(def, value) {
+                        out.values.insert(key.clone(), fixed);
+                    }
+                }
+                // 未知键原样保留：前向兼容（新版本写的键不该被旧版本抹掉）。
+                None => {
+                    out.values.insert(key.clone(), value.clone());
+                }
+            }
+        }
+        out
+    }
+
     /// 键数量，self-test 用它断言"24 项默认值没漏"。
     pub fn len(&self) -> usize {
         self.values.len()
@@ -86,29 +564,131 @@ impl Settings {
         &self.values
     }
 
-    // ---- M0 实际用到的类型化 getter ----
+    // ---- 类型化 getter（缺项时回落到定义表里的默认值） ----
 
-    pub fn mica(&self) -> bool {
-        self.get("appearance.mica")
-            .and_then(SettingsValue::as_bool)
-            .unwrap_or(true)
+    /// 取原始值：表里没有就去默认表里找。返回 owned 值是为了让 getter 不必
+    /// 在"本结构"与"临时构造的默认表"之间共享借用；24 项的小 JSON 值克隆可以忽略。
+    fn raw(&self, key: &str) -> Option<SettingsValue> {
+        match self.get(key) {
+            Some(value) => Some(value.clone()),
+            None => Self::defaults().get(key).cloned(),
+        }
     }
 
-    pub fn view_mode(&self) -> &str {
-        self.get("view.mode")
-            .and_then(SettingsValue::as_str)
-            .unwrap_or("details")
+    pub fn bool_value(&self, key: &str) -> bool {
+        self.raw(key)
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+    }
+
+    pub fn number_value(&self, key: &str) -> f64 {
+        self.raw(key)
+            .and_then(|value| value.as_f64())
+            .unwrap_or(0.0)
+    }
+
+    pub fn int_value(&self, key: &str) -> i64 {
+        self.number_value(key).round() as i64
+    }
+
+    pub fn text_value(&self, key: &str) -> String {
+        self.raw(key)
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_default()
+    }
+
+    // ---- M0 起就在用的三个兼容 getter ----
+
+    pub fn mica(&self) -> bool {
+        self.bool_value("appearance.mica")
+    }
+
+    pub fn view_mode(&self) -> String {
+        self.text_value("view.mode")
     }
 
     pub fn show_hidden(&self) -> bool {
-        self.get("view.showHidden")
-            .and_then(SettingsValue::as_bool)
-            .unwrap_or(false)
+        self.bool_value("view.showHidden")
+    }
+
+    // ---- 落盘 ----
+
+    /// 读盘。文件不存在 / 解析失败都回落默认值（设置不是核心数据，坏文件不该让程序起不来）。
+    pub fn load(path: &Path) -> Self {
+        match std::fs::read_to_string(path) {
+            Ok(text) => match serde_json::from_str::<Settings>(&text) {
+                Ok(settings) => settings.normalized(),
+                Err(err) => {
+                    eprintln!("[settings] {} 解析失败：{err}", path.display());
+                    Self::defaults()
+                }
+            },
+            Err(_) => Self::defaults(),
+        }
+    }
+
+    /// 写盘：先写临时文件再 rename，进程被强杀也不会留下半个 JSON。
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = serde_json::to_string_pretty(self)?;
+        let temp = path.with_extension("json.tmp");
+        std::fs::write(&temp, text)?;
+        std::fs::rename(&temp, path)
     }
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self::defaults()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn definition_table_matches_defaults() {
+        // 定义表与默认值表必须逐项对齐：少一项 UI 就画不出来，多一项就是死键。
+        let defaults = Settings::defaults();
+        assert_eq!(SETTING_DEFS.len(), 24);
+        assert_eq!(defaults.len(), 24);
+        for def in SETTING_DEFS.iter() {
+            assert!(
+                defaults.get(def.key).is_some(),
+                "定义表里的 {} 没有默认值",
+                def.key
+            );
+        }
+        for page in SettingPage::ALL {
+            let count = definitions_of(page).count();
+            assert!(count > 0, "分类 {} 没有任何设置项", page.key());
+        }
+    }
+
+    #[test]
+    fn numbers_snap_to_step_and_clamp() {
+        assert_eq!(snap_number(0.73, 0.3, 2.0, 0.05, 2), 0.75.into());
+        assert_eq!(snap_number(9.0, 180.0, 480.0, 4.0, 0), 480.into());
+        assert_eq!(snap_number(-9.0, -2.0, 5.0, 1.0, 0), (-2).into());
+        assert_eq!(snap_number(2.7, 1.0, 30.0, 1.0, 0), 3.into());
+    }
+
+    #[test]
+    fn bad_values_are_rejected_not_silently_defaulted() {
+        let mut settings = Settings::defaults();
+        assert!(settings.set_clamped("view.mode", "grid".into()).is_err());
+        assert!(settings.set_clamped("view.showHidden", 3.into()).is_err());
+        assert!(settings.set_clamped("no.such.key", true.into()).is_err());
+        assert_eq!(
+            settings.set_clamped("view.mode", "ICONS".into()).unwrap(),
+            "icons".into()
+        );
+        assert_eq!(
+            settings.set_clamped("view.zoomLevel", 99.into()).unwrap(),
+            5.into()
+        );
     }
 }
