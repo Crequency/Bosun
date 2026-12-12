@@ -1244,6 +1244,102 @@ fn collect(data_dir: &str) -> Vec<Check> {
         ),
     ));
 
+    // 45. P2 滚轮：一格 = 84px，且 Lines→angle 的换算能把系统行数还原成刻度。
+    let notch = bosun_ui::file_panel::wheel_base_px(-120.0);
+    let notch_up = bosun_ui::file_panel::wheel_base_px(120.0);
+    checks.push(check(
+        "scroll: 一格滚轮 = 84px（120 × 0.7）",
+        (notch - 84.0).abs() < 0.001
+            && (notch_up + 84.0).abs() < 0.001
+            && (bosun_ui::theme::WHEEL_NOTCH_PX - 84.0).abs() < 0.001
+            && (bosun_ui::file_panel::lines_to_angle(3.0) - 120.0).abs() < 0.001,
+        format!("notch={notch} up={notch_up} px={}", bosun_ui::theme::WHEEL_NOTCH_PX),
+    ));
+
+    // 46. P2 滚轮速度自适应：慢节奏 1.0×，快速连滚逼近 3.0×，间隔 >200ms 或反向归零。
+    let mut slow = bosun_ui::file_panel::WheelSpeed::new();
+    for step in 0..4 {
+        slow.feed(84.0, step as f32 * 200.0);
+    }
+    let mut fast = bosun_ui::file_panel::WheelSpeed::new();
+    for step in 0..5 {
+        fast.feed(84.0, step as f32 * 16.0);
+    }
+    let mut gap = bosun_ui::file_panel::WheelSpeed::new();
+    gap.feed(84.0, 0.0);
+    let gap_reset = gap.feed(84.0, 500.0);
+    let mut reverse = bosun_ui::file_panel::WheelSpeed::new();
+    reverse.feed(84.0, 0.0);
+    let reverse_reset = reverse.feed(-84.0, 20.0);
+    let slow_gain = bosun_ui::file_panel::wheel_gain_for_speed(slow.speed());
+    let fast_gain = bosun_ui::file_panel::wheel_gain_for_speed(fast.speed());
+    let slow_ms = bosun_ui::file_panel::wheel_duration_for_speed(slow.speed());
+    let fast_ms = bosun_ui::file_panel::wheel_duration_for_speed(fast.speed());
+    checks.push(check(
+        "scroll: EMA 速度倍率边界（慢 1.0× / 快 3.0× / 归零）",
+        (slow_gain - 1.0).abs() < 0.01
+            && fast_gain > 2.95
+            && (slow_ms - 200.0).abs() < 0.01
+            && (fast_ms - 90.0).abs() < 0.01
+            && gap_reset
+            && reverse_reset
+            && reverse.speed() == 0.0,
+        format!(
+            "slow={slow_gain:.2}/{slow_ms:.0}ms fast={fast_gain:.2}/{fast_ms:.0}ms gap={gap_reset} rev={reverse_reset}"
+        ),
+    ));
+
+    // 47. P2 缩放：六档取值 + 负数档（列表/双栏）夹紧 + Ctrl+0 复位到档 3。
+    let mut zoom_ok = true;
+    let mut zoom_detail = String::new();
+    for (index, level) in (0..=5).enumerate() {
+        let (width, icon, height) = bosun_ui::theme::zoom_geometry(level);
+        let expected_height = bosun_ui::theme::icon_cell_height(width, icon);
+        if (width - bosun_ui::theme::ZOOM_CELL_WIDTHS[index]).abs() > 0.001
+            || (height - expected_height).abs() > 0.001
+        {
+            zoom_ok = false;
+            zoom_detail = format!("level={level} w={width} icon={icon} h={height}");
+        }
+    }
+    checks.push(check(
+        "zoom: 六档几何 / 档位夹紧 / Ctrl+0 复位档 3",
+        zoom_ok
+            && bosun_ui::theme::clamp_zoom(9) == 5
+            && bosun_ui::theme::clamp_zoom(-9) == -2
+            && bosun_ui::theme::clamp_zoom(-1) == -1
+            && bosun_core::session::clamp_zoom(-7) == -2
+            && bosun_ui::theme::ZOOM_RESET == 3
+            // 档 3 = 第 4 档（140 宽 / 60 图标 / 高 max(128, 98) = 128）
+            && (bosun_ui::theme::zoom_geometry(3).0 - 140.0).abs() < 0.001
+            && (bosun_ui::theme::zoom_geometry(3).2 - 128.0).abs() < 0.001,
+        if zoom_ok {
+            "geometry ok".to_string()
+        } else {
+            zoom_detail
+        },
+    ));
+
+    // 48. P2 缩放锚定：换档后"当前行"仍在视口内（Qt positionViewAtIndex(anchor, Center)）。
+    let grid_offset = bosun_ui::file_panel::zoom_anchor_offset(100, 4, 104.0, 600.0);
+    let grid_row_y = 25.0 * 104.0 - grid_offset;
+    let list_offset = bosun_ui::file_panel::zoom_anchor_offset(7, 1, 28.0, 400.0);
+    let list_row_y = 7.0 * 28.0 - list_offset;
+    let first_row_offset = bosun_ui::file_panel::zoom_anchor_offset(0, 4, 104.0, 600.0);
+    checks.push(check(
+        "zoom: 锚定行换档后不飞出视口",
+        grid_offset >= 0.0
+            && grid_row_y >= 0.0
+            && grid_row_y + 104.0 <= 600.0
+            && list_offset >= 0.0
+            && list_row_y >= 0.0
+            && list_row_y + 28.0 <= 400.0
+            && first_row_offset == 0.0,
+        format!(
+            "grid offset={grid_offset} y={grid_row_y} list offset={list_offset} y={list_row_y}"
+        ),
+    ));
+
     // 45. P1 footer toast：2800ms 超时、绿/红配色、最大宽 60% 的中间省略。
     let shown_at = std::time::Instant::now();
     let toast = bosun_ui::status_bar::Toast::new(

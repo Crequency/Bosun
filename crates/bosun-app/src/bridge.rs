@@ -141,6 +141,20 @@ pub enum UiCommand {
         rows: Option<usize>,
         respond: Responder,
     },
+    /// P2：滚动条（state / page / drag / release）。
+    Scrollbar {
+        action: String,
+        y: Option<f32>,
+        dy: Option<f32>,
+        direction: Option<i32>,
+        respond: Responder,
+    },
+    /// P2：缩放（delta 换 ±1 档，level 直接落档）。
+    Zoom {
+        delta: Option<i32>,
+        level: Option<i32>,
+        respond: Responder,
+    },
     Key {
         key: String,
         modifier: String,
@@ -300,6 +314,24 @@ pub enum Request {
         /// 要发上千次命令，所以真实滚轮路径之外另给一个"定位"参数，走同一个 scroll handle。
         #[serde(default)]
         rows: Option<usize>,
+    },
+    /// P2：滚动条。action=state/page/drag/release；y 是轨道局部坐标，dy 是相对位移。
+    Scrollbar {
+        #[serde(default)]
+        action: String,
+        #[serde(default)]
+        y: Option<f32>,
+        #[serde(default)]
+        dy: Option<f32>,
+        #[serde(default)]
+        direction: Option<i32>,
+    },
+    /// P2：缩放。delta=±1 换一档，level 直接落到某档。
+    Zoom {
+        #[serde(default)]
+        delta: Option<i32>,
+        #[serde(default)]
+        level: Option<i32>,
     },
     Key {
         key: String,
@@ -669,6 +701,44 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 |respond| UiCommand::Scroll {
                     angle,
                     rows,
+                    respond,
+                },
+                commands,
+            )
+        }
+        Request::Scrollbar {
+            action,
+            y,
+            dy,
+            direction,
+        } => {
+            if y.is_none() && dy.is_none() && action == "drag" {
+                return error_json("scrollbar drag needs y or dy");
+            }
+            let action = if action.trim().is_empty() {
+                "state".to_string()
+            } else {
+                action
+            };
+            dispatch(
+                |respond| UiCommand::Scrollbar {
+                    action,
+                    y,
+                    dy,
+                    direction,
+                    respond,
+                },
+                commands,
+            )
+        }
+        Request::Zoom { delta, level } => {
+            if delta.is_none() && level.is_none() {
+                return error_json("zoom needs delta or level");
+            }
+            dispatch(
+                |respond| UiCommand::Zoom {
+                    delta,
+                    level,
                     respond,
                 },
                 commands,
@@ -1268,6 +1338,34 @@ pub async fn pump(
             } => {
                 let reply = match run_root(cx, window, |root, _window, cx| {
                     root.probe_scroll(angle, rows, cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::Scrollbar {
+                action,
+                y,
+                dy,
+                direction,
+                respond,
+            } => {
+                let reply = match run_root(cx, window, |root, _window, cx| {
+                    root.probe_scrollbar(&action, y, dy, direction, cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::Zoom {
+                delta,
+                level,
+                respond,
+            } => {
+                let reply = match run_root(cx, window, |root, _window, cx| {
+                    root.probe_zoom(delta, level, cx)
                 }) {
                     Ok(Ok(value)) => result_json(value),
                     Ok(Err(err)) | Err(err) => error_json(err),

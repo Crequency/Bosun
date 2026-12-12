@@ -17,16 +17,97 @@ pub const TOOLBAR_HEIGHT: f32 = 40.0;
 pub const HEADER_HEIGHT: f32 = 26.0;
 /// 固定行高。旧线是 30；M1 的验收要求 24–28，取 28 兼顾可读性与一屏行数。
 pub const ROW_HEIGHT: f32 = 28.0;
-/// 大图标网格的默认列宽。六档缩放的取值见 `ZOOM_CELL_WIDTHS`：P1 固定用这一档，
-/// Ctrl+滚轮换档是 P2 的事，这里先把"列宽 → 单元高度"的公式立起来。
-pub const ICON_CELL_WIDTH: f32 = 104.0;
-/// 默认档的图标边长。必须与 `thumb_icon` 真正画出来的尺寸一致，
-/// 否则 `icon_cell_height` 算出的文本块留白就是个假数字。
-pub const ICON_SIZE: f32 = 64.0;
 /// 网格六档缩放（Qt `zoomStep` 的 5..0 档）：单元格宽 / 图标边长一一对应。
-/// P2 接 Ctrl+滚轮时只该改"当前档位"，栅格几何全部由 `icon_cell_height` 推出来。
+/// 栅格几何全部由 `icon_cell_height` 推出来，档位之外没有第二份尺寸真值。
 pub const ZOOM_CELL_WIDTHS: [f32; 6] = [72.0, 96.0, 116.0, 140.0, 168.0, 200.0];
 pub const ZOOM_ICON_SIZES: [f32; 6] = [32.0, 40.0, 48.0, 60.0, 72.0, 88.0];
+/// 档位范围：0..5 是网格，−1 是列表（详细信息），−2 是双栏。
+///
+/// 三档语义的**顺序**就是 Qt 的（网格最小档再缩进列表，列表再缩进双栏），
+/// 所以缩放/方向键只认整数加减，不需要额外的映射表。
+pub const ZOOM_MIN: i32 = -2;
+pub const ZOOM_MAX: i32 = 5;
+/// Ctrl+0 的复位档（任务书指定；Qt 的 `resetZoom` 是 5，这里按本轮规格取 3）。
+pub const ZOOM_RESET: i32 = 3;
+/// 新窗格落在大图标视图时的默认档（档 3 = 140 宽 / 60 图标 / 128 高）。
+pub const ZOOM_DEFAULT: i32 = 3;
+
+/// 网格档位夹紧。负档只认 −1（列表）与 −2（双栏），网格档夹到 0..5。
+pub fn clamp_zoom(level: i32) -> i32 {
+    level.clamp(ZOOM_MIN, ZOOM_MAX)
+}
+
+/// 某个档位的网格几何：(单元宽, 图标边长, 单元高)。
+///
+/// 负档（列表/双栏）也返回一组值：`state.gridCell` 与"从列表放大回网格"都要用它，
+/// 而 Qt 的 `gridLevel` 在负档下同样夹到 0..5，两边口径一致。
+pub fn zoom_geometry(level: i32) -> (f32, f32, f32) {
+    let index = clamp_zoom(level).clamp(0, ZOOM_MAX) as usize;
+    let width = ZOOM_CELL_WIDTHS[index];
+    let icon = ZOOM_ICON_SIZES[index];
+    (width, icon, icon_cell_height(width, icon))
+}
+
+/// 双栏档（档 −2）的几何：Qt 的 `twoColGrid` 是 cellHeight = 34 的横排行，
+/// 列宽 = 窗格宽 / 2，图标 18 —— 它不是"大图标格缩小"，所以行高不走 icon_cell_height。
+pub const TWO_COLUMN_ROW_HEIGHT: f32 = 34.0;
+pub const TWO_COLUMN_ICON_SIZE: f32 = 18.0;
+
+// ---- P2 滚动系统（数值全部来自 Qt SmoothScrollBar.qml / settings.json 默认值） ----
+
+/// 滚动条轨道宽（透明，只负责命中与留白）。
+pub const SCROLL_TRACK_WIDTH: f32 = 8.0;
+/// 滑块厚度。
+pub const SCROLL_HANDLE_THICKNESS: f32 = 6.0;
+/// 滑块最短高度：内容再多也得点得中。
+pub const SCROLL_MIN_HANDLE_HEIGHT: f32 = 24.0;
+/// 轨道上下留白，避免滑块顶到窗格边缘。
+pub const SCROLL_TRACK_PADDING: f32 = 2.0;
+/// 静置透明度。**刻意不归零**（设计意图 #8）：彻底隐藏会让用户不知道这里能滚。
+pub const SCROLL_IDLE_OPACITY: f32 = 0.35;
+/// 活跃透明度。
+pub const SCROLL_ACTIVE_OPACITY: f32 = 1.0;
+/// 停手多久淡回静置（毫秒）。
+pub const SCROLL_FADE_DELAY_MS: u64 = 1200;
+/// 透明度过渡时长（Qt 的 Behavior on opacity: 160ms OutCubic）。
+pub const SCROLL_FADE_MS: f32 = 160.0;
+/// 滑块颜色：静置 / 悬停或拖动。
+pub fn scroll_handle() -> Rgba {
+    rgb(0x9aa0a6)
+}
+pub fn scroll_handle_active() -> Rgba {
+    rgb(0xc8ccd0)
+}
+
+/// 滚轮一格（angleDelta=120）折算的基准像素：120 × 0.7 = 84。
+///
+/// 速度自适应只改"倍数与时长"，这个基准是全程不变的锚点——
+/// 验收脚本断言的也是它（`state.wheelStepPx`）。
+pub const WHEEL_STEP: f32 = 0.7;
+pub const WHEEL_NOTCH_PX: f32 = 120.0 * WHEEL_STEP;
+/// GPUI 的 Windows 后端把滚轮刻度换算成 `ScrollDelta::Lines`，行数是系统设置
+/// （SPI_GETWHEELSCROLLLINES，默认 3）。要还原 Qt 的 angleDelta 只能按这个默认值反算：
+/// lines / 3 × 120 才是刻度。系统改过行数时一格会偏离 84px —— 这是 GPUI 不给原始
+/// angleDelta 造成的接口损耗，调大/调小靠 settings 那条路在本轮范围外。
+pub const WHEEL_LINES_PER_NOTCH: f32 = 3.0;
+/// 触控板 pixelDelta 的像素换算系数（pixelDelta 本身就是像素）。
+pub const WHEEL_PIXEL_STEP: f32 = 1.0;
+/// 速度 EMA 的时间常数（ms）：指数形式保证不同采样间隔下时间常数一致。
+pub const WHEEL_SPEED_TAU_MS: f32 = 80.0;
+/// 相邻事件间隔超过它就算新手势，速度归零（ms）。
+pub const WHEEL_SPEED_RESET_GAP_MS: f32 = 200.0;
+/// 速度归一化区间（px/ms）。
+pub const WHEEL_SPEED_LOW: f32 = 0.5;
+pub const WHEEL_SPEED_HIGH: f32 = 2.5;
+/// 每格位移倍率区间。
+pub const WHEEL_GAIN_MIN: f32 = 1.0;
+pub const WHEEL_GAIN_MAX: f32 = 3.0;
+/// 平滑滚动动画时长区间（ms）。
+pub const SCROLL_DURATION_SLOW_MS: f32 = 200.0;
+pub const SCROLL_DURATION_FAST_MS: f32 = 90.0;
+/// 翻页位移：至少 40，否则视口 = 0 时不翻。
+pub const SCROLL_PAGE_FRACTION: f32 = 0.9;
+pub const SCROLL_PAGE_MIN: f32 = 40.0;
 /// 选中行左侧强调条宽度（与 Qt 版一致）。
 pub const ACCENT_BAR_WIDTH: f32 = 3.0;
 /// 行首 gutter：Qt 的 `pane.gutter = 28`。
@@ -64,13 +145,13 @@ pub fn row_height() -> Pixels {
 }
 
 pub fn icon_cell_width() -> Pixels {
-    px(ICON_CELL_WIDTH)
+    px(ZOOM_CELL_WIDTHS[ZOOM_DEFAULT as usize])
 }
 
 /// 网格单元高度，与 Qt 的 cellHeight = max(cellWidth - 12, iconSize + 38) 同一条公式。
 ///
-/// 38 的来源是 Qt 的文本块固定 30（防同排跳动）+ 上下各 4 的留白。列宽会被窗格宽度摊开，
-/// 所以高度必须跟着**实际列宽**算，不能写死一个数——否则窄窗格里会露出半行、宽窗格里白费 20 DIP。
+/// 38 的来源是 Qt 的文本块固定 30（防同排跳动）+ 上下各 4 的留白。列宽跟着档位走，
+/// 所以高度必须由**档位列宽**现算，不能写死一个数——否则窄档里会露出半行、宽档里白费 20 DIP。
 pub fn icon_cell_height(cell_width: f32, icon_size: f32) -> f32 {
     (cell_width - 12.0).max(icon_size + 38.0)
 }

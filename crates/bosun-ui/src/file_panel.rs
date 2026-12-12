@@ -37,8 +37,9 @@ use gpui::{
     canvas, div, point, px, relative, uniform_list, AnyElement, Bounds, ClickEvent, Context,
     ExternalPaths,
     FileDropEvent, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Rgba, ScrollStrategy,
-    SharedString, StatefulInteractiveElement, Styled, UniformListScrollHandle, Window,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Rgba, ScrollDelta,
+    ScrollEvent, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled,
+    UniformListScrollHandle, Window,
 };
 
 use crate::icons::{self, IconSpec, IconState};
@@ -81,6 +82,188 @@ pub fn auto_scroll_step(overflow: f32) -> f32 {
     step.clamp(-19.2, 19.2)
 }
 
+
+// ---- P2 滚动系统：数值与行为逐条照 Qt SmoothScrollBar.qml ----
+
+/// 滚动条从"活跃"回到"静置"所需的完整窗口（1200ms 淡出延迟 + 160ms 过渡 + 64ms 余量）。
+pub fn scroll_fade_window_ms() -> u128 {
+    (theme::SCROLL_FADE_DELAY_MS + theme::SCROLL_FADE_MS as u64 + 64) as u128
+}
+
+/// OutCubic 缓动（Qt 的 `Easing.OutCubic`）。平滑滚动与透明度过渡共用。
+pub fn out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// smoothstep：`k²(3−2k)`。Qt 用它把归一化速度映射到倍率/时长，阈值附近才不跳变。
+pub fn smoothstep(k: f32) -> f32 {
+    let k = k.clamp(0.0, 1.0);
+    k * k * (3.0 - 2.0 * k)
+}
+
+/// 速度（px/ms）→ 归一化 0..1。区间取 settings 的 `scroll.speedLow/High`。
+pub fn speed_norm(speed: f32) -> f32 {
+    let span = (theme::WHEEL_SPEED_HIGH - theme::WHEEL_SPEED_LOW).max(0.001);
+    ((speed - theme::WHEEL_SPEED_LOW) / span).clamp(0.0, 1.0)
+}
+
+/// 每格位移倍率：1.0× ~ 3.0×。
+pub fn wheel_gain_for_speed(speed: f32) -> f32 {
+    let k = smoothstep(speed_norm(speed));
+    theme::WHEEL_GAIN_MIN + (theme::WHEEL_GAIN_MAX - theme::WHEEL_GAIN_MIN) * k
+}
+
+/// 平滑滚动时长（ms）：200 → 90。慢滚留顺滑感，快滚不拖手。
+pub fn wheel_duration_for_speed(speed: f32) -> f32 {
+    let k = smoothstep(speed_norm(speed));
+    theme::SCROLL_DURATION_SLOW_MS + (theme::SCROLL_DURATION_FAST_MS - theme::SCROLL_DURATION_SLOW_MS) * k
+}
+
+/// 一格滚轮（angleDelta 语义：向上为正）→ 基准像素增量（向下为正）。
+///
+/// Qt：`pixels = -angleDelta × wheelStep`，所以 −120 一格 = +84（向下 84 像素）。
+/// 速度倍率在 `WheelSpeed` 外面乘，这条换算全程不变。
+pub fn wheel_base_px(angle: f32) -> f32 {
+    -angle * theme::WHEEL_STEP
+}
+
+/// GPUI 的 `ScrollDelta::Lines` → angleDelta。Windows 后端把一格当成系统设置的
+/// "每次滚动行数"（默认 3），按 `WHEEL_LINES_PER_NOTCH` 反算回 120 才是 Qt 的刻度。
+pub fn lines_to_angle(lines: f32) -> f32 {
+    lines / theme::WHEEL_LINES_PER_NOTCH * 120.0
+}
+
+/// 滚轮速度估计器（Qt `feedWheel` 的移植）。
+///
+/// 三个边界约定（照抄 Qt 文件头）：
+/// - 首次 / 间隔 > 200ms = 新手势：速度归 0，慢速单格就该拿到慢参数；
+/// - 方向反转同样归 0：反向第一格不该带 3 倍位移；
+/// - 指数 EMA 让不同采样间隔下的时间常数一致。
+#[derive(Debug, Clone)]
+pub struct WheelSpeed {
+    speed: f32,
+    last_ms: Option<f32>,
+    last_dir: i32,
+}
+
+impl Default for WheelSpeed {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WheelSpeed {
+    pub fn new() -> Self {
+        Self {
+            speed: 0.0,
+            last_ms: None,
+            last_dir: 0,
+        }
+    }
+
+    pub fn speed(&self) -> f32 {
+        self.speed
+    }
+
+    /// 喂一拍滚轮（带符号像素增量，向下为正）。返回这一拍是否被判定成新手势。
+    pub fn feed(&mut self, signed_px: f32, now_ms: f32) -> bool {
+        let magnitude = signed_px.abs();
+        if magnitude <= 0.0 {
+            return false;
+        }
+        let direction = if signed_px > 0.0 { 1 } else { -1 };
+        let gap = match self.last_ms {
+            Some(last) => now_ms - last,
+            None => f32::INFINITY,
+        };
+        if self.last_ms.is_none() || gap > theme::WHEEL_SPEED_RESET_GAP_MS {
+            self.speed = 0.0;
+            self.last_ms = Some(now_ms);
+            self.last_dir = direction;
+            return true;
+        }
+        if self.last_dir != 0 && direction != self.last_dir {
+            self.speed = 0.0;
+            self.last_ms = Some(now_ms);
+            self.last_dir = direction;
+            return true;
+        }
+        let dt = gap.max(1.0);
+        let instant = magnitude / dt;
+        let alpha = 1.0 - (-dt / theme::WHEEL_SPEED_TAU_MS.max(1.0)).exp();
+        self.speed += (instant - self.speed) * alpha;
+        self.last_ms = Some(now_ms);
+        self.last_dir = direction;
+        false
+    }
+}
+
+/// 滚动条的几何（纯函数，探针与渲染共用同一份换算）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScrollMetrics {
+    /// 内容是否超出视口（不超出时整体隐藏）。
+    pub visible: bool,
+    /// 可滚动距离 = content − viewport。
+    pub span: f32,
+    /// 滑块高：比例 × 轨道长，夹在 [24, 轨道长]。
+    pub thumb_height: f32,
+    /// 滑块顶（含 trackPadding 的偏移）。
+    pub thumb_top: f32,
+    /// 轨道可用长度 = 视口高 − 2×padding。
+    pub track_len: f32,
+    /// 滑块能走的行程 = 轨道长 − 滑块高。
+    pub travel: f32,
+}
+
+/// 由视口高 / 内容高 / 当前偏移算滚动条几何。
+pub fn scroll_metrics(viewport: f32, content: f32, offset: f32) -> ScrollMetrics {
+    let span = (content - viewport).max(0.0);
+    let visible = span > 0.5;
+    if !visible || viewport <= 0.0 || content <= 0.0 {
+        return ScrollMetrics {
+            visible,
+            span,
+            thumb_height: 0.0,
+            thumb_top: theme::SCROLL_TRACK_PADDING,
+            track_len: (viewport - 2.0 * theme::SCROLL_TRACK_PADDING).max(0.0),
+            travel: 0.0,
+        };
+    }
+    let track_len = (viewport - 2.0 * theme::SCROLL_TRACK_PADDING).max(0.0);
+    let thumb_height = (track_len * (viewport / content)).clamp(
+        theme::SCROLL_MIN_HANDLE_HEIGHT.min(track_len),
+        track_len,
+    );
+    let travel = (track_len - thumb_height).max(0.0);
+    let ratio = if span > 0.0 { (offset / span).clamp(0.0, 1.0) } else { 0.0 };
+    ScrollMetrics {
+        visible,
+        span,
+        thumb_height,
+        thumb_top: theme::SCROLL_TRACK_PADDING + ratio * travel,
+        track_len,
+        travel,
+    }
+}
+
+/// 滑块局部 y → 内容偏移（拖动跟手时用）。
+pub fn offset_for_thumb_y(metrics: &ScrollMetrics, thumb_y: f32) -> f32 {
+    if metrics.travel <= 0.0 {
+        return 0.0;
+    }
+    let ratio = ((thumb_y - theme::SCROLL_TRACK_PADDING) / metrics.travel).clamp(0.0, 1.0);
+    ratio * metrics.span
+}
+
+/// 缩放后让 `row` 停在视口正中的偏移（Qt 的 `positionViewAtIndex(anchor, Center)`）。
+///
+/// cols = 1 时就是列表：一格高 = 行高。夹紧由调用方做（那里才知道 max offset）。
+pub fn zoom_anchor_offset(row: usize, cols: usize, cell_height: f32, viewport: f32) -> f32 {
+    let grid_row = row / cols.max(1);
+    let centered = grid_row as f32 * cell_height - (viewport - cell_height) * 0.5;
+    centered.max(0.0)
+}
 /// 空白单击的延迟是否已到执行时刻。
 pub fn blank_clear_due(armed_at: Instant, now: Instant) -> bool {
     now.saturating_duration_since(armed_at) >= Duration::from_millis(BLANK_CLEAR_DELAY_MS)
@@ -146,6 +329,9 @@ pub fn accent_bar_rows(model: &DirModel) -> Vec<usize> {
 pub struct PanelInit {
     pub location: String,
     pub view_mode: String,
+    /// 缩放档位（0..5 网格 / −1 列表 / −2 双栏）。视图名与它必须一致，
+    /// 以档位为准则是因为尺寸只能由档位推出来。
+    pub zoom_level: i32,
     pub scroll_offset: f32,
     pub selected: Vec<String>,
     pub sort: SortSpec,
@@ -160,6 +346,7 @@ impl Default for PanelInit {
         Self {
             location: String::new(),
             view_mode: "details".to_string(),
+            zoom_level: -1,
             scroll_offset: 0.0,
             selected: Vec::new(),
             sort: SortSpec::default(),
@@ -175,6 +362,7 @@ impl PanelInit {
         Self {
             location: pane.location.clone(),
             view_mode: pane.view_mode().to_string(),
+            zoom_level: pane.file_zoom_level,
             scroll_offset: pane.scroll_offset.max(0.0) as f32,
             selected: pane.selected.clone(),
             sort: pane.sort_spec(),
@@ -196,6 +384,26 @@ pub struct PanelMetrics {
     pub view_mode: String,
     pub scroll_offset: f32,
     pub scroll_row: usize,
+    /// 缩放档位（0..5 网格 / −1 列表 / −2 双栏）。
+    pub zoom_level: i32,
+    /// 网格单元尺寸（如 116×104），state.gridCell 读它。
+    pub grid_cell: String,
+    /// 一格滚轮的基准位移（84）：速度倍率不改变这个锚点。
+    pub wheel_step_px: f32,
+    /// 滚动条是否可见（内容不溢出时整体隐藏）。
+    pub scrollbar_visible: bool,
+    /// 滑块高（DIP）。
+    pub scrollbar_thumb: f32,
+    /// 当前透明度：静置 0.35 / 活跃 1.0。
+    pub scrollbar_alpha: f32,
+    /// 缩放后要居中的锚点行（换档瞬间读，用于断言"当前行没被甩出视口"）。
+    pub zoom_anchor_row: Option<usize>,
+    /// 列表视口高（DIP）：断言"锚点行仍在视口内"需要它。
+    pub viewport_height: f32,
+    /// 当前网格列数 / 单元宽高：把"锚点行"换算回屏幕坐标要用到。
+    pub grid_cols: usize,
+    pub grid_cell_width: f32,
+    pub grid_cell_height: f32,
     pub load_ms: u64,
     pub first_batch_ms: u64,
     pub sort_ms: u64,
@@ -243,6 +451,17 @@ impl Default for PanelMetrics {
             view_mode: "details".to_string(),
             scroll_offset: 0.0,
             scroll_row: 0,
+            zoom_level: -1,
+            grid_cell: String::new(),
+            wheel_step_px: theme::WHEEL_NOTCH_PX,
+            scrollbar_visible: false,
+            scrollbar_thumb: 0.0,
+            scrollbar_alpha: theme::SCROLL_IDLE_OPACITY,
+            zoom_anchor_row: None,
+            viewport_height: 0.0,
+            grid_cols: 1,
+            grid_cell_width: 0.0,
+            grid_cell_height: 0.0,
             load_ms: 0,
             first_batch_ms: 0,
             sort_ms: 0,
@@ -489,6 +708,63 @@ struct ConfirmDelete {
     cancel_focused: bool,
 }
 
+/// 平滑滚动动画：从 from 到 to，按 OutCubic 插值。
+///
+/// 不用每次滚轮都"落位"再补动画：Qt 的 animateTo 是从**当前** contentY 重启到新目标，
+/// 所以连滚时内容始终连续，不会出现跳回旧目标的一帧。
+struct ScrollAnim {
+    from: f32,
+    to: f32,
+    started: Instant,
+    duration: f32,
+}
+
+/// 滚动条的交互状态。透明度按"活跃/静置"两个目标值过渡（160ms），
+/// 活跃 = 悬停 || 拖动 || 正在滚动 || 最近一次 poke 在 1200ms 内。
+pub(crate) struct ScrollBarState {
+    pub(crate) hovered: bool,
+    pub(crate) dragging: bool,
+    /// 按下时指针相对滑块顶端的偏移（Qt 的 grabOffset）：拖动期间不变，滑块才不会先跳一下。
+    grab_offset: f32,
+    /// 最近一次"有交互"的时刻（滚动/悬停/拖动都会刷新它）。
+    last_poke: Instant,
+    /// 当前透明度，渲染直接读它。
+    pub(crate) alpha: f32,
+    /// 淡入/淡出的起点、目标与起始时刻：透明度按 OutCubic 插值，
+    /// **不按 tick 数累加**——16ms 节拍的实际间隔会被调度拉长，按拍数算会停在半路。
+    fade_from: f32,
+    fade_to: f32,
+    fade_started: Instant,
+    /// 最近一次拖动的指针局部 y：探针用相对位移（dy）连续拖动时要有个基准。
+    pub(crate) last_pointer_y: f32,
+}
+/// 一次滚轮的处理结果（探针与断言共用）。
+///
+/// stepPx 是**这一拍想走的位移**（基准 × 速度倍率）。它不等于"最终 offset 增量"：
+/// 平滑滚动是从当前 offset 重新起动画，连滚时前几拍的动画还没走完就被下一拍接管，
+/// 所以落位后的总位移会略小于各拍 stepPx 之和——Qt 的手感就是这样，不是丢了像素。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WheelReport {
+    /// 这一拍之前的 offset。
+    pub before: f32,
+    /// 这一拍之后的 offset（平滑滚动时是动画起点）。
+    pub offset: f32,
+    /// 这一拍的目标 offset（已夹到 0..max）。
+    pub target: f32,
+    /// 基准位移（一格 = 84，未乘倍率）。
+    pub base_px: f32,
+    /// 这一拍实际想走的位移（基准 × 倍率）。
+    pub step_px: f32,
+    /// 速度倍率（1.0–3.0）。
+    pub gain: f32,
+    /// EMA 速度估计值（px/ms）。
+    pub speed: f32,
+    /// 这一拍的动画时长（ms）。
+    pub duration_ms: f32,
+    /// 是否被判定成新手势（间隔 >200ms 或方向反转，速度归零）。
+    pub reset: bool,
+}
+
 /// 文件面板状态。
 pub struct FilePanel {
     pub model: DirModel,
@@ -497,6 +773,22 @@ pub struct FilePanel {
     pub filter_focus: FocusHandle,
     filter_text: String,
     view_mode: &'static str,
+    /// 缩放档位（真值）：view_mode 由它派生，尺寸也由它派生。
+    zoom_level: i32,
+    /// 图标边长的逻辑像素（随档位变，渲染直接读它）。
+    icon_size: f32,
+    /// 换档后要重新居中的行（下一帧几何算完后才落位，Qt 的 Qt.callLater）。
+    pending_zoom_anchor: Option<usize>,
+    /// 最近一次换档锚定的行（落位后仍保留，供 state 断言"当前行没被甩出视口"）。
+    last_zoom_anchor: Option<usize>,
+    /// 滚轮速度估计器（EMA）。
+    wheel: WheelSpeed,
+    /// 面板时钟：滚轮时间戳与淡出计时都从这里取，避免每处各调 Instant::now。
+    clock: Instant,
+    /// 正在跑的平滑滚动（None = 静止）。
+    scroll_anim: Option<ScrollAnim>,
+    /// 滚动条交互与透明度状态。
+    pub(crate) scrollbar: ScrollBarState,
     location: String,
     path: Option<PathBuf>,
     loader: Option<Loader>,
@@ -584,13 +876,40 @@ impl FilePanel {
             });
         }
         let active_tab = init.active_tab.min(tabs.len().saturating_sub(1));
+        // 档位是唯一真值：视图名与会话里的档位冲突时以档位为准（尺寸只能由档位推出来）。
+        // 只有"视图是网格、档位却是列表"这一种旧会话组合才用视图名兜底。
+        let mut zoom_level = theme::clamp_zoom(init.zoom_level);
+        if init.view_mode == "icons" && zoom_level == -1 {
+            zoom_level = theme::ZOOM_DEFAULT;
+        }
+        let view_mode = if zoom_level == -1 { "details" } else { "icons" };
+        let (_cell_width, icon_size, cell_height) = theme::zoom_geometry(zoom_level);
         let mut panel = Self {
             model: DirModel::new(init.show_hidden, init.sort),
             scroll: UniformListScrollHandle::new(),
             list_focus: cx.focus_handle(),
             filter_focus: cx.focus_handle(),
             filter_text: String::new(),
-            view_mode: if init.view_mode == "icons" { "icons" } else { "details" },
+            view_mode,
+            zoom_level,
+            icon_size,
+            pending_zoom_anchor: None,
+            last_zoom_anchor: None,
+            wheel: WheelSpeed::new(),
+            clock: Instant::now(),
+            scroll_anim: None,
+            scrollbar: ScrollBarState {
+                hovered: false,
+                dragging: false,
+                grab_offset: 0.0,
+                // 初始就是静置：首帧不该有一条亮着的滚动条。
+                last_poke: Instant::now() - Duration::from_millis(theme::SCROLL_FADE_DELAY_MS),
+                alpha: theme::SCROLL_IDLE_OPACITY,
+                fade_from: theme::SCROLL_IDLE_OPACITY,
+                fade_to: theme::SCROLL_IDLE_OPACITY,
+                fade_started: Instant::now(),
+                last_pointer_y: 0.0,
+            },
             location: String::new(),
             path: None,
             loader: None,
@@ -609,8 +928,8 @@ impl FilePanel {
             list_bounds: Rc::new(Cell::new(None)),
             band: None,
             icon_cols: 1,
-            icon_cell_width: theme::ICON_CELL_WIDTH,
-            icon_cell_height: theme::icon_cell_height(theme::ICON_CELL_WIDTH, theme::ICON_SIZE),
+            icon_cell_width: theme::ZOOM_CELL_WIDTHS[theme::ZOOM_DEFAULT as usize],
+            icon_cell_height: cell_height,
             hover_row: None,
             filter_focused: false,
             icon_scale: 1.0,
@@ -780,6 +1099,7 @@ impl FilePanel {
         } else {
             theme::ROW_HEIGHT
         };
+        let scrollbar = self.scrollbar_metrics();
         PanelMetrics {
             location: self.location.clone(),
             entry_count: self.model.entry_count(),
@@ -789,6 +1109,17 @@ impl FilePanel {
             view_mode: self.view_mode.to_string(),
             scroll_offset: offset,
             scroll_row: (offset / row_height).floor().max(0.0) as usize,
+            zoom_level: self.zoom_level,
+            grid_cell: self.grid_cell_text(),
+            wheel_step_px: theme::WHEEL_NOTCH_PX,
+            scrollbar_visible: scrollbar.visible,
+            scrollbar_thumb: scrollbar.thumb_height,
+            scrollbar_alpha: self.scrollbar.alpha,
+            zoom_anchor_row: self.last_zoom_anchor,
+            viewport_height: self.list_height(),
+            grid_cols: self.icon_cols.max(1),
+            grid_cell_width: self.icon_cell_width,
+            grid_cell_height: self.icon_cell_height,
             load_ms: self.load_ms,
             first_batch_ms: self.first_batch_ms,
             sort_ms: self.model.sort_ms(),
@@ -894,6 +1225,7 @@ impl FilePanel {
             id: id.to_string(),
             location: self.location.clone(),
             view_mode: self.view_mode.to_string(),
+            file_zoom_level: self.zoom_level,
             scroll_offset: self.scroll_offset().max(0.0) as f64,
             selected: self
                 .model
@@ -1189,36 +1521,29 @@ impl FilePanel {
 
     // ---- 视图 / 排序 / 过滤 ----
 
+    /// 工具栏的两个视图按钮：走同一条档位路径（列表 = −1，网格 = 默认档 3）。
+    ///
+    /// 为什么不再单独维护 view_mode：尺寸、图标边长、列数都只能由档位推出来，
+    /// 两份状态必然出现"按钮显示网格、实际画的是列表尺寸"。
     pub fn set_view_mode(&mut self, mode: &str, cx: &mut Context<RootView>) -> Result<(), String> {
-        let mode = match mode {
-            "details" => "details",
-            "icons" => "icons",
-            other => return Err(format!("unknown viewMode: {other}")),
-        };
-        if self.view_mode == mode {
-            return Ok(());
-        }
-        // 切换视图时把"当前行"保留在可视区顶部：像素偏移在两个视图之间没有可比性。
-        let top_row = self.model.current_row().unwrap_or_else(|| {
-            if self.view_mode == "icons" {
-                ((self.scroll_offset() / self.icon_cell_height.max(1.0)).floor() as usize)
-                    * self.icon_cols.max(1)
-            } else {
-                (self.scroll_offset() / theme::ROW_HEIGHT).floor() as usize
+        match mode {
+            "details" => {
+                self.set_zoom_level(-1, cx);
+                Ok(())
             }
-        });
-        self.view_mode = mode;
-        // 直接算像素偏移而不是用 deferred 的 scroll_to_item：切视图与随后的滚轮
-        // 命令可能落在同一帧里，deferred 会晚一帧生效，把滚轮的结果又顶回顶部。
-        let offset = if self.view_mode == "icons" {
-            ((top_row / self.icon_cols.max(1)) as f32) * self.icon_cell_height
-        } else {
-            top_row as f32 * theme::ROW_HEIGHT
-        };
-        self.set_scroll_offset(offset);
-        self.dirty = true;
-        cx.notify();
-        Ok(())
+            "icons" => {
+                if self.zoom_level < 0 {
+                    self.set_zoom_level(theme::ZOOM_DEFAULT, cx);
+                } else if self.view_mode != "icons" {
+                    // 档位已经是网格、视图名却落后（只可能是会话写坏了）：对齐回来。
+                    self.view_mode = "icons";
+                    self.dirty = true;
+                    cx.notify();
+                }
+                Ok(())
+            }
+            other => Err(format!("unknown viewMode: {other}")),
+        }
     }
 
     pub fn header_sort(&mut self, key: SortKey, cx: &mut Context<RootView>) {
@@ -1356,32 +1681,348 @@ impl FilePanel {
 
     // ---- 滚动 ----
 
-    /// 滚轮：`angle` 是 Windows 的 wheel delta（一格 120，向上为正）。
-    pub fn scroll_by_angle(&mut self, angle: i32, cx: &mut Context<RootView>) -> f32 {
-        const ROWS_PER_NOTCH: f32 = 3.0;
-        let delta_rows = -(angle as f32 / 120.0) * ROWS_PER_NOTCH;
-        let delta = delta_rows * theme::ROW_HEIGHT;
+    /// 面板时钟（毫秒，自面板创建）。滚轮的 EMA 与滚动条淡出共用一条时基：
+    /// 两处各调一次 Instant::now 会让"间隔 200ms"这类边界在不同调用点判定不一致。
+    fn now_ms(&self) -> f32 {
+        self.clock.elapsed().as_secs_f32() * 1000.0
+    }
+
+    /// 滚动条、滚轮、键盘、自动滚动共用的**唯一**落点。
+    ///
+    /// Qt 踩过"滚轮和滚动条各写 contentY → 一顿一顿"，所以这里只留一个函数碰
+    /// scroll handle 的 offset：所有入口算好目标值后都走它。
+    fn set_scroll_offset(&mut self, offset: f32) {
+        let clamped = offset.clamp(0.0, self.max_scroll_offset());
+        let mut state = self.scroll.0.borrow_mut();
+        // 取消还没落到下一帧的 scroll_to_item：否则它会在滚轮之后才生效，把结果顶回去。
+        state.deferred_scroll_to_item = None;
+        state.base_handle.set_offset(point(px(0.0), px(-clamped)));
+    }
+
+    /// 点亮滚动条：活跃状态从此刻起算 1200ms。
+    fn poke_scrollbar(&mut self) {
+        self.scrollbar.last_poke = Instant::now();
+    }
+
+    /// 平滑滚动到目标（已夹紧）。到顶/到底时直接落位并停掉动画：
+    /// 否则旧动画还会按自己的时长再"补"一小段，边界处就会抖一下（Qt animateTo 的原逻辑）。
+    fn animate_to(&mut self, target: f32, duration: f32) {
+        let destination = target.clamp(0.0, self.max_scroll_offset());
         let current = self.scroll_offset();
-        let target = (current + delta).max(0.0);
-        self.set_scroll_offset(target);
+        if (destination - current).abs() < 0.5 {
+            self.scroll_anim = None;
+            self.set_scroll_offset(destination);
+            return;
+        }
+        self.poke_scrollbar();
+        self.scroll_anim = Some(ScrollAnim {
+            from: current,
+            to: destination,
+            started: Instant::now(),
+            duration: duration.max(1.0),
+        });
+    }
+
+    /// 这一帧要推多远：OutCubic 插值到目标；返回是否还需要继续跑。
+    ///
+    /// 同时照顾滚动条的透明度过渡——两者都是 16ms 节拍，没必要各起一个定时器。
+    pub(crate) fn scroll_frame_tick(&mut self, now: Instant) -> bool {
+        if let Some(anim) = self.scroll_anim.take() {
+            let elapsed = now.saturating_duration_since(anim.started).as_secs_f32() * 1000.0;
+            let t = elapsed / anim.duration.max(1.0);
+            if t >= 1.0 {
+                self.set_scroll_offset(anim.to);
+            } else {
+                let value = anim.from + (anim.to - anim.from) * out_cubic(t);
+                self.set_scroll_offset(value);
+                self.scroll_anim = Some(anim);
+            }
+            self.dirty = true;
+        }
+        self.scrollbar_frame(now)
+    }
+
+    /// 滚动条透明度：活跃（悬停/拖动/滚动/1200ms 内）→ 1.0，否则 0.35。
+    /// 过渡 160ms（Qt Behavior on opacity）。返回是否还要继续跑节拍。
+    fn scrollbar_frame(&mut self, now: Instant) -> bool {
+        let idle_for = now.saturating_duration_since(self.scrollbar.last_poke);
+        let fading = idle_for.as_millis() < theme::SCROLL_FADE_DELAY_MS as u128;
+        let active = self.scrollbar.hovered
+            || self.scrollbar.dragging
+            || self.scroll_anim.is_some()
+            || fading;
+        let target = if active {
+            theme::SCROLL_ACTIVE_OPACITY
+        } else {
+            theme::SCROLL_IDLE_OPACITY
+        };
+        // 目标变了就重开一段过渡（Qt 的 Behavior on opacity）。
+        if (target - self.scrollbar.fade_to).abs() > f32::EPSILON {
+            self.scrollbar.fade_from = self.scrollbar.alpha;
+            self.scrollbar.fade_to = target;
+            self.scrollbar.fade_started = now;
+        }
+        let elapsed = now
+            .saturating_duration_since(self.scrollbar.fade_started)
+            .as_secs_f32()
+            * 1000.0;
+        let t = elapsed / theme::SCROLL_FADE_MS.max(1.0);
+        self.scrollbar.alpha = if t >= 1.0 {
+            self.scrollbar.fade_to
+        } else {
+            self.scrollbar.fade_from
+                + (self.scrollbar.fade_to - self.scrollbar.fade_from) * out_cubic(t)
+        };
+        // 还要跑：动画没停 / 指针还挂着 / 淡出（1200ms）与过渡（160ms）没走完。
+        // 多留 64ms 余量：定时器的实际间隔会被调度拉长，卡着边界停表会让透明度停在半路。
+        self.scroll_anim.is_some()
+            || self.scrollbar.hovered
+            || self.scrollbar.dragging
+            || idle_for.as_millis() < scroll_fade_window_ms()
+    }
+
+    /// 有没有理由继续跑 16ms 节拍（render_pane 据此起/续定时器）。
+    pub(crate) fn needs_scroll_ticker(&self) -> bool {
+        let idle_for = Instant::now().saturating_duration_since(self.scrollbar.last_poke);
+        self.scroll_anim.is_some()
+            || self.scrollbar.hovered
+            || self.scrollbar.dragging
+            || self.scrollbar.alpha != theme::SCROLL_IDLE_OPACITY
+            || idle_for.as_millis() < scroll_fade_window_ms()
+    }
+
+    /// 滚轮：`angle` 按 Qt 的 angleDelta 语义（一格 120，向上为正），`pixel_delta`
+    /// 是触控板/精密滚轮的真实像素增量（非 0 时优先：精度高于刻度）。
+    ///
+    /// 这一拍的位移 = 基准（84/格）× 速度倍率（1.0–3.0）。倍率只改"走多远"，
+    /// 不改"往哪走"——方向永远由输入符号决定。
+    pub fn wheel(&mut self, angle: f32, pixel_delta: f32) -> WheelReport {
+        let base = if pixel_delta != 0.0 {
+            -pixel_delta * theme::WHEEL_PIXEL_STEP
+        } else {
+            wheel_base_px(angle)
+        };
+        let before = self.scroll_offset();
+        if base == 0.0 {
+            return WheelReport {
+                before,
+                offset: before,
+                target: before,
+                base_px: 0.0,
+                step_px: 0.0,
+                gain: theme::WHEEL_GAIN_MIN,
+                speed: self.wheel.speed(),
+                duration_ms: wheel_duration_for_speed(self.wheel.speed()),
+                reset: false,
+            };
+        }
+        let reset = self.wheel.feed(base, self.now_ms());
+        let speed = self.wheel.speed();
+        let gain = wheel_gain_for_speed(speed);
+        let duration = wheel_duration_for_speed(speed);
+        let step = base * gain;
+        let target = before + step;
+        self.animate_to(target, duration);
         self.dirty = true;
+        WheelReport {
+            before,
+            offset: self.scroll_offset(),
+            target: target.clamp(0.0, self.max_scroll_offset()),
+            base_px: base,
+            step_px: step,
+            gain,
+            speed,
+            duration_ms: duration,
+            reset,
+        }
+    }
+
+    /// 滚轮事件入口：Ctrl 是缩放修饰键（不滚），其余交给 `wheel`。
+    pub fn wheel_event(
+        &mut self,
+        angle: f32,
+        pixel_delta: f32,
+        ctrl: bool,
+        cx: &mut Context<RootView>,
+    ) {
+        if ctrl {
+            // 缩放只认方向：向上（或触控板向下滑动）放大、向下缩小。
+            let direction = if angle > 0.0 || pixel_delta < 0.0 { 1 } else { -1 };
+            self.zoom_step(direction, cx);
+            return;
+        }
+        self.wheel(angle, pixel_delta);
         cx.notify();
-        self.scroll_offset()
     }
 
     pub fn scroll_to_row(&mut self, row: usize, cx: &mut Context<RootView>) {
+        self.scroll_anim = None;
         self.scroll_to_model_row_top(row);
         self.dirty = true;
         cx.notify();
     }
 
-    fn set_scroll_offset(&mut self, offset: f32) {
-        let mut state = self.scroll.0.borrow_mut();
-        // 取消还没落到下一帧的 scroll_to_item：否则它会在滚轮之后才生效，把结果顶回去。
-        state.deferred_scroll_to_item = None;
-        state
-            .base_handle
-            .set_offset(point(px(0.0), px(-offset)));
+    /// 滚动条几何（探针与渲染同一份换算）。
+    pub fn scrollbar_metrics(&self) -> ScrollMetrics {
+        let viewport = self.list_height();
+        let content = viewport + self.max_scroll_offset();
+        scroll_metrics(viewport, content, self.scroll_offset())
+    }
+
+    /// 指针在轨道上按下：命中滑块 → 开始拖动并记住 grabOffset；否则朝点击方向翻一页。
+    ///
+    /// 刻意不做"直接跳到点击位置"：那等于把一屏拆成一两个像素的精度，一点就越过好几屏。
+    pub fn scrollbar_press(&mut self, local_y: f32) -> bool {
+        self.poke_scrollbar();
+        let metrics = self.scrollbar_metrics();
+        if !metrics.visible {
+            return false;
+        }
+        let on_handle =
+            local_y >= metrics.thumb_top && local_y <= metrics.thumb_top + metrics.thumb_height;
+        if on_handle {
+            self.scrollbar.dragging = true;
+            self.scrollbar.grab_offset = local_y - metrics.thumb_top;
+            self.scrollbar.last_pointer_y = local_y;
+            self.scroll_anim = None;
+            true
+        } else {
+            self.scrollbar_page(if local_y < metrics.thumb_top { -1 } else { 1 });
+            false
+        }
+    }
+
+    /// 拖动滑块：跟手（内容随指针走），不播动画——"手指在哪内容在哪"。
+    pub fn scrollbar_drag_to(&mut self, local_y: f32) {
+        if !self.scrollbar.dragging {
+            return;
+        }
+        self.poke_scrollbar();
+        self.scrollbar.last_pointer_y = local_y;
+        let metrics = self.scrollbar_metrics();
+        let offset = offset_for_thumb_y(&metrics, local_y - self.scrollbar.grab_offset);
+        self.scroll_anim = None;
+        self.set_scroll_offset(offset);
+        self.dirty = true;
+    }
+
+    pub fn scrollbar_release(&mut self) {
+        if self.scrollbar.dragging {
+            self.scrollbar.dragging = false;
+            self.poke_scrollbar();
+            self.dirty = true;
+        }
+    }
+
+    /// 翻一页：一屏的 90%，最少 40 DIP（Qt pageBy）。翻页不乘速度倍率。
+    pub fn scrollbar_page(&mut self, direction: i32) {
+        if direction == 0 {
+            return;
+        }
+        let viewport = self.list_height();
+        let step = (viewport * theme::SCROLL_PAGE_FRACTION).max(theme::SCROLL_PAGE_MIN);
+        let target = self.scroll_offset() + direction as f32 * step;
+        let duration = wheel_duration_for_speed(self.wheel.speed());
+        self.animate_to(target, duration);
+        self.dirty = true;
+    }
+
+    /// 指针进入/离开轨道：悬停期间不淡化（Qt 的 hovered）。
+    pub fn scrollbar_hover(&mut self, hovered: bool, cx: &mut Context<RootView>) {
+        if self.scrollbar.hovered == hovered {
+            return;
+        }
+        self.scrollbar.hovered = hovered;
+        self.poke_scrollbar();
+        self.dirty = true;
+        cx.notify();
+    }
+
+    /// 窗口坐标 → 轨道局部 y。滚动条覆盖层与列表区同原点（top:0 right:0 bottom:0），
+    /// 所以只差 listBounds.origin.y 这一项。
+    pub fn scrollbar_local_y(&self, window_point: Point<Pixels>) -> f32 {
+        self.list_bounds
+            .get()
+            .map(|bounds| f32::from(window_point.y - bounds.origin.y))
+            .unwrap_or(0.0)
+    }
+
+    // ---- 缩放（Ctrl+滚轮 / Ctrl+= / Ctrl+- / Ctrl+0） ----
+
+    pub fn zoom_level(&self) -> i32 {
+        self.zoom_level
+    }
+
+    /// `state.gridCell` 的文本：当前档位的单元宽 × 单元高。
+    ///
+    /// 双栏档的列宽 = 窗格宽 / 2，只能读上一帧量到的实际值（渲染里算）；
+    /// 其余档位是六档表格里的固定值，不依赖窗格宽度。
+    pub fn grid_cell_text(&self) -> String {
+        if self.zoom_level == -2 {
+            return format!(
+                "{}×{}",
+                self.icon_cell_width.max(1.0).round() as i32,
+                theme::TWO_COLUMN_ROW_HEIGHT.round() as i32
+            );
+        }
+        let (width, icon, _) = theme::zoom_geometry(self.zoom_level);
+        format!(
+            "{}×{}",
+            width.round() as i32,
+            theme::icon_cell_height(width, icon).round() as i32
+        )
+    }
+
+    /// 换档：**唯一**入口。档位是视图名与尺寸的真值，换档后当前行要在下一帧几何
+    /// 算完再重新居中（Qt 的 Qt.callLater + positionViewAtIndex(anchor, Center)）。
+    pub fn set_zoom_level(&mut self, level: i32, cx: &mut Context<RootView>) -> bool {
+        let level = theme::clamp_zoom(level);
+        if level == self.zoom_level {
+            return false;
+        }
+        let anchor = self.anchor_row();
+        self.zoom_level = level;
+        self.view_mode = if level == -1 { "details" } else { "icons" };
+        self.icon_size = if level == -2 {
+            theme::TWO_COLUMN_ICON_SIZE
+        } else {
+            theme::zoom_geometry(level).1
+        };
+        self.pending_zoom_anchor = Some(anchor);
+        self.last_zoom_anchor = Some(anchor);
+        self.dirty = true;
+        cx.notify();
+        true
+    }
+
+    /// Ctrl+滚轮：每格 ±1 档。返回换档后的档位（到边界时不变）。
+    pub fn zoom_step(&mut self, delta: i32, cx: &mut Context<RootView>) -> i32 {
+        let step = delta.signum();
+        if step != 0 {
+            self.set_zoom_level(self.zoom_level + step, cx);
+        }
+        self.zoom_level
+    }
+
+    /// Ctrl+0：复位到档 3（任务书指定；Qt 的 resetZoom 是 5）。
+    pub fn zoom_reset(&mut self, cx: &mut Context<RootView>) -> i32 {
+        self.set_zoom_level(theme::ZOOM_RESET, cx);
+        self.zoom_level
+    }
+
+    /// 缩放锚点行：有"当前行"就用它，否则用视口顶行。
+    /// 锚点必须落在**行**上而不是像素上：换档后行高变了，像素没有可比性。
+    fn anchor_row(&self) -> usize {
+        if let Some(row) = self.model.current_row() {
+            return row;
+        }
+        if self.view_mode == "icons" {
+            let cell = self.icon_cell_height.max(1.0);
+            let cols = self.icon_cols.max(1);
+            (self.scroll_offset() / cell).floor().max(0.0) as usize * cols
+        } else {
+            (self.scroll_offset() / theme::ROW_HEIGHT).floor().max(0.0) as usize
+        }
     }
 
     // ---- 几何 ----
@@ -3020,18 +3661,22 @@ impl RootView {
         }
     }
 
-    /// 大图标视图的格子图标：64 逻辑像素；加载期间仍是 40 像素占位方块。
+    /// 大图标视图的格子图标：边长跟着档位走（32–88）；加载期间仍是占位方块。
+    ///
+    /// 位图本身仍按 IconVariant::Thumb 的固定分辨率请求：88 档会略微放大，
+    /// 但一档一缓存会让同一张图在六档之间各存一份，代价大于收益。
     pub(crate) fn thumb_icon(&mut self, pid: &str, spec: &IconSpec, is_dir: bool) -> AnyElement {
         let panel = self.panel_mut_for(pid);
         let scale = panel.icon_scale;
+        let size = panel.icon_size.max(8.0);
         match panel.icons.request(IconVariant::Thumb, spec, scale) {
             Some(image) => div()
-                .w(px(64.0))
-                .h(px(64.0))
+                .w(px(size))
+                .h(px(size))
                 .flex_shrink_0()
-                .child(icons::icon_element(image, 64.0))
+                .child(icons::icon_element(image, size))
                 .into_any_element(),
-            None => icon_block(is_dir, 40.0),
+            None => icon_block(is_dir, size * 0.62),
         }
     }
 }
@@ -3129,13 +3774,32 @@ pub fn render_pane(
         }
         // 行/格子的渲染函数拿不到 Window：DPI 缩放比在这里抄一份。
         panel.icon_scale = scale;
-        // 图标列数按**窗格宽度**算：四栏时每格只有 600 宽，不能再用整窗宽。
-        let usable = (rect.width - 16.0).max(theme::ICON_CELL_WIDTH);
-        panel.icon_cols = (usable / theme::ICON_CELL_WIDTH).floor().max(1.0) as usize;
-        // 列宽会被窗格宽度摊开，单元高度必须跟着实际列宽按 Qt 公式现算：
-        // 写死 92 在窄窗格（列宽被压到 72）里会露出半行，在宽窗格里又浪费 20 DIP。
-        panel.icon_cell_width = usable / panel.icon_cols as f32;
-        panel.icon_cell_height = theme::icon_cell_height(panel.icon_cell_width, theme::ICON_SIZE);
+        // 网格几何完全由档位决定（Qt：cellWidth 就是档位列宽，不被窗格宽度摊开）。
+        // 双栏档按两列算，列宽 = 可用宽度对半——这正是 Qt twoColGrid 的做法。
+        let usable = (rect.width - 16.0).max(1.0);
+        // 双栏档是**另一种栅格**：Qt 的 twoColGrid 是 cellHeight = 34 的横排行，
+        // 不是"大图标格缩小"，所以列宽取半宽、行高固定 34、图标 18。
+        let (cell_width, icon_size, cell_height) = if panel.zoom_level == -2 {
+            (
+                (usable / 2.0).floor().max(1.0),
+                theme::TWO_COLUMN_ICON_SIZE,
+                theme::TWO_COLUMN_ROW_HEIGHT,
+            )
+        } else {
+            let (width, icon, height) = theme::zoom_geometry(panel.zoom_level);
+            (width, icon, height)
+        };
+        panel.icon_cell_width = cell_width;
+        panel.icon_size = icon_size;
+        panel.icon_cell_height = cell_height;
+        panel.icon_cols = (usable / cell_width).floor().max(1.0) as usize;
+        // 换档后的锚定行要等几何算完才落位：像素偏移在两种行高之间没有可比性。
+        if let Some(anchor) = panel.pending_zoom_anchor.take() {
+            let viewport = panel.list_height();
+            let offset =
+                zoom_anchor_offset(anchor, panel.icon_cols, panel.icon_cell_height, viewport);
+            panel.set_scroll_offset(offset);
+        }
         filter_focused = panel.filter_focus.is_focused(window);
         panel.filter_focused = filter_focused;
     }
@@ -3329,6 +3993,9 @@ pub fn render_pane(
         .as_ref()
         .map(|confirm| confirm_overlay(confirm, mica, pid, cx));
 
+    // 滚动条覆盖层：列表之后画，占最右侧 8 DIP（只吃那一窄条的鼠标）。
+    let scrollbar = render_scrollbar(root, pid, cx);
+
     let bounds_canvas = canvas(
         move |bounds, _window, _cx| {
             bounds_handle.set(Some(bounds));
@@ -3343,6 +4010,12 @@ pub fn render_pane(
     // 用户要求：中央内容区不要高亮边框。活动窗格仍由点击激活（导航只作用于活动窗格），
     // 但不再用描边表达；多窗格之间靠分隔条本身的颜色区分。
     let _ = active;
+
+    // 平滑滚动和"1200ms 后淡回 0.35"都需要 16ms 节拍。只在有活干时起表：
+    // 静止的面板不该常驻一个定时器。
+    if root.panel_for(pid).needs_scroll_ticker() {
+        root.ensure_scroll_ticker(pid, cx);
+    }
 
     div()
         .id(SharedString::from(format!("file-pane-{pid}")))
@@ -3421,6 +4094,9 @@ pub fn render_pane(
                     cx.listener({
                         let pid = pid_key.clone();
                         move |root, event: &MouseUpEvent, _window, cx| {
+                            // 拖滑块时指针可能已经离开那 8 DIP 轨道：松手必须在父层收尾，
+                            // 否则 dragging 会一直挂着，滚动条再也不淡化。
+                            root.panel_mut_for(pid.as_ref()).scrollbar_release();
                             let outcome = {
                                 root.panel_mut_for(pid.as_ref()).list_mouse_up(event, cx)
                             };
@@ -3451,6 +4127,23 @@ pub fn render_pane(
                         }
                     }),
                 )
+                // 滚轮：只负责把事件换算成"角度/像素"，真怎么滚交给滚动条那一套
+                // （速度倍率 + OutCubic 动画）。两处各自改 contentY 就会一顿一顿。
+                .on_scroll(cx.listener({
+                    let pid = pid_key.clone();
+                    move |root, event: &ScrollEvent, _window, cx| {
+                        // GPUI 的 Lines 是"系统行数"（默认 3 行/格），换算回 Qt 的 angleDelta
+                        // 才能保证一格 = 84px；触控板给的是真实像素，直接用。
+                        let (angle, pixels) = match event.delta {
+                            ScrollDelta::Pixels(delta) => (0.0, f32::from(delta.y)),
+                            ScrollDelta::Lines(delta) => (lines_to_angle(delta.y), 0.0),
+                        };
+                        let ctrl = event.modifiers.control;
+                        root.panel_mut_for(pid.as_ref())
+                            .wheel_event(angle, pixels, ctrl, cx);
+                        cx.stop_propagation();
+                    }
+                }))
                 // 外部文件落下：GPUI 已经注册了 IDropTarget，这里拿到的就是它解析出的路径。
                 // 修饰键要自己读（GPUI 把 drop 转成 MouseUp 时把 modifiers 清空了）。
                 .on_drop(cx.listener({
@@ -3468,6 +4161,7 @@ pub fn render_pane(
                     }
                 }))
                 .child(list)
+                .child(scrollbar)
                 .children(band_overlay)
                 .children(drop_overlay)
                 .children(io_overlay)
@@ -3475,6 +4169,88 @@ pub fn render_pane(
                 .children(confirm_layer)
                 .child(bounds_canvas),
         )
+        .into_any_element()
+}
+
+/// 滚动条覆盖层：8 DIP 透明轨道 + 6 DIP 圆角滑块。
+///
+/// 它是**唯一**的滚动视觉与交互来源：滚轮/键盘/探针/自动滚动都只改 offset，
+/// 位置、滑块高、透明度全部由 offset 现算，不存在"滑块与内容各说各话"。
+/// 内容不溢出时整体隐藏（Qt 的 visible: scrollable）。
+fn render_scrollbar(root: &mut RootView, pid: &str, cx: &mut Context<RootView>) -> AnyElement {
+    let panel = root.panel_for(pid);
+    let metrics = panel.scrollbar_metrics();
+    if !metrics.visible {
+        return div().into_any_element();
+    }
+    let alpha = panel.scrollbar.alpha;
+    let active = panel.scrollbar.hovered || panel.scrollbar.dragging;
+    let pid_key = SharedString::from(pid);
+    let color = if active {
+        theme::scroll_handle_active()
+    } else {
+        theme::scroll_handle()
+    };
+
+    let handle = div()
+        .absolute()
+        .left(px((theme::SCROLL_TRACK_WIDTH - theme::SCROLL_HANDLE_THICKNESS) / 2.0))
+        .top(px(metrics.thumb_top))
+        .w(px(theme::SCROLL_HANDLE_THICKNESS))
+        .h(px(metrics.thumb_height))
+        .rounded(px(theme::SCROLL_HANDLE_THICKNESS / 2.0))
+        .bg(color);
+
+    div()
+        .id(SharedString::from(format!("pane-scrollbar-{pid}")))
+        .absolute()
+        .top(px(0.0))
+        .right(px(0.0))
+        .bottom(px(0.0))
+        .w(px(theme::SCROLL_TRACK_WIDTH))
+        .cursor_pointer()
+        // 透明度挂在整层上：滑块颜色保持常量，截图能直接按 alpha 断言两种状态。
+        .opacity(alpha)
+        .on_hover(cx.listener({
+            let pid = pid_key.clone();
+            move |root, hovered: &bool, _window, cx| {
+                root.panel_mut_for(pid.as_ref()).scrollbar_hover(*hovered, cx);
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener({
+                let pid = pid_key.clone();
+                move |root, event: &MouseDownEvent, _window, cx| {
+                    let panel = root.panel_mut_for(pid.as_ref());
+                    let local_y = panel.scrollbar_local_y(event.position);
+                    panel.scrollbar_press(local_y);
+                    cx.notify();
+                }
+            }),
+        )
+        .on_mouse_move(cx.listener({
+            let pid = pid_key.clone();
+            move |root, event: &MouseMoveEvent, _window, cx| {
+                let panel = root.panel_mut_for(pid.as_ref());
+                let local_y = panel.scrollbar_local_y(event.position);
+                panel.scrollbar_drag_to(local_y);
+                // 拖动时指针可能掠出轨道：悬停态跟着置真，滑块才不会在拖动中变暗。
+                panel.scrollbar_hover(true, cx);
+                cx.notify();
+            }
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener({
+                let pid = pid_key.clone();
+                move |root, _event: &MouseUpEvent, _window, cx| {
+                    root.panel_mut_for(pid.as_ref()).scrollbar_release();
+                    cx.notify();
+                }
+            }),
+        )
+        .child(handle)
         .into_any_element()
 }
 
@@ -4482,6 +5258,10 @@ fn render_icon_cell(
     width: f32,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
+    // 双栏档是另一种栅格（横排行、行高 34）：走独立渲染，免得把两套几何混在一起。
+    if root.panel_for(pid).zoom_level == -2 {
+        return render_two_column_cell(root, pid, index, width, cx);
+    }
     let Some(data) = root.row_data(pid, index) else {
         return div().into_any_element();
     };
@@ -4538,6 +5318,75 @@ fn render_icon_cell(
                 .text_size(px(11.5))
                 .text_color(name_color)
                 .text_center()
+                .child(name),
+        )
+        .into_any_element()
+}
+
+/// 双栏档的一格：图标 + 名称横排，行高 34（Qt 的 twoColCell）。
+/// 选中/hover 底色与网格格同源（row_chrome），所以在截图里两档的选中色一致。
+fn render_two_column_cell(
+    root: &mut RootView,
+    pid: &str,
+    index: usize,
+    width: f32,
+    cx: &mut Context<RootView>,
+) -> AnyElement {
+    let Some(data) = root.row_data(pid, index) else {
+        return div().into_any_element();
+    };
+    let name = data.name.clone();
+    let name_color = if data.hidden {
+        theme::text_hidden()
+    } else {
+        theme::text_primary()
+    };
+    let icon = root.thumb_icon(pid, &data.spec, data.is_dir);
+    let pid_key = SharedString::from(pid);
+    let active_pane = root.is_active_pane(pid);
+    let hovered = root.panel_for(pid).hover_row == Some(index);
+    let chrome = row_chrome(data.selected, hovered, active_pane);
+    div()
+        .id(SharedString::from(format!("file-cell-{pid}-{index}")))
+        .w(px((width - 4.0).max(1.0)))
+        .mx(px(2.0))
+        .h(px(theme::TWO_COLUMN_ROW_HEIGHT - 4.0))
+        .my(px(2.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .px(px(8.0))
+        .rounded(px(3.0))
+        .overflow_hidden()
+        .cursor_pointer()
+        .bg(chrome.background)
+        .on_click(cx.listener({
+            let pid = pid_key.clone();
+            move |root, event: &ClickEvent, window, cx| {
+                root.row_clicked_for(pid.as_ref(), index, event, window, cx);
+            }
+        }))
+        .on_hover(cx.listener({
+            let pid = pid_key.clone();
+            move |root, hovered: &bool, _window, cx| {
+                if *hovered {
+                    root.panel_mut_for(pid.as_ref()).hover_enter(index, cx);
+                } else {
+                    root.panel_mut_for(pid.as_ref()).hover_leave(index, cx);
+                }
+            }
+        }))
+        .child(icon)
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(11.5))
+                .text_color(name_color)
                 .child(name),
         )
         .into_any_element()

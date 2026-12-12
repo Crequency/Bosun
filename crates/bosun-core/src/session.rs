@@ -290,6 +290,12 @@ impl TabState {
     }
 }
 
+/// 档位夹紧：0..5 网格、−1 列表、−2 双栏。与 bosun_ui::theme::clamp_zoom 同一口径，
+/// 但会话层不能反过来依赖 UI 层，所以这条规则在两处各有一份实现、由 self-test 对齐。
+pub fn clamp_zoom(level: i32) -> i32 {
+    level.clamp(-2, 5)
+}
+
 /// 一个窗格的状态：id + 若干页签 + 活动页签。
 ///
 /// 顶层字段（location/viewMode/scrollOffset/selected/sortKey/sortDescending）继续保留，
@@ -301,6 +307,12 @@ pub struct PaneState {
     /// Location URI，见 bosun_core::Location（活动页签的位置）。
     pub location: String,
     pub view_mode: String,
+    /// 视图缩放档位（Qt 的 `fileZoomLevel`）：0..5 网格、−1 列表、−2 双栏。
+    ///
+    /// 为什么单存一个整数而不是"视图名 + 尺寸"：三档是一条连续的轴，Ctrl+滚轮只做 ±1，
+    /// 尺寸、图标边长、单元高度全由档位推出来。存两份就一定会出现"视图是网格、尺寸是列表"
+    /// 这种自相矛盾的会话。
+    pub file_zoom_level: i32,
     pub scroll_offset: f64,
     pub selected: Vec<String>,
     pub sort_key: String,
@@ -315,6 +327,8 @@ impl Default for PaneState {
             id: "p1".to_string(),
             location: "thispc:".to_string(),
             view_mode: "details".to_string(),
+            // 与会话默认一致：Qt 的 settings 默认 view.zoomLevel = -1（列表）。
+            file_zoom_level: -1,
             scroll_offset: 0.0,
             selected: Vec::new(),
             sort_key: "name".to_string(),
@@ -363,6 +377,12 @@ impl PaneState {
         }
         if self.view_mode.is_empty() {
             self.view_mode = "details".to_string();
+        }
+        self.file_zoom_level = crate::session::clamp_zoom(self.file_zoom_level);
+        if self.file_zoom_level == -1 {
+            self.set_view_mode("details");
+        } else {
+            self.set_view_mode("icons");
         }
         if self.sort_key.is_empty() {
             self.sort_key = "name".to_string();
@@ -456,6 +476,22 @@ impl PaneState {
             } else {
                 "details"
             });
+        }
+        // 档位：新字段是 fileZoomLevel；Qt 的会话里叫 zoomLevel，两个都认。
+        // 都没有时才从视图名推——旧会话只有 viewMode，不能因为缺字段就退回列表。
+        let stored_zoom = object
+            .get("fileZoomLevel")
+            .and_then(Value::as_i64)
+            .or_else(|| object.get("zoomLevel").and_then(Value::as_i64));
+        match stored_zoom {
+            Some(level) => {
+                pane.file_zoom_level = (level as i32).clamp(-2, 5);
+            }
+            None => {
+                if pane.view_mode() == "icons" {
+                    pane.file_zoom_level = 3;
+                }
+            }
         }
         if let Some(offset) = object.get("scrollOffset").and_then(Value::as_f64) {
             pane.scroll_offset = offset.max(0.0);

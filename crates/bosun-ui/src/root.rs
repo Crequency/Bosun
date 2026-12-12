@@ -80,6 +80,9 @@ pub struct RootView {
     /// 框选自动滚动的节拍器归属（哪个窗格在滚）与代号。
     band_scroll_pane: Option<String>,
     band_scroll_generation: u64,
+    /// 平滑滚动 / 滚动条淡出的 16ms 节拍器归属与代号。
+    scroll_ticker_pane: Option<String>,
+    scroll_ticker_generation: u64,
     /// 状态提示 toast（None = 没有）。footer 旁边浮出，2800ms 自动消失。
     toast: Option<crate::status_bar::Toast>,
     toast_generation: u64,
@@ -164,6 +167,8 @@ impl RootView {
             blank_click_consumed: false,
             band_scroll_pane: None,
             band_scroll_generation: 0,
+            scroll_ticker_pane: None,
+            scroll_ticker_generation: 0,
             toast: None,
             toast_generation: 0,
             _quit_subscription: quit_subscription,
@@ -711,6 +716,56 @@ impl RootView {
         keep
     }
 
+    // ---- 平滑滚动 / 滚动条淡出 ----
+
+    /// 起一个 16ms 的节拍器：推平滑滚动动画、推进滚动条透明度、到 1200ms 让它淡回 0.35。
+    ///
+    /// 与框选自动滚动同一个套路（单归属 + 代号），但两者互不干扰：它们各自持有一份
+    /// 归属字段，同一个窗格可以同时框选自动滚动 + 滚动条淡化。
+    pub(crate) fn ensure_scroll_ticker(&mut self, pid: &str, cx: &mut Context<Self>) {
+        if self.scroll_ticker_pane.as_deref() == Some(pid) {
+            return;
+        }
+        self.scroll_ticker_pane = Some(pid.to_string());
+        self.scroll_ticker_generation += 1;
+        let generation = self.scroll_ticker_generation;
+        let owned = pid.to_string();
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(
+                    crate::file_panel::AUTO_SCROLL_FRAME_MS,
+                ))
+                .await;
+            let keep = this
+                .update(cx, |root, cx| {
+                    root.scroll_tick(&owned, generation, cx)
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn scroll_tick(&mut self, pid: &str, generation: u64, cx: &mut Context<Self>) -> bool {
+        if generation != self.scroll_ticker_generation {
+            return false;
+        }
+        let now = Instant::now();
+        let keep = self
+            .panes
+            .get_mut(pid)
+            .map(|panel| panel.scroll_frame_tick(now))
+            .unwrap_or(false);
+        if keep {
+            cx.notify();
+        } else if self.scroll_ticker_pane.as_deref() == Some(pid) {
+            self.scroll_ticker_pane = None;
+        }
+        keep
+    }
+
     // ---- footer toast ----
 
     /// 显示一条 toast。同一时刻只有一条（新的顶掉旧的），2800ms 后自动清。
@@ -1009,6 +1064,11 @@ impl RootView {
         Ok(self.selection_result())
     }
 
+    /// 探针 scroll：与真实滚轮**同一条**代码路径（速度 EMA + 平滑动画）。
+    ///
+    /// 返回值里 `offset` 是当前 offset（动画刚起步时可能还没走完），`target` 是这一拍的
+    /// 目标值。断言"一格 = 84px"要看单一刻度的 `stepPx` / `target`：
+    /// 平滑滚动是从当前 offset 重启的，连滚时落位总位移会小于各拍 stepPx 之和。
     pub fn probe_scroll(
         &mut self,
         angle: i32,
@@ -1018,30 +1078,142 @@ impl RootView {
         // 计时口径：从进入面板的滚动处理到 scroll handle 与模型同步完成，不含管道往返。
         let started = Instant::now();
         let count = self.active_panel().model.row_count();
-        match rows {
+        let report = match rows {
             Some(row) => {
                 if row >= count {
                     return Err(format!("row out of range: {row} (modelCount={count})"));
                 }
                 self.active_panel_mut().scroll_to_row(row, cx);
+                None
             }
-            None => {
-                self.active_panel_mut().scroll_by_angle(angle, cx);
-            }
-        }
+            None => Some(self.active_panel_mut().wheel(angle as f32, 0.0)),
+        };
         let scroll_ms = started.elapsed().as_secs_f64() * 1000.0;
         self.persist_after_action();
+        cx.notify();
         let metrics = self.panel_metrics();
-        Ok(json!({
+        let mut result = json!({
             "scrollOffset": metrics.scroll_offset,
+            "offset": metrics.scroll_offset,
             "scrollRow": metrics.scroll_row,
             "scrollMs": scroll_ms,
+            "wheelStepPx": metrics.wheel_step_px,
             "iconCache": {
                 "hits": metrics.icon_cache.hits,
                 "misses": metrics.icon_cache.misses,
                 "size": metrics.icon_cache.size,
                 "inflight": metrics.icon_cache.inflight,
             },
+        });
+        if let Some(report) = report {
+            result["offsetBefore"] = json!(report.before);
+            result["offset"] = json!(report.offset);
+            result["target"] = json!(report.target);
+            result["basePx"] = json!(report.base_px);
+            result["stepPx"] = json!(report.step_px);
+            result["gain"] = json!(report.gain);
+            result["speed"] = json!(report.speed);
+            result["durationMs"] = json!(report.duration_ms);
+            result["reset"] = json!(report.reset);
+            result["animated"] = json!(true);
+        }
+        Ok(result)
+    }
+
+    /// 探针 scrollbar：state（几何/透明度）/ page（翻一页）/ drag（按下与拖动）。
+    ///
+    /// drag 的第一次给 `y`（轨道局部坐标，等价按下），之后可以给 `dy` 继续拖，
+    /// 也可以给绝对 `y`。这一条走的是**真实**状态机（press → drag_to → release），
+    /// 所以 grabOffset、跟手、松手后淡化都能断言。
+    pub fn probe_scrollbar(
+        &mut self,
+        action: &str,
+        y: Option<f32>,
+        dy: Option<f32>,
+        direction: Option<i32>,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        let mut dragging: Option<String> = None;
+        match action {
+            "state" => {}
+            "page" => self
+                .active_panel_mut()
+                .scrollbar_page(direction.unwrap_or(1)),
+            "drag" => {
+                let pid = self.active_pane.clone();
+                let panel = self.panel_mut_for(&pid);
+                let target_y = match (y, dy) {
+                    (Some(value), _) => Some(value),
+                    (None, Some(delta)) => Some(panel.scrollbar.last_pointer_y + delta),
+                    (None, None) => None,
+                };
+                let Some(target_y) = target_y else {
+                    return Err("scrollbar drag needs y or dy".to_string());
+                };
+                if panel.scrollbar.dragging {
+                    panel.scrollbar_drag_to(target_y);
+                } else {
+                    panel.scrollbar_press(target_y);
+                }
+                dragging = Some(if panel.scrollbar.dragging {
+                    "true".to_string()
+                } else {
+                    "false".to_string()
+                });
+            }
+            "release" => self.active_panel_mut().scrollbar_release(),
+            other => return Err(format!("unknown scrollbar action: {other}")),
+        }
+        self.dirty = true;
+        cx.notify();
+        let panel = self.active_panel();
+        let metrics = panel.scrollbar_metrics();
+        let sb_alpha = panel.scrollbar.alpha;
+        let thumb_top = metrics.thumb_top;
+        let thumb_height = metrics.thumb_height;
+        Ok(json!({
+            "offset": panel.scroll_offset(),
+            "offsetBefore": null,
+            "scrollbar": {
+                "visible": metrics.visible,
+                "thumb": thumb_height,
+                "thumbTop": thumb_top,
+                "alpha": sb_alpha,
+                "dragging": panel.scrollbar.dragging,
+                "hovered": panel.scrollbar.hovered,
+                "span": metrics.span,
+            },
+            "scrollRow": panel.metrics().scroll_row,
+            "dragging": dragging,
+        }))
+    }
+
+    /// 探针 zoom：`delta` 换 ±1 档，`level` 直接落档（都走 set_zoom_level 同一条路）。
+    pub fn probe_zoom(
+        &mut self,
+        delta: Option<i32>,
+        level: Option<i32>,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        let panel = self.active_panel_mut();
+        let applied = match (delta, level) {
+            (_, Some(level)) => {
+                panel.set_zoom_level(level, cx);
+                panel.zoom_level()
+            }
+            (Some(delta), None) => panel.zoom_step(delta, cx),
+            (None, None) => return Err("zoom needs delta or level".to_string()),
+        };
+        self.persist_after_action();
+        cx.notify();
+        let metrics = self.panel_metrics();
+        Ok(json!({
+            "zoomLevel": applied,
+            "viewMode": metrics.view_mode,
+            "gridCell": metrics.grid_cell,
+            "scrollOffset": metrics.scroll_offset,
+            "anchorRow": metrics.zoom_anchor_row,
+            "viewportHeight": metrics.viewport_height,
         }))
     }
 
@@ -1914,6 +2086,24 @@ impl RootView {
                 let pid = self.active_pane.clone();
                 // 成败文案已经写进 panel.status_message（toast 会显示），这里只吞掉 Result。
                 let _ = self.panel_mut_for(&pid).create_folder_here(cx);
+                self.dirty = true;
+            }
+            // 缩放快捷键与 Ctrl+滚轮同一个入口：= / + 放大、- 缩小、0 复位到档 3。
+            // 键名同时认平台名（"=" / "-" / "0"）与探针的规范化名（equal / minus / numpad0）：
+            // 两套名字都出现在真实按键与脚本里，只认一套就会有一边静默失效。
+            ("=", true, _, _)
+            | ("+", true, _, _)
+            | ("equal", true, _, _)
+            | ("add", true, _, _) => {
+                self.active_panel_mut().zoom_step(1, cx);
+                self.dirty = true;
+            }
+            ("-", true, _, _) | ("minus", true, _, _) | ("subtract", true, _, _) => {
+                self.active_panel_mut().zoom_step(-1, cx);
+                self.dirty = true;
+            }
+            ("0", true, _, _) | ("numpad0", true, _, _) => {
+                self.active_panel_mut().zoom_reset(cx);
                 self.dirty = true;
             }
             _ => return false,

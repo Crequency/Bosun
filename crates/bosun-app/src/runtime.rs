@@ -220,6 +220,25 @@ impl RuntimeState {
             "viewMode": panel.view_mode,
             "scrollOffset": panel.scroll_offset as f64,
             "scrollRow": panel.scroll_row,
+            // --- P2 滚动系统：滚动条 / 滚轮锚点 / 缩放档位 ---
+            // wheelStepPx 是"一格 84px"的锚点，速度倍率不改变它。
+            "wheelStepPx": panel.wheel_step_px as f64,
+            "scrollbar": {
+                "visible": panel.scrollbar_visible,
+                "thumb": panel.scrollbar_thumb as f64,
+                "alpha": panel.scrollbar_alpha as f64,
+            },
+            "viewportHeight": panel.viewport_height as f64,
+            // 锚点换算：gridRow = row / gridCols，屏幕 y = gridRow × gridCellHeight − scrollOffset
+            "gridCols": panel.grid_cols,
+            "gridCellWidth": panel.grid_cell_width as f64,
+            "gridCellHeight": panel.grid_cell_height as f64,
+            "zoomLevel": panel.zoom_level,
+            "gridCell": panel.grid_cell,
+            "zoomAnchorRow": match panel.zoom_anchor_row {
+                Some(row) => json!(row),
+                None => Value::Null,
+            },
             "loadMs": panel.load_ms,
             "firstBatchMs": panel.first_batch_ms,
             "sortMs": panel.sort_ms,
