@@ -3729,13 +3729,15 @@ fn render_icon_cell(
     let pid_key = SharedString::from(pid);
     let mut cell = div()
         .id(SharedString::from(format!("file-cell-{pid}-{index}")))
-        .w(px(width))
+        // 用户要求：大图标格是直角、格子之间要留间距。
+        // 宽度里扣掉左右 4px 的 margin，网格列宽计算不用改。
+        .w(px(width - 8.0))
+        .mx(px(4.0))
         .h_full()
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
-        .rounded_md()
         .cursor_pointer()
         .bg(if selected {
             theme::row_selected_background()
@@ -3779,7 +3781,6 @@ fn icon_block(is_dir: bool, size: f32) -> AnyElement {
         .flex_shrink_0()
         .ml(px(4.0))
         .mr(px(4.0))
-        .rounded_sm()
         .bg(color)
         .into_any_element()
 }
