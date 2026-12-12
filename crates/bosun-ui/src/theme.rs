@@ -363,12 +363,18 @@ pub fn close_hover_background() -> Rgba {
     rgb(0xc42b1c)
 }
 
-/// 分隔条底色：默认透明（看得出是空隙），悬停/拖动时才亮。
-pub fn splitter_idle() -> Rgba {
-    rgba(0x00000000)
+/// 分隔条的**常态**底色：必须与相邻内容面同色，常态下完全看不出这里有把手。
+///
+/// 为什么不是透明：透明像素会让 Mica 材质直接透出来，在 #1b1b1b 的面板之间形成
+/// 一条明显更亮的 6 DIP 竖条——用户看到的"三条与背景不同的分隔线"就是它。
+/// 也不能用 divider()：那是半透明白，同样会亮一条。
+/// 取 panel_background 是因为分隔条两侧里**中央内容区**占的面更大（左右各一条、
+/// 下栏那条也在内容区下方），贴它才不会在列表旁边画出第三种颜色。
+pub fn splitter_idle(mica: bool) -> Rgba {
+    panel_background(mica)
 }
 
-/// 分隔条悬停与拖动中的高亮色。
+/// 分隔条悬停与拖动中的高亮色（叠在面板色上是明显的蓝）。
 pub fn splitter_hover() -> Rgba {
     rgba(0x4c9aff66)
 }

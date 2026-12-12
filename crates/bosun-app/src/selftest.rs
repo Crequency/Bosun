@@ -1749,6 +1749,74 @@ fn collect(data_dir: &str) -> Vec<Check> {
         ),
     ));
 
+    // 63. 图标主题：Material 映射的优先级（完整文件名 > 扩展名 > 默认）+ Shell 白名单。
+    //     这一条同时钉住"渲染与探针同一份表"：主题加载失败时 theme.mapped=false，界面会全落默认图标。
+    {
+        use bosun_ui::file_icons::{probe_name, theme_json, MatchSource};
+        let pdf = probe_name("x.pdf");
+        let package = probe_name("package.json");
+        let unknown = probe_name("x.bosun-unknown");
+        let exe = probe_name("setup.exe");
+        let dir = probe_name("src/");
+        let theme = theme_json();
+        let mapped = theme.get("mapped").and_then(serde_json::Value::as_bool) == Some(true);
+        let ok = pdf.source == MatchSource::Extension
+            && pdf.icon == "pdf"
+            && package.source == MatchSource::FileName
+            && package.icon == "nodejs"
+            && unknown.source == MatchSource::Default
+            && unknown.icon == "file"
+            && exe.source == MatchSource::Shell
+            && dir.source == MatchSource::Folder
+            && dir.icon == "folder"
+            && mapped;
+        checks.push(check(
+            "iconTheme: Material 映射命中（文件名 > 扩展名 > 默认 + Shell 白名单）",
+            ok,
+            format!(
+                "pdf={}/{} package={}/{} unknown={}/{} exe={} dir={}/{} mapped={} icons={} v={}",
+                pdf.svg_name(),
+                pdf.source.as_str(),
+                package.svg_name(),
+                package.source.as_str(),
+                unknown.svg_name(),
+                unknown.source.as_str(),
+                exe.source.as_str(),
+                dir.svg_name(),
+                dir.source.as_str(),
+                mapped,
+                bosun_ui::file_icons::icon_count(),
+                bosun_ui::file_icons::theme_version(),
+            ),
+        ));
+    }
+
+    // 64. 框选行区间：行内 / 行边界 / 最后一行下方三种底边位置。
+    //     行边界那一条是用户截图里"框压在 g-image 上却没选中"的根因：
+    //     旧口径 ceil(bottom/行高)-1 是半开区间，底边正好落在行边界时会把那一行漏掉。
+    {
+        use bosun_ui::file_panel::band_rows;
+        let rh = bosun_ui::theme::ROW_HEIGHT;
+        let count = 7usize;
+        let inside = band_rows(2.0 * rh + 6.0, 60.0, 0.0, rh, count);
+        let boundary = band_rows(2.0 * rh + 6.0, 5.0 * rh - (2.0 * rh + 6.0), 0.0, rh, count);
+        let below_last = band_rows(6.0 * rh + 2.0, 90.0, 0.0, rh, count);
+        let scroll_shift = band_rows(2.0 * rh + 6.0, 60.0, 3.0 * rh, rh, count);
+        let ok = inside == (2, 4)
+            && boundary == (2, 5)
+            && below_last == (6, 6)
+            && scroll_shift == (5, 6)
+            && band_rows(10.0, 20.0, 0.0, rh, 0) == (0, 0);
+        checks.push(check(
+            "band: 框选行区间（行内 / 行边界 / 最后一行下方 + 滚动换算）",
+            ok,
+            format!(
+                "inside={inside:?} boundary={boundary:?} belowLast={below_last:?} scroll+3行={scroll_shift:?} 空表={:?}",
+                band_rows(10.0, 20.0, 0.0, rh, 0)
+            ),
+        ));
+    }
+
     // 菜单对象与宿主窗口必须在退出前收掉：第三方 IContextMenu 在进程退出路径上
 
     // Release 会阻塞（自检实测 45s 仍未退出），显式释放后退出是即时的。

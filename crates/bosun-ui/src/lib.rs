@@ -5,6 +5,7 @@
 //!   跨过来的只有普通 RGBA 位图），这样 view 可以独立于平台细节演进；
 //! - 每个面板一个文件；M1a 的文件面板（详情/大图标、选中、框选）在 `file_panel.rs`。
 
+pub mod file_icons;
 pub mod file_panel;
 pub mod icons;
 // M3b：左侧栏三视图（导航树 / 此电脑 / 回收站）+ 容器状态。

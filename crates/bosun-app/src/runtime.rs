@@ -370,6 +370,11 @@ impl RuntimeState {
             "selectedRows": panel.selected_rows,
             // 竖条行必须与 selectedRows 逐项一致：Qt 的竖条只表示选中，不表示 currentIndex。
             "accentBarRows": panel.accent_bar_rows,
+            // --- UI 美化：图标主题（Material 子集）与分隔条悬停态 ---
+            // iconTheme 与渲染读同一份映射表（bosun_ui::file_icons），mapped=false 就是没加载上。
+            "iconTheme": bosun_ui::file_icons::theme_json(),
+            // splitterHover 是验收截图用的强制悬停开关：常态必须是 "none"。
+            "splitterHover": bosun_ui::shell::forced_hover_name(),
             "toast": self
                 .toast
                 .lock()

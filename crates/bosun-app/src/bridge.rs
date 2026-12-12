@@ -277,6 +277,11 @@ pub enum UiCommand {
         row: Option<usize>,
         respond: Responder,
     },
+    /// 分隔条强制悬停（只改一个静态开关，真正的重绘在这里触发）。
+    SplitterHover {
+        applied: String,
+        respond: Responder,
+    },
     /// P1：弹 footer toast。
     Toast {
         text: String,
@@ -588,6 +593,23 @@ pub enum Request {
         x: Option<i32>,
         #[serde(default)]
         y: Option<i32>,
+    },
+    /// 图标主题：给一个名字，问它会命中哪张 SVG（纯查询，不动界面）。
+    ///
+    /// 与渲染共用 bosun_ui::file_icons::match_icon，所以探针报的 svg 就是屏幕上那张。
+    #[serde(rename = "iconThemeProbe")]
+    IconThemeProbe {
+        /// 文件名（可带扩展名；目录用尾部分隔符，如 "src/"）。
+        name: String,
+    },
+    /// 分隔条悬停验收：强制某条分隔条进入 hover 配色（渲染路径与真实 hover 相同）。
+    ///
+    /// 为什么需要：hover 只有真鼠标压上去才出现，本会话禁止合成键鼠；截图验收只能靠它。
+    #[serde(rename = "splitterHover")]
+    SplitterHover {
+        /// left | right | panel | none
+        #[serde(default)]
+        target: String,
     },
     /// P1：走真实按下/松开路径的点击（x/y 是列表局部坐标）。
     #[serde(rename = "clickProbe")]
@@ -1330,6 +1352,34 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 commands,
             )
         }
+        Request::IconThemeProbe { name } => {
+            if name.trim().is_empty() {
+                return error_json("iconThemeProbe needs name");
+            }
+            let hit = bosun_ui::file_icons::probe_name(&name);
+            return result_json(json!({
+                "name": name,
+                "theme": bosun_ui::file_icons::theme_name(),
+                "version": bosun_ui::file_icons::theme_version(),
+                "icon": hit.icon,
+                "svg": hit.svg_name(),
+                "matched": hit.source.as_str(),
+                "mapped": hit.source != bosun_ui::file_icons::MatchSource::Shell,
+            }));
+        }
+        Request::SplitterHover { target } => {
+            let applied = match bosun_ui::shell::set_forced_hover(&target) {
+                Ok(applied) => applied,
+                Err(err) => return error_json(err),
+            };
+            dispatch(
+                |respond| UiCommand::SplitterHover {
+                    applied: applied.to_string(),
+                    respond,
+                },
+                commands,
+            )
+        }
         Request::Hover { row } => dispatch(
             |respond| UiCommand::Hover { row, respond },
             commands,
@@ -1950,6 +2000,18 @@ pub async fn pump(
                     Ok(Err(err)) | Err(err) => error_json(err),
                 };
                 let _ = respond.send(reply);
+            }
+            UiCommand::SplitterHover { applied, respond } => {
+                // 静态开关已经写好，这一帧只需要重新画一次（WGC 截图会拿到新配色）。
+                let redrawn = cx
+                    .update_window(window, |_, window, _| {
+                        window.refresh();
+                    })
+                    .is_ok();
+                let _ = respond.send(
+                    json!({ "ok": true, "splitterHover": applied, "redrawn": redrawn })
+                        .to_string(),
+                );
             }
             UiCommand::Hover { row, respond } => {
                 let reply = match run_root(cx, window, |root, _window, cx| root.probe_hover(row, cx)) {

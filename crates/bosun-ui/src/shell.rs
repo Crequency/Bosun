@@ -600,19 +600,70 @@ fn queue_view() -> AnyElement {
     column.into_any_element()
 }
 
+// ---- 分隔条的探针钩子：强制悬停 ----
+//
+// 为什么需要它：hover 色只有真鼠标压上去才出现，而本会话禁止合成键鼠事件（AGENTS.md §2），
+// WGC 截图又拿不到指针状态。所以留一个**只为验收**的强制悬停开关，渲染路径与真实 hover 完全一致
+// （同一个 splitter_hover 颜色），由 bridge 的 splitterHover 命令写入、取色完成后清回 none。
+// 与 caption 的 hoverForced 是同一套做法。
+
+static FORCED_HOVER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn hover_code(target: ShellTarget) -> u8 {
+    match target {
+        ShellTarget::Left => 1,
+        ShellTarget::Right => 2,
+        ShellTarget::Panel => 3,
+    }
+}
+
+/// 写入强制悬停目标（"none" 清除）。返回最终生效的名字，供探针回显。
+pub fn set_forced_hover(name: &str) -> Result<&'static str, String> {
+    let code = match name.trim().to_ascii_lowercase().as_str() {
+        "" | "none" => 0,
+        "left" => 1,
+        "right" => 2,
+        "panel" | "bottom" => 3,
+        other => {
+            return Err(format!(
+                "splitterHover target must be left|right|panel|none, got {other}"
+            ))
+        }
+    };
+    FORCED_HOVER.store(code, std::sync::atomic::Ordering::Relaxed);
+    Ok(forced_hover_name())
+}
+
+/// 当前强制悬停的目标名（"none" / "left" / "right" / "panel"）。
+pub fn forced_hover_name() -> &'static str {
+    match FORCED_HOVER.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => "left",
+        2 => "right",
+        3 => "panel",
+        _ => "none",
+    }
+}
+
+fn hover_forced(target: ShellTarget) -> bool {
+    FORCED_HOVER.load(std::sync::atomic::Ordering::Relaxed) == hover_code(target)
+}
+
 /// 侧栏分隔条（竖直，拖宽度）。悬停变 ew-resize，与 Windows 的习惯一致。
 pub fn sidebar_splitter(
-    _root: &mut RootView,
+    root: &mut RootView,
     target: ShellTarget,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
+    let idle = theme::splitter_idle(root.mica());
+    let hover = theme::splitter_hover();
+    let forced = hover_forced(target);
     div()
         .id(SharedString::from(format!("splitter-{}", target.as_str())))
         .w(px(SPLITTER_SIZE))
         .h_full()
         .flex_shrink_0()
-        .bg(theme::splitter_idle())
-        .hover(|style| style.bg(theme::splitter_hover()))
+        .bg(if forced { hover } else { idle })
+        .hover(move |style| style.bg(hover))
         .cursor_ew_resize()
         .on_mouse_down(
             MouseButton::Left,
@@ -630,14 +681,17 @@ pub fn sidebar_splitter(
 }
 
 /// 下栏上方的分隔条（水平，拖高度）。
-pub fn bottom_splitter(_root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
+pub fn bottom_splitter(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
+    let idle = theme::splitter_idle(root.mica());
+    let hover = theme::splitter_hover();
+    let forced = hover_forced(ShellTarget::Panel);
     div()
         .id("splitter-panel")
         .h(px(SPLITTER_SIZE))
         .w_full()
         .flex_shrink_0()
-        .bg(theme::splitter_idle())
-        .hover(|style| style.bg(theme::splitter_hover()))
+        .bg(if forced { hover } else { idle })
+        .hover(move |style| style.bg(hover))
         .cursor_ns_resize()
         .on_mouse_down(
             MouseButton::Left,

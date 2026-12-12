@@ -42,6 +42,7 @@ use gpui::{
     UniformListScrollHandle, Window,
 };
 
+use crate::file_icons;
 use crate::icons::{self, IconSpec, IconState};
 use crate::root::RootView;
 use crate::theme;
@@ -654,6 +655,12 @@ struct BandDrag {
     from_row: bool,
     /// 位移是否已越过 4 DIP（Qt 的 bandMoved）。没过就是单击。
     moved: bool,
+    /// 最近一次**实际应用**到选择集上的屏幕矩形（列表局部坐标）。
+    ///
+    /// 渲染层直接画它，而不是自己再算一遍：视觉矩形与命中判定从此是同一组数字。
+    /// 旧实现两边各调一次 screen_rect(scroll)，自动滚动推进的那一帧里 scroll 可能不同，
+    /// 于是"画出来的框"和"选中的行"会差一行——那正是用户截图里 g-image 不被选中的成因之一。
+    rect: (f32, f32, f32, f32),
 }
 
 /// 框选的基线：Ctrl（叠加）才继承现有选中集，否则从空集开始。
@@ -667,6 +674,44 @@ fn band_base(snapshot: HashSet<u32>, additive: bool) -> HashSet<u32> {
     } else {
         HashSet::new()
     }
+}
+
+/// 框选矩形（列表局部坐标）→ 模型行区间 [first, last]（**闭区间**）。
+///
+/// 坐标只在这里换算一次：rect 是列表局部 y（不含页签/工具条/列标题），
+/// 加 scroll 得到内容坐标，除以行高得到行号。视觉矩形与命中判定共用一个 rect。
+///
+/// 底边为什么用 floor(bottom / row_height) 而不是 ceil(bottom / row_height) - 1：
+/// - 旧口径是**半开区间** [top, bottom)，底边正好压在行边界上时下一行不算命中；
+/// - 但视觉矩形会被设备像素对齐（150% DPI 下 1 DIP 不是整数像素），底边常常正好落
+///   下一行的第一行像素上，看起来"框压住了这一行"，却不高亮——用户截图里的 g-image 就是这样；
+/// - 所以这里把"碰到上边界"也算重叠：矩形纵向范围与行区间只要有交集（含边界）即选中。
+/// 整段矩形落在内容上方/下方时由 apply_band 的 no_overlap 守卫处理，这里只负责夹紧。
+pub fn band_rows(
+    rect_top: f32,
+    rect_height: f32,
+    scroll: f32,
+    row_height: f32,
+    count: usize,
+) -> (usize, usize) {
+    if count == 0 {
+        return (0, 0);
+    }
+    let row_height = row_height.max(1.0);
+    let height = rect_height.max(0.0);
+    // 起点可能已经滚出视口（甚至在视口上方很远），所以这里不能先夹到视口内；
+    // 夹紧放在最后，否则"从第 1 行往下拖"会被视口顶端截掉一段。
+    let top = rect_top + scroll;
+    let first = (top / row_height).floor().max(0.0) as usize;
+    let bottom = top + height;
+    let last_raw = if height <= 0.0 {
+        first as f32
+    } else {
+        (bottom / row_height).floor().max(first as f32)
+    };
+    let first = first.min(count - 1);
+    let last = (last_raw as usize).min(count - 1).max(first);
+    (first, last)
 }
 
 impl BandDrag {
@@ -907,6 +952,8 @@ pub struct FilePanel {
     icon_scale: f32,
     /// 图标与缩略图（后台线程 + LRU）；行只请求视口内的条目。
     pub(crate) icons: IconState,
+    /// Material 类型图标（SVG → 按目标尺寸光栅化后缓存）；与 Shell 图标各管一半。
+    material: file_icons::MaterialIcons,
     /// 右键菜单请求：真正弹菜单要等这一次事件派发结束（见 request_menu）。
     pending_menu: Option<PendingMenu>,
     /// 左键按在行上，还没到拖出阈值。
@@ -1028,6 +1075,7 @@ impl FilePanel {
             filter_focused: false,
             icon_scale: 1.0,
             icons: IconState::new(),
+            material: file_icons::MaterialIcons::new(),
             pending_menu: None,
             drag_press: None,
             pending_drag_row: None,
@@ -2249,29 +2297,18 @@ impl FilePanel {
     }
 
     fn band_row_range(&self, rect: (f32, f32, f32, f32)) -> (usize, usize) {
-        let count = self.model.row_count();
-        if count == 0 {
-            return (0, 0);
-        }
-        let scroll = self.scroll_offset();
-        // rect 是屏幕（列表局部）坐标，行区间要的是内容坐标：加一次当前滚动量。
-        // 起点可能已经滚出视口（甚至在视口上方很远），所以这里不能先夹到视口内。
-        let top = rect.1 + scroll;
-        let height = rect.3;
         let row_height = if self.view_mode == "icons" {
             self.icon_cell_height.max(1.0)
         } else {
             theme::ROW_HEIGHT
         };
-        let first = (top / row_height).floor().max(0.0) as usize;
-        let last_raw: isize = if height <= 0.0 {
-            first as isize
-        } else {
-            ((top + height) / row_height).ceil() as isize - 1
-        };
-        let first = first.min(count - 1);
-        let last = (last_raw.max(first as isize) as usize).min(count - 1);
-        (first, last)
+        band_rows(
+            rect.1,
+            rect.3,
+            self.scroll_offset(),
+            row_height,
+            self.model.row_count(),
+        )
     }
 
     /// 图标视图的框选把矩形覆盖的格子逐个落成下标；详情视图按行区间（宽度无关）。
@@ -2287,6 +2324,13 @@ impl FilePanel {
         let cols = self.icon_cols.max(1);
         let row_height = self.icon_cell_height.max(1.0);
         let cell_width = self.icon_cell_width.max(1.0);
+        // 矩形整段落在内容之外（最后一行下方/内容上方）时一个格子都不选。
+        // 没有这道守卫，尾行夹紧会把"框在空白处"变成"选中最后一行"。
+        let content_top = rect.1 + scroll;
+        let content_height = self.icon_rows() as f32 * row_height;
+        if rect.3 <= 0.0 || content_top >= content_height || content_top + rect.3 <= 0.0 {
+            return Vec::new();
+        }
         let width = self
             .list_bounds
             .get()
@@ -2298,12 +2342,19 @@ impl FilePanel {
         } else {
             (rect.0, rect.0 + rect.2)
         };
-        let row0 = ((rect.1 + scroll) / row_height).floor().max(0.0) as usize;
-        let row1 = (((rect.1 + rect.3 + scroll) / row_height).ceil() as isize - 1).max(0) as usize;
+        // 栅格行与详情行共用同一份闭区间换算：底边压在格子边界上也算命中。
+        let (row0, row1) = band_rows(
+            rect.1,
+            rect.3,
+            scroll,
+            row_height,
+            self.icon_rows(),
+        );
         let col0 = (x0 / cell_width).floor().max(0.0) as usize;
+        // 右边界是半开的传统口径：向右拖到某列边界外不算多选一列，与 Explorer 一致。
         let col1 = (x1 / cell_width).ceil() as usize;
         let mut cells = Vec::new();
-        for row in row0..=row1.min(self.icon_rows().saturating_sub(1)) {
+        for row in row0..=row1 {
             for col in col0..=col1.min(cols - 1) {
                 let index = row * cols + col;
                 if index < count {
@@ -2408,6 +2459,8 @@ impl FilePanel {
                 additive: ctrl,
                 from_row: true,
                 moved: false,
+                // 零尺寸矩形：还没越过阈值，渲染层画出来就是一条看不见的线。
+                rect: (local.x, local.y, 0.0, 0.0),
             });
             self.dirty = true;
             cx.notify();
@@ -2435,6 +2488,7 @@ impl FilePanel {
             additive: event.modifiers.control,
             from_row: false,
             moved: false,
+            rect: (local.x, local.y, 0.0, 0.0),
         });
         cx.notify();
         MouseDownOutcome::None
@@ -2552,6 +2606,8 @@ impl FilePanel {
         let (first, last) = self.band_row_range(rect);
         if let Some(band) = self.band.as_mut() {
             band.prev = Some((first, last));
+            // 同一个 rect 同时喂给选择集与渲染层：两边不可能再各算一次而分叉。
+            band.rect = rect;
         }
         true
     }
@@ -3110,6 +3166,7 @@ impl FilePanel {
             additive: false,
             from_row: false,
             moved: false,
+            rect: (local.x, local.y, 0.0, 0.0),
         });
         let row_height = if self.view_mode == "icons" {
             self.icon_cell_height.max(1.0)
@@ -3865,8 +3922,51 @@ impl RootView {
         })
     }
 
+    /// Material 图标（按目标设备像素光栅化，保留 SVG 自身颜色）。
+    ///
+    /// 返回 None 表示这类图标本轮不接管（Shell 白名单）或 SVG 渲染失败——
+    /// 调用方继续走原来的 Shell 图标/占位块，界面不会因为图标而空一格。
+    fn material_icon(
+        &mut self,
+        pid: &str,
+        icon: &'static str,
+        size: f32,
+        cx: &mut Context<RootView>,
+    ) -> Option<AnyElement> {
+        let renderer = cx.svg_renderer();
+        let scale = self.panel_for(pid).icon_scale;
+        let image = self
+            .panel_mut_for(pid)
+            .material
+            .image(&renderer, icon, size, scale)?;
+        Some(file_icons::icon_element(image, size))
+    }
+
     /// 详情视图行首图标：16 逻辑像素，与占位方块共用同一套外边距，换图时行不跳。
-    pub(crate) fn small_icon(&mut self, pid: &str, spec: &IconSpec, is_dir: bool) -> AnyElement {
+    ///
+    /// 详情行一律用**类型图标**（Material）：pdf/docx/mp4/txt/png 在 16px 下要能分辨。
+    /// shellWhitelist（.exe/.lnk…）仍走 Shell，因为只有它知道真实图标长什么样。
+    pub(crate) fn small_icon(
+        &mut self,
+        pid: &str,
+        spec: &IconSpec,
+        name: &str,
+        is_dir: bool,
+        cx: &mut Context<RootView>,
+    ) -> AnyElement {
+        let choice = file_icons::match_icon(name, &spec.extension, is_dir, false);
+        if choice.source != file_icons::MatchSource::Shell {
+            if let Some(icon) = self.material_icon(pid, choice.icon, 16.0, cx) {
+                return div()
+                    .w(px(16.0))
+                    .h(px(16.0))
+                    .flex_shrink_0()
+                    .ml(px(4.0))
+                    .mr(px(4.0))
+                    .child(icon)
+                    .into_any_element();
+            }
+        }
         let panel = self.panel_mut_for(pid);
         let scale = panel.icon_scale;
         match panel.icons.request(IconVariant::Small, spec, scale) {
@@ -3882,14 +3982,34 @@ impl RootView {
         }
     }
 
-    /// 大图标视图的格子图标：边长跟着档位走（32–88）；加载期间仍是占位方块。
+    /// 大图标视图的格子图标：边长跟着档位走（32–88）。
     ///
-    /// 位图本身仍按 IconVariant::Thumb 的固定分辨率请求：88 档会略微放大，
-    /// 但一档一缓存会让同一张图在六档之间各存一份，代价大于收益。
-    pub(crate) fn thumb_icon(&mut self, pid: &str, spec: &IconSpec, is_dir: bool) -> AnyElement {
+    /// 分工：**有内容预览的类型**（图片/视频，Shell 缩略图）继续走 Thumb 位图，
+    /// 其余类型画 Material（矢量，按档位尺寸现光栅化，88 档也清晰）。
+    /// 白名单里的 .exe/.lnk 同样交给 Shell。
+    pub(crate) fn thumb_icon(
+        &mut self,
+        pid: &str,
+        spec: &IconSpec,
+        name: &str,
+        is_dir: bool,
+        cx: &mut Context<RootView>,
+    ) -> AnyElement {
+        let size = self.panel_for(pid).icon_size.max(8.0);
+        let choice = file_icons::match_icon(name, &spec.extension, is_dir, false);
+        let content_preview = !is_dir && file_icons::has_content_preview(&spec.extension);
+        if !content_preview && choice.source != file_icons::MatchSource::Shell {
+            if let Some(icon) = self.material_icon(pid, choice.icon, size, cx) {
+                return div()
+                    .w(px(size))
+                    .h(px(size))
+                    .flex_shrink_0()
+                    .child(icon)
+                    .into_any_element();
+            }
+        }
         let panel = self.panel_mut_for(pid);
         let scale = panel.icon_scale;
-        let size = panel.icon_size.max(8.0);
         match panel.icons.request(IconVariant::Thumb, spec, scale) {
             Some(image) => div()
                 .w(px(size))
@@ -4116,11 +4236,11 @@ pub fn render_pane(
         .into_any_element()
     };
 
-    // 框选矩形由**内容坐标**换算回屏幕：自动滚动每推一帧，矩形的顶边就跟着内容一起走，
-    // 起点因此不会漂（Qt 早期拿屏幕 y 当起点，起点行会一路往上跑）。
+    // 框选矩形画的是**最近一次已应用到选择集的那个矩形**（BandDrag.rect），不再自己重算：
+    // 渲染与命中用同一组数字，"画出来压住了这一行、却没选中"这类分叉从结构上消失。
+    // 自动滚动每推一帧都会先 refresh_band_geometry 再重绘，所以矩形仍然跟着内容走。
     let band_overlay = root.panel_for(pid).band.as_ref().map(|band| {
-        let scroll_now = root.panel_for(pid).scroll_offset();
-        let (x, y, width, height) = band.screen_rect(scroll_now);
+        let (x, y, width, height) = band.rect;
         div()
             .absolute()
             .left(px(x))
@@ -5329,7 +5449,7 @@ fn render_details_row(
     };
     // 图标：命中缓存就画真图，没有则先画占位方块（后台线程回来后的那一帧替换）。
     // 只在这一行真的要画的时候才请求 —— uniform_list 只调可见行，这就是「只请求视口」。
-    let icon = root.small_icon(pid, &data.spec, data.is_dir);
+    let icon = root.small_icon(pid, &data.spec, &data.name, data.is_dir, cx);
     let name = data.name.clone();
     let modified = data.modified.clone();
     let type_text = data.type_text.clone();
@@ -5356,7 +5476,8 @@ fn render_details_row(
                 .flex()
                 .flex_row()
                 .items_center()
-                .cursor_pointer()
+                // 列表项不给手型光标：文件行不是"按钮"，Explorer/Qt 版都是默认箭头。
+                // 这里只改行/格子本身，工具条按钮、页签、滚动条的光标保持不变。
                 .on_click(cx.listener({
                     let pid = pid_key.clone();
                     move |root, event: &ClickEvent, window, cx| {
@@ -5520,7 +5641,7 @@ fn render_icon_cell(
     } else {
         theme::text_primary()
     };
-    let icon = root.thumb_icon(pid, &data.spec, data.is_dir);
+    let icon = root.thumb_icon(pid, &data.spec, &data.name, data.is_dir, cx);
     let pid_key = SharedString::from(pid);
     let active_pane = root.is_active_pane(pid);
     let hovered = root.panel_for(pid).hover_row == Some(index);
@@ -5536,7 +5657,7 @@ fn render_icon_cell(
         .flex_col()
         .items_center()
         .justify_center()
-        .cursor_pointer()
+        // 图标格同样用默认箭头（与详情行一致；见 render_details_row 的说明）。
         .bg(chrome.background)
         .on_click(cx.listener({
             let pid = pid_key.clone();
@@ -5588,7 +5709,7 @@ fn render_two_column_cell(
     } else {
         theme::text_primary()
     };
-    let icon = root.thumb_icon(pid, &data.spec, data.is_dir);
+    let icon = root.thumb_icon(pid, &data.spec, &data.name, data.is_dir, cx);
     let pid_key = SharedString::from(pid);
     let active_pane = root.is_active_pane(pid);
     let hovered = root.panel_for(pid).hover_row == Some(index);
@@ -5606,7 +5727,7 @@ fn render_two_column_cell(
         .px(px(8.0))
         .rounded(px(3.0))
         .overflow_hidden()
-        .cursor_pointer()
+        // 双栏格与详情行/图标格同一套光标语义：默认箭头。
         .bg(chrome.background)
         .on_click(cx.listener({
             let pid = pid_key.clone();
