@@ -4,6 +4,7 @@
 > 读这份文档的人应该能在半小时内接手：知道现在做到哪、为什么这么做、哪里还不能用、下一步该干什么。
 
 > **状态变更（2026-12-11 下午）**：本 Qt 线**已冻结**，不再加功能，只留一个 commit 做冻结标记。
+> 接手当前 Rust 线请先读 [handoff-rust.md](handoff-rust.md)；本文档现在是**规格来源**（交互/预览/外壳的产品决策）。
 > 项目转入 Rust + GPUI 全量重写：决策见 [ADR 0014](adr/0014-rust-gpui-rewrite.md)，实施见
 > [plan-rust-rewrite.md](plan-rust-rewrite.md)，Qt 线的最后一份可运行产物与验收基线归档在
 > `.meta\special\archive\bosun\v0.3.1-qt\`（不在仓库内）。下文关于 Qt 实现的描述仍然有效，

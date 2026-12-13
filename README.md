@@ -86,6 +86,7 @@ docs/                   ADRs, dev notes, rewrite plan; docs/handoff.md is the te
 
 ## Docs
 
+- [docs/handoff-rust.md](docs/handoff-rust.md) — **交接文档（当前 Rust 线）**：背景、定位、目的、`.meta`、AGENTS 分层、进度与工程债
 - [docs/handoff.md](docs/handoff.md) — technical handover of the Qt line + rewrite pointers
 - [docs/plan-rust-rewrite.md](docs/plan-rust-rewrite.md) — milestones, crate layout, risks
 - [docs/adr/0014-rust-gpui-rewrite.md](docs/adr/0014-rust-gpui-rewrite.md) — why the rewrite
