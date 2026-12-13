@@ -45,7 +45,7 @@ use crate::root::RootView;
 use crate::theme;
 
 /// 树行高。左侧栏比中央列表紧凑：22 与状态栏/页头同一档。
-pub const NAV_ROW_HEIGHT: f32 = 22.0;
+pub const NAV_ROW_HEIGHT: f32 = 28.0;
 /// 每层缩进。
 ///
 /// 从 12 提到 14：小三角去掉之后，树里唯一能表达"这是第几层"的就是这段留白 +
@@ -570,7 +570,7 @@ fn render_rows(root: &mut RootView, cx: &mut Context<RootView>, mode: RowsMode) 
             None => root.left.keep_reveal_pending(),
         }
     }
-    uniform_list(
+    let list = uniform_list(
         list_id,
         count,
         cx.processor(
@@ -597,8 +597,41 @@ fn render_rows(root: &mut RootView, cx: &mut Context<RootView>, mode: RowsMode) 
         ),
     )
     .track_scroll(&scroll)
-    .h_full()
-    .into_any_element()
+    .size_full();
+    let handle = scroll.0.borrow().base_handle.clone();
+    let rail = gpui::canvas(|bounds, _, _| bounds, move |_, bounds, window, _| {
+        let height = f32::from(bounds.size.height);
+        let total = height + f32::from(handle.max_offset().y);
+        let metrics = crate::file_panel::scroll_metrics(height, total, -f32::from(handle.offset().y));
+        if metrics.visible {
+            window.paint_quad(gpui::quad(
+                gpui::Bounds::new(gpui::point(bounds.origin.x + px(2.), bounds.origin.y + px(metrics.thumb_top)),
+                    gpui::size(px(4.), px(metrics.thumb_height))),
+                px(2.), theme::scroll_handle(), px(0.), gpui::transparent_black(), gpui::BorderStyle::Solid,
+            ));
+        }
+    }).size_full();
+    let handle = scroll.0.borrow().base_handle.clone();
+    div().relative().flex_1().min_h(px(0.)).child(list).child(
+        div().id(SharedString::from(format!("{list_id}-scrollbar"))).absolute()
+            .top(px(0.)).right(px(0.)).bottom(px(0.)).w(px(8.))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |root, event: &gpui::MouseDownEvent, _, cx| {
+                let height = f32::from(handle.bounds().size.height);
+                let max = f32::from(handle.max_offset().y);
+                let offset = -f32::from(handle.offset().y);
+                let metrics = crate::file_panel::scroll_metrics(height, height + max, offset);
+                if !metrics.visible { return; }
+                let y = f32::from(event.position.y - handle.bounds().origin.y);
+                if (metrics.thumb_top..=metrics.thumb_top + metrics.thumb_height).contains(&y) {
+                    root.scroll_drag = Some(crate::root::ScrollDrag::Navigation { handle: handle.clone(), grab: y - metrics.thumb_top });
+                } else {
+                    let delta = if y < metrics.thumb_top { -height } else { height };
+                    handle.set_offset(gpui::point(px(0.), px(-(offset + delta).clamp(0., max))));
+                }
+                cx.stop_propagation();
+                cx.notify();
+            })).child(rail)
+    ).into_any_element()
 }
 
 fn render_row(
@@ -615,14 +648,15 @@ fn render_row(
     let mut element = div()
         .id(SharedString::from(format!("nav-row-{index}")))
         .h(px(NAV_ROW_HEIGHT))
-        .w_full()
+        .relative()
         .flex()
         .flex_row()
         .items_center()
         .gap_1()
-        .pl(px(6.0 + row.depth as f32 * INDENT))
+        .rounded(px(5.0))
+        .pl(px(10.0 + row.depth as f32 * INDENT))
         .pr(px(6.0))
-        .text_size(px(if is_section { 11.0 } else { 12.0 }))
+        .text_size(px(if is_section { 11.5 } else { 13.0 }))
         .text_color(if is_section {
             theme::text_tertiary()
         } else if row.current {
@@ -634,15 +668,25 @@ fn render_row(
         });
 
     if row.current {
-        // 当前目录：底色标出来就够了。左栏不抢中央列表的焦点与选中语义。
-        element = element.bg(theme::shell_active_background());
+        // 指示条独立于缩进，深层目录也能在边缘看到当前位置。
+        element = element.relative().bg(theme::shell_active_background()).child(
+            div().absolute().left(px(1.0)).top(px((NAV_ROW_HEIGHT - 16.0) / 2.0))
+                .w(px(3.0)).h(px(16.0)).rounded_full().bg(theme::accent()),
+        );
     } else if selectable {
         element = element.hover(|style| style.bg(theme::row_hover_background()));
     }
 
+    for depth in 0..row.depth {
+        let x = 10. + depth as f32 * INDENT + NAV_ICON / 2.;
+        element = element.child(div().absolute().left(px(x)).top(px(0.)).w(px(1.)).h_full().bg(theme::divider()));
+    }
+    if row.depth > 0 {
+        let x = 10. + (row.depth - 1) as f32 * INDENT + NAV_ICON / 2.;
+        element = element.child(div().absolute().left(px(x)).top(px(NAV_ROW_HEIGHT / 2.)).w(px(INDENT - NAV_ICON / 2.)).h(px(1.)).bg(theme::divider()));
+    }
     // 图标列：固定 16 px，所有行（含段标题/提示）都占同一格，
     // 于是"标签起点"只由层级缩进决定，不会被图标有无推来推去。
-    // 目录行的文件夹图标就是展开指示器，也是展开/折叠的命中区（见 render_row_icon）。
     element = element.child(render_row_icon(root, row, index, scale, cx));
 
     element = element.child(
@@ -668,11 +712,26 @@ fn render_row(
         let target = row.target.clone();
         let path = row.path.clone();
         let expandable = row.expanded.is_some();
+        let toggle_path = path.clone();
+        let middle_target = target.clone();
         element = element
             .cursor_pointer()
-            .on_click(cx.listener(move |root, event: &ClickEvent, _window, cx| {
-                // Ctrl+点击复用当前页签；否则开新页签（左栏是"去哪"的入口）。
-                root.nav_activate(&target, event.modifiers().control, cx);
+            .on_click(cx.listener(move |root, event: &ClickEvent, window, cx| {
+                if event.click_count() >= 2 && expandable {
+                    root.nav_activate(&target, true, cx);
+                    root.focus_active_list(window, cx);
+                } else if expandable {
+                    root.nav_toggle(&toggle_path, cx);
+                } else if event.click_count() == 1 {
+                    root.nav_activate(&target, event.modifiers().control, cx);
+                }
+            }))
+            .on_mouse_up(MouseButton::Middle, cx.listener(move |root, _, window, cx| {
+                if expandable {
+                    root.nav_activate(&middle_target, false, cx);
+                    root.focus_active_list(window, cx);
+                    cx.stop_propagation();
+                }
             }))
             .on_mouse_up(
                 MouseButton::Right,
@@ -686,15 +745,9 @@ fn render_row(
             );
     }
 
-    element.into_any_element()
+    div().pl(px(5.)).pr(px(10.)).child(element).into_any_element()
 }
 
-/// 一行左侧的图标 + （目录行时）展开命中区。
-///
-/// 为什么目录的展开/折叠落在**图标**上而不是整行：整行已经是"导航到该目录"的命中区，
-/// 一个点击不能同时表达两个意图。图标独立成一个小命中区（16×16，比 12 px 的三角更好点中），
-/// 点击时 `stop_propagation`，行上的导航就不会跟着触发——与 Qt 线"箭头只管展开"是同一条语义，
-/// 只是把箭头换成了本身就表达状态的文件夹图标（folder / folder-open）。
 fn render_row_icon(
     root: &mut RootView,
     row: &NavRow,
@@ -702,7 +755,13 @@ fn render_row_icon(
     scale: f32,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
-    let body = match row.kind {
+    let custom = match row.kind {
+        RowKind::Dir | RowKind::Quick | RowKind::Pinned => root.left.shell_nav_icons.folder_icon(&row.path, scale),
+        _ => None,
+    };
+    let body = if let Some(image) = custom {
+        crate::icons::icon_element(image, NAV_ICON)
+    } else { match row.kind {
         RowKind::Dir => {
             let expanded = row.expanded.unwrap_or(false);
             let choice = file_icons::match_icon(&row.label, "", true, expanded);
@@ -713,10 +772,7 @@ fn render_row_icon(
                     .image(&renderer, choice.icon, NAV_ICON, scale)
             };
             match image {
-                // Material 保留 SVG 自身颜色（folder 是琥珀色）：树里"这是目录"靠形状+颜色，
-                // 与下面 Fluent 单色字号的控制类图标区分得开。
                 Some(image) => file_icons::icon_element(image, NAV_ICON),
-                // SVG 坏了也不能让行少一个图标位：退回同族的单色字形。
                 None => icon_font::icon("folder", NAV_ICON, theme::icon_color()),
             }
         }
@@ -746,9 +802,9 @@ fn render_row_icon(
         RowKind::Drive => icon_font::icon("hard-drive", NAV_ICON, theme::icon_color()),
         // 段标题与提示行只占位：不画图标，但不能不占位（否则标签会比节点更靠左）。
         _ => div().w(px(NAV_ICON)).into_any_element(),
-    };
+    }};
 
-    let mut cell = div()
+    let cell = div()
         .id(SharedString::from(format!("nav-icon-{index}")))
         .w(px(NAV_ICON))
         .h(px(NAV_ICON))
@@ -756,18 +812,6 @@ fn render_row_icon(
         .flex()
         .items_center()
         .justify_center();
-
-    // 只有"可展开的目录"才把点击接到展开/折叠上：快速访问与固定项是叶子。
-    if row.kind == RowKind::Dir && row.expanded.is_some() {
-        let path = row.path.clone();
-        cell = cell
-            .cursor_pointer()
-            .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
-                // 吃掉这次点击：否则同一帧里外层行的"导航"也会触发，用户会以为点图标进目录了。
-                cx.stop_propagation();
-                root.nav_toggle(&path, cx);
-            }));
-    }
 
     cell.child(body).into_any_element()
 }

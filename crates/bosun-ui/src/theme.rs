@@ -1,7 +1,6 @@
 //! 颜色与尺寸常量。
 //!
-//! 数值直接取自旧线 QML（`#1b1b1b` / `#151515` / `#2f4d76` / `#4c9aff` 等），
-//! 目的是新线截图能与旧基线直接对比；等 M5 做设置窗口时再抽成主题表。
+//! 深色外壳、内容面和浮层分级，控件与预览共用同一种浅蓝强调色。
 //!
 //! P3 起有一类数值**不在本文件定义**：caption 按钮 46×48、标题栏 48、缩放边框 8 DIP。
 //! 它们的命中判定在 `bosun_win::window_chrome`（窗口过程在那边），如果这里再抄一份，
@@ -36,11 +35,11 @@ pub const SHELL_WIDTH_GATE_MS: u64 = 700;
 /// 拖动分隔条停手多久才落盘（毫秒）。拖动中每帧只改内存。
 pub const SHELL_WIDTH_COMMIT_MS: u64 = 400;
 /// 状态栏高度。
-pub const STATUS_BAR_HEIGHT: f32 = 26.0;
+pub const STATUS_BAR_HEIGHT: f32 = 30.0;
 /// 文件面板顶部工具条（路径 + 过滤框）。
-pub const TOOLBAR_HEIGHT: f32 = 40.0;
+pub const TOOLBAR_HEIGHT: f32 = 44.0;
 /// 详情视图的列标题行。
-pub const HEADER_HEIGHT: f32 = 26.0;
+pub const HEADER_HEIGHT: f32 = 30.0;
 /// 固定行高。旧线是 30；M1 的验收要求 24–28，取 28 兼顾可读性与一屏行数。
 pub const ROW_HEIGHT: f32 = 28.0;
 /// 网格六档缩放（Qt `zoomStep` 的 5..0 档）：单元格宽 / 图标边长一一对应。
@@ -142,9 +141,9 @@ pub const ACCENT_BAR_WIDTH: f32 = 3.0;
 /// 所以左边缘任何高度上都是空白区，可以从最左缘起手框选，不会先选中那一行。
 pub const GUTTER_WIDTH: f32 = 28.0;
 /// 页签栏高度（每个窗格一条）。
-pub const TAB_BAR_HEIGHT: f32 = 30.0;
+pub const TAB_BAR_HEIGHT: f32 = 38.0;
 /// 侧栏/下栏的标题栏高度。
-pub const SHELL_HEADER_HEIGHT: f32 = 28.0;
+pub const SHELL_HEADER_HEIGHT: f32 = 36.0;
 
 pub fn titlebar_height() -> Pixels {
     px(TITLEBAR_HEIGHT)
@@ -221,283 +220,199 @@ fn translucent(hex: u32, alpha: f32) -> Rgba {
     rgba((hex << 8) | alpha)
 }
 
-/// 标题栏底色：开着 Mica 时必须透明，否则系统 backdrop 被盖住。
+// Mica 的亮度会随壁纸变化。保持基底透明，内容层比导航更实，浮层隔绝底下的文字。
+fn surface(mica: bool, color: u32, opacity: f32) -> Rgba {
+    if mica {
+        translucent(color, surface_alpha() + opacity)
+    } else {
+        rgb(color)
+    }
+}
+
 pub fn titlebar_background(mica: bool) -> Rgba {
-    if mica {
-        rgba(0x00000000)
-    } else {
-        rgb(0x1b1b1b)
-    }
+    if mica { translucent(0x202020, surface_alpha() * 0.45) } else { rgb(0x191919) }
 }
 
-/// 内容区底色：Mica 下用 `surfaceAlpha` 半透明，让材质透出来但文字仍然可读。
-///
-/// 这里**不能**用 `rgb()` 不透明色：整个窗口的 D3D11 表面已按 alpha 预乘合成，
-/// 只要任何一层铺满不透明色，Mica 就被彻底盖住（M0 第一次验收就是这么失败的）。
 pub fn panel_background(mica: bool) -> Rgba {
-    if mica {
-        translucent(0x1b1b1b, surface_alpha())
-    } else {
-        rgb(0x1b1b1b)
-    }
+    if mica { rgba(0) } else { rgb(0x202020) }
 }
 
-/// 状态栏底色。Mica 下同样必须半透明，否则窗口底部会形成一条"实心"横带。
-/// 比面板略实一点（+0.06）：状态栏要压住底下滚上来的内容，不能全透。
-pub fn status_bar_background(mica: bool) -> Rgba {
-    if mica {
-        translucent(0x161616, (surface_alpha() + 0.06).min(0.80))
-    } else {
-        rgb(0x151515)
-    }
-}
-
-/// 工具条/列标题的底色：比面板略亮一档（+0.10 alpha），用来分隔内容。
 pub fn chrome_background(mica: bool) -> Rgba {
-    if mica {
-        translucent(0x242424, (surface_alpha() + 0.10).min(0.85))
-    } else {
-        rgb(0x232323)
-    }
+    surface(mica, 0x252525, 0.26)
 }
 
-/// 主文字色。
+pub fn sidebar_background(mica: bool) -> Rgba {
+    if mica { rgba(0) } else { rgb(0x191919) }
+}
+
+pub fn status_bar_background(mica: bool) -> Rgba {
+    sidebar_background(mica)
+}
+
+pub fn splitter_idle(mica: bool) -> Rgba {
+    sidebar_background(mica)
+}
+
 pub fn text_primary() -> Rgba {
-    rgb(0xe8e8e8)
+    rgb(0xf5f5f5)
 }
 
-/// 次要文字色（状态栏、列标题、大小/时间列）。
 pub fn text_secondary() -> Rgba {
-    rgb(0x9a9a9a)
+    rgb(0xbcbcbc)
 }
 
-/// 第三级文字（类型列、图标名）。
 pub fn text_tertiary() -> Rgba {
-    rgb(0x7f868c)
+    rgb(0xa9a9a9)
 }
 
-/// 隐藏项灰显色（与 Qt 的 #8a8a8a 一致）。
 pub fn text_hidden() -> Rgba {
-    rgb(0x8a8a8a)
+    rgb(0x909090)
 }
 
-/// 选中行底色（Qt 活动窗格的 #2f4d76）。
 pub fn row_selected_background() -> Rgba {
-    rgb(0x2f4d76)
+    rgb(0x303b43)
 }
 
-/// 行悬停底色。
-///
-/// 侧栏/树/命令面板用的是"白色低透明度叠加"：它们底下是面板色，叠出来就有层次。
 pub fn row_hover_background() -> Rgba {
-    rgba(0xffffff12)
+    rgba(0xffffff10)
 }
 
-/// 文件列表行的悬停底色：Qt 的 `#242424` 实色。
-///
-/// 与 `row_hover_background()` 分开是**故意的**：文件行要能在截图里按 RGB 取值对照 Qt 基线，
-/// 半透明叠加的颜色取出来是随背景变的，没法当验收证据。
 pub fn list_row_hover() -> Rgba {
-    rgb(0x242424)
+    rgb(0x2d2d2d)
 }
 
-/// 非活动窗格的选中底色：Qt 的 `#3a3a3a`。
-///
-/// 多窗格时必须一眼看出"这组选中不在我这边"——活动窗格是 `row_selected_background()`。
 pub fn row_selected_inactive() -> Rgba {
-    rgb(0x3a3a3a)
+    rgb(0x363636)
 }
 
-/// 选中/强调色（左侧竖条、框选边框、过滤框焦点）。
 pub fn accent() -> Rgba {
-    rgb(0x4c9aff)
+    rgb(0x60cdff)
 }
 
-/// 分隔线。
 pub fn divider() -> Rgba {
-    rgba(0xffffff1f)
+    rgba(0xffffff17)
 }
 
-/// 输入框边框。
 pub fn input_border() -> Rgba {
-    rgb(0x3a3a3a)
+    rgb(0x414141)
 }
 
-/// 框选矩形的填充色（低透明度强调色）。
 pub fn band_fill() -> Rgba {
-    rgba(0x4c9aff33)
+    rgba(0x60cdff30)
 }
 
-/// 视图切换按钮的选中底色。
 pub fn view_mode_active_background() -> Rgba {
-    rgba(0x4c9aff2e)
+    rgba(0x60cdff22)
 }
 
-/// 错误横幅文字色。
 pub fn danger() -> Rgba {
-    rgb(0xff8a80)
+    rgb(0xff999e)
 }
 
-/// 错误横幅底色。
 pub fn danger_background() -> Rgba {
-    rgba(0x5a1f1f66)
+    rgba(0x602427a6)
 }
 
-/// 文件夹占位图标色（M2 换成 Shell 图标）。
 pub fn folder_icon() -> Rgba {
-    rgb(0xe0b45c)
+    rgb(0xffcb64)
 }
 
-/// 文件占位图标色。
 pub fn file_icon() -> Rgba {
-    rgb(0x6a737d)
+    rgb(0xa7c5ed)
 }
 
-/// 悬停高亮（caption 按钮）。
 pub fn hover_background() -> Rgba {
-    rgba(0xffffff14)
+    rgba(0xffffff15)
 }
 
-/// caption 字形的常态颜色。
-///
-/// 与正文的 `text_primary` 同值但**单独命名**：图标字体的笔画比正文细，
-/// 以后若要按材质/壁纸亮度单独调 caption 的对比度，改这里不会牵动全站文字。
 pub fn caption_glyph_color() -> Rgba {
-    rgb(0xe8e8e8)
+    rgb(0xf5f5f5)
 }
 
-/// 图标（Fluent 单色字形）的常态颜色：与次要文字同色，压在工具条/页签上不抢视线。
 pub fn icon_color() -> Rgba {
-    rgb(0x9a9a9a)
+    rgb(0xe2e2e2)
 }
 
-/// 图标在"不可用/禁用"时的颜色。
 pub fn icon_disabled_color() -> Rgba {
-    rgb(0x5a5f64)
+    rgb(0x838383)
 }
 
-/// 关闭按钮的悬停色，与系统 caption 一致。
 pub fn close_hover_background() -> Rgba {
     rgb(0xc42b1c)
 }
 
-/// 分隔条的**常态**底色：必须与相邻内容面同色，常态下完全看不出这里有把手。
-///
-/// 为什么不是透明：透明像素会让 Mica 材质直接透出来，在 #1b1b1b 的面板之间形成
-/// 一条明显更亮的 6 DIP 竖条——用户看到的"三条与背景不同的分隔线"就是它。
-/// 也不能用 divider()：那是半透明白，同样会亮一条。
-/// 取 panel_background 是因为分隔条两侧里**中央内容区**占的面更大（左右各一条、
-/// 下栏那条也在内容区下方），贴它才不会在列表旁边画出第三种颜色。
-pub fn splitter_idle(mica: bool) -> Rgba {
-    panel_background(mica)
-}
-
-/// 分隔条悬停与拖动中的高亮色（叠在面板色上是明显的蓝）。
 pub fn splitter_hover() -> Rgba {
-    rgba(0x4c9aff66)
+    rgba(0x60cdff99)
 }
 
-/// 侧栏/下栏的底色：比中央内容略深，一眼能分出"这是壳不是内容"。
-///
-/// alpha 与面板同一档（Qt 的 Rectangle 也用同一个 surfaceAlpha）：壳与内容靠 RGB
-/// 深浅区分，不靠透明度——两档 alpha 叠在一起会让 Mica 的层次看起来忽深忽浅。
-pub fn sidebar_background(mica: bool) -> Rgba {
-    if mica {
-        translucent(0x1f1f1f, surface_alpha())
-    } else {
-        rgb(0x1f1f1f)
-    }
-}
-
-/// 命令面板背后的遮罩。
 pub fn palette_backdrop() -> Rgba {
+    rgba(0x00000055)
+}
+
+pub fn palette_card() -> Rgba {
+    rgb(0x282828)
+}
+
+pub fn palette_selected() -> Rgba {
+    row_selected_background()
+}
+
+pub fn shell_active_background() -> Rgba {
+    row_selected_background()
+}
+
+pub fn rail_active_background() -> Rgba {
+    row_selected_background()
+}
+
+pub fn settings_backdrop() -> Rgba {
     rgba(0x00000066)
 }
 
-/// 命令面板卡片底色：必须不透明，否则底下的列表会把文字搅乱。
-pub fn palette_card() -> Rgba {
-    rgb(0x252526)
-}
-
-/// 命令面板里被选中那一行的底色。
-pub fn palette_selected() -> Rgba {
-    rgba(0x4c9aff33)
-}
-
-/// 侧栏/下栏里"当前项"的底色。
-pub fn shell_active_background() -> Rgba {
-    rgba(0x4c9aff2b)
-}
-
-/// 右侧图标栏里"当前工具"的底色：Qt 的 `#2b3a4d` 实色，压在比内容区深一档的 rail 上。
-pub fn rail_active_background() -> Rgba {
-    rgb(0x2b3a4d)
-}
-
-// ---- M5a 设置窗口（覆盖层 Dialog，数值取自 Qt SettingsWindow.qml 的 contentItem） ----
-
-/// 遮罩：Qt 的 `#4d000000`。比命令面板的遮罩更暗——设置是模态的，底层不该抢注意力；
-/// 但这层是**半透明**的：改 displayHidden / 缩放的实时效果要能从底下看见。
-pub fn settings_backdrop() -> Rgba {
-    // GPUI 的 rgba 是 0xRRGGBBAA（Qt 的 #AARRGGBB 要换序）。
-    rgba(0x0000004d)
-}
-
-/// 对话框本体：`#F21E1E20`（不透明，否则底下的文件列表会把文字搅乱）。
 pub fn settings_panel() -> Rgba {
-    rgba(0x1e1e20f2)
+    rgb(0x252525)
 }
 
-/// 对话框描边：`#26FFFFFF`。
 pub fn settings_panel_border() -> Rgba {
     rgba(0xffffff26)
 }
 
-/// 左侧分类列：`#12FFFFFF`。
 pub fn settings_column() -> Rgba {
-    rgba(0xffffff12)
+    rgb(0x202020)
 }
 
-/// 一个设置项卡片的底色/描边：`#0AFFFFFF` / `#1AFFFFFF`。
 pub fn settings_card() -> Rgba {
-    rgba(0xffffff0a)
+    rgb(0x303030)
 }
+
 pub fn settings_card_border() -> Rgba {
-    rgba(0xffffff1a)
+    rgba(0xffffff13)
 }
 
-/// 分类列里当前项的底色：`#2b3a4d`（与右栏当前工具同色）。
 pub fn settings_page_active() -> Rgba {
-    rgb(0x2b3a4d)
+    row_selected_background()
 }
 
-/// 分类标题与设置项标题的白：`#F5F5F7` / `#E6E6E6`。
 pub fn settings_title() -> Rgba {
-    rgb(0xf5f5f7)
+    rgb(0xf5f5f5)
 }
+
 pub fn settings_row_title() -> Rgba {
-    rgb(0xe6e6e6)
+    rgb(0xefefef)
 }
 
-/// 控件的"值"文本：`#B8BDC2`。
 pub fn settings_value() -> Rgba {
-    rgb(0xb8bdc2)
+    rgb(0xc6c6c6)
 }
 
-/// 关掉的开关底色（Qt Fluent 的天地色：#3f3f46）。
 pub fn switch_off() -> Rgba {
-    rgb(0x3f3f46)
+    rgb(0x484848)
 }
 
-/// 开关滑块/步进按钮的圆角块底色。
 pub fn switch_knob() -> Rgba {
-    rgb(0xf5f5f7)
+    rgb(0xfafafa)
 }
 
-/// 风险提示红字：Qt 的 `#E5484D`。
-///
-/// 与 `danger()`（0xff8a80，错误横幅用的浅红）**分开**：这一句是"关掉之后后果不可逆"
-/// 的唯一提示位，要能在同一张卡片里比正文更抢眼。
 pub fn settings_risk() -> Rgba {
-    rgb(0xe5484d)
+    rgb(0xff999e)
 }

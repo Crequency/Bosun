@@ -1,4 +1,4 @@
-//! 文件类型图标：Material Icon Theme 的常用子集（MIT，见 assets/icons/material/LICENSE）。
+//! 目录使用自绘双色文件夹，其他文件类型图标采用 Material Icon Theme 的常用子集（MIT，见 assets/icons/material/LICENSE）。
 //!
 //! 为什么不用 GPUI 的 svg() 元素：0.3.0 的 Svg 元素只把 SVG 光栅化成**单色 alpha 掩码**，
 //! 再用 text_color 染一次色（gpui/src/window.rs paint_animated_svg → render_alpha_mask）。
@@ -113,8 +113,8 @@ fn icon_static(name: &str) -> Option<&'static str> {
 pub fn svg_bytes(icon: &str) -> Option<&'static [u8]> {
     Some(match icon {
         "file" => include_bytes!("../../../assets/icons/material/file.svg"),
-        "folder" => include_bytes!("../../../assets/icons/material/folder.svg"),
-        "folder-open" => include_bytes!("../../../assets/icons/material/folder-open.svg"),
+        "folder" => include_bytes!("../../../assets/icons/folder.svg"),
+        "folder-open" => include_bytes!("../../../assets/icons/folder-open.svg"),
         "pdf" => include_bytes!("../../../assets/icons/material/pdf.svg"),
         "word" => include_bytes!("../../../assets/icons/material/word.svg"),
         "table" => include_bytes!("../../../assets/icons/material/table.svg"),

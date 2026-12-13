@@ -10,7 +10,7 @@
 //! 探针与自检也只按这张表断言——三处各写一份范围迟早会互相漂移。
 //!
 //! 类型化 getter 不认识的键不会被丢弃（`set` 允许未知键，前向兼容优先），
-//! 但 UI 的写入口 `set_clamped` 只认表内 24 项：写错键名应该是错误，而不是静默存进去。
+//! 但 UI 的写入口 `set_clamped` 只认表内各项：写错键名应该是错误，而不是静默存进去。
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -146,14 +146,26 @@ const VIEW_MODE_LABELS: &[&str] = &["详细信息", "图标"];
 const PREVIEW_OPTIONS: &[&str] = &["web", "native"];
 const PREVIEW_LABELS: &[&str] = &["WebView2（默认）", "原生（回退）"];
 
-/// 24 项设置的定义表（顺序即写入顺序，与旧线 `definitions()` 一致）。
-pub const SETTING_DEFS: [SettingDef; 24] = [
+/// 设置定义表（顺序即写入顺序，与旧线 `definitions()` 一致）。
+pub const SETTING_DEFS: [SettingDef; 25] = [
     SettingDef {
         key: "appearance.mica",
         page: SettingPage::Appearance,
-        label: "Mica / 亚克力背景",
-        hint: "从壁纸取色做半透明背景。关闭后立即撤掉 DWM 材质，面板退回不透明纯色。",
+        label: "启用背景材质",
+        hint: "关闭后使用不透明纯色，保留下方的材质选择。",
         kind: SettingKind::Bool,
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: "appearance.backdrop",
+        page: SettingPage::Appearance,
+        label: "背景材质",
+        hint: "云母由 Windows 合成，不支持时使用纯色。亚克力模糊窗口背后的内容。",
+        kind: SettingKind::Choice {
+            options: &["acrylic", "mica"],
+            labels: &["亚克力", "云母 (Mica)"],
+        },
         applied: true,
         risk_when_off: "",
     },
@@ -372,7 +384,7 @@ pub const SETTING_DEFS: [SettingDef; 24] = [
     },
 ];
 
-/// 按键取定义；不在表内的键返回 None（旧线同样只认这 24 个键）。
+/// 按键取定义；不在表内的键返回 None。
 pub fn definition(key: &str) -> Option<&'static SettingDef> {
     SETTING_DEFS.iter().find(|def| def.key == key)
 }
@@ -467,8 +479,10 @@ impl Settings {
     ///
     /// 默认值必须与旧版逐项一致：任何一项不同都会让"升级后第一次启动"看起来像用户改了设置。
     pub fn defaults() -> Self {
-        let table: [(&str, SettingsValue); 24] = [
+        let table: [(&str, SettingsValue); SETTING_DEFS.len()] = [
             ("appearance.mica", true.into()),
+            // 旧版的开关虽叫 mica，实际使用 GPUI Blurred。升级不应改变既有外观。
+            ("appearance.backdrop", "acrylic".into()),
             ("appearance.wallpaperTint", true.into()),
             ("view.mode", "details".into()),
             ("view.zoomLevel", (-1).into()),
@@ -500,7 +514,7 @@ impl Settings {
         Self { values }
     }
 
-    /// 按 key 取值；未知 key 返回 `None`（旧线同样只认表内的 24 个键）。
+    /// 按 key 取值；未知 key 返回 `None`。
     pub fn get(&self, key: &str) -> Option<&SettingsValue> {
         self.values.get(key)
     }
@@ -524,7 +538,7 @@ impl Settings {
         Ok(fixed)
     }
 
-    /// 恢复默认：直接换掉整张表（未知键一并清掉——恢复默认就该回到旧线那 24 项）。
+    /// 恢复默认：直接换掉整张表（未知键一并清掉）。
     pub fn reset_to_defaults(&mut self) {
         *self = Self::defaults();
     }
@@ -550,7 +564,7 @@ impl Settings {
         out
     }
 
-    /// 键数量，self-test 用它断言"24 项默认值没漏"。
+    /// 键数量，self-test 用它断言默认值完整。
     pub fn len(&self) -> usize {
         self.values.len()
     }
@@ -567,7 +581,7 @@ impl Settings {
     // ---- 类型化 getter（缺项时回落到定义表里的默认值） ----
 
     /// 取原始值：表里没有就去默认表里找。返回 owned 值是为了让 getter 不必
-    /// 在"本结构"与"临时构造的默认表"之间共享借用；24 项的小 JSON 值克隆可以忽略。
+    /// 在"本结构"与"临时构造的默认表"之间共享借用。
     fn raw(&self, key: &str) -> Option<SettingsValue> {
         match self.get(key) {
             Some(value) => Some(value.clone()),
@@ -653,8 +667,7 @@ mod tests {
     fn definition_table_matches_defaults() {
         // 定义表与默认值表必须逐项对齐：少一项 UI 就画不出来，多一项就是死键。
         let defaults = Settings::defaults();
-        assert_eq!(SETTING_DEFS.len(), 24);
-        assert_eq!(defaults.len(), 24);
+        assert_eq!(defaults.len(), SETTING_DEFS.len());
         for def in SETTING_DEFS.iter() {
             assert!(
                 defaults.get(def.key).is_some(),
@@ -669,11 +682,28 @@ mod tests {
     }
 
     #[test]
+    fn legacy_material_switch_preserves_acrylic_and_can_remain_disabled() {
+        for enabled in [true, false] {
+            let old: Settings = serde_json::from_value(serde_json::json!({
+                "appearance.mica": enabled,
+            })).unwrap();
+            let mut settings = old.normalized();
+            assert_eq!(settings.mica(), enabled);
+            assert_eq!(settings.text_value("appearance.backdrop"), "acrylic");
+            assert!(settings.set_clamped("appearance.backdrop", "unknown".into()).is_err());
+            settings.set_clamped("appearance.backdrop", "Mica".into()).unwrap();
+            assert_eq!(settings.text_value("appearance.backdrop"), "mica");
+            assert_eq!(settings.mica(), enabled);
+        }
+    }
+
+    #[test]
     fn numbers_snap_to_step_and_clamp() {
-        assert_eq!(snap_number(0.73, 0.3, 2.0, 0.05, 2), 0.75.into());
-        assert_eq!(snap_number(9.0, 180.0, 480.0, 4.0, 0), 480.into());
-        assert_eq!(snap_number(-9.0, -2.0, 5.0, 1.0, 0), (-2).into());
-        assert_eq!(snap_number(2.7, 1.0, 30.0, 1.0, 0), 3.into());
+        assert_eq!(snap_number(0.73, 0.3, 2.0, 0.05, 2), serde_json::json!(0.75));
+        assert_eq!(snap_number(9.0, 180.0, 480.0, 4.0, 0), serde_json::json!(180));
+        assert_eq!(snap_number(999.0, 180.0, 480.0, 4.0, 0), serde_json::json!(480));
+        assert_eq!(snap_number(-9.0, -2.0, 5.0, 1.0, 0), serde_json::json!(-2));
+        assert_eq!(snap_number(2.7, 1.0, 30.0, 1.0, 0), serde_json::json!(3));
     }
 
     #[test]
@@ -684,11 +714,11 @@ mod tests {
         assert!(settings.set_clamped("no.such.key", true.into()).is_err());
         assert_eq!(
             settings.set_clamped("view.mode", "ICONS".into()).unwrap(),
-            "icons".into()
+            serde_json::json!("icons")
         );
         assert_eq!(
             settings.set_clamped("view.zoomLevel", 99.into()).unwrap(),
-            5.into()
+            serde_json::json!(5)
         );
     }
 }

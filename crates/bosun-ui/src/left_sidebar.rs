@@ -50,6 +50,7 @@ pub struct LeftSidebar {
     /// 缓存必须挂在长生命周期上：`uniform_list` 的行渲染闭包每帧都会重建，
     /// 现解析 SVG 会变成"每帧每行一次"。与 `file_panel` 里每窗格一份的做法同构，
     /// 只是左栏只有一条树，挂在这里就够。
+    pub(crate) shell_nav_icons: crate::icons::IconState,
     pub nav_icons: crate::file_icons::MaterialIcons,
     /// 上次看到的驱动器缓存代次：变了就把新快照抄进来。
     drives_gen: u64,
@@ -95,6 +96,7 @@ impl LeftSidebar {
             view: crate::root::view_of_session(session_view).to_string(),
             tree,
             drives: Vec::new(),
+            shell_nav_icons: crate::icons::IconState::new(),
             nav_icons: crate::file_icons::MaterialIcons::new(),
             drives_gen: u64::MAX,
             scroll: BTreeMap::new(),
@@ -184,7 +186,7 @@ impl LeftSidebar {
 
     /// 把后台结果抄进 UI 状态。返回是否有变化。
     pub fn poll(&mut self, cx: &mut Context<RootView>) -> bool {
-        let mut changed = false;
+        let mut changed = self.shell_nav_icons.poll() > 0;
         if self.tree.poll() {
             changed = true;
         }

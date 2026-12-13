@@ -133,19 +133,72 @@ pub fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
 ///
 /// 返回的是 `entries` 的下标，模型只保存这一张表；10 万项排序是一次
 /// O(n log n) 的整数比较，不重新读盘。
+#[derive(Debug)]
+pub(crate) enum FilenameFilter {
+    Plain(String),
+    Regex(regex::Regex),
+    Invalid,
+}
+
+impl FilenameFilter {
+    pub(crate) fn new(text: &str) -> Self {
+        let text = text.trim();
+        let Some(pattern) = text.strip_prefix("regex://") else {
+            return Self::Plain(text.to_string());
+        };
+        if pattern.is_empty() {
+            return Self::Plain(String::new());
+        }
+        // 接受常见的扩展名通配写法，例如 regex://*.txt。其余内容保留标准正则语义。
+        let suffix = pattern.strip_prefix("*.").filter(|suffix| {
+            !suffix.is_empty() && suffix.split('.').all(|part| {
+                !part.is_empty() && part.chars().all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '-')
+            })
+        });
+        let shorthand;
+        let pattern = if let Some(suffix) = suffix {
+            shorthand = format!(r"\.{}$", regex::escape(suffix));
+            &shorthand
+        } else {
+            pattern
+        };
+        match regex::RegexBuilder::new(pattern).case_insensitive(true).build() {
+            Ok(regex) => Self::Regex(regex),
+            Err(_) => Self::Invalid,
+        }
+    }
+
+    pub(crate) fn matches(&self, name: &str) -> bool {
+        match self {
+            Self::Plain(needle) => needle.is_empty() || contains_ignore_case(name, needle),
+            Self::Regex(regex) => regex.is_match(name),
+            // 编辑中的无效表达式不隐藏条目，界面会提示语法错误。
+            Self::Invalid => true,
+        }
+    }
+}
+
 pub fn compute_order(
     entries: &[Entry],
     filter: &str,
     show_hidden: bool,
     spec: &SortSpec,
 ) -> Vec<u32> {
-    let needle = filter.trim();
+    compute_filtered_order(entries, &FilenameFilter::new(filter), show_hidden, spec)
+}
+
+pub(crate) fn compute_filtered_order(
+    entries: &[Entry],
+    filter: &FilenameFilter,
+    show_hidden: bool,
+    spec: &SortSpec,
+) -> Vec<u32> {
     let mut order: Vec<u32> = Vec::with_capacity(entries.len());
     for (index, entry) in entries.iter().enumerate() {
         if !show_hidden && entry.attrs.hidden {
             continue;
         }
-        if !needle.is_empty() && !contains_ignore_case(&entry.name, needle) {
+        if !filter.matches(&entry.name) {
             continue;
         }
         order.push(index as u32);

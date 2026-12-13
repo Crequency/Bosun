@@ -6,7 +6,8 @@ description = "Bosun 的 Win32/COM 层：DPI、DWM/Mica、窗口截屏（M0 最�
 publish = false
 
 [dependencies]
-windows = { workspace = true }
+windows = { workspace = true, features = ["ApplicationModel_DataTransfer", "Storage_Streams", "Storage_Search", "Foundation"] }
+windows-collections = "0.3"
 # 宿主窗口句柄：WebView2 的父窗口就是 GPUI 的顶层 HWND（见 host_window.rs）。
 raw-window-handle = { workspace = true }
 # #[implement(IDataObject)] / #[implement(IDropSource)] 的展开直接引用

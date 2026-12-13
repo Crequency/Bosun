@@ -129,13 +129,8 @@ fn luminance_direct(path: &str) -> Option<f32> {
     if metadata.len() > DIRECT_DECODE_LIMIT_BYTES {
         return None;
     }
-    let image = image::open(path).ok()?;
-    let rgba = image.to_rgba8();
-    Some(luminance_of_rgba(
-        rgba.width(),
-        rgba.height(),
-        rgba.as_raw(),
-    ))
+    let rgba = image::open(path).ok()?.into_rgba8();
+    Some(luminance_of_rgba(rgba.width(), rgba.height(), rgba.as_raw()))
 }
 
 /// 位图的平均亮度（0..1）：在 16×16 的均匀网格上取最近邻采样，按 NTSC 权重求均值。

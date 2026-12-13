@@ -215,6 +215,7 @@ pub struct IconJob {
     pub path: String,
     pub is_dir: bool,
     pub attributes_only: bool,
+    pub custom_folder_only: bool,
     pub pixels: u32,
     /// true = 先试缩略图，失败回退大尺寸图标。
     pub thumbnails: bool,
@@ -239,6 +240,7 @@ impl IconJob {
             path,
             is_dir,
             attributes_only: true,
+            custom_folder_only: false,
             pixels,
             thumbnails: false,
         }
@@ -251,6 +253,7 @@ impl IconJob {
             path: path.to_string(),
             is_dir,
             attributes_only: false,
+            custom_folder_only: false,
             pixels,
             thumbnails: thumbnails && !is_dir,
         }
@@ -269,7 +272,7 @@ pub fn load(job: &IconJob) -> Option<IconBitmap> {
 
 /// 普通图标：优先从系统图像列表按目标尺寸取，失败再用 `SHGFI_ICON` 的固定尺寸。
 fn icon(job: &IconJob) -> Option<IconBitmap> {
-    let wide = wide(&job.path);
+    let path_wide = wide(&job.path);
     let attributes = if job.is_dir {
         FILE_ATTRIBUTE_DIRECTORY
     } else {
@@ -283,7 +286,7 @@ fn icon(job: &IconJob) -> Option<IconBitmap> {
     let mut info = SHFILEINFOW::default();
     let indexed = unsafe {
         SHGetFileInfoW(
-            PCWSTR(wide.as_ptr()),
+            PCWSTR(path_wide.as_ptr()),
             attributes,
             Some(&mut info),
             std::mem::size_of::<SHFILEINFOW>() as u32,
@@ -291,6 +294,14 @@ fn icon(job: &IconJob) -> Option<IconBitmap> {
         )
     } != 0;
     if indexed {
+        if job.custom_folder_only {
+            let ordinary = wide("bosun-folder");
+            let mut default = SHFILEINFOW::default();
+            let loaded = unsafe { SHGetFileInfoW(PCWSTR(ordinary.as_ptr()), FILE_ATTRIBUTE_DIRECTORY,
+                Some(&mut default), std::mem::size_of::<SHFILEINFOW>() as u32,
+                SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES) } != 0;
+            if loaded && default.iIcon == info.iIcon { return None; }
+        }
         if let Some(hicon) = image_list_icon(info.iIcon, job.pixels) {
             let bitmap = hicon_bitmap(hicon, job.pixels);
             unsafe {
@@ -316,7 +327,7 @@ fn icon(job: &IconJob) -> Option<IconBitmap> {
     let mut info = SHFILEINFOW::default();
     let ok = unsafe {
         SHGetFileInfoW(
-            PCWSTR(wide.as_ptr()),
+            PCWSTR(path_wide.as_ptr()),
             attributes,
             Some(&mut info),
             std::mem::size_of::<SHFILEINFOW>() as u32,

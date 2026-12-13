@@ -118,7 +118,7 @@ use bosun_win::file_ops::{Collision, Op, OpKind, OpResult, Progress, QueueSnapsh
 use bosun_ui::file_panel::MenuTarget;
 use bosun_ui::RootView;
 
-use crate::runtime::{RectLogical, RectPx, RuntimeState};
+use crate::runtime::{Backdrop, RectLogical, RectPx, RuntimeState};
 
 /// 主线程回写的通道类型。sync_channel(1) 足够：一个命令一个响应。
 pub type Responder = SyncSender<String>;
@@ -298,6 +298,10 @@ pub enum UiCommand {
     },
     /// P1：真实按下/松开路径的点击。
     ClickProbe {
+        window_relative: bool,
+        right: bool,
+        middle: bool,
+        drag: Option<Vec<[f32; 2]>>,
         x: f32,
         y: f32,
         double: bool,
@@ -305,7 +309,7 @@ pub enum UiCommand {
         shift: bool,
         respond: Responder,
     },
-    /// M5a：设置窗口与 24 项设置（open/close/page/set/get/defaults）。
+    /// M5a：设置窗口与设置（open/close/page/set/get/defaults）。
     Settings {
         action: String,
         page: Option<String>,
@@ -617,6 +621,14 @@ pub enum Request {
     /// P1：走真实按下/松开路径的点击（x/y 是列表局部坐标）。
     #[serde(rename = "clickProbe")]
     ClickProbe {
+        #[serde(default)]
+        #[serde(rename = "windowRelative")]
+        window_relative: bool,
+        #[serde(default)]
+        right: bool,
+        #[serde(default)]
+        middle: bool,
+        drag: Option<Vec<[f32; 2]>>,
         x: f32,
         y: f32,
         #[serde(default)]
@@ -990,7 +1002,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 target
             };
             match action.as_str() {
-                "query" | "show" => {
+                "query" | "show" | "popup" => {
                     if target != "selection" && target != "background" {
                         return error_json("contextMenu target must be selection|background");
                     }
@@ -1403,6 +1415,10 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
             dispatch(|respond| UiCommand::FocusPane { pane, respond }, commands)
         }
         Request::ClickProbe {
+            window_relative,
+            right,
+            middle,
+            drag,
             x,
             y,
             double,
@@ -1410,6 +1426,10 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
             shift,
         } => dispatch(
             |respond| UiCommand::ClickProbe {
+                window_relative,
+                right,
+            middle,
+                drag,
                 x,
                 y,
                 double,
@@ -1592,20 +1612,6 @@ pub async fn pump(
 ) {
     let window: AnyWindowHandle = window.into();
 
-    // M6：图标字体必须在任何图标被排版之前进文本系统。
-    //
-    // 时机取这里而不是 main：本函数在窗口任务返回后立刻跑，早于绝大多数帧；
-    // 即使某一帧已经按回退字体画过，add_fonts 会 bump font_generation 让缓存失效，
-    // 下一帧就重排成真字形。注册失败不阻断启动——界面退化成豆腐块，但 state.iconFont.ready
-    // 会报 false，自动化能直接抓到。
-    match bosun_ui::icon_font::register() {
-        Ok(()) => runtime.set_icon_font_ready(true),
-        Err(err) => {
-            runtime.set_icon_font_ready(false);
-            eprintln!("[bosun] 图标字体注册失败：{err}");
-        }
-    }
-
     // P3：先采壁纸亮度再建第一帧。surfaceAlpha 决定所有面板的 alpha，
     // 晚一步设就会有一帧"按默认 0.50 画"的闪烁。
     sample_wallpaper(&runtime);
@@ -1633,15 +1639,14 @@ pub async fn pump(
         .unwrap_or(None);
     runtime.set_window_style(style);
 
-    apply_environment(cx, window, &runtime);
+    // 真实设置窗口与调试接口都修改同一个 RootView，订阅随窗口存活。
+    let _environment = observe_environment(cx, window, runtime.clone());
     refresh_metrics(cx, window, &runtime);
 
     start_caption_poll(cx, window, runtime.clone());
     register_close_fade(cx, window);
 
-    // 图标字体的注册发生在窗口创建之后：**首帧很可能已经画过了**（那时字体还没进 GDI，
-    // 图标位图取不到 → 空占位）。而标题栏没有别的东西会让它重绘，于是 caption 三键会一直空着。
-    // 注册 + 样式都装好之后，这里显式要一帧：新的一帧会重新走 icon()，这次能拿到位图。
+    // 把刚装好的窗口样式和壁纸采样应用到标题栏。
     let _ = run_root(cx, window, |_root, _window, cx| cx.notify());
 
     // 用户点窗口关闭按钮时不走 quit 命令，所以收尾挂在这里：右键菜单的 COM 对象与宿主
@@ -1657,7 +1662,6 @@ pub async fn pump(
         match command {
             UiCommand::State { respond } => {
                 refresh_metrics(cx, window, &runtime);
-                runtime.set_icon_font_probe(Some(bosun_ui::icon_font::render_probe()));
                 if let Ok(metrics) = run_root(cx, window, |root, _window, _cx| root.panel_metrics()) {
                     runtime.set_panel(metrics);
                 }
@@ -1679,7 +1683,7 @@ pub async fn pump(
                 if let Ok(shell) = run_root(cx, window, |root, _window, _cx| root.shell_state()) {
                     runtime.set_shell_state(shell);
                 }
-                // M5a：设置窗口状态与 24 项快照同一次落地（state.settingsOpen / settingsPage / settings）。
+                // M5a：设置窗口状态与设置快照同一次落地（state.settingsOpen / settingsPage / settings）。
                 if let Ok(settings) =
                     run_root(cx, window, |root, _window, _cx| root.settings_state())
                 {
@@ -1885,7 +1889,14 @@ pub async fn pump(
                 id,
                 respond,
             } => {
-                let reply = context_menu_command(cx, window, &action, &target, shift, id, &runtime);
+                let reply = if action == "popup" {
+                    match run_root(cx, window, |root, _, cx| root.probe_popup(&target, cx)) {
+                        Ok(Ok(value)) => result_json(value),
+                        Ok(Err(err)) | Err(err) => error_json(err),
+                    }
+                } else {
+                    context_menu_command(cx, window, &action, &target, shift, id, &runtime)
+                };
                 let _ = respond.send(reply);
             }
             UiCommand::DragSourceProbe { selected, respond } => {
@@ -2085,6 +2096,10 @@ pub async fn pump(
                 let _ = respond.send(reply);
             }
             UiCommand::ClickProbe {
+                window_relative,
+                right,
+            middle,
+                drag,
                 x,
                 y,
                 double,
@@ -2092,6 +2107,35 @@ pub async fn pump(
                 shift,
                 respond,
             } => {
+                if window_relative {
+                    // 直接交给 GPUI 做命中测试，验证浮层遮挡，不移动系统鼠标。
+                    let reply = cx.update_window(window, |_, window, app| {
+                        use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point, px};
+                        let position = point(px(x), px(y));
+                        let button = if middle { MouseButton::Middle } else if right { MouseButton::Right } else { MouseButton::Left };
+                        let modifiers = gpui::Modifiers {control:ctrl, shift, ..Default::default()};
+                        for click_count in 1..=if double {2} else {1} {
+                            window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+                                button, position, modifiers, click_count, first_mouse:false,
+                            }), app);
+                            let mut release = position;
+                            for &[x, y] in drag.as_deref().unwrap_or_default() {
+                                release = point(px(x), px(y));
+                                window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent {
+                                    position: release, modifiers, pressed_button: Some(button),
+                                }), app);
+                            }
+                            window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
+                                button, position: release, modifiers, click_count,
+                            }), app);
+                        }
+                    });
+                    let _ = respond.send(match reply {
+                        Ok(()) => result_json(json!({"dispatched":true})),
+                        Err(err) => error_json(err.to_string()),
+                    });
+                    continue;
+                }
                 let reply = match run_root(cx, window, |root, window, cx| {
                     root.probe_click(x, y, double, ctrl, shift, window, cx)
                 }) {
@@ -2113,9 +2157,6 @@ pub async fn pump(
                     Ok(Ok(value)) => result_json(value),
                     Ok(Err(err)) | Err(err) => error_json(err),
                 };
-                // 打开/切换/恢复默认都可能改变"窗口材质"与"面板通透度"：这两个只在
-                // 窗口层能落地（DWM + 壁纸采样），所以在回包之前重新套一遍。
-                apply_environment(cx, window, &runtime);
                 let _ = respond.send(reply);
             }
             UiCommand::WebProbe { focus, respond } => {
@@ -2389,65 +2430,71 @@ fn context_menu_command(
     }
 }
 
-/// DWM Mica + 让 GPUI 的标题栏/面板切成透明底色。
-///
-/// 顺序不能反：先让 DWM 接受（micaEnabled 报生效值），再切 UI 底色；
-/// 失败时保持不透明深色，至少不会出现"黑字配黑底"。
-/// 把"窗口层"的设置作用到真实窗口：DWM 背景材质 + 面板通透度。
-///
-/// 为什么这两个不在 RootView 里做：前者是 DWM 调用（要 HWND），后者要么复用壁纸采样、
-/// 要么现采一次，两者都只有 app 层拿得到。启动时与每条 settings 命令之后都走这**一个**
-/// 入口，所以"设置里改的"与"实际生效的"不可能各说各话——state.micaEnabled /
-/// state.wallpaperTint / state.shellState.surfaceAlpha 三个值都从这里写。
-fn apply_environment(cx: &mut AsyncApp, window: AnyWindowHandle, runtime: &RuntimeState) {
-    let (mica_wanted, tint) = match run_root(cx, window, |root, _window, _cx| {
-        (
-            root.settings().mica(),
-            root.settings().bool_value("appearance.wallpaperTint"),
-        )
-    }) {
-        Ok(values) => values,
-        // 窗口/视图还没就绪：下一次命令再套。
-        Err(_) => return,
-    };
-
-    // 面板通透度：开着按壁纸亮度；关掉固定 0.50（ALPHA_UNKNOWN 正是这个值）。
-    if tint {
-        let alpha = runtime
-            .wallpaper()
-            .and_then(|wallpaper| wallpaper.get("surfaceAlpha").and_then(Value::as_f64))
-            .map(|alpha| alpha as f32);
-        match alpha {
-            Some(alpha) => bosun_ui::theme::set_surface_alpha(alpha),
-            // 还没有采样结果：现采一次（失败会自己回落 0.50 并记 source=unknown）。
-            None => sample_wallpaper(runtime),
+/// GPUI 的 Blurred 使用 ACCENT_POLICY，Mica 使用 DWM，两种设置互不清除。
+/// 先关闭旧效果再开启新材质，避免亚克力遮住系统云母。
+fn switch_backdrop(window: &Window, hwnd: isize, requested: Backdrop) -> Backdrop {
+    use gpui::WindowBackgroundAppearance as Background;
+    use bosun_win::mica;
+    window.set_background_appearance(Background::Opaque);
+    mica::reset(hwnd);
+    match requested {
+        Backdrop::Solid => Backdrop::Solid,
+        Backdrop::Acrylic => {
+            window.set_background_appearance(Background::Blurred);
+            Backdrop::Acrylic
         }
-    } else {
-        bosun_ui::theme::set_surface_alpha(bosun_win::wallpaper::ALPHA_UNKNOWN);
+        Backdrop::Mica if mica::enable_mica(hwnd) => {
+            window.set_background_appearance(Background::MicaBackdrop);
+            Backdrop::Mica
+        }
+        Backdrop::Mica => {
+            // 不回退到亚克力，避免意外显示窗口背后的其他内容。
+            mica::reset(hwnd);
+            Backdrop::Solid
+        }
     }
-    runtime.set_wallpaper_tint(tint);
-
-    // DWM 背景材质：开 → MAINWINDOW；关 → NONE（材质真的撤掉，不是只记一个 bool）。
-    //
-    // `micaEnabled` 的语义是"窗口此刻有没有 Mica"，不是"这次 DWM 调用成不成功"：
-    // 撤材质那条路即使 `DwmSetWindowAttribute` 成功，生效值也必须报 false。
-    let applied = match cx.update_window(window, |_, window, _| hwnd_of(window)) {
-        Ok(Some(hwnd)) => {
-            if mica_wanted {
-                bosun_win::mica::apply_system_backdrop(hwnd, true)
-            } else {
-                if !bosun_win::mica::clear_system_backdrop(hwnd) {
-                    eprintln!("[bosun] DWM 拒绝撤掉背景材质（Win10？），窗口仍是系统默认底");
-                }
-                false
-            }
-        }
-        _ => false,
-    };
-    runtime.set_mica_enabled(applied);
-    let _ = run_root(cx, window, |root, _window, cx| root.set_mica(applied, cx));
 }
 
+fn observe_environment(
+    cx: &mut AsyncApp,
+    handle: AnyWindowHandle,
+    runtime: std::sync::Arc<RuntimeState>,
+) -> Option<gpui::Subscription> {
+    cx.update_window(handle, |view, window, app| {
+        let root = view.downcast::<RootView>().ok()?;
+        let hwnd = hwnd_of(window)?;
+        let mut previous = None;
+        let mut apply = move |root: Entity<RootView>, window: &mut Window, app: &mut gpui::App| {
+            let settings = root.read(app).settings();
+            let requested = Backdrop::requested(settings);
+            let tint = settings.get("appearance.wallpaperTint").and_then(Value::as_bool) != Some(false);
+            let next = (requested, tint);
+            if previous == Some(next) {
+                return;
+            }
+            let material_changed = previous.map(|(old, _)| old) != Some(requested);
+            previous = Some(next);
+            let alpha = if tint {
+                runtime.wallpaper()
+                    .and_then(|sample| sample.get("surfaceAlpha").and_then(Value::as_f64))
+                    .map(|value| value as f32)
+            } else {
+                None
+            };
+            bosun_ui::theme::set_surface_alpha(alpha.unwrap_or(bosun_win::wallpaper::ALPHA_UNKNOWN));
+            runtime.set_wallpaper_tint(tint);
+            if material_changed {
+                let actual = switch_backdrop(window, hwnd, requested);
+                runtime.set_backdrop(requested, actual);
+                runtime.set_window_style(bosun_win::window_chrome::style_snapshot(hwnd).map(style_json));
+                root.update(app, |root, cx| root.set_material(actual != Backdrop::Solid, cx));
+            }
+            window.refresh();
+        };
+        apply(root.clone(), window, app);
+        Some(window.observe(&root, app, apply))
+    }).ok().flatten()
+}
 
 /// P3：启动时采样壁纸亮度 → surfaceAlpha。
 ///
@@ -2719,8 +2766,6 @@ fn refresh_metrics(cx: &mut AsyncApp, window: AnyWindowHandle, runtime: &Runtime
         // 窗口过程自己也在 WM_SIZE 里维护同一个值；这里兜底同步一次，防止
         // SetWindowPos 改样式的那一轮没有被当成"尺寸变化"派发。
         bosun_win::window_chrome::set_maximized(window.is_maximized());
-        // 图标位图按设备像素光栅化：缩放比在这里同步（首帧之前就已生效）。
-        runtime.set_icon_font_scale(window.scale_factor());
 
         let rect = hwnd_of(window)
             .and_then(bosun_win::gdi::window_rect)

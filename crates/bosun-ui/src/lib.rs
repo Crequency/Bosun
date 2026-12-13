@@ -7,7 +7,7 @@
 
 pub mod file_icons;
 pub mod file_panel;
-// M6：图标字体（Fluent System Icons）+ 语义名 → 码位。控件图标一律走它，单色、跟主题色。
+// 控件图标沿用语义名，统一由 GPUI 绘制内嵌矢量图。
 pub mod icon_font;
 pub mod icons;
 // M3b：左侧栏三视图（导航树 / 此电脑 / 回收站）+ 容器状态。
@@ -16,7 +16,7 @@ pub mod nav_tree;
 pub mod palette;
 pub mod recycle_view;
 pub mod root;
-// M5a：设置窗口（覆盖层 Dialog，7 分类 24 项，写值即落盘）。
+// M5a：设置窗口（覆盖层 Dialog，7 分类，写值即落盘）。
 pub mod settings_window;
 pub mod shell;
 pub mod status_bar;

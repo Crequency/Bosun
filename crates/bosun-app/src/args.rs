@@ -10,6 +10,7 @@ use std::path::PathBuf;
 pub struct AppArgs {
     /// `--self-test`：不建窗口，跑断言后退出。
     pub self_test: bool,
+    pub skip_clipboard_test: bool,
     /// `--path <dir>` / 兼容旧名 `--data-dir <dir>`。
     pub data_dir: Option<String>,
     /// `--debug-pipe <name>`：命名管道服务名（不含 `\\.\pipe\` 前缀）。
@@ -31,6 +32,7 @@ impl AppArgs {
         let mut iter = args.into_iter();
         while let Some(arg) = iter.next() {
             match arg.as_str() {
+                "--skip-clipboard-test" => parsed.skip_clipboard_test = true,
                 "--self-test" => parsed.self_test = true,
                 "--no-crash-helper" => parsed.no_crash_helper = true,
                 "--help" | "-h" => parsed.help = true,
@@ -130,6 +132,7 @@ impl AppArgs {
          --path <dir>            数据目录（默认 ~/.dev/bosun 或 ~/.bosun；同时关闭会话读写）\n\
          --session-dir <dir>     会话目录（配合 --path 做隔离的会话恢复验证）\n\
          --debug-pipe <name>     启动命名管道调试接口（\\\\.\\pipe\\<name>）\n\
+         --skip-clipboard-test   自检时跳过系统剪贴板往返\n\
          --self-test             不建窗口，跑自检并退出\n\
          --no-crash-helper       接受但 M6 才实现\n\
          --help, -h             显示本帮助\n"

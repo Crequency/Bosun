@@ -23,10 +23,11 @@
 //!   也不为了字节数再实现一份复制引擎。采样候选路径见 `sample_candidates`。
 //!
 //! 队列语义：进程内只有一条队列，同一时刻只跑一个操作，后进排队。
-//! 队列状态本身就是 UI 与探针的共同事实源（`snapshot()`），不做"事件流"——
-//! 事件流会被两个消费者（UI 轮询、探针）互相偷走。
+//! UI 和探针共用快照。已完成操作另按窗口推送，以免两次轮询之间的结果滚出快照。
 
 use std::collections::VecDeque;
+use bosun_core::undo::UndoCopyItem;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -275,7 +276,7 @@ pub struct Progress {
 }
 
 /// 一条操作的最终结果。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct OpResult {
     pub op_id: u64,
     pub kind: String,
@@ -288,9 +289,10 @@ pub struct OpResult {
     /// 失败项的 HRESULT（`0x800700XX` 形式）；没有失败时为 None。
     pub error: Option<String>,
     pub target: String,
-    /// 这次操作真正会变的目录（Copy/Move 是目标目录，其余是源/父目录）：
-    /// UI 用它判断"要不要刷新当前列表"。
+    /// 主目录，保留探针原有语义。
     pub folder: String,
+    /// 所有可能变化的目录，包括跨窗格移动的各个源目录。
+    pub affected_folders: Arc<[String]>,
     pub items: u32,
     /// 回调里拿到的"新建出来的条目"显示名（冲突改名后的真实名字就在这儿）。
     pub created: Vec<String>,
@@ -329,6 +331,7 @@ struct QueueState {
     failed: u64,
     cancelled: u64,
     recent: VecDeque<OpResult>,
+    subscribers: Vec<Sender<OpResult>>,
 }
 
 struct Shared {
@@ -485,6 +488,7 @@ impl Shared {
             } else {
                 state.failed += 1;
             }
+            state.subscribers.retain(|tx| tx.send(result.clone()).is_ok());
             state.recent.push_back(result);
             while state.recent.len() > RECENT_LIMIT {
                 state.recent.pop_front();
@@ -520,6 +524,7 @@ enum Job {
         op: Op,
         /// 是否记一条逆操作（撤销自己发起的逆操作时必须为 false）。
         record: bool,
+        copies: Vec<UndoCopyItem>,
     },
     Restore {
         op_id: u64,
@@ -557,12 +562,12 @@ impl FileOpQueue {
         }
     }
 
-    fn submit(&self, op: Op, record: bool) -> Result<u64, String> {
+    fn submit(&self, op: Op, record: bool, copies: Vec<UndoCopyItem>) -> Result<u64, String> {
         op.validate()?;
         let op_id = self.next_id.fetch_add(1, Ordering::SeqCst);
         self.shared.enqueue();
         self.tx
-            .send(Job::Op { op_id, op, record })
+            .send(Job::Op { op_id, op, record, copies })
             .map_err(|_| "file-ops 工作线程已经不在了".to_string())?;
         Ok(op_id)
     }
@@ -584,7 +589,7 @@ fn queue() -> &'static FileOpQueue {
 
 /// 提一个操作，返回 `opId`。队列串行执行，后进排队。
 pub fn submit(op: Op) -> Result<u64, String> {
-    queue().submit(op, true)
+    queue().submit(op, true, Vec::new())
 }
 
 /// 提一个**不记逆操作**的操作。
@@ -592,7 +597,16 @@ pub fn submit(op: Op) -> Result<u64, String> {
 /// 只有撤销自己会用它：撤销的逆操作如果再进栈，下一次 Ctrl+Z 就会把刚还原的东西又动一遍，
 /// 栈变成绞肉机。界面（复制/移动/删除/改名/新建）一律走 submit。
 pub fn submit_unrecorded(op: Op) -> Result<u64, String> {
-    queue().submit(op, false)
+    queue().submit(op, false, Vec::new())
+}
+
+/// 传递身份到工作线程。排队期间路径可能改变，因此不能只在按键时核验。
+pub(crate) fn submit_copy_undo(items: Vec<UndoCopyItem>) -> Result<u64, String> {
+    if items.is_empty() {
+        return Err("没有可核验的副本".into());
+    }
+    let paths = items.iter().map(|item| item.path.clone()).collect();
+    queue().submit(Op::delete(paths, false), false, items)
 }
 
 /// 从回收站还原（撤销"删除到回收站"的逆操作）。
@@ -609,6 +623,20 @@ pub fn submit_restore(items: Vec<(String, String)>) -> Result<u64, String> {
 /// 队列与当前操作的最新状态。
 pub fn snapshot() -> QueueSnapshot {
     queue().shared.snapshot()
+}
+
+/// 每个窗口独立消费后续结果，不回放历史，也不影响探针读取快照。
+pub fn subscribe_results() -> Receiver<OpResult> {
+    let (tx, rx) = mpsc::channel();
+    queue().shared.lock().subscribers.push(tx);
+    rx
+}
+
+/// 高频轮询只复制进度，避开历史结果中可能很大的文件名列表。
+pub fn progress() -> (u64, Option<Progress>) {
+    let shared = &queue().shared;
+    let state = shared.lock();
+    (shared.version.load(Ordering::SeqCst), state.running.clone())
 }
 
 /// 是否有操作在跑或排队（UI 轮询据此提升刷新频率）。
@@ -672,7 +700,7 @@ fn worker_loop(rx: Receiver<Job>, shared: Arc<Shared>) {
         match rx.recv_timeout(PUMP_INTERVAL) {
             Ok(job) => {
                 let result = match job {
-                    Job::Op { op_id, op, record } => run_op(&shared, op_id, op, record),
+                    Job::Op { op_id, op, record, copies } => run_op(&shared, op_id, op, record, copies),
                     Job::Restore { op_id, items } => run_restore(&shared, op_id, items),
                 };
                 // 取消请求只对"当前/下一次"操作有效：操作一结束就清账，
@@ -724,13 +752,14 @@ struct SinkCounters {
     aborted: AtomicBool,
     first_error: Mutex<Option<String>>,
     created: Mutex<Vec<String>>,
+    copies: Mutex<Vec<UndoCopyItem>>,
     /// M2c：删除进回收站时，PostDeleteItem 的 psiNewlyCreated 就是回收站里的那个条目。
     /// 这里存它的**绝对解析名**（::{645FF040-...}\$RZxxxx.txt）——撤销（还原）要拿它
     /// 构造 IShellItem。事后再去回收站里按时间戳猜会认错文件，所以必须当场记下。
     recycled: Mutex<Vec<String>>,
 }
 
-fn run_op(shared: &Arc<Shared>, op_id: u64, op: Op, record: bool) -> OpResult {
+fn run_op(shared: &Arc<Shared>, op_id: u64, op: Op, record: bool, copies: Vec<UndoCopyItem>) -> OpResult {
     let started = Instant::now();
     let kind = op.kind.as_str().to_string();
     let target_text = op.target.clone().unwrap_or_default();
@@ -769,6 +798,7 @@ fn run_op(shared: &Arc<Shared>, op_id: u64, op: Op, record: bool) -> OpResult {
                 error: Some(err),
                 target: target_text,
                 folder: folder.clone(),
+                affected_folders: Arc::default(),
                 items: item_count,
                 created: Vec::new(),
             };
@@ -813,7 +843,7 @@ fn run_op(shared: &Arc<Shared>, op_id: u64, op: Op, record: bool) -> OpResult {
         None
     };
 
-    let outcome = perform(shared, op_id, &op, &prepared, pre_abort);
+    let outcome = perform(shared, op_id, &op, &prepared, pre_abort, copies);
 
     let sampled_bytes = match sampler {
         Some(sampler) => sampler.stop(),
@@ -824,7 +854,7 @@ fn run_op(shared: &Arc<Shared>, op_id: u64, op: Op, record: bool) -> OpResult {
     match outcome {
         Ok(performed) => {
             let failed = performed.failed + prepared.missing.len() as u32;
-            let ok = failed == 0 && !performed.aborted;
+            let ok = failed == 0 && !performed.aborted && performed.error.is_none();
             let recycled = performed.recycled.clone();
             let result = OpResult {
                 op_id,
@@ -851,6 +881,7 @@ fn run_op(shared: &Arc<Shared>, op_id: u64, op: Op, record: bool) -> OpResult {
                         .map(|path| format!("源不存在: {path}"))
                 }),
                 target: target_text,
+                affected_folders: affected_folders(&op, &folder),
                 folder,
                 items: item_count,
                 created: performed.created,
@@ -858,7 +889,7 @@ fn run_op(shared: &Arc<Shared>, op_id: u64, op: Op, record: bool) -> OpResult {
             // M2c：操作落地后记一条逆操作。record=false 只出现在"撤销自己"这条路径上
             // （见 submit_unrecorded），否则 Ctrl+Z 会不断往栈里塞新条目。
             if record {
-                record_undo(&op, &prepared, &result, &recycled);
+                record_undo(&op, &prepared, &result, &recycled, performed.copies);
             }
             result
         }
@@ -873,6 +904,7 @@ fn run_op(shared: &Arc<Shared>, op_id: u64, op: Op, record: bool) -> OpResult {
             elapsed_ms,
             error: Some(err),
             target: target_text,
+            affected_folders: affected_folders(&op, &folder),
             folder,
             items: item_count,
             created: Vec::new(),
@@ -884,7 +916,7 @@ fn run_op(shared: &Arc<Shared>, op_id: u64, op: Op, record: bool) -> OpResult {
 ///
 /// 只在**真的成功**时记：失败/取消的半成品状态没有一条干净的逆操作，硬记一条会让
 /// Ctrl+Z 去搬一个不存在或只搬了一半的东西。
-fn record_undo(op: &Op, prepared: &Prepared, result: &OpResult, recycled: &[String]) {
+fn record_undo(op: &Op, prepared: &Prepared, result: &OpResult, recycled: &[String], copies: Vec<UndoCopyItem>) {
     use bosun_core::undo::{UndoAction, UndoEntry, UndoMoveItem, UndoRestoreItem};
 
     if !result.ok || result.cancelled || result.completed == 0 {
@@ -892,37 +924,8 @@ fn record_undo(op: &Op, prepared: &Prepared, result: &OpResult, recycled: &[Stri
     }
     let entry = match op.kind {
         OpKind::Copy => {
-            let Some(dest) = prepared.dest.as_deref() else {
-                return;
-            };
-            let dest_text = dest.to_string_lossy().into_owned();
-            // created 是 sink 报回来的"实际新建出来的名字"（冲突改名后的真名），
-            // 拿源文件名去猜会在重名时删错东西。
-            let mut paths: Vec<String> = result
-                .created
-                .iter()
-                .map(|name| join_path(&dest_text, name))
-                .collect();
-            if paths.is_empty() {
-                paths = prepared
-                    .sources
-                    .iter()
-                    .filter_map(|source| {
-                        Path::new(source)
-                            .file_name()
-                            .map(|name| join_path(&dest_text, &name.to_string_lossy()))
-                    })
-                    .collect();
-            }
-            if paths.is_empty() {
-                return;
-            }
-            let count = paths.len();
-            UndoEntry::new(
-                format!("复制 {count} 项"),
-                UndoAction::RemoveCopies { paths },
-                result.op_id,
-            )
+            let action = copy_action(op.collision, &prepared.sources, prepared.dest.as_deref(), copies);
+            UndoEntry::new(format!("复制 {} 项", prepared.sources.len()), action, result.op_id)
         }
         OpKind::Move => {
             let Some(dest) = prepared.dest.as_deref() else {
@@ -1099,6 +1102,7 @@ fn run_restore(shared: &Arc<Shared>, op_id: u64, items: Vec<(String, String)>) -
         elapsed_ms: started.elapsed().as_millis() as u64,
         error,
         target: folder.clone(),
+        affected_folders: parent_folders(items.iter().map(|(_, original)| original), None),
         folder,
         items: total,
         created: Vec::new(),
@@ -1215,7 +1219,76 @@ fn prepare(op: &Op) -> Result<Prepared, String> {
     })
 }
 
+// 带 FILE_FLAG_OPEN_REPARSE_POINT 打开末端对象，防止链接指向另一个文件。
+// 文件 ID、卷、时间和大小必须从同一个句柄读，不能分别按路径查询。
+fn copy_stamp(path: &str) -> Option<UndoCopyItem> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    };
+
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+        .ok()?;
+    let handle = HANDLE(file.as_raw_handle());
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    let mut basic = FILE_BASIC_INFO::default();
+    unsafe {
+        GetFileInformationByHandle(handle, &mut info).ok()?;
+        GetFileInformationByHandleEx(
+            handle,
+            FileBasicInfo,
+            (&mut basic as *mut FILE_BASIC_INFO).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        ).ok()?;
+    }
+    let file_id = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
+    if file_id == 0 || info.dwVolumeSerialNumber == 0 || basic.ChangeTime == 0
+        || info.nNumberOfLinks != 1
+        || basic.FileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT.0 | FILE_ATTRIBUTE_DIRECTORY.0) != 0
+    {
+        return None;
+    }
+    Some(UndoCopyItem {
+        path: path.to_owned(),
+        volume: info.dwVolumeSerialNumber,
+        file_id,
+        created: basic.CreationTime,
+        changed: basic.ChangeTime,
+        modified: basic.LastWriteTime,
+        bytes: ((info.nFileSizeHigh as u64) << 32) | info.nFileSizeLow as u64,
+    })
+}
+
+fn copy_action(
+    collision: Collision,
+    sources: &[String],
+    dest: Option<&Path>,
+    copies: Vec<UndoCopyItem>,
+) -> bosun_core::undo::UndoAction {
+    use bosun_core::undo::UndoAction;
+    let mut seen = std::collections::HashSet::new();
+    let complete = !copies.is_empty() && copies.len() == sources.len()
+        && copies.iter().all(|item| {
+            let path = Path::new(&item.path);
+            path.is_absolute() && path.parent() == dest && seen.insert((item.volume, item.file_id))
+        });
+    // 覆盖和手动冲突决策无法证明目标之前不存在。目录也可能新增内容。
+    if collision != Collision::Rename || !complete {
+        return UndoAction::Irreversible {
+            reason: "涉及覆盖、目录或无法确认新副本身份，已保留全部文件".into(),
+        };
+    }
+    UndoAction::RemoveCopies { items: copies }
+}
+
 struct Performed {
+    copies: Vec<UndoCopyItem>,
     completed: u32,
     failed: u32,
     aborted: bool,
@@ -1233,7 +1306,11 @@ fn perform(
     op: &Op,
     prepared: &Prepared,
     pre_abort: bool,
+    copies: Vec<UndoCopyItem>,
 ) -> Result<Performed, String> {
+    if copies.iter().any(|saved| copy_stamp(&saved.path).as_ref() != Some(saved)) {
+        return Err("副本已修改、替换或不可访问，已保留全部文件".into());
+    }
     if prepared.sources.is_empty() && prepared.folders.is_empty() {
         return Err("没有可执行的条目（源都不存在）".to_string());
     }
@@ -1249,6 +1326,7 @@ fn perform(
 
         let counters = Arc::new(SinkCounters::default());
         let sink = ProgressSink {
+            guarded: copies.into_iter().map(|item| (item.path.clone(), item)).collect(),
             shared: shared.clone(),
             op_id,
             kind: op.kind,
@@ -1322,7 +1400,9 @@ fn perform(
         } else {
             counters.bytes.load(Ordering::SeqCst)
         };
+        let copies = counters.copies.lock().map(|mut items| std::mem::take(&mut *items)).unwrap_or_default();
         Ok(Performed {
+            copies,
             completed,
             failed,
             aborted,
@@ -1431,7 +1511,7 @@ fn operation_flags(op: &Op) -> FILEOPERATION_FLAGS {
                 // 永久删除：不回收站、不提问、不出错误框。
                 flags |= FOF_NOCONFIRMATION.0 | FOF_NO_UI.0;
             } else {
-                flags |= FOF_ALLOWUNDO.0;
+                flags |= FOF_ALLOWUNDO.0 | windows::Win32::UI::Shell::FOFX_RECYCLEONDELETE.0;
                 // 回收站删除也要能自动化：确认框会卡住管道。
                 flags |= FOF_NO_UI.0;
             }
@@ -1465,7 +1545,30 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// 这次操作真正会变的目录。UI 只刷新它，不去枚举无关目录。
+/// 目录去重在工作线程做，大批量移动只需要刷新每个目录一次。
+fn parent_folders<'a>(
+    paths: impl Iterator<Item = &'a String>,
+    target: Option<&'a str>,
+) -> Arc<[String]> {
+    let mut folders = std::collections::BTreeSet::new();
+    if let Some(target) = target {
+        folders.insert(Path::new(target));
+    }
+    folders.extend(paths.filter_map(|path| Path::new(path).parent()));
+    folders
+        .into_iter()
+        .map(|folder| folder.to_string_lossy().into_owned())
+        .collect()
+}
+
+fn affected_folders(op: &Op, folder: &str) -> Arc<[String]> {
+    match op.kind {
+        OpKind::Move => parent_folders(op.items.iter(), Some(folder)),
+        OpKind::Delete | OpKind::Rename => parent_folders(op.items.iter(), None),
+        OpKind::Copy | OpKind::CreateFolder => Arc::from([folder.to_owned()]),
+    }
+}
+
 fn op_folder(op: &Op) -> String {
     match op.kind {
         OpKind::Copy | OpKind::Move => op.target.clone().unwrap_or_default(),
@@ -1509,6 +1612,7 @@ fn last_component(text: &str) -> String {
 
 #[implement(IFileOperationProgressSink)]
 struct ProgressSink {
+    guarded: HashMap<String, UndoCopyItem>,
     shared: Arc<Shared>,
     op_id: u64,
     /// 只有 Delete 需要区分（回收站条目要单独记）；其余种类不看它。
@@ -1711,6 +1815,17 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         hrcopy: HRESULT,
         psinewlycreated: windows::core::Ref<IShellItem>,
     ) -> windows::core::Result<()> {
+        // 只接受实际创建项的绝对解析名。显示名可能隐藏扩展名，源名也可能因冲突被改写。
+        if hrcopy.0 == 0 {
+            if let Some(stamp) = psinewlycreated.as_ref()
+                .and_then(item_parsing_name)
+                .and_then(|path| copy_stamp(&path))
+            {
+                if let Ok(mut copies) = self.counters.copies.lock() {
+                    copies.push(stamp);
+                }
+            }
+        }
         if self.post_item(hrcopy, psinewlycreated.as_ref()) {
             return Err(E_ABORT.into());
         }
@@ -1719,9 +1834,24 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
 
     fn PreDeleteItem(
         &self,
-        _dwflags: u32,
+        dwflags: u32,
         psiitem: windows::core::Ref<IShellItem>,
     ) -> windows::core::Result<()> {
+        // Shell 可能因回收站不可用再次请求永久删除。副本撤销必须拒绝这类回退，
+        // 并在每项实际处理前复核，覆盖前面几项执行期间的外部修改。
+        if !self.guarded.is_empty() {
+            let recycling = dwflags & windows::Win32::UI::Shell::TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 != 0;
+            let verified = psiitem.as_ref().and_then(item_parsing_name)
+                .and_then(|path| self.guarded.get(&path))
+                .is_some_and(|saved| copy_stamp(&saved.path).as_ref() == Some(saved));
+            if !recycling || !verified {
+                if let Ok(mut error) = self.counters.first_error.lock() {
+                    *error = Some("无法确认副本身份或无法回收，已停止撤销".into());
+                }
+                self.note_failure(E_ABORT);
+                return Err(E_ABORT.into());
+            }
+        }
         if let Some(item) = psiitem.as_ref() {
             if self.pre_item(item) {
                 return Err(E_ABORT.into());
@@ -2060,6 +2190,63 @@ fn walk_size(dir: &Path, budget: &mut usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_undo_requires_complete_unique_confirmed_destinations() {
+        use bosun_core::undo::UndoAction;
+        let files = vec![r"C:\source\a.txt".to_owned()];
+        let dest = Some(Path::new(r"C:\out"));
+        let stamp = UndoCopyItem {
+            path: r"C:\out\a - 副本.txt".into(),
+            volume: 1,
+            file_id: 22,
+            created: 10,
+            modified: 10,
+            changed: 10,
+            bytes: 10,
+        };
+        let copy = vec![stamp.clone()];
+        assert_eq!(
+            copy_action(Collision::Rename, &files, dest, copy.clone()),
+            UndoAction::RemoveCopies { items: copy.clone() },
+        );
+        for collision in [Collision::Overwrite, Collision::Ask] {
+            assert!(!copy_action(collision, &files, dest, copy.clone()).reversible());
+        }
+        assert!(!copy_action(Collision::Rename, &files, dest, vec![]).reversible());
+        assert!(!copy_action(Collision::Rename, &files, Some(Path::new(r"C:\elsewhere")), copy).reversible());
+        let pair = [files[0].clone(), files[0].clone()];
+        assert!(!copy_action(Collision::Rename, &pair, dest, vec![stamp.clone(), stamp]).reversible());
+    }
+
+    #[test]
+    fn move_refreshes_all_parents_but_copy_only_refreshes_destination() {
+        let sources = vec!["a/1".into(), "a/2".into(), "b/3".into()];
+        let moving = Op::move_to(sources.clone(), "c");
+        let copying = Op::copy(sources, "c");
+        assert_eq!(&*affected_folders(&moving, "c"), &["a", "b", "c"]);
+        assert_eq!(&*affected_folders(&copying, "c"), &["c"]);
+    }
+
+    #[test]
+    fn subscriber_keeps_results_beyond_recent_window() {
+        let shared = Shared {
+            state: Default::default(),
+            version: Default::default(),
+            abort_requests: Default::default(),
+            abort_bytes_seen: Default::default(),
+            transfer_reported: Default::default(),
+        };
+        let (tx, rx) = mpsc::channel();
+        shared.lock().subscribers.push(tx);
+        for op_id in 1..=RECENT_LIMIT as u64 + 2 {
+            shared.finish(OpResult { op_id, ok: true, ..Default::default() });
+        }
+        assert_eq!(shared.snapshot().recent.len(), RECENT_LIMIT);
+        let ids: Vec<_> = rx.try_iter().map(|result| result.op_id).collect();
+        assert_eq!(ids, (1..=RECENT_LIMIT as u64 + 2).collect::<Vec<_>>());
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn collision_names_match_explorer() {

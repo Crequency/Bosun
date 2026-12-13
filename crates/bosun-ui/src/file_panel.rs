@@ -48,6 +48,13 @@ use crate::icons::{self, IconSpec, IconState};
 use crate::root::RootView;
 use crate::theme;
 
+#[path = "file_menu.rs"]
+pub(crate) mod file_menu;
+#[path = "split_band.rs"]
+pub(crate) mod split_band;
+#[path = "address_bar.rs"]
+mod address_bar;
+
 // ---- 交互常量：全部来自 Qt 版 FilePane.qml / PaneArea.qml ----
 
 /// 框选起手阈值（DIP）：Qt `PaneArea.bandThreshold = 4`。
@@ -361,11 +368,7 @@ pub struct RowChrome {
     pub accent_bar: Rgba,
 }
 
-/// 行底色 + 左侧竖条，对齐 Qt 委托里的两个 Rectangle。
-///
-/// - 选中：活动窗格 `#2f4d76`、非活动 `#3a3a3a`；
-/// - 未选中但悬停：`#242424`；
-/// - 竖条只在"选中 && 活动窗格"时是 `#4c9aff`（Qt 两个条件都带 `pane.activePane`）。
+/// 当前窗格内的选择用强调条标识，非活动窗格仅保留中性底色。
 pub fn row_chrome(selected: bool, hovered: bool, pane_active: bool) -> RowChrome {
     let background = if selected {
         if pane_active {
@@ -715,6 +718,23 @@ pub fn band_rows(
     (first, last)
 }
 
+fn band_columns(x0: f32, x1: f32, cell_width: f32, cols: usize) -> std::ops::Range<usize> {
+    // 右边界半开。框刚进入另一窗格时，只该选中第一列。
+    let start = (x0 / cell_width).floor().max(0.0) as usize;
+    let end = (x1 / cell_width).ceil() as usize;
+    start..end.min(cols)
+}
+
+fn detail_band_rows(top: f32, height: f32, scroll: f32, count: usize) -> Option<(usize, usize)> {
+    let content_top = top + scroll;
+    if count == 0 || height <= 0.0 || content_top >= count as f32 * theme::ROW_HEIGHT
+        || content_top + height <= 0.0
+    {
+        return None;
+    }
+    Some(band_rows(top, height, scroll, theme::ROW_HEIGHT, count))
+}
+
 impl BandDrag {
     /// 内容坐标 → 屏幕（列表局部）矩形。每次用当前滚动量现算，锚点因此不会漂。
     fn screen_rect(&self, scroll: f32) -> (f32, f32, f32, f32) {
@@ -769,14 +789,14 @@ pub(crate) enum MouseUpOutcome {
 ///
 /// 之所以和"什么时候弹"分开：TrackPopupMenuEx 自带模态消息循环，不能就在 GPUI 的
 /// mouse_up 监听里调用——那时 AppCell 还处于借用中，模态循环里到达的消息会被丢掉。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuRequest {
     pub target: MenuTarget,
     /// Shift + 右键 = 经典"打开方式/发送到"（Shell 的 CMF_EXTENDEDVERBS）。
     pub shift: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuTarget {
     /// 右键落在选中行上：Shell 用多选 PIDL 一次性构造菜单。
     Selection(Vec<String>),
@@ -898,7 +918,9 @@ pub struct FilePanel {
     pub model: DirModel,
     pub scroll: UniformListScrollHandle,
     pub list_focus: FocusHandle,
-    pub filter_focus: FocusHandle,
+    search_editor: Option<(gpui::Entity<address_bar::Editor>, gpui::Subscription)>,
+    search_open: bool,
+    address: Option<gpui::Entity<address_bar::Editor>>,
     filter_text: String,
     view_mode: &'static str,
     /// 缩放档位（真值）：view_mode 由它派生，尺寸也由它派生。
@@ -976,15 +998,10 @@ pub struct FilePanel {
     io_progress: Option<Progress>,
     /// 上次看到的队列版本号：变了才重建浮层与状态栏文案。
     io_version: u64,
-    /// 已经写进状态栏的结果 opId，避免同一条结果被重复播报。
-    io_seen_result: u64,
     /// F2 的重命名输入浮层（None = 没有浮层）。
     rename_box: Option<RenameBox>,
     /// Shift+Delete 的确认浮层（默认焦点在"取消"）。
     confirm_delete: Option<ConfirmDelete>,
-    /// 刚发起、还没等到队列结果的撤销描述：结果落地时用它播报"已撤销：…"，
-    /// 而不是被操作本身的"已删除 3 项"顶掉。
-    pending_undo: Option<String>,
     pub dirty: bool,
     /// 页签元数据。活动页签的实时状态以本结构为准（location/view/scroll/selection/sort），
     /// 非活动页签只在这里保存快照，切回去时重新载入。
@@ -1025,7 +1042,9 @@ impl FilePanel {
             model: DirModel::new(init.show_hidden, init.sort),
             scroll: UniformListScrollHandle::new(),
             list_focus: cx.focus_handle(),
-            filter_focus: cx.focus_handle(),
+            search_editor: None,
+            search_open: false,
+            address: None,
             filter_text: String::new(),
             view_mode,
             zoom_level,
@@ -1087,10 +1106,8 @@ impl FilePanel {
             drag_item_count: 0,
             io_progress: None,
             io_version: 0,
-            io_seen_result: 0,
             rename_box: None,
             confirm_delete: None,
-            pending_undo: None,
             dirty: false,
             tabs,
             active_tab,
@@ -1120,6 +1137,16 @@ impl FilePanel {
     // ---- 载入 ----
 
     fn begin_load(&mut self, location: &Location) {
+        self.address = None;
+        self.search_editor = None;
+        self.search_open = false;
+        self.filter_text.clear();
+        self.filter_focused = false;
+        // 切到虚拟页时也要结束手势，旧列表的下标不能留给下一次导航。
+        self.band = None;
+        // 导航和后台刷新都会替换模型，旧对话框里的路径不能继续生效。
+        self.confirm_delete = None;
+        self.rename_box = None;
         let Location::Fs(path) = location else {
             // 虚拟位置（thispc: / recycle:）没有目录可枚举：清空列表模型，
             // 由 render_pane 换成对应的页面；它们的后台数据在主线程的 poll 里预热。
@@ -1144,7 +1171,6 @@ impl FilePanel {
         self.restore_selection.clear();
         self.restore_scroll = None;
         self.pending_scroll_apply = None;
-        self.band = None;
         // 旧目录的图标还在排队时结果已经没有意义；作废掉，别让它们占住 4 个线程。
         self.icons.abandon();
         self.loader = Some(spawn_loader(path.clone()));
@@ -1347,6 +1373,21 @@ impl FilePanel {
 
     /// 把活动页签的实时状态写回 `tabs`。保存会话、切页签、关页签之前都要先走它：
     /// 同一份状态只能有一个真值来源（活动页签是实时结构，其余是快照）。
+    pub(crate) fn remove_tab_for_move(&mut self, index: usize, cx: &mut Context<RootView>) -> Option<TabState> {
+        if index >= self.tabs.len() { return None; }
+        self.sync_active_tab();
+        let tab = self.tabs[index].clone();
+        if self.tabs.len() > 1 { self.close_tab(index, cx); }
+        Some(tab)
+    }
+
+    pub(crate) fn receive_tab(&mut self, tab: TabState, cx: &mut Context<RootView>) {
+        self.sync_active_tab();
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
+        self.apply_active_tab(cx);
+    }
+
     fn sync_active_tab(&mut self) {
         let spec = self.model.sort_spec();
         let scroll = self.scroll_offset().max(0.0) as f64;
@@ -1768,6 +1809,14 @@ impl FilePanel {
     }
 
     pub fn set_filter(&mut self, text: &str, cx: &mut Context<RootView>) {
+        if let Some((editor, _)) = &self.search_editor {
+            editor.update(cx, |editor, _| editor.set_search_text(text));
+        }
+        self.apply_search_text(text, cx);
+    }
+
+    fn apply_search_text(&mut self, text: &str, cx: &mut Context<RootView>) {
+        if self.filter_text == text { return; }
         self.filter_text = text.to_string();
         self.model.set_filter(text);
         self.set_scroll_offset(0.0);
@@ -1813,6 +1862,7 @@ impl FilePanel {
 
     /// Ctrl+F 之后立刻把 filterFocused 标记置位：state 探针可能早于下一帧被读。
     pub(crate) fn mark_filter_focused(&mut self) {
+        self.search_open = true;
         self.filter_focused = true;
     }
 
@@ -2108,6 +2158,10 @@ impl FilePanel {
         self.dirty = true;
     }
 
+    pub(crate) fn drag_scrollbar_pointer(&mut self, point: Point<Pixels>) {
+        self.scrollbar_drag_to(self.scrollbar_local_y(point));
+    }
+
     pub fn scrollbar_release(&mut self) {
         if self.scrollbar.dragging {
             self.scrollbar.dragging = false;
@@ -2351,12 +2405,10 @@ impl FilePanel {
             row_height,
             self.icon_rows(),
         );
-        let col0 = (x0 / cell_width).floor().max(0.0) as usize;
-        // 右边界是半开的传统口径：向右拖到某列边界外不算多选一列，与 Explorer 一致。
-        let col1 = (x1 / cell_width).ceil() as usize;
+        let columns = band_columns(x0, x1, cell_width, cols);
         let mut cells = Vec::new();
         for row in row0..=row1 {
-            for col in col0..=col1.min(cols - 1) {
+            for col in columns.clone() {
                 let index = row * cols + col;
                 if index < count {
                     cells.push(index as u32);
@@ -2366,36 +2418,28 @@ impl FilePanel {
         cells
     }
 
-    fn apply_band(&mut self, rect: (f32, f32, f32, f32), prev: Option<(usize, usize)>, base: &HashSet<u32>) {
-        // 空白区起手往下拖时，矩形可能整个落在最后一行之下；按行号钳制会把
-        // "什么都没框到"变成"选中最后一行"。先判断与内容有无交集。
-        if self.view_mode != "icons" {
-            let count = self.model.row_count();
-            let content_top = rect.1 + self.scroll_offset();
-            let content_height = count as f32 * theme::ROW_HEIGHT;
-            let no_overlap = count == 0
-                || rect.3 <= 0.0
-                || content_top >= content_height
-                || content_top + rect.3 <= 0.0;
-            if no_overlap {
-                self.model.set_selection_base(base);
-                return;
-            }
-        }
-
+    fn apply_band(
+        &mut self,
+        rect: (f32, f32, f32, f32),
+        prev: Option<(usize, usize)>,
+        base: &HashSet<u32>,
+    ) -> Option<(usize, usize)> {
         if self.view_mode == "icons" {
-            let mut indices = self.band_cells(rect);
-            let mut model_indices = Vec::with_capacity(indices.len());
-            for index in indices.drain(..) {
-                if let Some(model_index) = self.model.entry_index_at(index as usize) {
-                    model_indices.push(model_index);
-                }
-            }
+            let model_indices: Vec<_> = self.band_cells(rect).into_iter()
+                .filter_map(|index| self.model.entry_index_at(index as usize))
+                .collect();
             self.model.select_band_indices(&model_indices, base);
-        } else {
-            let (first, last) = self.band_row_range(rect);
-            self.model.apply_band_range(first, last, base, prev);
+            return None;
         }
+        let Some((first, last)) =
+            detail_band_rows(rect.1, rect.3, self.scroll_offset(), self.model.row_count())
+        else {
+            // 空白帧必须忘掉前一次区间。否则向上拖回内容时增量计算会跳过最后一行。
+            self.model.set_selection_base(base);
+            return None;
+        };
+        self.model.apply_band_range(first, last, base, prev);
+        Some((first, last))
     }
 
     // ---- 鼠标 / 键盘事件 ----
@@ -2597,19 +2641,13 @@ impl FilePanel {
     /// 不碰 Context 的那一半：自动滚动节拍器在定时器回调里没有 GPUI Context 可借。
     /// 返回是否真的重算过（没有框选时什么都不做）。
     fn refresh_band_geometry(&mut self) -> bool {
-        let scroll = self.scroll_offset();
-        let Some((rect, base, prev)) = self.band.as_ref().map(|band| {
-            (band.screen_rect(scroll), band.base.clone(), band.prev)
-        }) else {
+        // 临时取出手势，避免 Ctrl 框选每一帧都复制整份基线。
+        let Some(mut band) = self.band.take() else {
             return false;
         };
-        self.apply_band(rect, prev, &base);
-        let (first, last) = self.band_row_range(rect);
-        if let Some(band) = self.band.as_mut() {
-            band.prev = Some((first, last));
-            // 同一个 rect 同时喂给选择集与渲染层：两边不可能再各算一次而分叉。
-            band.rect = rect;
-        }
+        band.rect = band.screen_rect(self.scroll_offset());
+        band.prev = self.apply_band(band.rect, band.prev, &band.base);
+        self.band = Some(band);
         true
     }
 
@@ -2791,8 +2829,8 @@ impl FilePanel {
             self.model.select_only(row);
             self.dirty = true;
         }
-        self.drag_item_count = self.model.selected_count();
         let paths = self.model.selected_paths(usize::MAX);
+        self.drag_item_count = paths.len();
         if paths.is_empty() {
             None
         } else {
@@ -2861,47 +2899,30 @@ impl FilePanel {
         cx.notify();
     }
 
-    /// 轮询 IFileOperation 队列：更新浮层进度，并在结果落地时写一句状态栏。
-    /// 返回"队列还忙不忙"，主循环据此把刷新间隔从 200ms 提到 15ms。
-    pub fn poll_file_ops(&mut self, cx: &mut Context<RootView>) -> bool {
-        let snapshot = file_ops::snapshot();
-        if snapshot.version != self.io_version {
-            self.io_version = snapshot.version;
-            self.io_progress = snapshot.running.clone();
-            if let Some(result) = snapshot.recent.last() {
-                if result.op_id > self.io_seen_result {
-                    self.io_seen_result = result.op_id;
-                    // 撤销的播报优先：用户刚按了 Ctrl+Z，看到的却是"已删除 3 项"，
-                    // 只会以为撤销没生效。等队列真闲下来再播报，多目标撤销才不会半句话。
-                    let undo_note = if snapshot.idle() {
-                        self.pending_undo.take()
-                    } else {
-                        None
-                    };
-                    self.status_message = Some(match undo_note {
-                        Some(description) if result.ok => {
-                            bosun_core::undo::undo_status(&description)
-                        }
-                        Some(description) => format!(
-                            "撤销失败：{description}（{}）",
-                            result
-                                .error
-                                .clone()
-                                .unwrap_or_else(|| format!("{} 项未完成", result.failed))
-                        ),
-                        None => file_op_status(result),
-                    });
-                    // 只有真的动了当前目录才重新枚举：10 万项目录的枚举不该被无关操作触发。
-                    if self.target_is_current(&result.folder)
-                        && (result.completed > 0 || result.cancelled)
-                    {
-                        self.refresh_from_shell(cx);
-                    }
-                }
-            }
+    /// 同一轮可能有多个操作涉及当前窗格，合并为一次目录枚举。
+    pub(crate) fn poll_file_ops(
+        &mut self,
+        version: u64,
+        progress: &Option<Progress>,
+        results: &[OpResult],
+        cx: &mut Context<RootView>,
+    ) {
+        if version != self.io_version {
+            self.io_version = version;
+            self.io_progress = progress.clone();
             cx.notify();
         }
-        !snapshot.idle()
+        if results
+            .iter()
+            .flat_map(|r| r.affected_folders.iter())
+            .any(|dir| self.target_is_current(dir))
+        {
+            self.refresh_from_shell(cx);
+        }
+    }
+
+    pub(crate) fn set_queue_status(&mut self, status: String) {
+        self.status_message = Some(status);
     }
 
     /// 队列里还有活（含排队未开始的），主循环用它决定轮询频率。
@@ -3034,24 +3055,6 @@ impl FilePanel {
     /// 右键松开：弹原生菜单。
     ///
     /// 用 mouse_up 而不是 mouse_down：菜单的模态循环会先吃掉紧随的按键松开事件，
-    /// 那一下会被当成"在菜单第一项上松开"从而误执行默认项（Qt 线踩过这个坑）。
-    fn list_right_mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<RootView>) {
-        let target = if self.model.selected_count() > 0 {
-            "selection"
-        } else {
-            "background"
-        };
-        let request = match self.menu_request(target, event.modifiers.shift) {
-            Ok(request) => request,
-            Err(err) => {
-                eprintln!("[bosun] {err}");
-                return;
-            }
-        };
-        let at = bosun_win::context_menu::cursor_screen_position();
-        self.request_menu(request, at, cx);
-    }
-
     /// 排队弹菜单，并在"App 没被借用"的时刻真正调用 TrackPopupMenuEx。
     fn request_menu(
         &mut self,
@@ -3113,6 +3116,7 @@ impl FilePanel {
         self.begin_load(&location);
         // begin_load 会清空过滤并重置模型；批次到达时 append 只认模型自己的 filter。
         self.filter_text = filter.clone();
+        self.search_open = !filter.is_empty();
         self.model.set_filter(&filter);
         self.restore_selection = selected;
         self.restore_scroll = (scroll > 0.0).then_some(scroll);
@@ -3130,7 +3134,7 @@ impl FilePanel {
         // 宽度刻意给 0：验收要求"纯垂直拖动也能选中整行"，这就是那个场景。
         let rect = (0.0, y, 0.0, span);
         let base = self.model.selection_snapshot();
-        self.apply_band(rect, None, &base);
+        let _ = self.apply_band(rect, None, &base);
         let (first, last) = self.band_row_range(rect);
         self.dirty = true;
         cx.notify();
@@ -3240,45 +3244,104 @@ impl FilePanel {
         report
     }
 
-    pub(crate) fn filter_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<RootView>) {
-        let mut handled = true;
-        match event.keystroke.key.as_str() {
-            "backspace" => {
-                self.filter_text.pop();
-                self.apply_filter_now(cx);
+    fn search_editor(&mut self, pid: &str, cx: &mut Context<RootView>) -> gpui::Entity<address_bar::Editor> {
+        if let Some((editor, _)) = &self.search_editor {
+            return editor.clone();
+        }
+        use gpui::AppContext;
+        let editor = cx.new(|_| address_bar::Editor::search(self.list_focus.clone(), &self.filter_text));
+        let pane = pid.to_string();
+        let observer = cx.observe(&editor, move |root, editor, cx| {
+            let Some(panel) = root.panes.get_mut(&pane) else { return };
+            let Some((current, _)) = &panel.search_editor else { return };
+            if current.entity_id() == editor.entity_id() {
+                panel.sync_search_editor(cx);
             }
-            "escape" => {
-                self.filter_text.clear();
-                self.apply_filter_now(cx);
-                window.focus(&self.list_focus, cx);
+        });
+        self.search_editor = Some((editor.clone(), observer));
+        editor
+    }
+
+    fn sync_search_editor(&mut self, cx: &mut Context<RootView>) {
+        if let Some((editor, _)) = &self.search_editor {
+            let cancelled = editor.update(cx, |editor, _| editor.take_search_cancelled());
+            if cancelled {
+                self.search_open = false;
+                self.filter_focused = false;
+                self.apply_search_text("", cx);
+                cx.notify();
+                return;
             }
-            "enter" => {
-                window.focus(&self.list_focus, cx);
+            let text = editor.read(cx).committed_search_text().map(str::to_string);
+            if let Some(text) = text {
+                if !text.is_empty() {
+                    self.mark_filter_focused();
+                }
+                self.apply_search_text(&text, cx);
+            } else {
+                self.mark_filter_focused();
             }
-            _ => {
-                let modifiers = event.keystroke.modifiers;
-                match event.keystroke.key_char.as_ref() {
-                    Some(text) if !modifiers.control && !modifiers.alt && text != "\u{7f}" => {
-                        self.filter_text.push_str(text);
-                        self.apply_filter_now(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn list_key_down(&mut self, event: &KeyDownEvent, probe: bool, window: &mut Window, cx: &mut Context<RootView>) -> bool {
+        let stroke = &event.keystroke;
+        if self.confirm_delete.is_some() || self.rename_box.is_some() || self.path.is_none() {
+            return self.key_down(event, cx);
+        }
+        if stroke.key == "escape" && (self.search_open || !self.filter_text.is_empty()) {
+            self.search_open = false;
+            self.filter_focused = false;
+            self.set_filter("", cx);
+            window.notify_text_input_changed(&self.list_focus);
+            cx.stop_propagation();
+            cx.notify();
+            return true;
+        }
+        if let Some((editor, _)) = &self.search_editor {
+            let editor = editor.clone();
+            if editor.read(cx).has_composition() {
+                cx.stop_propagation();
+                return true;
+            }
+            let typed = stroke.key_char.as_deref().filter(|text| {
+                !stroke.modifiers.control && !stroke.modifiers.alt && !stroke.modifiers.platform
+                    && !text.is_empty() && text.chars().all(|ch| !ch.is_control())
+            });
+            if self.search_open || (probe && typed.is_some()) {
+                let inserted = if probe { typed } else { None };
+                let handled = editor.update(cx, |editor, cx| {
+                    let handled = editor.search_key(&stroke.key, stroke.modifiers, inserted);
+                    if matches!(handled, Ok(true)) {
+                        cx.notify();
                     }
-                    _ => handled = false,
+                    handled
+                });
+                match handled {
+                    Ok(true) => {
+                        self.sync_search_editor(cx);
+                        window.notify_text_input_changed(&self.list_focus);
+                        cx.stop_propagation();
+                        return true;
+                    }
+                    Err(err) => {
+                        self.status_message = Some(err);
+                        cx.stop_propagation();
+                        cx.notify();
+                        return true;
+                    }
+                    Ok(false) => {}
                 }
             }
+            // Windows 的普通文本与 IME 结果走 InputHandler，同一字符无需在 KeyDown 重放。
+            if typed.is_some() && !probe {
+                return false;
+            }
         }
-        if handled {
-            cx.stop_propagation();
-        }
+        self.key_down(event, cx)
     }
 
-    fn apply_filter_now(&mut self, cx: &mut Context<RootView>) {
-        let text = self.filter_text.clone();
-        self.model.set_filter(&text);
-        self.set_scroll_offset(0.0);
-        cx.notify();
-    }
-
-    /// 列表上的键盘。返回是否消费了按键。
     pub fn key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<RootView>) -> bool {
         let key = event.keystroke.key.to_ascii_lowercase();
         let modifiers = event.keystroke.modifiers;
@@ -3404,17 +3467,9 @@ impl FilePanel {
 
     // ---- M2c：撤销栈 / 剪贴板 / 日常快捷键 ----
 
-    /// 快捷键作用于谁：选中集优先，没有选中时退到光标所在行（Explorer 的 Delete 同理）。
+    /// 焦点可以停在取消选中的行上。文件操作只能使用当前可见的明确选择。
     fn action_paths(&self) -> Vec<String> {
-        let selected = self.model.selected_paths(usize::MAX);
-        if !selected.is_empty() {
-            return selected;
-        }
-        self.model
-            .current_row()
-            .and_then(|row| self.model.entry_at(row))
-            .map(|entry| vec![entry.path.to_string()])
-            .unwrap_or_default()
+        self.model.selected_paths(usize::MAX)
     }
 
     /// Delete：进回收站，退路是 Ctrl+Z。
@@ -3430,7 +3485,7 @@ impl FilePanel {
         }
         let count = paths.len();
         self.status_message = Some(match file_ops::submit(file_ops::Op::delete(paths, false)) {
-            Ok(_) => format!("已删除 {count} 项到回收站 · Ctrl+Z 可还原"),
+            Ok(_) => format!("删除 {count} 项已加入队列"),
             Err(err) => format!("删除失败：{err}"),
         });
         cx.notify();
@@ -3487,7 +3542,7 @@ impl FilePanel {
         self.status_message =
             Some(
                 match file_ops::submit(file_ops::Op::delete(paths, true)) {
-                    Ok(_) => format!("正在永久删除 {count} 项（不可恢复，无法从回收站还原）"),
+                    Ok(_) => format!("永久删除 {count} 项已加入队列（无法还原）"),
                     Err(err) => format!("永久删除失败：{err}"),
                 },
             );
@@ -3527,16 +3582,18 @@ impl FilePanel {
         };
         if confirm.cancel_focused {
             self.status_message = Some("已取消删除".to_string());
+        } else if self.action_paths() != confirm.paths {
+            self.status_message = Some("选择已变化，已取消删除".to_string());
         } else {
             let count = confirm.paths.len();
             self.status_message = Some(if confirm.permanent {
                 match file_ops::submit(file_ops::Op::delete(confirm.paths, true)) {
-                    Ok(_) => format!("正在永久删除 {count} 项（不可恢复，无法从回收站还原）"),
+                    Ok(_) => format!("永久删除 {count} 项已加入队列（无法还原）"),
                     Err(err) => format!("永久删除失败：{err}"),
                 }
             } else {
                 match file_ops::submit(file_ops::Op::delete(confirm.paths, false)) {
-                    Ok(_) => format!("已删除 {count} 项到回收站 · Ctrl+Z 可还原"),
+                    Ok(_) => format!("删除 {count} 项已加入队列"),
                     Err(err) => format!("删除失败：{err}"),
                 }
             });
@@ -3628,7 +3685,7 @@ impl FilePanel {
             return format!("重命名失败：名字里有非法字符（{name}）");
         }
         match file_ops::submit(file_ops::Op::rename(rename.path.clone(), name.clone())) {
-            Ok(_) => format!("正在重命名为 {name}"),
+            Ok(_) => format!("重命名已加入队列：{name}"),
             Err(err) => format!("重命名失败：{err}"),
         }
     }
@@ -3651,15 +3708,16 @@ impl FilePanel {
         }
     }
 
-    /// Ctrl+Z。UI 侧**不等**队列（主线程一秒都不能停）：先出栈提交，
-    /// 结果落地时由 poll_file_ops 把 pending_undo 播报成"已撤销：…"。
+    /// 撤销可能跨多个目录和任务。由窗口持有对应的编号，关闭发起窗格后仍能收到结果。
     fn undo_step(&mut self, cx: &mut Context<RootView>) {
         let outcome = undo_ops::undo_submit();
         if outcome.pending {
-            self.pending_undo = Some(outcome.description.clone());
-            self.status_message = Some(format!("正在撤销：{}", outcome.description));
+            self.status_message = Some(format!("撤销已加入队列：{}", outcome.description));
+            let root = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = root.update(cx, |view, _| view.pending_undo.push(outcome));
+            });
         } else {
-            self.pending_undo = None;
             self.status_message = Some(outcome.status());
         }
         self.dirty = true;
@@ -3715,7 +3773,7 @@ impl FilePanel {
         } else {
             "复制"
         };
-        self.status_message = Some(format!("已粘贴 {count} 项（{verb}自剪贴板）"));
+        self.status_message = Some(format!("粘贴 {count} 项已加入队列（{verb}自剪贴板）"));
         self.dirty = true;
         cx.notify();
         Ok(PasteReport {
@@ -3739,7 +3797,7 @@ impl FilePanel {
         let target = Path::new(&dir).join(&name);
         let outcome = file_ops::submit(file_ops::Op::create_folder(dir, name.clone()));
         self.status_message = Some(match &outcome {
-            Ok(_) => format!("已新建文件夹：{name}"),
+            Ok(_) => format!("新建文件夹已加入队列：{name}"),
             Err(err) => format!("新建文件夹失败：{err}"),
         });
         self.dirty = true;
@@ -3796,13 +3854,42 @@ fn unique_folder_name(dir: &Path, base: &str) -> String {
     candidate
 }
 
-/// 状态栏文案：IFileOperation 一条操作的结果（成功/取消/失败 + 耗时 + 真实落成的名字）。
-fn file_op_status(result: &OpResult) -> String {
-    let verb = file_ops::OpKind::parse(&result.kind)
-        .map(|kind| kind.verb_cn())
-        .unwrap_or("操作");
+/// 多步撤销只在所有编号都有结果时播报一次。无关任务不能改变撤销的成败。
+pub(crate) fn queue_status(
+    pending: &mut Vec<undo_ops::UndoOutcome>,
+    result: &OpResult,
+) -> Option<(String, bool)> {
+    let Some(index) = pending.iter().position(|u| u.op_ids.contains(&result.op_id)) else {
+        return Some((file_op_status(result), result.ok && !result.cancelled));
+    };
+    let undo = &mut pending[index];
+    undo.op_ids.retain(|id| *id != result.op_id);
+    if (!result.ok || result.cancelled) && undo.error.is_none() {
+        undo.error = Some(file_op_status(result));
+    }
+    if !undo.op_ids.is_empty() {
+        return None;
+    }
+    let undo = pending.swap_remove(index);
+    match undo.error {
+        Some(error) => Some((format!("撤销未完成：{}（{error}）", undo.description), false)),
+        None => Some((bosun_core::undo::undo_status(&undo.description), true)),
+    }
+}
+
+pub(crate) fn file_op_status(result: &OpResult) -> String {
+    let verb = if result.kind == "restore" {
+        "还原"
+    } else {
+        file_ops::OpKind::parse(&result.kind)
+            .map(|kind| kind.verb_cn())
+            .unwrap_or("操作")
+    };
     if result.cancelled {
-        return format!("{verb}已取消（完成 {} 项）", result.completed);
+        return format!(
+            "{verb}已取消（完成 {} 项，失败 {} 项）",
+            result.completed, result.failed
+        );
     }
     if result.ok {
         let mut text = format!("已{verb} {} 项 · {} ms", result.completed, result.elapsed_ms);
@@ -3814,9 +3901,66 @@ fn file_op_status(result: &OpResult) -> String {
         }
         return text;
     }
-    match &result.error {
-        Some(error) => format!("{verb}失败：{error}"),
-        None => format!("{verb}失败（{} 项未完成）", result.failed),
+    let state = if result.completed > 0 { "部分完成" } else { "失败" };
+    let mut text = format!("{verb}{state}（完成 {} 项", result.completed);
+    if result.failed > 0 {
+        text.push_str(&format!("，失败 {} 项", result.failed));
+    }
+    text.push('）');
+    if let Some(error) = &result.error {
+        text.push_str(" · ");
+        text.push_str(error);
+    }
+    text
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::*;
+
+    fn result(op_id: u64) -> OpResult {
+        OpResult {
+            op_id,
+            kind: "move".into(),
+            ok: true,
+            completed: 1,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn undo_waits_for_its_ids_and_preserves_early_failure() {
+        let mut pending = vec![undo_ops::UndoOutcome {
+            op_ids: vec![1, 3],
+            description: "移动".into(),
+            ..Default::default()
+        }];
+        let failed = OpResult {
+            ok: false,
+            failed: 1,
+            error: Some("权限不足".into()),
+            ..result(1)
+        };
+        assert!(queue_status(&mut pending, &failed).is_none());
+        let (message, ok) = queue_status(&mut pending, &result(2)).unwrap();
+        assert!(ok && !message.contains("撤销"));
+        let (message, ok) = queue_status(&mut pending, &result(3)).unwrap();
+        assert!(!ok && message.contains("部分完成") && message.contains("权限不足"));
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn overlapping_undos_and_cancellation_are_independent() {
+        let mut pending: Vec<_> = [1, 2].into_iter().map(|id| undo_ops::UndoOutcome {
+            op_ids: vec![id],
+            description: format!("任务 {id}"),
+            ..Default::default()
+        }).collect();
+        let cancelled = OpResult { cancelled: true, ok: false, ..result(2) };
+        let (message, ok) = queue_status(&mut pending, &cancelled).unwrap();
+        assert!(!ok && message.contains("任务 2") && message.contains("已取消"));
+        let (message, ok) = queue_status(&mut pending, &result(1)).unwrap();
+        assert!(ok && message.contains("已撤销") && message.contains("任务 1"));
     }
 }
 
@@ -3955,6 +4099,14 @@ impl RootView {
         is_dir: bool,
         cx: &mut Context<RootView>,
     ) -> AnyElement {
+        if is_dir {
+            let panel = self.panel_mut_for(pid);
+            let pixels = IconVariant::Small.pixels(panel.icon_scale);
+            if let Some(image) = panel.icons.custom_folder(&spec.path, pixels, spec.modified) {
+                return div().w(px(16.)).h(px(16.)).flex_shrink_0().mx(px(4.))
+                    .child(icons::icon_element(image, 16.)).into_any_element();
+            }
+        }
         let choice = file_icons::match_icon(name, &spec.extension, is_dir, false);
         if choice.source != file_icons::MatchSource::Shell {
             if let Some(icon) = self.material_icon(pid, choice.icon, 16.0, cx) {
@@ -3997,6 +4149,14 @@ impl RootView {
         cx: &mut Context<RootView>,
     ) -> AnyElement {
         let size = self.panel_for(pid).icon_size.max(8.0);
+        if is_dir {
+            let panel = self.panel_mut_for(pid);
+            let pixels = (size * panel.icon_scale).round() as u32;
+            if let Some(image) = panel.icons.custom_folder(&spec.path, pixels.max(1), spec.modified) {
+                return div().w(px(size)).h(px(size)).flex_shrink_0()
+                    .child(icons::icon_element(image, size)).into_any_element();
+            }
+        }
         let choice = file_icons::match_icon(name, &spec.extension, is_dir, false);
         let content_preview = !is_dir && file_icons::has_content_preview(&spec.extension);
         if !content_preview && choice.source != file_icons::MatchSource::Shell {
@@ -4053,9 +4213,10 @@ fn render_virtual_pane(
     location: &str,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
-    let mica = root.mica();
     let pid_key = SharedString::from(pid);
     let tab_bar = render_tab_bar(root, pid, cx);
+    let address = root.panel_for(pid).address.as_ref()
+        .map(|_| address_bar::standalone(root, pid, cx));
     let body = if location.starts_with("thispc:") {
         crate::this_pc_view::render(root, cx)
     } else {
@@ -4071,7 +4232,7 @@ fn render_virtual_pane(
         .flex()
         .flex_col()
         .overflow_hidden()
-        .bg(theme::panel_background(mica))
+        .track_focus(&root.panel_for(pid).list_focus)
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |root, _event: &MouseDownEvent, _window, cx| {
@@ -4079,6 +4240,7 @@ fn render_virtual_pane(
             }),
         )
         .child(tab_bar)
+        .children(address)
         .child(body)
         .into_any_element()
 }
@@ -4095,6 +4257,7 @@ pub fn render_pane(
     window: &mut Window,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
+    root.panel_mut_for(pid).dismiss_blurred_address(window, cx);
     // 非文件系统的位置（此电脑 / 回收站）走另一条渲染路径：没有工具条/列标题/列表，
     // 也没有枚举器 —— 它们的页面本身就是内容。
     let location = root.panel_for(pid).location.clone();
@@ -4142,14 +4305,13 @@ pub fn render_pane(
                 zoom_anchor_offset(anchor, panel.icon_cols, panel.icon_cell_height, viewport);
             panel.set_scroll_offset(offset);
         }
-        filter_focused = panel.filter_focus.is_focused(window);
+        filter_focused = panel.search_open && panel.list_focus.is_focused(window);
         panel.filter_focused = filter_focused;
     }
 
     let pid_key = SharedString::from(pid);
     let scroll = root.panel_for(pid).scroll.clone();
     let list_focus = root.panel_for(pid).list_focus.clone();
-    let filter_focus = root.panel_for(pid).filter_focus.clone();
     let bounds_handle = root.panel_for(pid).list_bounds.clone();
 
     let view_mode = root.panel_for(pid).view_mode;
@@ -4157,13 +4319,36 @@ pub fn render_pane(
     let sort_spec = root.panel_for(pid).model.sort_spec();
     let row_count = root.panel_for(pid).model.row_count();
     let loading = root.panel_for(pid).is_loading();
-    let narrow = rect.width < 520.0;
-
     let tab_bar = render_tab_bar(root, pid, cx);
-    let toolbar = render_toolbar(root, pid, narrow, &filter_focus, filter_focused, cx);
+    let toolbar = render_toolbar(root, pid, rect.width, cx);
+    let panel = root.panel_mut_for(pid);
+    let can_search = panel.path.is_some() && panel.confirm_delete.is_none() && panel.rename_box.is_none();
+    let search_visible = panel.search_open || !panel.filter_text.is_empty();
+    let editor = can_search.then(|| panel.search_editor(pid, cx));
+    let filter = if search_visible {
+        editor.clone().map(|editor| render_filter(root, pid, editor, filter_focused, cx))
+    } else {
+        None
+    };
+    // 搜索栏隐藏时也注册输入处理器，首个拼音组合消息就有接收方。
+    let hidden_input = if !search_visible {
+        editor.map(|editor| {
+            let focus = list_focus.clone();
+            canvas(|_, _, _| (), move |bounds, _, window, cx| {
+                window.handle_input(&focus, gpui::ElementInputHandler::new(bounds, editor), cx);
+            }).absolute().left(px(32.)).bottom(px(9.)).w(px(2.)).h(px(20.))
+        })
+    } else {
+        None
+    };
 
+    let columns = DetailColumns {
+        modified: (rect.width >= 440.0).then_some(152.0),
+        kind: (rect.width >= 560.0).then_some(100.0),
+        size: (rect.width >= 250.0).then_some(88.0),
+    };
     let header = if view_mode == "details" {
-        render_header(sort_spec, mica, pid, cx)
+        render_header(sort_spec, columns, pid, cx)
     } else {
         div().h(px(0.0)).into_any_element()
     };
@@ -4184,18 +4369,26 @@ pub fn render_pane(
     };
 
     let list = if row_count == 0 {
+        let (glyph, message) = if error.is_some() {
+            ("folder", "无法读取此目录")
+        } else if loading {
+            ("clock", "正在载入…")
+        } else if !root.panel_for(pid).filter_text.is_empty() {
+            ("filter", "没有匹配的项目")
+        } else {
+            ("folder-open", "此文件夹为空")
+        };
         div()
             .flex_1()
             .flex()
+            .flex_col()
+            .gap(px(10.0))
             .items_center()
             .justify_center()
             .text_color(theme::text_secondary())
             .text_size(px(13.0))
-            .child(if loading {
-                SharedString::from("正在载入…")
-            } else {
-                SharedString::from("此目录没有项目")
-            })
+            .child(icon_font::icon(glyph, 36.0, theme::text_tertiary()))
+            .child(message)
             .into_any_element()
     } else if view_mode == "icons" {
         let cols = root.panel_for(pid).icon_cols;
@@ -4226,7 +4419,7 @@ pub fn render_pane(
                 move |root, range: std::ops::Range<usize>, _window, cx| {
                     let mut items = Vec::with_capacity(range.len());
                     for row in range {
-                        items.push(render_details_row(root, pid.as_ref(), row, cx));
+                        items.push(render_details_row(root, pid.as_ref(), row, columns, cx));
                     }
                     items
                 }
@@ -4240,7 +4433,9 @@ pub fn render_pane(
     // 框选矩形画的是**最近一次已应用到选择集的那个矩形**（BandDrag.rect），不再自己重算：
     // 渲染与命中用同一组数字，"画出来压住了这一行、却没选中"这类分叉从结构上消失。
     // 自动滚动每推一帧都会先 refresh_band_geometry 再重绘，所以矩形仍然跟着内容走。
-    let band_overlay = root.panel_for(pid).band.as_ref().map(|band| {
+    let band_overlay = root.panel_for(pid).band.as_ref().filter(|band| {
+        band.moved && !root.cross_band_active()
+    }).map(|band| {
         let (x, y, width, height) = band.rect;
         div()
             .absolute()
@@ -4320,7 +4515,7 @@ pub fn render_pane(
 
     // 进度浮层：只在 IFileOperation 队列有活时出现，绝对定位在列表底部，不占布局高度。
     let io_progress = root.panel_for(pid).io_progress.clone();
-    let io_overlay = io_progress.map(|progress| file_op_overlay(&progress, mica, pid, cx));
+    let io_overlay = io_progress.map(|progress| file_op_overlay(&progress, pid, cx));
 
     // M2c 浮层：与进度浮层同一种做法 —— 绝对定位、不占布局高度，
     // 按键由 handle_key 的"浮层优先"分支接管（见 handle_key_text）。
@@ -4328,12 +4523,12 @@ pub fn render_pane(
         .panel_for(pid)
         .rename_box
         .as_ref()
-        .map(|rename| rename_overlay(rename, mica, pid, cx));
+        .map(|rename| rename_overlay(rename, pid, cx));
     let confirm_layer = root
         .panel_for(pid)
         .confirm_delete
         .as_ref()
-        .map(|confirm| confirm_overlay(confirm, mica, pid, cx));
+        .map(|confirm| confirm_overlay(confirm, pid, cx));
 
     // 滚动条覆盖层：列表之后画，占最右侧 8 DIP（只吃那一窄条的鼠标）。
     let scrollbar = render_scrollbar(root, pid, cx);
@@ -4350,7 +4545,7 @@ pub fn render_pane(
     .size_full();
 
     // 用户要求：中央内容区不要高亮边框。活动窗格仍由点击激活（导航只作用于活动窗格），
-    // 但不再用描边表达；多窗格之间靠分隔条本身的颜色区分。
+    // 所有窗格共用 pane-layer 的底色，静止的分隔条不绘制。
     let _ = active;
 
     // 平滑滚动和"1200ms 后淡回 0.35"都需要 16ms 节拍。只在有活干时起表：
@@ -4369,7 +4564,6 @@ pub fn render_pane(
         .flex()
         .flex_col()
         .overflow_hidden()
-        .bg(theme::panel_background(mica))
         // 点格子里的任何地方先成为活动窗格：导航只作用于活动窗格。
         .on_mouse_down(
             MouseButton::Left,
@@ -4380,6 +4574,20 @@ pub fn render_pane(
                 }
             }),
         )
+        .drag_over::<TabDrag>({
+            let destination = pid_key.clone();
+            move |style, tab, _, _| {
+                if tab.pane != destination.as_ref() {
+                    style.border_1().border_color(theme::accent())
+                } else { style }
+            }
+        })
+        .on_drop(cx.listener({
+            let destination = pid_key.clone();
+            move |root, tab: &TabDrag, window, cx| {
+                root.move_tab(&tab.pane, tab.index, destination.as_ref(), window, cx);
+            }
+        }))
         .child(tab_bar)
         .child(toolbar)
         .child(header)
@@ -4395,9 +4603,9 @@ pub fn render_pane(
                 .track_focus(&list_focus)
                 .on_key_down(cx.listener({
                     let pid = pid_key.clone();
-                    move |root, event: &KeyDownEvent, _window, cx| {
+                    move |root, event: &KeyDownEvent, window, cx| {
                         root.activate_pane(pid.as_ref(), cx);
-                        root.panel_mut_for(pid.as_ref()).key_down(event, cx);
+                        root.panel_mut_for(pid.as_ref()).list_key_down(event, false, window, cx);
                     }
                 }))
                 .on_mouse_down(
@@ -4416,6 +4624,8 @@ pub fn render_pane(
                             if outcome == MouseDownOutcome::ClearAllPanes {
                                 // 双击空白只在这里做得到：它要清的是**所有**窗格。
                                 root.clear_all_pane_selections(cx);
+                            } else {
+                                root.track_workspace_band(pid.as_ref(), event);
                             }
                         }
                     }),
@@ -4423,11 +4633,9 @@ pub fn render_pane(
                 .on_mouse_move(cx.listener({
                     let pid = pid_key.clone();
                     move |root, event: &MouseMoveEvent, _window, cx| {
-                        let dragging_band =
+                        // 框选交由工作区捕获。列表本身只处理系统拖入、拖出。
+                        if root.workspace_band.is_none() {
                             root.panel_mut_for(pid.as_ref()).list_mouse_move(event, cx);
-                        if dragging_band {
-                            // 指针移出窗格后不会再产生 move 事件，只有 16ms 节拍器能让内容继续滚。
-                            root.ensure_band_autoscroll(pid.as_ref(), cx);
                         }
                     }
                 }))
@@ -4436,9 +4644,6 @@ pub fn render_pane(
                     cx.listener({
                         let pid = pid_key.clone();
                         move |root, event: &MouseUpEvent, _window, cx| {
-                            // 拖滑块时指针可能已经离开那 8 DIP 轨道：松手必须在父层收尾，
-                            // 否则 dragging 会一直挂着，滚动条再也不淡化。
-                            root.panel_mut_for(pid.as_ref()).scrollbar_release();
                             let outcome = {
                                 root.panel_mut_for(pid.as_ref()).list_mouse_up(event, cx)
                             };
@@ -4449,7 +4654,7 @@ pub fn render_pane(
                         }
                     }),
                 )
-                // 右键分两段：按下只改选中集，松开才弹原生菜单（见 list_right_mouse_up）。
+                // 右键分两段：按下只改选中集，松开才弹菜单。
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener({
@@ -4465,7 +4670,13 @@ pub fn render_pane(
                     cx.listener({
                         let pid = pid_key.clone();
                         move |root, event: &MouseUpEvent, _window, cx| {
-                            root.panel_mut_for(pid.as_ref()).list_right_mouse_up(event, cx);
+                            let target = if root.panel_for(pid.as_ref()).model.visible_selected_count() > 0 {
+                                "selection"
+                            } else { "background" };
+                            if let Err(err) = root.show_file_menu(pid.as_ref(), target, event.position, event.modifiers.shift, cx) {
+                                root.panel_mut_for(pid.as_ref()).status_message = Some(err);
+                                cx.notify();
+                            }
                         }
                     }),
                 )
@@ -4509,8 +4720,10 @@ pub fn render_pane(
                 .children(io_overlay)
                 .children(rename_layer)
                 .children(confirm_layer)
-                .child(bounds_canvas),
+                .child(bounds_canvas)
+                .children(hidden_input),
         )
+        .children(filter)
         .into_any_element()
 }
 
@@ -4567,33 +4780,12 @@ fn render_scrollbar(root: &mut RootView, pid: &str, cx: &mut Context<RootView>) 
                     // 滚动条压在列表上，事件会冒泡到 file-list-area 的按下处理，
                     // 那里会把按下当成框选起点——拖滑块就等于拖框选。这里必须截断。
                     cx.stop_propagation();
+                    root.begin_pointer_gesture();
                     let panel = root.panel_mut_for(pid.as_ref());
                     let local_y = panel.scrollbar_local_y(event.position);
-                    panel.scrollbar_press(local_y);
-                    cx.notify();
-                }
-            }),
-        )
-        .on_mouse_move(cx.listener({
-            let pid = pid_key.clone();
-            move |root, event: &MouseMoveEvent, _window, cx| {
-                // 同上：拖动中不能把 move 交给列表的 band 逻辑。
-                cx.stop_propagation();
-                let panel = root.panel_mut_for(pid.as_ref());
-                let local_y = panel.scrollbar_local_y(event.position);
-                panel.scrollbar_drag_to(local_y);
-                // 拖动时指针可能掠出轨道：悬停态跟着置真，滑块才不会在拖动中变暗。
-                panel.scrollbar_hover(true, cx);
-                cx.notify();
-            }
-        }))
-        .on_mouse_up(
-            MouseButton::Left,
-            cx.listener({
-                let pid = pid_key.clone();
-                move |root, _event: &MouseUpEvent, _window, cx| {
-                    cx.stop_propagation();
-                    root.panel_mut_for(pid.as_ref()).scrollbar_release();
+                    if panel.scrollbar_press(local_y) {
+                        root.scroll_drag = Some(crate::root::ScrollDrag::Pane(pid.to_string()));
+                    }
                     cx.notify();
                 }
             }),
@@ -4602,9 +4794,40 @@ fn render_scrollbar(root: &mut RootView, pid: &str, cx: &mut Context<RootView>) 
         .into_any_element()
 }
 
-/// 页签栏：每个窗格一条 [目录名 ×] … [+]。中键关、× 关，点击切换。
+struct ToolbarTip(&'static str);
+
+impl gpui::Render for ToolbarTip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(9.0))
+            .py(px(5.0))
+            .rounded(px(5.0))
+            .border_1()
+            .border_color(theme::input_border())
+            .bg(gpui::rgb(0x303030))
+            .text_color(theme::text_primary())
+            .text_size(px(12.0))
+            .shadow_lg()
+            .child(self.0)
+    }
+}
+
+pub(crate) fn toolbar_tip(label: &'static str) -> impl Fn(&mut Window, &mut gpui::App) -> gpui::AnyView {
+    use gpui::AppContext;
+    move |_, cx| cx.new(|_| ToolbarTip(label)).into()
+}
+
+struct TabDrag { pane: String, index: usize, title: String }
+
+struct TabDragPreview(String);
+impl gpui::Render for TabDragPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().px(px(12.)).py(px(6.)).rounded(px(5.)).bg(theme::palette_card())
+            .text_color(theme::text_primary()).child(SharedString::from(self.0.clone()))
+    }
+}
+
 fn render_tab_bar(root: &mut RootView, pid: &str, cx: &mut Context<RootView>) -> AnyElement {
-    let mica = root.mica();
     let entries = root.panel_for(pid).tab_entries();
     let pid_key = SharedString::from(pid);
 
@@ -4612,45 +4835,58 @@ fn render_tab_bar(root: &mut RootView, pid: &str, cx: &mut Context<RootView>) ->
         .id(SharedString::from(format!("tab-bar-{pid}")))
         .flex()
         .flex_row()
-        .items_end()
-        .gap_1()
-        .px(px(4.0))
+        .items_center()
+        .gap(px(3.0))
+        .px(px(7.0))
         .h(theme::tab_bar_height())
         .flex_shrink_0()
-        .overflow_hidden()
-        // 活动窗格的高亮由窗格自身的边框表达（见 render_pane），页签栏不再叠一条线，
-        // 否则同一条边会被描两次，深浅对不上。
-        .bg(theme::chrome_background(mica));
+        .overflow_hidden();
 
     for (index, title, active_tab) in entries {
+        let panel = root.panel_for(pid);
+        let location = if active_tab { &panel.location } else { &panel.tabs[index].location };
+        let glyph = if location.starts_with("thispc:") {
+            "desktop"
+        } else if location.starts_with("recycle:") {
+            "delete"
+        } else if active_tab {
+            "folder-open"
+        } else {
+            "folder"
+        };
+        let active = active_tab && root.is_active_pane(pid);
         bar = bar.child(
             div()
                 .id(SharedString::from(format!("tab-{pid}-{index}")))
-                .h(px(theme::TAB_BAR_HEIGHT - 4.0))
-                .max_w(px(200.0))
+                .h(px(theme::TAB_BAR_HEIGHT - 8.0))
+                .w(px(172.0))
+                .min_w(px(0.0))
                 .flex()
-                .flex_row()
                 .items_center()
-                .gap_1()
-                .px(px(8.0))
-                .rounded_sm()
+                .gap(px(7.0))
+                .pl(px(10.0))
+                .pr(px(5.0))
+                .rounded(px(6.0))
                 .overflow_hidden()
-                .bg(if active_tab {
-                    theme::panel_background(mica)
-                } else {
-                    gpui::rgba(0x00000000)
-                })
-                .text_size(px(11.5))
-                .text_color(if active_tab {
-                    theme::text_primary()
-                } else {
-                    theme::text_secondary()
-                })
+                .border_1()
+                .border_color(if active_tab { theme::input_border() } else { gpui::rgba(0) })
+                .bg(if active_tab { gpui::rgb(0x303030) } else { gpui::rgba(0) })
+                .text_size(px(12.5))
+                .text_color(if active_tab { theme::text_primary() } else { theme::text_secondary() })
                 .cursor_pointer()
-                .hover(|style| style.bg(theme::row_hover_background()))
+                .hover(move |style| style.bg(if active_tab {
+                    gpui::rgb(0x363636)
+                } else {
+                    theme::row_hover_background()
+                }))
+                .on_drag(TabDrag { pane: pid.into(), index, title: title.clone() }, |tab, _, _, cx| {
+                    use gpui::AppContext;
+                    cx.new(|_| TabDragPreview(tab.title.clone()))
+                })
                 .on_click(cx.listener({
                     let pid = pid_key.clone();
-                    move |root, _event: &ClickEvent, _window, cx| {
+                    move |root, _event: &ClickEvent, window, cx| {
+                        root.focus_pane_list(pid.as_ref(), window, cx);
                         root.activate_tab(pid.as_ref(), index, cx);
                     }
                 }))
@@ -4663,14 +4899,11 @@ fn render_tab_bar(root: &mut RootView, pid: &str, cx: &mut Context<RootView>) ->
                         }
                     }),
                 )
-                .child(
-                    div()
-                        .w(px(10.0))
-                        .h(px(10.0))
-                        .flex_shrink_0()
-                        .rounded_sm()
-                        .bg(theme::folder_icon()),
-                )
+                .child(icon_font::icon(
+                    glyph,
+                    16.0,
+                    if active { theme::accent() } else { theme::icon_color() },
+                ))
                 .child(
                     div()
                         .flex_1()
@@ -4683,14 +4916,15 @@ fn render_tab_bar(root: &mut RootView, pid: &str, cx: &mut Context<RootView>) ->
                 .child(
                     div()
                         .id(SharedString::from(format!("tab-close-{pid}-{index}")))
-                        .w(px(15.0))
-                        .h(px(15.0))
+                        .w(px(20.0))
+                        .h(px(20.0))
                         .flex_shrink_0()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded_sm()
+                        .rounded(px(4.0))
                         .cursor_pointer()
+                        .tooltip(toolbar_tip("关闭标签页"))
                         .hover(|style| style.bg(theme::hover_background()))
                         .on_click(cx.listener({
                             let pid = pid_key.clone();
@@ -4712,15 +4946,14 @@ fn render_tab_bar(root: &mut RootView, pid: &str, cx: &mut Context<RootView>) ->
     bar.child(
         div()
             .id(SharedString::from(format!("tab-new-{pid}")))
-            .h(px(theme::TAB_BAR_HEIGHT - 6.0))
-            .w(px(26.0))
+            .h(px(28.0))
+            .w(px(28.0))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
-            .rounded_sm()
-            .text_size(px(14.0))
-            .text_color(theme::text_secondary())
+            .rounded(px(5.0))
+            .tooltip(toolbar_tip("新建标签页"))
             .cursor_pointer()
             .hover(|style| style.bg(theme::row_hover_background()))
             .on_click(cx.listener({
@@ -4729,7 +4962,7 @@ fn render_tab_bar(root: &mut RootView, pid: &str, cx: &mut Context<RootView>) ->
                     root.new_tab(pid.as_ref(), cx);
                 }
             }))
-            .child(SharedString::from("+")),
+            .child(icon_font::icon("add", 16.0, theme::icon_color())),
     )
     .into_any_element()
 }
@@ -4738,39 +4971,39 @@ fn render_tab_bar(root: &mut RootView, pid: &str, cx: &mut Context<RootView>) ->
 fn render_toolbar(
     root: &mut RootView,
     pid: &str,
-    narrow: bool,
-    filter_focus: &FocusHandle,
-    filter_focused: bool,
+    width: f32,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
-    let mica = root.mica();
     let pid_key = SharedString::from(pid);
     let panel = root.panel_for(pid);
     let view_mode = panel.view_mode;
-    let location_text = panel.location.clone();
-    let filter_text = SharedString::from(panel.filter_text.clone());
+    let narrow = width < 520.;
+    // 显示筛选框和视图按钮后，刚跨过 520 的窗格留给面包屑的空间反而更少。
+    let compact_address = if narrow { width < 430. } else { width < 690. };
+    if (narrow || compact_address) && panel.address.is_some() {
+        return address_bar::standalone(root, pid, cx);
+    }
     let can_back = panel.can_go_back();
     let can_forward = panel.can_go_forward();
     let can_up = panel.can_go_up();
     let can_split = root.pane_count() < bosun_core::MAX_PANES;
 
-    // 后退/前进/上一级：Fluent 的单色箭头字形（原来是 ←→↑ 字符，跟正文字体走、粗细不一）。
-    // 不可用时换灰色字形，**不给光标**——按钮还在，但看得出来点不动。
     let nav_button = |glyph: &'static str, id: &'static str, enabled: bool| {
+        let label = match glyph {
+            "back" => "后退",
+            "forward" => "前进",
+            _ => "上一级",
+        };
         let mut button = div()
             .id(SharedString::from(format!("{id}-{pid}")))
-            .w(px(22.0))
-            .h(px(22.0))
+            .w(px(28.0))
+            .h(px(28.0))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
-            .rounded_sm()
-            .text_color(if enabled {
-                theme::icon_color()
-            } else {
-                theme::icon_disabled_color()
-            });
+            .rounded(px(5.0))
+            .tooltip(toolbar_tip(label));
         if enabled {
             button = button
                 .cursor_pointer()
@@ -4778,12 +5011,8 @@ fn render_toolbar(
         }
         button.child(icon_font::icon(
             glyph,
-            icon_font::SIZE_TOOLBAR,
-            if enabled {
-                theme::icon_color()
-            } else {
-                theme::icon_disabled_color()
-            },
+            16.0,
+            if enabled { theme::text_primary() } else { theme::icon_disabled_color() },
         ))
     };
 
@@ -4815,33 +5044,22 @@ fn render_toolbar(
         }));
     }
 
-    // 分栏按钮：图标表示"分隔线的方向"（左右分栏 = 一条竖线），文字只是给第一次用的人兜底。
     let split_button = |label: &'static str,
                         glyph: &'static str,
                         id: &'static str,
                         direction: SplitDirection,
                         cx: &mut Context<RootView>| {
-        let color = if can_split {
-            theme::icon_color()
-        } else {
-            theme::icon_disabled_color()
-        };
+        let color = if can_split { theme::icon_color() } else { theme::icon_disabled_color() };
         let mut button = div()
             .id(SharedString::from(format!("{id}-{pid}")))
-            .h(px(22.0))
-            .px(px(7.0))
+            .h(px(28.0))
+            .w(px(28.0))
             .flex_shrink_0()
             .flex()
-            .flex_row()
             .items_center()
-            .gap_1()
-            .rounded_sm()
-            .text_size(px(11.5))
-            .text_color(if can_split {
-                theme::text_secondary()
-            } else {
-                theme::text_tertiary()
-            });
+            .justify_center()
+            .rounded(px(5.0))
+            .tooltip(toolbar_tip(label));
         if can_split {
             button = button
                 .cursor_pointer()
@@ -4854,44 +5072,31 @@ fn render_toolbar(
                     }
                 }));
         }
-        button
-            .child(icon_font::icon(glyph, icon_font::SIZE_TOOLBAR, color))
-            .child(SharedString::from(label))
+        button.child(icon_font::icon(glyph, 16.0, color))
     };
 
+    let divider = || div().w(px(1.0)).h(px(16.0)).mx(px(4.0)).bg(theme::divider());
     let mut toolbar = div()
         .id(SharedString::from(format!("file-toolbar-{pid}")))
         .h(theme::toolbar_height())
         .flex_shrink_0()
         .flex()
-        .flex_row()
         .items_center()
-        .gap_1()
+        .gap(px(2.0))
         .px(px(8.0))
-        .bg(theme::chrome_background(mica))
         .child(back)
         .child(forward)
         .child(up)
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.0))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .text_size(px(12.0))
-                .text_color(theme::text_secondary())
-                .child(display_location(&location_text)),
-        )
+        .child(address_bar::render(root, pid, compact_address, cx))
         .child(split_button(
-            "左右",
+            "左右分栏",
             "split-side-by-side",
             "split-horizontal",
             SplitDirection::Horizontal,
             cx,
         ))
         .child(split_button(
-            "上下",
+            "上下分栏",
             "split-stacked",
             "split-vertical",
             SplitDirection::Vertical,
@@ -4900,6 +5105,7 @@ fn render_toolbar(
 
     if !narrow {
         toolbar = toolbar
+            .child(divider())
             .child(view_mode_button(
                 "详情",
                 "view-details",
@@ -4915,70 +5121,34 @@ fn render_toolbar(
                 view_mode,
                 pid,
                 cx,
-            ))
-            .child(
-                div()
-                    .id(SharedString::from(format!("filter-box-{pid}")))
-                    .w(px(150.0))
-                    .h(px(24.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .px(px(8.0))
-                    .rounded_md()
-                    .border_1()
-                    .border_color(if filter_focused {
-                        theme::accent()
-                    } else {
-                        theme::input_border()
-                    })
-                    .text_size(px(11.5))
-                    .text_color(if filter_text.is_empty() {
-                        theme::text_tertiary()
-                    } else {
-                        theme::text_primary()
-                    })
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .track_focus(&filter_focus)
-                    .on_key_down(cx.listener({
-                        let pid = pid_key.clone();
-                        move |root, event: &KeyDownEvent, window, cx| {
-                            root.panel_mut_for(pid.as_ref()).filter_key_down(event, window, cx);
-                        }
-                    }))
-                    .on_click(cx.listener({
-                        let pid = pid_key.clone();
-                        move |root, _event: &ClickEvent, window, cx| {
-                            let focus = root.panel_for(pid.as_ref()).filter_focus.clone();
-                            window.focus(&focus, cx);
-                            cx.notify();
-                        }
-                    }))
-                    // 放大镜在框内左侧：过滤框是"搜索这一栏"的入口，图标说明它的用途；
-                    // 空态文案保留文字，避免只剩一个没有名字的输入框。
-                    .child(icon_font::icon(
-                        "search",
-                        12.0,
-                        if filter_focused {
-                            theme::accent()
-                        } else {
-                            theme::icon_color()
-                        },
-                    ))
-                    .child(div().w(px(4.0)).flex_shrink_0())
-                    .child(if filter_text.is_empty() {
-                        SharedString::from("过滤")
-                    } else {
-                        filter_text
-                    }),
-            );
+            ));
     }
-
     toolbar.into_any_element()
 }
 
+fn render_filter(
+    root: &RootView,
+    pid: &str,
+    editor: gpui::Entity<address_bar::Editor>,
+    focused: bool,
+    cx: &mut Context<RootView>,
+) -> AnyElement {
+    let pane = SharedString::from(pid);
+    let invalid = root.panel_for(pid).model.filter_invalid();
+    div().flex_shrink_0().px(px(8.)).py(px(5.)).child(
+        div().id(SharedString::from(format!("filter-box-{pid}")))
+            .w_full().h(px(30.)).flex().items_center().gap(px(8.)).px(px(9.))
+            .rounded(px(5.)).bg(gpui::rgb(0x303030)).border_1()
+            .border_color(if invalid { theme::danger() } else if focused { theme::accent() } else { theme::input_border() })
+            .on_mouse_down(MouseButton::Left, cx.listener(move |root, _, window, cx| {
+                root.activate_pane(pane.as_ref(), cx);
+                root.focus_pane_list(pane.as_ref(), window, cx);
+            }))
+            .child(icon_font::icon("filter", 15., if focused { theme::accent() } else { theme::icon_color() }))
+            .child(editor)
+            .children(invalid.then(|| div().flex_shrink_0().text_size(px(11.)).text_color(theme::danger()).child("正则表达式无效")))
+    ).into_any_element()
+}
 
 /// 进度浮层：动词 + 当前文件名 + 条目序号 + 进度条 + 取消按钮 + 错误计数。
 ///
@@ -4986,7 +5156,6 @@ fn render_toolbar(
 /// 取消按钮只置队列的取消请求，真正的取消发生在下一次 sink 回调（见 bosun_win::file_ops）。
 fn file_op_overlay(
     progress: &Progress,
-    mica: bool,
     pid: &str,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
@@ -5028,7 +5197,7 @@ fn file_op_overlay(
         .w_full()
         .flex()
         .flex_col()
-        .bg(theme::chrome_background(mica))
+        .bg(gpui::rgb(0x292929))
         // 顶部 1px 分隔线就是"浮层与列表的分界"，比整圈边框更贴近系统进度条观感。
         .child(div().h(px(1.0)).w_full().bg(theme::divider()))
         .child(
@@ -5059,7 +5228,9 @@ fn file_op_overlay(
                         .child(
                             div()
                                 .id("file-op-cancel")
-                                .h(px(22.0))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(theme::row_hover_background()))
+                                .h(px(26.0))
                                 .px(px(10.0))
                                 .flex()
                                 .items_center()
@@ -5112,14 +5283,8 @@ fn file_op_overlay(
         .into_any_element()
 }
 
-/// 视图切换按钮（详情 / 大图标）。没有它就只能靠探针切视图。
-/// F2 的重命名浮层：半透明遮罩 + 居中卡片 + 自绘单行输入框。
-///
-/// 光标用竖线自绘（拼在文本后面）：真实文本光标需要自己维护光标位置/选区/IME 组合，
-/// 那是下一期的事。本期只保证"看到当前名字、能改、回车生效、Esc 退出"。
 fn rename_overlay(
     rename: &RenameBox,
-    mica: bool,
     pid: &str,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
@@ -5133,29 +5298,34 @@ fn rename_overlay(
         .flex()
         .items_center()
         .justify_center()
-        .bg(gpui::rgba(0x00000055))
+        .px(px(10.0))
+        .bg(gpui::rgba(0x00000075))
         .child(
             div()
-                .w(px(460.0))
+                .w(px(408.0))
+                .min_w(px(0.0))
+                .shadow_lg()
                 .flex()
                 .flex_col()
-                .gap_2()
-                .px(px(16.0))
-                .py(px(14.0))
-                .rounded_lg()
-                .bg(theme::chrome_background(mica))
+                .gap(px(14.0))
+                .px(px(20.0))
+                .py(px(18.0))
+                .rounded(px(9.0))
+                .bg(gpui::rgb(0x292929))
                 .border_1()
-                .border_color(theme::accent())
+                .border_color(theme::input_border())
                 .child(
                     div()
-                        .text_size(px(12.0))
-                        .text_color(theme::text_secondary())
-                        .child(SharedString::from(format!("重命名 · {}", rename.original))),
+                        .text_size(px(16.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme::text_primary())
+                        .child("重命名"),
                 )
                 .child(
                     div()
                         .id("rename-input")
-                        .h(px(28.0))
+                        .bg(gpui::rgb(0x202020))
+                        .h(px(34.0))
                         .flex()
                         .items_center()
                         .px(px(8.0))
@@ -5166,7 +5336,8 @@ fn rename_overlay(
                         .text_color(theme::text_primary())
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .child(SharedString::from(format!("{}▏", rename.text))),
+                        .child(SharedString::from(rename.text.clone()))
+                        .child(div().w(px(1.0)).h(px(16.0)).bg(theme::accent())),
                 )
                 .child(
                     div()
@@ -5177,11 +5348,16 @@ fn rename_overlay(
                         .child(
                             div()
                                 .id("rename-cancel")
-                                .h(px(24.0))
+                                .h(px(30.0))
+                                .min_w(px(72.0))
                                 .px(px(12.0))
                                 .flex()
                                 .items_center()
-                                .rounded_md()
+                                .justify_center()
+                                .rounded(px(5.0))
+                                .cursor_pointer()
+                                .bg(gpui::rgb(0x343434))
+                                .hover(|style| style.bg(gpui::rgb(0x414141)))
                                 .border_1()
                                 .border_color(theme::divider())
                                 .text_size(px(12.0))
@@ -5192,36 +5368,34 @@ fn rename_overlay(
                                         root.panel_mut_for(pid.as_ref()).cancel_rename(cx);
                                     }
                                 }))
-                                .child(SharedString::from("取消（Esc）")),
+                                .child(SharedString::from("取消")),
                         )
                         .child(
                             div()
                                 .id("rename-ok")
-                                .h(px(24.0))
+                                .h(px(30.0))
+                                .min_w(px(72.0))
                                 .px(px(12.0))
                                 .flex()
                                 .items_center()
-                                .rounded_md()
+                                .justify_center()
+                                .rounded(px(5.0))
+                                .cursor_pointer()
+                                .bg(gpui::rgb(0x343434))
+                                .hover(|style| style.bg(gpui::rgb(0x88daff)))
                                 .bg(theme::accent())
-                                .text_size(px(12.0))
-                                .text_color(theme::text_primary())
+                                .text_size(px(12.5))
+                                .text_color(gpui::rgb(0x101010))
                                 .on_click(cx.listener({
                                     let pid = pid_key.clone();
                                     move |root, _event: &ClickEvent, _window, cx| {
                                         root.panel_mut_for(pid.as_ref()).accept_rename(cx);
                                     }
                                 }))
-                                .child(SharedString::from("确定（Enter）")),
+                                .child(SharedString::from("确定")),
                         ),
                 )
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(theme::text_tertiary())
-                        .child(SharedString::from(
-                            "回车确认 · Esc 取消 · 本期不支持光标移动/选区/IME",
-                        )),
-                ),
+
         )
         .into_any_element()
 }
@@ -5229,7 +5403,6 @@ fn rename_overlay(
 /// Shift+Delete 的确认浮层。默认焦点在"取消"：永久删除不可撤销，误触代价不对称。
 fn confirm_overlay(
     confirm: &ConfirmDelete,
-    mica: bool,
     pid: &str,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
@@ -5253,12 +5426,12 @@ fn confirm_overlay(
     let title = if confirm.permanent {
         format!("永久删除 {} 项？", confirm.paths.len())
     } else {
-        format!("删除 {} 项到回收站？", confirm.paths.len())
+        format!("将 {} 项移到回收站？", confirm.paths.len())
     };
     let subtitle = if confirm.permanent {
-        "这些项目不进回收站，删除后无法通过 Ctrl+Z 还原。"
+        "这些项目将跳过回收站，删除后无法还原。"
     } else {
-        "这些项目会进回收站，可以用 Ctrl+Z 或在回收站里还原。"
+        "移入回收站后可从回收站还原。"
     };
     let accept_label = if confirm.permanent {
         "永久删除"
@@ -5274,28 +5447,36 @@ fn confirm_overlay(
         .flex()
         .items_center()
         .justify_center()
-        .bg(gpui::rgba(0x00000055))
+        .px(px(10.0))
+        .bg(gpui::rgba(0x00000075))
         .child(
             div()
-                .w(px(460.0))
+                .w(px(408.0))
+                .min_w(px(0.0))
+                .shadow_lg()
                 .flex()
                 .flex_col()
-                .gap_2()
-                .px(px(16.0))
-                .py(px(14.0))
-                .rounded_lg()
-                .bg(theme::chrome_background(mica))
+                .gap(px(14.0))
+                .px(px(20.0))
+                .py(px(18.0))
+                .rounded(px(9.0))
+                .bg(gpui::rgb(0x292929))
                 .border_1()
-                .border_color(delete_accent)
+                .border_color(theme::input_border())
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_size(px(16.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme::text_primary())
+                        .child(icon_font::icon("delete", 18.0, delete_accent))
                         .child(SharedString::from(title)),
                 )
                 .child(
                     div()
-                        .text_size(px(12.0))
+                        .text_size(px(13.0))
                         .text_color(theme::text_secondary())
                         .child(SharedString::from(subtitle)),
                 )
@@ -5308,11 +5489,16 @@ fn confirm_overlay(
                         .child(
                             div()
                                 .id("confirm-cancel")
-                                .h(px(24.0))
+                                .h(px(30.0))
+                                .min_w(px(72.0))
                                 .px(px(12.0))
                                 .flex()
                                 .items_center()
-                                .rounded_md()
+                                .justify_center()
+                                .rounded(px(5.0))
+                                .cursor_pointer()
+                                .bg(gpui::rgb(0x343434))
+                                .hover(|style| style.bg(gpui::rgb(0x414141)))
                                 .border_1()
                                 .border_color(cancel_border)
                                 .text_size(px(12.0))
@@ -5323,20 +5509,21 @@ fn confirm_overlay(
                                         root.panel_mut_for(pid.as_ref()).cancel_confirm(cx);
                                     }
                                 }))
-                                .child(SharedString::from(if confirm.cancel_focused {
-                                    "取消（默认 · Enter）"
-                                } else {
-                                    "取消"
-                                })),
+                                .child("取消"),
                         )
                         .child(
                             div()
                                 .id("confirm-delete")
-                                .h(px(24.0))
+                                .h(px(30.0))
+                                .min_w(px(72.0))
                                 .px(px(12.0))
                                 .flex()
                                 .items_center()
-                                .rounded_md()
+                                .justify_center()
+                                .rounded(px(5.0))
+                                .cursor_pointer()
+                                .bg(gpui::rgb(0x343434))
+                                .hover(|style| style.bg(gpui::rgb(0x414141)))
                                 .border_1()
                                 .border_color(delete_border)
                                 .text_size(px(12.0))
@@ -5347,22 +5534,14 @@ fn confirm_overlay(
                                         root.panel_mut_for(pid.as_ref()).accept_confirm(cx);
                                     }
                                 }))
-                                .child(SharedString::from(if confirm.cancel_focused {
-                                    accept_label
-                                } else {
-                                    // Enter 触发当前焦点，两个分支的提示要跟着变。
-                                    match accept_label {
-                                        "永久删除" => "永久删除（Enter）",
-                                        _ => "移到回收站（Enter）",
-                                    }
-                                })),
+                                .child(accept_label),
                         ),
                 )
                 .child(
                     div()
                         .text_size(px(11.0))
                         .text_color(theme::text_tertiary())
-                        .child(SharedString::from("Tab 切换焦点 · Esc 取消")),
+                        .child(SharedString::from("Tab 切换 · Enter 确认 · Esc 取消")),
                 ),
         )
         .into_any_element()
@@ -5384,28 +5563,16 @@ fn view_mode_button(
         theme::icon_color()
     };
     div()
-        .id(match mode {
-            "icons" => "view-mode-icons",
-            _ => "view-mode-details",
-        })
-        .h(px(24.0))
-        .px(px(9.0))
+        .id(SharedString::from(format!("view-mode-{mode}-{pid}")))
+        .h(px(28.0))
+        .w(px(30.0))
+        .flex_shrink_0()
         .flex()
-        .flex_row()
         .items_center()
-        .gap_1()
-        .rounded_md()
-        .bg(if active {
-            theme::view_mode_active_background()
-        } else {
-            gpui::rgba(0x00000000)
-        })
-        .text_size(px(11.5))
-        .text_color(if active {
-            theme::accent()
-        } else {
-            theme::text_secondary()
-        })
+        .justify_center()
+        .rounded(px(5.0))
+        .bg(if active { theme::view_mode_active_background() } else { gpui::rgba(0) })
+        .tooltip(toolbar_tip(label))
         .cursor_pointer()
         .hover(|style| style.bg(theme::row_hover_background()))
         .on_click(cx.listener({
@@ -5415,14 +5582,24 @@ fn view_mode_button(
                 root.save_session();
             }
         }))
-        .child(icon_font::icon(glyph, icon_font::SIZE_TOOLBAR, color))
-        .child(label)
+        .child(icon_font::icon(glyph, 16.0, color))
         .into_any_element()
 }
 
+/// 列头和行使用同一套宽度与留白，窄栏优先显示文件名。
+#[derive(Clone, Copy)]
+struct DetailColumns {
+    modified: Option<f32>,
+    kind: Option<f32>,
+    size: Option<f32>,
+}
+
+const DETAIL_RIGHT: f32 = 24.0;
+const DETAIL_ICON_SLOT: f32 = 10.0 + 24.0 + 6.0;
+
 fn render_header(
     sort_spec: SortSpec,
-    mica: bool,
+    columns: DetailColumns,
     pid: &str,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
@@ -5433,21 +5610,17 @@ fn render_header(
                   right: bool,
                   cx: &mut Context<RootView>| {
         let active = sort_spec.key == key;
-        let arrow = if active {
-            if sort_spec.descending {
-                " ↓"
-            } else {
-                " ↑"
-            }
-        } else {
-            ""
-        };
         let mut cell = div()
-            .id(SharedString::from(format!("sort-{}", key.as_str())))
+            .id(SharedString::from(format!("sort-{pid}-{}", key.as_str())))
             .flex()
             .items_center()
             .h_full()
-            .text_size(px(11.5))
+            .gap(px(5.0))
+            .rounded(px(4.0))
+            .text_size(px(12.0))
+            .cursor_pointer()
+            .overflow_hidden()
+            .hover(|style| style.bg(theme::row_hover_background()))
             .text_color(if active {
                 theme::text_primary()
             } else {
@@ -5461,7 +5634,11 @@ fn render_header(
                     root.save_session();
                 }
             }))
-            .child(SharedString::from(format!("{label}{arrow}")));
+            .child(label);
+        if active {
+            let glyph = if sort_spec.descending { "chevron-down" } else { "chevron-up" };
+            cell = cell.child(icon_font::icon(glyph, 12.0, theme::accent()));
+        }
         if right {
             cell = cell.justify_end();
         }
@@ -5479,19 +5656,15 @@ fn render_header(
         .flex()
         .flex_row()
         .items_center()
-        .pl(px(15.0))
-        .pr(px(12.0))
-        .bg(theme::chrome_background(mica))
-        .child(
-            div()
-                .h_full()
-                .w(px(19.0))
-                .flex_shrink_0(),
-        )
+        .flex_shrink_0()
+        .pl(px(theme::GUTTER_WIDTH + DETAIL_ICON_SLOT))
+        .pr(px(DETAIL_RIGHT))
+        .border_b_1()
+        .border_color(theme::divider())
         .child(column("名称", SortKey::Name, None, false, cx))
-        .child(column("修改日期", SortKey::Modified, Some(150.0), false, cx))
-        .child(column("类型", SortKey::Type, Some(100.0), false, cx))
-        .child(column("大小", SortKey::Size, Some(90.0), true, cx))
+        .children(columns.modified.map(|w| column("修改日期", SortKey::Modified, Some(w), false, cx)))
+        .children(columns.kind.map(|w| column("类型", SortKey::Type, Some(w), false, cx)))
+        .children(columns.size.map(|w| column("大小", SortKey::Size, Some(w), true, cx)))
         .into_any_element()
 }
 
@@ -5499,6 +5672,7 @@ fn render_details_row(
     root: &mut RootView,
     pid: &str,
     row: usize,
+    columns: DetailColumns,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
     let Some(data) = root.row_data(pid, row) else {
@@ -5511,13 +5685,22 @@ fn render_details_row(
     } else {
         theme::text_primary()
     };
-    // 图标：命中缓存就画真图，没有则先画占位方块（后台线程回来后的那一帧替换）。
-    // 只在这一行真的要画的时候才请求 —— uniform_list 只调可见行，这就是「只请求视口」。
     let icon = root.small_icon(pid, &data.spec, &data.name, data.is_dir, cx);
-    let name = data.name.clone();
-    let modified = data.modified.clone();
-    let type_text = data.type_text.clone();
-    let size_text = data.size_text.clone();
+    let metadata = |width: f32, value: SharedString, right: bool| {
+        let cell = div()
+            .w(px(width))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .text_size(px(12.0))
+            .text_color(if hidden { theme::text_hidden() } else { theme::text_secondary() });
+        if right {
+            cell.text_right().child(value)
+        } else {
+            cell.pr(px(10.0)).child(value)
+        }
+    };
     let pid_key = SharedString::from(pid);
     let active_pane = root.is_active_pane(pid);
     let hovered = root.panel_for(pid).hover_row == Some(row);
@@ -5564,20 +5747,20 @@ fn render_details_row(
                     div()
                         .absolute()
                         .left(px(0.0))
-                        .top(px(0.0))
-                        .w_full()
-                        .h_full()
+                        .right(px(10.0))
+                        .top(px(1.0))
+                        .bottom(px(1.0))
+                        .rounded(px(4.0))
                         .bg(chrome.background),
                 )
-                // 左侧 3 DIP 竖条只表达"这一行被选中"，不表达 currentIndex：
-                // 旧线用 currentIndex 驱动它，出现过"条亮着但行没选中、框选也擦不掉"。
                 .child(
                     div()
                         .absolute()
                         .left(px(0.0))
-                        .top(px(0.0))
+                        .top(px(6.0))
+                        .bottom(px(6.0))
                         .w(theme::accent_bar_width())
-                        .h_full()
+                        .rounded(px(2.0))
                         .bg(chrome.accent_bar),
                 )
                 .child(
@@ -5588,68 +5771,24 @@ fn render_details_row(
                         .h_full()
                         .w_full()
                         .pl(px(10.0))
-                        .pr(px(30.0))
+                        .pr(px(DETAIL_RIGHT))
                         .child(icon)
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .pl(px(6.0))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .text_size(px(12.5))
-                                .text_color(name_color)
-                                .child(name),
-                        )
-                        .child(
-                            div()
-                                .w(px(150.0))
-                                .flex_shrink_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .text_size(px(12.0))
-                                .text_color(if hidden {
-                                    theme::text_hidden()
-                                } else {
-                                    theme::text_secondary()
-                                })
-                                .child(modified),
-                        )
-                        .child(
-                            div()
-                                .w(px(100.0))
-                                .flex_shrink_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .text_size(px(12.0))
-                                .text_color(if hidden {
-                                    theme::text_hidden()
-                                } else {
-                                    theme::text_tertiary()
-                                })
-                                .child(type_text),
-                        )
-                        .child(
-                            div()
-                                .w(px(90.0))
                                 .pr(px(12.0))
-                                .flex_shrink_0()
-                                .flex()
-                                .justify_end()
                                 .overflow_hidden()
                                 .whitespace_nowrap()
                                 .text_ellipsis()
-                                .text_size(px(12.0))
-                                .text_color(if hidden {
-                                    theme::text_hidden()
-                                } else {
-                                    theme::text_secondary()
-                                })
-                                .child(size_text),
-                        ),
+                                .text_size(px(13.0))
+                                .text_color(name_color)
+                                .child(data.name),
+                        )
+                        .children(columns.modified.map(|w| metadata(w, data.modified, false)))
+                        .children(columns.kind.map(|w| metadata(w, data.type_text, false)))
+                        .children(columns.size.map(|w| metadata(w, data.size_text, true))),
                 ),
         )
         .into_any_element()
@@ -5712,11 +5851,14 @@ fn render_icon_cell(
     let chrome = row_chrome(selected, hovered, active_pane);
     div()
         .id(SharedString::from(format!("file-cell-{pid}-{index}")))
-        // 用户要求：大图标格是直角、格子之间要留间距。
-        // 宽度里扣掉左右 4px 的 margin，网格列宽计算不用改。
+        // 内缩只影响底色与边框，命中继续按原有列宽计算。
         .w(px(width - 8.0))
         .mx(px(4.0))
-        .h_full()
+        .h(px(root.panel_for(pid).icon_cell_height - 4.0))
+        .my(px(2.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(if selected && active_pane { gpui::rgba(0x60cdff55) } else { gpui::rgba(0) })
         .flex()
         .flex_col()
         .items_center()
@@ -5747,7 +5889,7 @@ fn render_icon_cell(
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .text_size(px(11.5))
+                .text_size(px(12.5))
                 .text_color(name_color)
                 .text_center()
                 .child(name),
@@ -5789,7 +5931,7 @@ fn render_two_column_cell(
         .items_center()
         .gap(px(6.0))
         .px(px(8.0))
-        .rounded(px(3.0))
+        .rounded(px(5.0))
         .overflow_hidden()
         // 双栏格与详情行/图标格同一套光标语义：默认箭头。
         .bg(chrome.background)
@@ -5817,7 +5959,7 @@ fn render_two_column_cell(
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
-                .text_size(px(11.5))
+                .text_size(px(12.5))
                 .text_color(name_color)
                 .child(name),
         )
@@ -5825,27 +5967,18 @@ fn render_two_column_cell(
 }
 
 fn icon_block(is_dir: bool, size: f32) -> AnyElement {
-    let color = if is_dir {
-        theme::folder_icon()
+    let (glyph, color) = if is_dir {
+        ("folder", theme::folder_icon())
     } else {
-        theme::file_icon()
+        ("document", theme::file_icon())
     };
     div()
         .w(px(size))
         .h(px(size))
         .flex_shrink_0()
-        .ml(px(4.0))
-        .mr(px(4.0))
-        .bg(color)
+        .mx(px(4.0))
+        .child(icon_font::icon(glyph, size, color))
         .into_any_element()
-}
-
-fn display_location(location: &str) -> String {
-    if let Some(rest) = location.strip_prefix("fs:") {
-        rest.to_string()
-    } else {
-        location.to_string()
-    }
 }
 
 // ---- 探针入口 ----

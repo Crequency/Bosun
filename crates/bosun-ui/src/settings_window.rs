@@ -23,7 +23,7 @@ use bosun_core::settings::{
 };
 
 use crate::root::RootView;
-use crate::theme;
+use crate::{icon_font, theme};
 
 /// 对话框宽度上限（逻辑像素）：任务书要求"宽约 720"；窗口更窄时按 −120 收缩。
 const PANEL_WIDTH: f32 = 720.0;
@@ -106,17 +106,19 @@ fn format_number(def: &SettingDef, value: f64) -> String {
 
 // ---- 控件 ----
 
-/// 开关：36×20 的胶囊，开=强调色，关=#3f3f46；滑块位置即状态。
+/// 关闭时保留轮廓，打开时让滑块和强调色背景形成明暗反差。
 fn switch(key: &'static str, checked: bool, cx: &mut Context<RootView>) -> AnyElement {
     let mut pill = div()
         .id(SharedString::from(format!("settings-switch-{key}")))
-        .w(px(36.0))
+        .w(px(40.0))
         .h(px(20.0))
         .flex_shrink_0()
         .flex()
         .items_center()
         .px(px(3.0))
         .rounded_full()
+        .border_1()
+        .border_color(if checked { theme::accent() } else { theme::text_secondary() })
         .bg(if checked {
             theme::accent()
         } else {
@@ -135,10 +137,10 @@ fn switch(key: &'static str, checked: bool, cx: &mut Context<RootView>) -> AnyEl
     };
     pill.child(
         div()
-            .w(px(14.0))
-            .h(px(14.0))
+            .w(px(12.0))
+            .h(px(12.0))
             .rounded_full()
-            .bg(theme::switch_knob()),
+            .bg(if checked { theme::sidebar_background(false) } else { theme::switch_knob() }),
     )
     .into_any_element()
 }
@@ -147,8 +149,8 @@ fn switch(key: &'static str, checked: bool, cx: &mut Context<RootView>) -> AnyEl
 fn step_button(key: &'static str, label: &'static str, target: f64, cx: &mut Context<RootView>) -> AnyElement {
     div()
         .id(SharedString::from(format!("settings-step-{key}-{label}")))
-        .w(px(22.0))
-        .h(px(22.0))
+        .w(px(28.0))
+        .h(px(28.0))
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -164,7 +166,7 @@ fn step_button(key: &'static str, label: &'static str, target: f64, cx: &mut Con
         .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
             let _ = root.set_setting(key, json!(target), cx);
         }))
-        .child(SharedString::from(label))
+        .child(icon_font::icon(if label == "+" { "add" } else { "min" }, 13.0, theme::text_primary()))
         .into_any_element()
 }
 
@@ -183,7 +185,7 @@ fn stepper(def: &'static SettingDef, value: f64, cx: &mut Context<RootView>) -> 
             div()
                 .w(px(64.0))
                 .text_center()
-                .text_size(px(11.5))
+                .text_size(px(12.0))
                 .text_color(theme::settings_value())
                 .whitespace_nowrap()
                 .child(SharedString::from(format_number(def, value))),
@@ -207,7 +209,7 @@ fn combo(
     let key = def.key;
     let trigger = div()
         .id(SharedString::from(format!("settings-combo-{key}")))
-        .h(px(24.0))
+        .h(px(30.0))
         .px(px(10.0))
         .flex()
         .items_center()
@@ -216,7 +218,7 @@ fn combo(
         .bg(theme::settings_card())
         .border_1()
         .border_color(theme::settings_card_border())
-        .text_size(px(11.5))
+        .text_size(px(12.0))
         .text_color(theme::text_primary())
         .cursor_pointer()
         .hover(|style| style.bg(theme::row_hover_background()))
@@ -231,12 +233,11 @@ fn combo(
             cx.notify();
         }))
         .child(SharedString::from(display.to_string()))
-        .child(
-            div()
-                .text_size(px(9.0))
-                .text_color(theme::text_tertiary())
-                .child(SharedString::from("▾")),
-        );
+        .child(icon_font::icon(
+            if open { "chevron-up" } else { "chevron-down" },
+            12.0,
+            theme::text_secondary(),
+        ));
 
     let mut column = div().flex().flex_col().items_end().gap_1().child(trigger);
     if open {
@@ -269,7 +270,7 @@ fn combo(
                     } else {
                         gpui::rgba(0x00000000)
                     })
-                    .text_size(px(11.5))
+                    .text_size(px(12.0))
                     .text_color(if selected {
                         theme::settings_title()
                     } else {
@@ -307,7 +308,7 @@ fn setting_card(
             .gap_2()
             .child(
                 div()
-                    .text_size(px(12.5))
+                    .text_size(px(13.0))
                     .text_color(theme::settings_row_title())
                     .child(SharedString::from(def.label)),
             )
@@ -323,7 +324,7 @@ fn setting_card(
                         .bg(theme::settings_card_border())
                         .text_size(px(9.5))
                         .text_color(theme::text_tertiary())
-                        .child(SharedString::from("占位 · 仅保存")),
+                        .child(SharedString::from("仅保存，暂不生效")),
                 )
             }),
     );
@@ -434,6 +435,20 @@ fn page_column(current: SettingPage, cx: &mut Context<RootView>) -> AnyElement {
                     gpui::rgba(0x00000000)
                 }),
         );
+        let icon = match page {
+            SettingPage::Appearance => "desktop",
+            SettingPage::View => "view-grid",
+            SettingPage::Scroll => "view-details",
+            SettingPage::Sidebar => "panel-right",
+            SettingPage::Files => "folder",
+            SettingPage::Search => "search",
+            SettingPage::Advanced => "settings",
+        };
+        row = row.child(icon_font::icon(
+            icon,
+            16.0,
+            if active { theme::accent() } else { theme::icon_color() },
+        ));
         column = column.child(row.child(
             div()
                 .text_size(px(12.0))
@@ -445,7 +460,6 @@ fn page_column(current: SettingPage, cx: &mut Context<RootView>) -> AnyElement {
                 .child(SharedString::from(page.label())),
         ));
     }
-    // 底部那句"改动立即生效并写入配置文件"（Qt 左栏底部同一句）。
     column
         .child(div().flex_1())
         .child(
@@ -454,28 +468,29 @@ fn page_column(current: SettingPage, cx: &mut Context<RootView>) -> AnyElement {
                 .text_size(px(10.0))
                 .text_color(theme::text_tertiary())
                 .whitespace_normal()
-                .child(SharedString::from("改动立即生效并写入 settings.json")),
+                .child(SharedString::from("设置会自动保存")),
         )
         .into_any_element()
 }
 
-/// 底部按钮的公共样式：两个按钮各自链一遍（`.id()` 会把类型变成 Stateful<Div>，
-/// 抽成返回 Div 的辅助函数反而编译不过，而内联两段就足够清楚）。
+/// 关闭为默认主按钮，恢复默认保持低强调度。
 fn footer_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    let primary = id == "settings-close";
     div()
         .id(id)
-        .h(px(24.0))
+        .h(px(30.0))
         .px(px(12.0))
         .flex()
         .items_center()
         .justify_center()
         .rounded(px(4.0))
         .border_1()
-        .border_color(theme::settings_card_border())
-        .text_size(px(11.0))
-        .text_color(theme::text_primary())
+        .border_color(if primary { theme::accent() } else { theme::settings_card_border() })
+        .bg(if primary { theme::accent() } else { theme::settings_card() })
+        .text_size(px(12.0))
+        .text_color(if primary { theme::sidebar_background(false) } else { theme::text_primary() })
         .cursor_pointer()
-        .hover(|style| style.bg(theme::row_hover_background()))
+        .hover(move |style| style.bg(if primary { gpui::rgb(0x88dbff) } else { theme::row_hover_background() }))
         .child(SharedString::from(label))
 }
 
@@ -561,7 +576,7 @@ pub fn render(
                         .justify_center()
                         .text_size(px(10.5))
                         .text_color(theme::text_tertiary())
-                        .child(SharedString::from("改动立即生效，无需保存")),
+                        .child(SharedString::from("按 Esc 关闭")),
                 )
                 .child(
                     footer_button("settings-close", "关闭").on_click(cx.listener(
@@ -574,6 +589,7 @@ pub fn render(
 
     div()
         .id("settings-backdrop")
+        .occlude()
         .absolute()
         .top(px(0.0))
         .left(px(0.0))
@@ -591,7 +607,7 @@ pub fn render(
                 .h(px(card_height))
                 .flex()
                 .flex_row()
-                .rounded(px(14.0))
+                .rounded(px(8.0))
                 .bg(theme::settings_panel())
                 .border_1()
                 .border_color(theme::settings_panel_border())

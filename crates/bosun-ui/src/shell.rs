@@ -12,10 +12,6 @@
 //! - **宽度语义**：右栏总宽 = 36 + 内容宽；内容 min 150 / max min(720, 窗宽×60%)。
 //! - **收起 = 三宽度一起收 0**（`SidebarWidths::COLLAPSED`）：Qt 的 SplitView 在
 //!   `visible: false` 时不会把子项摘掉，只收 preferred 会留一条空条。
-//!
-//! M6 起左栏的三个页签、右栏图标栏的工具、下栏的关闭按钮都改用 Fluent 单色字形
-//! （`icon_font`）。页签仍以"文字 + 图标"出现：这三项是**名词**（目录树/快速访问/此电脑），
-//! 纯图标对第一次用的人不可猜；图标在这里只负责"一眼扫出是哪一个"。
 
 use bosun_core::{ShellTarget, SPLITTER_SIZE};
 use gpui::{
@@ -202,19 +198,12 @@ fn preview_surface(mica: bool) -> AnyElement {
         .justify_center()
         .gap_1()
         .bg(theme::sidebar_background(mica))
+        .child(icon_font::icon("eye", 24.0, theme::icon_color()))
         .child(
             div()
-                .text_size(px(11.5))
+                .text_size(px(12.0))
                 .text_color(theme::text_secondary())
-                .child(SharedString::from("WebView2 预览面")),
-        )
-        .child(
-            div()
-                .text_size(px(10.5))
-                .text_color(theme::text_tertiary())
-                .text_center()
-                .px(px(10.0))
-                .child(SharedString::from("M4 spike：载入中 / 收起右栏即销毁")),
+                .child(SharedString::from("正在载入预览…")),
         )
         .into_any_element()
 }
@@ -240,34 +229,34 @@ pub fn left_sidebar(root: &mut RootView, width: f32, cx: &mut Context<RootView>)
         .px(px(6.0));
     for (key, label) in LEFT_VIEWS {
         let active = current == key;
-        // 每个视图一个固定字形：目录树=文件夹、快速访问=时钟、此电脑=桌面。
+        // 窄栏仅为当前视图保留文字，避免挤掉最后一个入口。
         let icon_name = match key {
             "tree" => "folder",
             "quickaccess" => "clock",
             _ => "desktop",
         };
         let icon_color = if active {
-            theme::text_primary()
+            theme::accent()
         } else {
             theme::icon_color()
         };
         header = header.child(
             div()
                 .id(SharedString::from(format!("left-view-{key}")))
-                .h(px(20.0))
+                .h(px(26.0))
                 .px(px(6.0))
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap_1()
                 .flex_shrink_0()
-                .rounded_sm()
+                .rounded(px(5.0))
                 .bg(if active {
                     theme::shell_active_background()
                 } else {
                     gpui::rgba(0x00000000)
                 })
-                .text_size(px(11.0))
+                .text_size(px(12.0))
                 .text_color(if active {
                     theme::text_primary()
                 } else {
@@ -284,7 +273,7 @@ pub fn left_sidebar(root: &mut RootView, width: f32, cx: &mut Context<RootView>)
                     icon_font::SIZE_NAV,
                     icon_color,
                 ))
-                .child(SharedString::from(label)),
+                .children((width >= 248.0 || active).then(|| SharedString::from(label))),
         );
     }
     header = header.child(div().flex_1());
@@ -307,10 +296,6 @@ pub fn left_sidebar(root: &mut RootView, width: f32, cx: &mut Context<RootView>)
 }
 
 /// 一个图标栏按钮：30×30 的命中区，选中态画在按钮底板上。
-///
-/// 图标用 Fluent 的 `eye`（预览）。早先这里用"外框 + 右侧实心列"两个方块拼示意图形，
-/// 原因是当时的字符图标靠系统字体、缺字；现在字体随二进制走（见 `icon_font`），
-/// 真字形比自拼的方块清楚得多。
 fn rail_button(
     tool: &'static str,
     active: bool,
@@ -377,8 +362,7 @@ pub fn right_sidebar(
         .items_center()
         .pt(px(8.0))
         .gap(px(2.0))
-        // rail 比内容区深一档：Qt 用 Qt.rgba(0,0,0,0.14) 压在面板色上。
-        .bg(gpui::rgba(0x00000024));
+        .bg(theme::sidebar_background(mica));
     for (key, _title) in RIGHT_TOOLS {
         rail = rail.child(rail_button(key, active_tool == key, expanded, cx));
     }
@@ -394,8 +378,8 @@ pub fn right_sidebar(
             .px(px(8.0))
             .child(
                 div()
-                    .text_size(px(11.0))
-                    .text_color(theme::text_secondary())
+                    .text_size(px(12.0))
+                    .text_color(theme::text_primary())
                     .child(SharedString::from("预览")),
             );
         div()
@@ -444,17 +428,18 @@ pub fn bottom_panel(root: &mut RootView, height: f32, cx: &mut Context<RootView>
         tabs = tabs.child(
             div()
                 .id(SharedString::from(format!("bottom-tab-{index}")))
-                .h(px(20.0))
+                .h(px(26.0))
                 .px(px(9.0))
                 .flex()
                 .items_center()
-                .rounded_sm()
+                .gap_2()
+                .rounded(px(5.0))
                 .bg(if is_active {
                     theme::shell_active_background()
                 } else {
                     gpui::rgba(0x00000000)
                 })
-                .text_size(px(11.0))
+                .text_size(px(12.0))
                 .text_color(if is_active {
                     theme::text_primary()
                 } else {
@@ -465,14 +450,19 @@ pub fn bottom_panel(root: &mut RootView, height: f32, cx: &mut Context<RootView>
                 .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
                     root.set_bottom_tab(index, cx);
                 }))
+                .child(icon_font::icon(
+                    if index == 0 { "document" } else { "history" },
+                    14.0,
+                    if is_active { theme::accent() } else { theme::icon_color() },
+                ))
                 .child(SharedString::from(*label)),
         );
     }
     tabs = tabs.child(div().flex_1()).child(
         div()
             .id("bottom-panel-close")
-            .w(px(20.0))
-            .h(px(20.0))
+            .w(px(26.0))
+            .h(px(26.0))
             .flex()
             .items_center()
             .justify_center()
@@ -529,9 +519,9 @@ fn output_view(root: &RootView) -> AnyElement {
         .flex()
         .flex_col()
         .gap_1()
-        .overflow_hidden()
-        .px(px(8.0))
-        .py(px(4.0));
+        .overflow_y_scroll()
+        .px(px(12.0))
+        .py(px(6.0));
     if root.output.is_empty() {
         return placeholder("还没有输出", "导航、复制、删除等操作会在这里留一行记录");
     }
@@ -551,13 +541,16 @@ fn queue_view() -> AnyElement {
         .flex()
         .flex_col()
         .gap_1()
-        .overflow_hidden()
-        .px(px(8.0))
-        .py(px(4.0))
+        .overflow_y_scroll()
+        .px(px(12.0))
+        .py(px(6.0))
         .child(line(
             format!(
-                "待处理 {} · 完成 {} · 失败 {}",
-                snapshot.pending, snapshot.done, snapshot.failed
+                "待处理 {} · 完成 {} · 失败 {} · 取消 {}",
+                snapshot.pending,
+                snapshot.done,
+                snapshot.failed.saturating_sub(snapshot.cancelled),
+                snapshot.cancelled
             ),
             theme::text_secondary(),
         ));
@@ -593,14 +586,11 @@ fn queue_view() -> AnyElement {
                     ),
             );
     }
-    for result in snapshot.recent.iter().rev().take(10) {
-        let mark = if result.ok { "完成" } else { "失败" };
+    for result in snapshot.recent.iter().rev() {
+        let status = crate::file_panel::file_op_status(result);
         column = column.child(line(
-            format!(
-                "{mark} · {} · {} 项 · {} ms · {}",
-                result.kind, result.completed, result.elapsed_ms, result.target
-            ),
-            if result.ok {
+            format!("#{} · {status} · {}", result.op_id, result.target),
+            if result.ok || result.cancelled {
                 theme::text_secondary()
             } else {
                 theme::danger()
@@ -634,9 +624,12 @@ pub fn set_forced_hover(name: &str) -> Result<&'static str, String> {
         "left" => 1,
         "right" => 2,
         "panel" | "bottom" => 3,
+        "split:0" => 4,
+        "split:1" => 5,
+        "split:2" => 6,
         other => {
             return Err(format!(
-                "splitterHover target must be left|right|panel|none, got {other}"
+                "splitterHover target must be left|right|panel|split:0..2|none, got {other}"
             ))
         }
     };
@@ -650,8 +643,15 @@ pub fn forced_hover_name() -> &'static str {
         1 => "left",
         2 => "right",
         3 => "panel",
+        4 => "split:0",
+        5 => "split:1",
+        6 => "split:2",
         _ => "none",
     }
+}
+
+pub(crate) fn pane_hover_forced(index: usize) -> bool {
+    usize::from(FORCED_HOVER.load(std::sync::atomic::Ordering::Relaxed)) == 4 + index
 }
 
 fn hover_forced(target: ShellTarget) -> bool {
@@ -666,7 +666,7 @@ pub fn sidebar_splitter(
 ) -> AnyElement {
     let idle = theme::splitter_idle(root.mica());
     let hover = theme::splitter_hover();
-    let forced = hover_forced(target);
+    let forced = hover_forced(target) || root.shell_dragging(target);
     div()
         .id(SharedString::from(format!("splitter-{}", target.as_str())))
         .w(px(SPLITTER_SIZE))
@@ -694,7 +694,7 @@ pub fn sidebar_splitter(
 pub fn bottom_splitter(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
     let idle = theme::splitter_idle(root.mica());
     let hover = theme::splitter_hover();
-    let forced = hover_forced(ShellTarget::Panel);
+    let forced = hover_forced(ShellTarget::Panel) || root.shell_dragging(ShellTarget::Panel);
     div()
         .id("splitter-panel")
         .h(px(SPLITTER_SIZE))

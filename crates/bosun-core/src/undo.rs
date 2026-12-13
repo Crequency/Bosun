@@ -44,11 +44,23 @@ pub struct UndoRestoreItem {
     pub recycled: String,
 }
 
+/// 仅记录 Shell 回调确认的新副本。文件 ID 防止同路径替换，变更时间用于拒绝事后编辑。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoCopyItem {
+    pub path: String,
+    pub volume: u32,
+    pub file_id: u64,
+    pub created: i64,
+    pub changed: i64,
+    pub modified: i64,
+    pub bytes: u64,
+}
+
 /// 一条逆操作。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UndoAction {
-    /// Copy 的逆：删掉这次复制出来的文件（走**永久**删除：它们是刚生成的副本）。
-    RemoveCopies { paths: Vec<String> },
+    /// Copy 的逆：核验副本后移入回收站。
+    RemoveCopies { items: Vec<UndoCopyItem> },
     /// Move 的逆：搬回原目录。
     MoveBack { items: Vec<UndoMoveItem> },
     /// Rename 的逆：改回原名。
@@ -70,7 +82,8 @@ impl UndoAction {
     /// 这一条会影响多少个条目（状态栏与探针用）。
     pub fn item_count(&self) -> usize {
         match self {
-            Self::RemoveCopies { paths } | Self::RemoveFolder { paths } => paths.len(),
+            Self::RemoveCopies { items } => items.len(),
+            Self::RemoveFolder { paths } => paths.len(),
             Self::MoveBack { items } => items.len(),
             Self::RestoreRecycled { items } => items.len(),
             Self::RenameBack { .. } => 1,
@@ -212,12 +225,23 @@ pub fn undo_status(description: &str) -> String {
 mod tests {
     use super::*;
 
+    // 这些测试共用进程级栈，不能交错 clear / push / pop。
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     fn copy_entry(items: usize) -> UndoEntry {
         UndoEntry::new(
             format!("复制 {items} 项"),
             UndoAction::RemoveCopies {
-                paths: (0..items)
-                    .map(|index| format!("C:\\x\\{index}.txt"))
+                items: (0..items)
+                    .map(|index| UndoCopyItem {
+                        path: format!("C:\\x\\{index}.txt"),
+                        volume: 1,
+                        file_id: index as u64 + 1,
+                        created: 10,
+                        changed: 11,
+                        modified: 11,
+                        bytes: 32,
+                    })
                     .collect(),
             },
             1,
@@ -226,6 +250,7 @@ mod tests {
 
     #[test]
     fn stack_is_lifo_and_consumes_on_pop() {
+        let _guard = TEST_LOCK.lock().unwrap();
         clear();
         push(copy_entry(1));
         push(copy_entry(2));
@@ -239,11 +264,12 @@ mod tests {
 
     #[test]
     fn stack_drops_oldest_beyond_depth() {
+        let _guard = TEST_LOCK.lock().unwrap();
         clear();
         for index in 0..(UNDO_DEPTH + 5) {
             push(UndoEntry::new(
                 format!("复制 {index}"),
-                UndoAction::RemoveCopies { paths: Vec::new() },
+                UndoAction::RemoveCopies { items: Vec::new() },
                 0,
             ));
         }
@@ -256,6 +282,7 @@ mod tests {
 
     #[test]
     fn irreversible_is_marked_and_counted() {
+        let _guard = TEST_LOCK.lock().unwrap();
         clear();
         push(UndoEntry::new(
             "永久删除 2 项",

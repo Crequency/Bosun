@@ -177,6 +177,38 @@
 
   // ---- 渲染 ----
 
+  const controls = {
+    previous: ["上一项", "M13 4l-6 6 6 6"],
+    next: ["下一项", "M7 4l6 6-6 6"],
+    close: ["关闭", "M4 4l12 12M16 4L4 16"],
+    collapse: ["收起", "M4 8h4V4m8 8h-4v4M8 8L3 3m9 9 5 5"],
+    expand: ["展开", "M3 8V3h5m9 9v5h-5M3 3l6 6m2 2 6 6"],
+    rotate: ["旋转 90°", "M16 7a7 7 0 1 0 .5 5M16 2v5h-5"],
+    flipH: ["左右镜像", "M10 2v16M7 5l-5 10h5zM13 5l5 10h-5z"],
+    flipV: ["上下镜像", "M2 10h16M5 7l10-5v5zM5 13l10 5v-5z"]
+  };
+
+  function iconButton(cls, name) {
+    const [label, d] = controls[name];
+    const button = el("button", cls);
+    button.title = label;
+    button.setAttribute("aria-label", label);
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 20 20");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(ns, "path");
+    path.setAttribute("d", d);
+    path.setAttribute("stroke", "currentColor");
+    path.setAttribute("stroke-width", "1.6");
+    path.setAttribute("stroke-linecap", "round");
+    path.setAttribute("stroke-linejoin", "round");
+    path.setAttribute("fill", "none");
+    svg.appendChild(path);
+    button.appendChild(svg);
+    return button;
+  }
+
   function el(tag, cls, text) {
     const node = document.createElement(tag);
     if (cls) { node.className = cls; }
@@ -228,16 +260,45 @@
     return wrap;
   }
 
+  // 只读取开头 16 KiB。切换文件时取消旧请求，避免快速浏览堆积读盘。
+  let textRequest;
   function renderTextBody(tool) {
     const item = tool.items[tool.index];
     const wrap = el("div", "text-wrap");
-    const lines = String(item.text || "").split("\n").slice(0, 10);
-    lines.forEach(function (line, index) {
-      const row = el("div");
-      row.appendChild(el("span", "ln", String(index + 1)));
-      row.appendChild(el("span", "code", line));
-      wrap.appendChild(row);
-    });
+    const show = function (text) {
+      wrap.replaceChildren();
+      if (!text) { wrap.textContent = "空文件"; return; }
+      text.split(/\r?\n/, 10).forEach(function (line, index) {
+        const row = el("div");
+        row.appendChild(el("span", "ln", String(index + 1)));
+        row.appendChild(el("span", "code", line));
+        wrap.appendChild(row);
+      });
+    };
+    if (item.text !== undefined || item.size === 0) {
+      show(item.text || "");
+      return wrap;
+    }
+    const request = new AbortController();
+    textRequest = request;
+    wrap.textContent = "正在读取…";
+    fetch(fileUrl(item), { headers: { Range: "bytes=0-16383" }, signal: request.signal })
+      .then(function (response) {
+        if (!response.ok || (response.status !== 206 && item.size > 16384)) {
+          request.abort();
+          throw new Error("读取失败");
+        }
+        return response.arrayBuffer();
+      })
+      .then(function (data) {
+        const bytes = new Uint8Array(data);
+        const encoding = bytes[0] === 255 && bytes[1] === 254 ? "utf-16le"
+          : bytes[0] === 254 && bytes[1] === 255 ? "utf-16be" : "utf-8";
+        show(new TextDecoder(encoding).decode(bytes, { stream: item.size > bytes.length }));
+      })
+      .catch(function (error) {
+        if (error.name !== "AbortError") { wrap.textContent = "无法读取文本预览"; }
+      });
     return wrap;
   }
 
@@ -267,15 +328,15 @@
     const bar = el("div", "pdf-fs-bar");
     const barName = el("span", "name", item.name || "");
     const pager = el("div", "pager");
-    const prev = el("button", "", "‹");
+    const prev = iconButton("", "previous");
     const label = el("span", "", "");
-    const next = el("button", "", "›");
+    const next = iconButton("", "next");
     prev.addEventListener("click", function (event) { event.stopPropagation(); step("pdf", -1); });
     next.addEventListener("click", function (event) { event.stopPropagation(); step("pdf", 1); });
     pager.appendChild(prev);
     pager.appendChild(label);
     pager.appendChild(next);
-    const closeBtn = el("button", "icon-btn", "✕");
+    const closeBtn = iconButton("icon-btn", "close");
     closeBtn.title = "关闭全屏预览（Esc）";
     closeBtn.addEventListener("click", function (event) { event.stopPropagation(); closePdfFullscreen(); });
     bar.appendChild(barName);
@@ -387,11 +448,11 @@
     const overlay = el("div", "pdf-fs");
     const bar = el("div", "pdf-fs-bar");
     const barName = el("span", "name", item.name || "");
-    const closeBtn = el("button", "icon-btn", "✕");
+    const closeBtn = iconButton("icon-btn", "close");
     closeBtn.title = "关闭全屏预览（Esc）";
     closeBtn.addEventListener("click", function (event) { event.stopPropagation(); closePdfFullscreen(); });
-    const prev = el("button", "icon-btn", "‹");
-    const next = el("button", "icon-btn", "›");
+    const prev = iconButton("icon-btn", "previous");
+    const next = iconButton("icon-btn", "next");
     prev.addEventListener("click", function (event) { event.stopPropagation(); step("pdf", -1); });
     next.addEventListener("click", function (event) { event.stopPropagation(); step("pdf", 1); });
     bar.appendChild(barName);
@@ -462,11 +523,11 @@
   function makePager(tool) {
     const pager = el("div", "pager");
     if (tool.kind === "info" || tool.count <= 1) { return pager; }
-    const prev = el("button", "", "‹");
+    const prev = iconButton("", "previous");
     prev.disabled = tool.index <= 0;
     prev.addEventListener("click", function (event) { event.stopPropagation(); step(tool.kind, -1); });
     const label = el("span", "", pagerLabelText(tool.index, tool.count));
-    const next = el("button", "", "›");
+    const next = iconButton("", "next");
     next.disabled = tool.index >= tool.count - 1;
     next.addEventListener("click", function (event) { event.stopPropagation(); step(tool.kind, 1); });
     pager.appendChild(prev);
@@ -478,12 +539,12 @@
   function makeImageControls() {
     const wrap = el("div", "pager");
     const buttons = [
-      { label: "⟳", title: "旋转 90°", action: function () { transform("rotate"); } },
-      { label: "⇋", title: "左右镜像", action: function () { transform("flipH"); } },
-      { label: "⇅", title: "上下镜像", action: function () { transform("flipV"); } }
+      { label: "rotate", title: "旋转 90°", action: function () { transform("rotate"); } },
+      { label: "flipH", title: "左右镜像", action: function () { transform("flipH"); } },
+      { label: "flipV", title: "上下镜像", action: function () { transform("flipV"); } }
     ];
     buttons.forEach(function (spec) {
-      const button = el("button", "", spec.label);
+      const button = iconButton("", spec.label);
       button.title = spec.title;
       button.addEventListener("click", function (event) { event.stopPropagation(); spec.action(); });
       wrap.appendChild(button);
@@ -527,6 +588,7 @@
   }
 
   function render() {
+    if (textRequest) { textRequest.abort(); textRequest = null; }
     applyWidthClasses();
     const list = tools();
     stack.innerHTML = "";
@@ -543,14 +605,14 @@
       head.appendChild(el("div", "spacer"));
       if (tool.kind === "image") { head.appendChild(makeImageControls()); }
       head.appendChild(makePager(tool));
-      const expandBtn = el("button", "icon-btn", tool.expanded ? "⤡" : "⤢");
+      const expandBtn = iconButton("icon-btn", tool.expanded ? "collapse" : "expand");
       expandBtn.title = tool.expanded ? "还原（Esc）" : "展开占满";
       expandBtn.addEventListener("click", function (event) { event.stopPropagation(); expandTool(tool.kind); });
       head.appendChild(expandBtn);
       section.appendChild(head);
 
       const body = el("div", "tool-body");
-      const height = tool.expanded ? Math.max(MIN_HEIGHT, stack.clientHeight - 34) : tool.height;
+      const height = tool.expanded ? Math.max(MIN_HEIGHT, stack.clientHeight - 52) : tool.height;
       body.style.height = height + "px";
       body.appendChild(bodyFor(tool));
       section.appendChild(body);

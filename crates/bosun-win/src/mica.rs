@@ -1,98 +1,56 @@
-//! Win11 系统背景（Mica）。
-//!
-//! ADR 0005 的结论照旧：无边框 + 自绘标题栏 + 系统 backdrop。旧线在 Qt 里手写
-//! DwmSetWindowAttribute；GPUI 的 `WindowBackgroundAppearance::MicaBackdrop` 也会设
-//! `DWMWA_SYSTEMBACKDROP_TYPE`，但它**不设暗色模式**、也不做 `DwmExtendFrameIntoClientArea`。
-//! 所以在窗口创建完成后由这里补齐：客户区整块算作系统框架，Mica 才能在面板之间的空隙透出来。
-//!
-//! 返回 false 表示 DWM 拒绝（Win10 或 DWM 未开合成）——上层把生效值写进 state，
-//! 不能让"设置里开着 Mica"和"实际画出来是黑底"混为一谈。
+//! Windows 在 DirectComposition 内容下面合成材质。窗口保留 GPUI 建立的呈现模式。
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
+    DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
+use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongPtrW, WS_EX_NOREDIRECTIONBITMAP};
 
-/// `DWMSBT_MAINWINDOW`：Mica 基础材质（旧线用的就是这个）。
-const DWMSBT_MAINWINDOW: u32 = 2;
-/// `DWMWCP_ROUND`：Win11 默认圆角，无边框窗口要自己声明，否则四角是直角。
-const DWMWCP_ROUND: u32 = 2;
-
-/// 给窗口应用 Mica。调用必须是窗口所属线程，但 DWM 属性本身不掉帧，主线程调用即可。
-pub fn apply_system_backdrop(hwnd: isize, dark: bool) -> bool {
-    let hwnd = HWND(hwnd as *mut core::ffi::c_void);
-    if hwnd.0.is_null() {
-        return false;
-    }
-
-    let immersive_dark: i32 = if dark { 1 } else { 0 };
-    let backdrop = DWMSBT_MAINWINDOW;
-    let corner = DWMWCP_ROUND;
-
+fn attribute(hwnd: HWND, key: DWMWINDOWATTRIBUTE, value: i32) -> windows::core::Result<()> {
     unsafe {
-        // 暗色优先：Mica 的材质是半透明的，标题栏/边框颜色不进暗色会显得脏。
-        if DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &immersive_dark as *const _ as *const core::ffi::c_void,
-            std::mem::size_of_val(&immersive_dark) as u32,
-        )
-        .is_err()
-        {
-            return false;
-        }
-
-        // 不要调用 `DwmExtendFrameIntoClientArea`。
-        //
-        // 微软的 Mica 示例都会带上 `(-1,-1,-1,-1)`，但那假设窗口有 DWM 重定向表面。
-        // GPUI 的窗口是 D3D11 + DirectComposition（`WS_EX_NOREDIRECTIONBITMAP`），
-        // 实测这个调用会把整个客户区标成 DWM 框架区并填成黑色：窗口内部变成均匀深灰，
-        // 既看不到 Mica，也看不到下层内容（M0 第一次验收失败就是这个）。
-        // 去掉之后，backdrop（DWM 或 GPUI 的 acrylic）才能透出来。
-
-        if DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            &backdrop as *const _ as *const core::ffi::c_void,
-            std::mem::size_of_val(&backdrop) as u32,
-        )
-        .is_err()
-        {
-            return false;
-        }
-
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &corner as *const _ as *const core::ffi::c_void,
-            std::mem::size_of_val(&corner) as u32,
-        );
+        DwmSetWindowAttribute(hwnd, key, (&value as *const i32).cast(), std::mem::size_of::<i32>() as u32)
     }
-
-    true
 }
 
-/// DWMSBT_NONE：不画系统材质（Win11 的"背景效果 = 无"）。
-const DWMSBT_NONE: u32 = 1;
-
-/// 撤掉背景材质（appearance.mica = false）。
-///
-/// 只把 backdrop 设成 NONE，不碰圆角与暗色模式：撤材质不该顺手改窗口的其它观感。
-/// 返回 false 表示 DWM 拒绝（Win10 / 未开合成）——上层照旧把"实际生效值"写进 state。
-pub fn clear_system_backdrop(hwnd: isize) -> bool {
-    let hwnd = HWND(hwnd as *mut core::ffi::c_void);
-    if hwnd.0.is_null() {
-        return false;
-    }
-    let backdrop = DWMSBT_NONE;
+pub fn backdrop_type(raw: isize) -> Option<i32> {
+    let mut value = 0i32;
     unsafe {
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            &backdrop as *const _ as *const core::ffi::c_void,
-            std::mem::size_of_val(&backdrop) as u32,
-        )
+        DwmGetWindowAttribute(HWND(raw as *mut _), DWMWA_SYSTEMBACKDROP_TYPE,
+            (&mut value as *mut i32).cast(), std::mem::size_of::<i32>() as u32)
+    }.ok()?;
+    Some(value)
+}
+
+pub fn reset(raw: isize) {
+    let hwnd = HWND(raw as *mut _);
+    let _ = attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE.0);
+    let _ = attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
+    let _ = attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0);
+}
+
+pub fn enable_mica(raw: isize) -> bool {
+    let hwnd = HWND(raw as *mut _);
+    // GPUI 的 DirectComposition 交换链保留预乘 alpha。关掉 DirectComposition 后，
+    // HWND 交换链会忽略 alpha，即使 DWM 接受属性，客户区也会盖住材质。
+    let direct = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_NOREDIRECTIONBITMAP.0 != 0 };
+    if !direct { return false; }
+
+    // 无重定向位图时，DWM backdrop 直接位于 GPUI 的视觉树下。不扩展玻璃框架，
+    // 也不在交换链创建后尝试修改 WS_EX_NOREDIRECTIONBITMAP。
+    attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW.0)
+        .inspect_err(|err| eprintln!("[mica] DWM backdrop: {err}"))
         .is_ok()
+        && backdrop_type(raw) == Some(DWMSBT_MAINWINDOW.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_window_cannot_enable_mica() {
+        assert!(!enable_mica(0));
     }
 }

@@ -42,7 +42,8 @@ try {
     }
 
     $profileDir = if ($Release) { 'release' } else { 'debug' }
-    $exe = Join-Path $repo "target\$profileDir\bosun.exe"
+    $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repo 'target' }
+    $exe = Join-Path $targetDir "$profileDir\bosun.exe"
     if (-not (Test-Path $exe)) {
         throw "构建成功但找不到产物：$exe"
     }

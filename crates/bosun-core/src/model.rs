@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use crate::entry::Entry;
-use crate::sort::{compute_order, SortKey, SortSpec};
+use crate::sort::{compute_filtered_order, FilenameFilter, SortKey, SortSpec};
 
 /// 目录模型。
 #[derive(Debug)]
@@ -20,10 +20,13 @@ pub struct DirModel {
     visible: Vec<u32>,
     selected: HashSet<u32>,
     filter: String,
+    matcher: FilenameFilter,
     show_hidden: bool,
     sort: SortSpec,
-    current: Option<usize>,
-    anchor: Option<usize>,
+    // 焦点与范围锚点绑定条目，筛选掉的条目没有可操作的行号。
+    current: Option<u32>,
+    anchor: Option<u32>,
+    row_by_entry: Vec<u32>,
     loading: bool,
     loaded: bool,
     sort_ms: u64,
@@ -36,8 +39,10 @@ impl DirModel {
             visible: Vec::new(),
             selected: HashSet::new(),
             filter: String::new(),
+            matcher: FilenameFilter::new(""),
             show_hidden,
             sort,
+            row_by_entry: Vec::new(),
             current: None,
             anchor: None,
             loading: false,
@@ -51,9 +56,11 @@ impl DirModel {
     /// 开始新一轮载入：整表作废（包括选中集，Qt 换目录时同样清空）。
     pub fn reset(&mut self) {
         self.entries.clear();
+        self.row_by_entry.clear();
         self.visible.clear();
         self.selected.clear();
         self.filter.clear();
+        self.matcher = FilenameFilter::new("");
         self.current = None;
         self.anchor = None;
         self.loading = true;
@@ -63,15 +70,14 @@ impl DirModel {
 
     /// 追加一批条目。载入过程中保持"到达顺序"，收尾才排序（与旧线行为一致）。
     pub fn append(&mut self, batch: Vec<Entry>) {
-        let filter = self.filter.clone();
-        let needle = filter.trim();
         for entry in batch {
             let index = self.entries.len() as u32;
             let hidden = !self.show_hidden && entry.attrs.hidden;
-            let matches = needle.is_empty()
-                || crate::sort::contains_ignore_case(&entry.name, needle);
+            let matches = self.matcher.matches(&entry.name);
             self.entries.push(entry);
+            self.row_by_entry.push(u32::MAX);
             if !hidden && matches {
+                self.row_by_entry[index as usize] = self.visible.len() as u32;
                 self.visible.push(index);
             }
         }
@@ -87,28 +93,24 @@ impl DirModel {
     /// 重建可见行。10 万项一次排序是毫秒级，不需要后台线程。
     pub fn rebuild(&mut self) {
         let started = Instant::now();
-        self.visible = compute_order(&self.entries, &self.filter, self.show_hidden, &self.sort);
+        self.visible = compute_filtered_order(&self.entries, &self.matcher, self.show_hidden, &self.sort);
+        self.row_by_entry.fill(u32::MAX);
+        for (row, &index) in self.visible.iter().enumerate() {
+            self.row_by_entry[index as usize] = row as u32;
+        }
         self.sort_ms = started.elapsed().as_millis() as u64;
-        self.clamp_cursor();
     }
 
-    fn clamp_cursor(&mut self) {
-        let count = self.visible.len();
-        if count == 0 {
-            self.current = None;
-            self.anchor = None;
-            return;
+    fn row_of(&self, index: u32) -> Option<usize> {
+        let row = *self.row_by_entry.get(index as usize)?;
+        (row != u32::MAX).then_some(row as usize)
+    }
+
+    pub fn visible_selected_count(&self) -> usize {
+        if self.entries.len() == self.visible.len() {
+            return self.selected.len();
         }
-        if let Some(current) = self.current {
-            if current >= count {
-                self.current = Some(count - 1);
-            }
-        }
-        if let Some(anchor) = self.anchor {
-            if anchor >= count {
-                self.anchor = Some(count - 1);
-            }
-        }
+        self.selected.iter().filter(|&&id| self.row_of(id).is_some()).count()
     }
 
     // ---- 查询 ----
@@ -131,6 +133,10 @@ impl DirModel {
 
     pub fn sort_ms(&self) -> u64 {
         self.sort_ms
+    }
+
+    pub fn filter_invalid(&self) -> bool {
+        matches!(self.matcher, FilenameFilter::Invalid)
     }
 
     pub fn filter(&self) -> &str {
@@ -177,6 +183,14 @@ impl DirModel {
 
     /// 选中路径（按可见顺序，最多 `limit` 条；探针与测试用）。
     pub fn selected_paths(&self, limit: usize) -> Vec<String> {
+        if self.selected.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        if self.selected.len() < self.visible.len() / 16 {
+            return self.selected_rows(limit).into_iter()
+                .filter_map(|row| self.entry_at(row).map(|entry| entry.path.to_string()))
+                .collect();
+        }
         let mut paths = Vec::new();
         for (row, index) in self.visible.iter().enumerate() {
             if self.selected.contains(index) {
@@ -201,6 +215,16 @@ impl DirModel {
     }
 
     pub fn selected_rows(&self, limit: usize) -> Vec<usize> {
+        if self.selected.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        // 大目录少量选中时，直接查反向行号，避免每次右键都扫描整个目录。
+        if self.selected.len() < self.visible.len() / 16 {
+            let mut rows: Vec<_> = self.selected.iter().filter_map(|&id| self.row_of(id)).collect();
+            rows.sort_unstable();
+            rows.truncate(limit);
+            return rows;
+        }
         let mut rows = Vec::new();
         for (row, index) in self.visible.iter().enumerate() {
             if self.selected.contains(index) {
@@ -214,7 +238,7 @@ impl DirModel {
     }
 
     pub fn current_row(&self) -> Option<usize> {
-        self.current
+        self.current.and_then(|id| self.row_of(id))
     }
 
     // ---- 过滤 / 排序 / 显示隐藏 ----
@@ -224,6 +248,7 @@ impl DirModel {
             return;
         }
         self.filter = text.to_string();
+        self.matcher = FilenameFilter::new(text);
         self.rebuild();
     }
 
@@ -267,7 +292,7 @@ impl DirModel {
         if let Some(index) = self.visible.get(row) {
             self.selected.insert(*index);
         }
-        self.current = if row < self.visible.len() { Some(row) } else { None };
+        self.current = self.entry_index_at(row);
         self.anchor = self.current;
     }
 
@@ -278,8 +303,8 @@ impl DirModel {
         if !self.selected.remove(&index) {
             self.selected.insert(index);
         }
-        self.current = Some(row);
-        self.anchor = Some(row);
+        self.current = Some(index);
+        self.anchor = Some(index);
     }
 
     pub fn select_range_to(&mut self, row: usize, additive: bool) {
@@ -288,7 +313,7 @@ impl DirModel {
             return;
         }
         let target = row.min(count - 1);
-        let anchor = self.anchor.or(self.current).unwrap_or(target).min(count - 1);
+        let anchor = self.anchor.and_then(|id| self.row_of(id)).or_else(|| self.current_row()).unwrap_or(target);
         if !additive {
             self.selected.clear();
         }
@@ -300,16 +325,14 @@ impl DirModel {
         for source in &self.visible[first..=last] {
             self.selected.insert(*source);
         }
-        self.current = Some(target);
-        if self.anchor.is_none() {
-            self.anchor = Some(anchor);
-        }
+        self.current = self.entry_index_at(target);
+        self.anchor = self.entry_index_at(anchor);
     }
 
     pub fn select_all(&mut self) {
         self.selected.clear();
         self.selected.extend(self.visible.iter().copied());
-        self.current = if self.visible.is_empty() { None } else { Some(0) };
+        self.current = self.entry_index_at(0);
         self.anchor = self.current;
     }
 
@@ -338,27 +361,28 @@ impl DirModel {
                 }
             }
         }
-        self.current = first_row;
-        self.anchor = first_row;
+        self.current = first_row.and_then(|row| self.entry_index_at(row));
+        self.anchor = self.current;
         self.selected.len()
     }
 
-    /// 按路径恢复选中（会话恢复）。路径大小写不敏感，已不存在的条目自然被忽略。
+    /// 按路径恢复选中（会话恢复）。精确匹配，避免在区分大小写的目录选中另一份文件。
     pub fn select_paths(&mut self, paths: &[String]) -> usize {
         if paths.is_empty() {
             return 0;
         }
-        let wanted: HashSet<String> = paths.iter().map(|path| path.to_lowercase()).collect();
+        let wanted: HashSet<&str> = paths.iter().map(String::as_str).collect();
         self.selected.clear();
         for (index, entry) in self.entries.iter().enumerate() {
-            if wanted.contains(&entry.path.to_lowercase()) {
+            if wanted.contains::<str>(&entry.path) {
                 self.selected.insert(index as u32);
             }
         }
         self.current = self
             .visible
             .iter()
-            .position(|index| self.selected.contains(index));
+            .copied()
+            .find(|index| self.selected.contains(index));
         self.anchor = self.current;
         self.selected.len()
     }
@@ -371,7 +395,7 @@ impl DirModel {
         if count == 0 {
             return;
         }
-        let target = match self.current {
+        let target = match self.current_row() {
             Some(current) => (current as isize + delta).clamp(0, count as isize - 1) as usize,
             None => {
                 if delta < 0 {
@@ -408,7 +432,7 @@ impl DirModel {
             return false;
         }
         let wanted = letter.to_lowercase().next().unwrap_or(letter);
-        let start = self.current.map(|row| (row + 1) % count).unwrap_or(0);
+        let start = self.current_row().map(|row| (row + 1) % count).unwrap_or(0);
         for offset in 0..count {
             let row = (start + offset) % count;
             let Some(entry) = self.entry_at(row) else {
@@ -426,16 +450,15 @@ impl DirModel {
 
     /// 回车/双击的目标：当前行优先；没有当前行但恰好选中一项时用那一项。
     pub fn enter_target(&self) -> Option<(String, bool)> {
-        if let Some(row) = self.current {
+        if let Some(row) = self.current_row() {
             if let Some(entry) = self.entry_at(row) {
                 return Some((entry.path.to_string(), entry.is_dir()));
             }
         }
         if self.selected.len() == 1 {
             let index = *self.selected.iter().next()?;
-            if let Some(entry) = self.entries.get(index as usize) {
-                return Some((entry.path.to_string(), entry.is_dir()));
-            }
+            let entry = self.entry_at(self.row_of(index)?)?;
+            return Some((entry.path.to_string(), entry.is_dir()));
         }
         None
     }
@@ -449,6 +472,8 @@ impl DirModel {
     /// 把选中集恢复成某个基线（框选矩形没有覆盖任何行时用）。
     pub fn set_selection_base(&mut self, base: &HashSet<u32>) {
         self.selected = base.clone();
+        self.current = self.current.filter(|id| base.contains(id));
+        self.anchor = self.anchor.filter(|id| base.contains(id));
     }
 
     /// 图标视图的框选：矩形覆盖的是格子而不是连续行，直接用"基线 ∪ 格子下标"重建。
@@ -459,9 +484,8 @@ impl DirModel {
         for index in indices {
             self.selected.insert(*index);
         }
-        if let Some(last) = indices.last() {
-            self.current = self.visible.iter().position(|index| index == last);
-        }
+        self.current = indices.last().copied();
+        self.anchor = indices.first().copied();
     }
 
     /// 把可见行区间 `[first, last]` 并进基线 `base`。
@@ -504,7 +528,7 @@ impl DirModel {
                         self.selected.insert(*index);
                     }
                 }
-                self.current = Some(last);
+                self.current = self.entry_index_at(last);
                 return (first, last, self.selected.len());
             }
         }
@@ -515,8 +539,8 @@ impl DirModel {
                 self.selected.insert(*index);
             }
         }
-        self.current = Some(last);
-        self.anchor = Some(first);
+        self.current = self.entry_index_at(last);
+        self.anchor = self.entry_index_at(first);
         (first, last, self.selected.len())
     }
 }
@@ -540,6 +564,41 @@ mod tests {
     }
 
     #[test]
+    fn regex_filter_matches_initial_and_appended_rows() {
+        let mut model = DirModel::new(false, SortSpec::default());
+        model.append(vec![file("通知.TXT", 1), file("通知.txt.bak", 2)]);
+        model.set_filter("regex://*.txt");
+        model.append(vec![file("新文件.txt", 3), file("新文件.docx", 4)]);
+        assert_eq!(model.row_count(), 2);
+        model.finish_load();
+        assert_eq!(model.row_count(), 2);
+        model.set_filter(r"regex://^新.*\.(txt|docx)$");
+        assert_eq!(model.row_count(), 2);
+        model.set_filter("regex://[");
+        assert!(model.filter_invalid());
+        assert_eq!(model.row_count(), 4);
+        model.set_filter("通知");
+        assert!(!model.filter_invalid());
+        assert_eq!(model.row_count(), 2);
+    }
+
+    #[test]
+    fn sparse_selection_respects_visible_order_filter_and_limit() {
+        let mut model = DirModel::new(false, SortSpec::default());
+        model.append((0..256).map(|i| file(&format!("item{i:03}"), i)).collect());
+        model.finish_load();
+        model.select_only(223);
+        model.toggle_row(110);
+        model.toggle_row(214);
+        assert_eq!(model.selected_rows(2), vec![110, 214]);
+        model.set_sort(SortKey::Size, true);
+        assert_eq!(model.selected_paths(1), vec![r"C:\tmp\item223"]);
+        model.set_filter("item2");
+        assert_eq!(model.selected_rows(9), vec![32, 41]);
+        assert_eq!(model.selected_paths(9), vec![r"C:\tmp\item223", r"C:\tmp\item214"]);
+    }
+
+    #[test]
     fn selection_survives_sort_and_filter() {
         let mut model = DirModel::new(false, SortSpec::default());
         model.append(vec![file("b.txt", 1), file("a.txt", 2), file("c.txt", 3)]);
@@ -559,6 +618,42 @@ mod tests {
         assert_eq!(model.selected_count(), 1);
         model.set_filter("");
         assert!(model.is_selected_row(2));
+    }
+
+    #[test]
+    fn focus_and_anchor_follow_entries_through_load_sort_and_filter() {
+        let mut model = DirModel::new(false, SortSpec::default());
+        model.append(vec![file("b.txt", 1), file("a.txt", 2)]);
+        model.select_only(0);
+        model.append(vec![file("c.txt", 3)]);
+        model.finish_load();
+        assert_eq!(model.current_row(), Some(1));
+        model.set_sort(SortKey::Size, true);
+        assert_eq!(model.current_row(), Some(2));
+        model.set_filter("a");
+        assert_eq!(model.current_row(), None);
+        assert_eq!(model.enter_target(), None);
+        assert_eq!(model.visible_selected_count(), 0);
+        assert!(model.selected_paths(usize::MAX).is_empty());
+        model.set_filter("");
+        assert_eq!(model.current_row(), Some(2));
+        model.select_range_to(1, false);
+        assert_eq!(model.selected_rows(10), vec![1, 2]);
+        model.set_filter("a");
+        assert_eq!(model.visible_selected_count(), 1);
+        assert_eq!(model.selected_paths(10), vec![r"C:\tmp\a.txt"]);
+        model.toggle_row(0);
+        assert!(model.selected_paths(10).is_empty());
+    }
+
+    #[test]
+    fn restoring_selection_never_expands_case_variants() {
+        let mut model = DirModel::new(false, SortSpec::default());
+        model.append(vec![file("A.txt", 1), file("a.txt", 2)]);
+        model.finish_load();
+        let wanted = [String::from(r"C:\tmp\A.txt")];
+        assert_eq!(model.select_paths(&wanted), 1);
+        assert_eq!(model.selected_paths(10), wanted);
     }
 
     #[test]

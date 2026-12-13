@@ -42,6 +42,9 @@ const PREVIEW_SELECTION_LIMIT: usize = 200;
 /// 选择集签名只看前多少项：签名每帧都要算，不能把整个选中集拼成字符串。
 const PREVIEW_SIGNATURE_ITEMS: usize = 32;
 
+#[path = "pane_splitter.rs"]
+mod pane_splitter;
+
 /// 分隔条拖动中的状态。起点记的是指针位置而不是"已拖了多少"：越过阈值后窗格
 /// 立刻贴住指针，不会出现拖了 40px 才开始动、位置却对不上的错位感。
 struct ShellDrag {
@@ -51,7 +54,13 @@ struct ShellDrag {
 }
 
 /// 主视图。
+pub(crate) enum ScrollDrag {
+    Pane(String),
+    Navigation { handle: gpui::ScrollHandle, grab: f32 },
+}
+
 pub struct RootView {
+    pub(crate) scroll_drag: Option<ScrollDrag>,
     /// 窗口标题（M0 固定 "Bosun"）。
     title: SharedString,
     /// `--path` 生效后的数据目录，状态栏与探针 state 共用同一份。
@@ -59,7 +68,8 @@ pub struct RootView {
     /// Mica 是否真的被 DWM 接受（不是"设置里开着"）。
     mica: bool,
     /// 每个窗格一份文件列表状态。按 pane id 索引，布局树里只存 id。
-    panes: BTreeMap<String, FilePanel>,
+    pub(crate) panes: BTreeMap<String, FilePanel>,
+    pub(crate) workspace_band: Option<file_panel::split_band::WorkspaceBand>,
     /// 中央区的分栏树（ADR 0006），叶子是窗格 id。
     layout: LayoutNode,
     active_pane: String,
@@ -69,12 +79,13 @@ pub struct RootView {
     pub(crate) output: Vec<String>,
     /// 命令面板（None = 关闭）。
     pub(crate) palette: Option<Palette>,
+    pub(crate) file_menu: Option<file_panel::file_menu::FileMenu>,
     /// 左侧栏的快捷导航（目录树 / 快速访问 / 此电脑三个视图 + 滚动与固定项）。
     pub(crate) left: crate::left_sidebar::LeftSidebar,
     /// 回收站页签的数据源。回收站是**中央区页签**（location recycle:），
     /// 状态挂在这里：多个 recycle: 页签共用一份，与资源管理器同一语义。
     pub(crate) recycle: crate::recycle_view::RecycleState,
-    /// M5a：24 项设置（扁平点号键，与 settings.json 一一对应）。
+    /// M5a：各项设置（扁平点号键，与 settings.json 一一对应）。
     pub(crate) settings: Settings,
     /// settings.json 的落盘路径（None = 只读内存，不写盘）。
     settings_file: Option<PathBuf>,
@@ -86,7 +97,11 @@ pub struct RootView {
     settings_focus_pending: bool,
     /// 上一帧看到的各窗格状态栏文案：变了才往 output 追加一行，避免轮询刷屏。
     last_status: BTreeMap<String, Option<String>>,
+    /// 完成消息只消费一次，所有窗格共享同一批结果。
+    io_results: std::sync::mpsc::Receiver<bosun_win::file_ops::OpResult>,
+    pub(crate) pending_undo: Vec<bosun_win::undo_ops::UndoOutcome>,
     shell_drag: Option<ShellDrag>,
+    pane_drag: Option<pane_splitter::PaneDrag>,
     /// 布局/外壳/页签变化：下一帧节流落盘。
     dirty: bool,
     /// 首帧把焦点交给活动窗格的列表：没有焦点元素时 GPUI 不会把按键派发到 root，
@@ -288,12 +303,14 @@ impl RootView {
             title,
             data_dir,
             mica: false,
+            scroll_drag: None,
             panes,
             layout: session.layout,
             active_pane,
             shell: session.shell,
             output: Vec::new(),
             palette: None,
+            file_menu: None,
             left,
             recycle: crate::recycle_view::RecycleState::new(),
             settings_saved: settings.clone(),
@@ -302,7 +319,10 @@ impl RootView {
             settings_ui: None,
             settings_focus_pending: false,
             last_status: BTreeMap::new(),
+            io_results: bosun_win::file_ops::subscribe_results(),
+            pending_undo: Vec::new(),
             shell_drag: None,
+            pane_drag: None,
             dirty: false,
             focus_initialized: false,
             session_file,
@@ -311,6 +331,7 @@ impl RootView {
             pending_blank_clear: None,
             blank_click_consumed: false,
             band_scroll_pane: None,
+            workspace_band: None,
             band_scroll_generation: 0,
             scroll_ticker_pane: None,
             scroll_ticker_generation: 0,
@@ -345,12 +366,9 @@ impl RootView {
         }
     }
 
-    /// 由 app 在窗口首个 frame 后设置；必须触发重绘，否则标题栏底色一直是不透明黑。
-    pub fn set_mica(&mut self, enabled: bool, cx: &mut gpui::Context<Self>) {
-        if self.mica != enabled {
-            self.mica = enabled;
-            cx.notify();
-        }
+    pub fn set_material(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.mica = enabled;
+        cx.notify();
     }
 
     pub fn mica(&self) -> bool {
@@ -398,6 +416,7 @@ impl RootView {
             && height > 1.0
             && !rect.is_empty();
         let covered = self.palette.is_some()
+            || self.file_menu.is_some()
             || self.settings_ui.is_some()
             || self.closing.is_some()
             || self.close_progress > 0.0;
@@ -1160,11 +1179,15 @@ impl RootView {
     fn poll_all(&mut self, cx: &mut Context<Self>) {
         // 状态变化既要进下栏 output，也要浮一条 footer toast：
         // 状态栏右侧那一长行里「已删除 3 项」根本看不见，而文件操作最需要即时反馈。
-        let mut toast: Option<(String, crate::status_bar::ToastKind)> = None;
+        use crate::status_bar::ToastKind;
+        let mut toast: Option<(String, ToastKind)> = None;
+        let (version, progress) = bosun_win::file_ops::progress();
+        let mut results: Vec<_> = self.io_results.try_iter().collect();
+        results.sort_unstable_by_key(|result| result.op_id);
         for (id, panel) in self.panes.iter_mut() {
             panel.poll_loader(cx);
             panel.poll_icons(cx);
-            panel.poll_file_ops(cx);
+            panel.poll_file_ops(version, &progress, &results, cx);
             let status = panel.metrics().status_message;
             if status.is_some() && self.last_status.get(id) != Some(&status) {
                 let text = status.clone().unwrap_or_default();
@@ -1172,6 +1195,21 @@ impl RootView {
                 toast = Some((text.clone(), crate::status_bar::ToastKind::classify(&text)));
             }
             self.last_status.insert(id.clone(), status);
+        }
+        // 同一批次全部写入输出，优先提示失败或取消，避免被后续的成功提示覆盖。
+        let mut queue_toast = None;
+        for result in &results {
+            if let Some((text, ok)) = file_panel::queue_status(&mut self.pending_undo, result) {
+                self.output.push(format!("#{} · {text}", result.op_id));
+                if !ok || !matches!(queue_toast, Some((_, ToastKind::Error))) {
+                    queue_toast = Some((text, if ok { ToastKind::Success } else { ToastKind::Error }));
+                }
+            }
+        }
+        if let Some((text, kind)) = queue_toast {
+            self.active_panel_mut().set_queue_status(text.clone());
+            self.last_status.insert(self.active_pane.clone(), Some(text.clone()));
+            toast = Some((text, kind));
         }
         if let Some((text, kind)) = toast {
             self.show_toast(text, kind, cx);
@@ -1204,8 +1242,8 @@ impl RootView {
         if self.shell_gate_tick() {
             cx.notify();
         }
-        while self.output.len() > 200 {
-            self.output.remove(0);
+        if self.output.len() > 200 {
+            self.output.drain(..self.output.len() - 200);
         }
     }
 
@@ -1368,6 +1406,71 @@ impl RootView {
         cx.notify();
     }
 
+    pub(crate) fn focus_pane_list(&mut self, pid: &str, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.panel_for(pid).list_focus.clone(), cx);
+    }
+
+    pub(crate) fn move_tab(&mut self, source: &str, index: usize, destination: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if source == destination || !self.panes.contains_key(destination) { return; }
+        let Some(panel) = self.panes.get_mut(source) else { return };
+        let close_source = panel.tab_count() == 1;
+        let Some(tab) = panel.remove_tab_for_move(index, cx) else { return };
+        self.panel_mut_for(destination).receive_tab(tab, cx);
+        self.activate_pane(destination, cx);
+        if close_source { self.close_pane(source, cx).ok(); }
+        self.focus_pane_list(destination, window, cx);
+        self.dirty = true;
+        self.save_session();
+        cx.notify();
+    }
+
+    fn finish_scroll_drag(&mut self, cx: &mut Context<Self>) {
+        if let Some(ScrollDrag::Pane(pid)) = self.scroll_drag.take() {
+            if let Some(panel) = self.panes.get_mut(&pid) { panel.scrollbar_release(); }
+        }
+        cx.notify();
+    }
+
+    fn scroll_drag_layer(cx: &mut Context<Self>) -> AnyElement {
+        let on_move = cx.listener(|root, event: &MouseMoveEvent, _, cx| {
+            if root.scroll_drag.is_none() { return; }
+            if event.pressed_button != Some(MouseButton::Left) {
+                root.finish_scroll_drag(cx);
+                return;
+            }
+            match root.scroll_drag.as_ref().unwrap() {
+                ScrollDrag::Pane(pid) => {
+                    if let Some(panel) = root.panes.get_mut(pid) {
+                        panel.drag_scrollbar_pointer(event.position);
+                    }
+                }
+                ScrollDrag::Navigation { handle, grab } => {
+                    let height = f32::from(handle.bounds().size.height);
+                    let max = f32::from(handle.max_offset().y);
+                    let metrics = file_panel::scroll_metrics(height, height + max, 0.);
+                    let y = f32::from(event.position.y - handle.bounds().origin.y) - grab;
+                    handle.set_offset(gpui::point(px(0.), px(-file_panel::offset_for_thumb_y(&metrics, y))));
+                }
+            }
+            cx.stop_propagation();
+            cx.notify();
+        });
+        let on_up = cx.listener(|root, event: &MouseUpEvent, _, cx| {
+            if event.button == MouseButton::Left && root.scroll_drag.is_some() {
+                root.finish_scroll_drag(cx);
+                cx.stop_propagation();
+            }
+        });
+        gpui::canvas(|_,_,_| (), move |_,_,window,_| {
+            window.on_mouse_event(move |e,phase,w,cx| {
+                if phase == gpui::DispatchPhase::Capture { on_move(e,w,cx); }
+            });
+            window.on_mouse_event(move |e,phase,w,cx| {
+                if phase == gpui::DispatchPhase::Capture { on_up(e,w,cx); }
+            });
+        }).absolute().size_full().into_any_element()
+    }
+
     pub(crate) fn activate_tab(&mut self, pid: &str, index: usize, cx: &mut Context<Self>) {
         self.activate_pane(pid, cx);
         if self.panel_mut_for(pid).switch_tab(index, cx) {
@@ -1444,6 +1547,7 @@ impl RootView {
             .to_pane_state(pid);
         let new_id = self.next_pane_id();
         self.layout.split(pid, direction, &new_id)?;
+        self.pane_drag = None;
         let mut init = PanelInit::from_pane(&source);
         init.tabs = Vec::new();
         init.active_tab = 0;
@@ -1473,6 +1577,7 @@ impl RootView {
             return Err("至少要保留一个窗格".to_string());
         }
         self.layout.close(pid)?;
+        self.pane_drag = None;
         let _ = self.panes.remove(pid);
         if self.active_pane == pid {
             self.active_pane = self
@@ -1607,12 +1712,17 @@ impl RootView {
         cx.notify();
     }
 
+    pub(crate) fn shell_dragging(&self, target: ShellTarget) -> bool {
+        self.shell_drag.as_ref().is_some_and(|drag| drag.target == target)
+    }
+
     pub(crate) fn begin_shell_drag(
         &mut self,
         target: ShellTarget,
         event: &MouseDownEvent,
         cx: &mut Context<Self>,
     ) {
+        self.pane_drag = None;
         self.shell_drag = Some(ShellDrag {
             target,
             start: event.position,
@@ -1625,6 +1735,19 @@ impl RootView {
     }
 
     fn update_shell_drag(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            // 在窗口外松开鼠标后，下一次移入仍要结束上一次拖动。
+            self.end_shell_drag(cx);
+            return;
+        }
+        if let Some(drag) = &self.pane_drag {
+            let ratio = drag.ratio(event.position);
+            if self.layout.ratio_at(drag.split.index) != Some(ratio) {
+                self.layout.set_ratio(drag.split.index, ratio);
+                cx.notify();
+            }
+            return;
+        }
         let Some(drag) = self.shell_drag.as_ref() else {
             return;
         };
@@ -1646,6 +1769,13 @@ impl RootView {
 
     /// 松手：不同步落盘，而是约 400ms 后写一次（拖动期间的每一帧都不该写盘）。
     fn end_shell_drag(&mut self, cx: &mut Context<Self>) {
+        if let Some(drag) = self.pane_drag.take() {
+            if self.layout.ratio_at(drag.split.index) != Some(drag.initial) {
+                self.save_session();
+            }
+            cx.notify();
+            return;
+        }
         if self.shell_drag.take().is_none() {
             return;
         }
@@ -1805,7 +1935,7 @@ impl RootView {
             "widthWritten": self.width_written,
             "widthGateMs": theme::SHELL_WIDTH_GATE_MS,
             "widthCommitMs": theme::SHELL_WIDTH_COMMIT_MS,
-            "dragging": self.shell_drag.is_some(),
+            "dragging": self.shell_drag.is_some() || self.pane_drag.is_some(),
             "captionHover": caption_hover,
             "captionHoverForced": forced,
             "captionPollMs": theme::CAPTION_POLL_MS,
@@ -1925,13 +2055,13 @@ impl RootView {
     /// 不能只等 render_pane 那一帧把标记补上。
     fn focus_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pid = self.active_pane.clone();
-        let focus = self.panel_for(&pid).filter_focus.clone();
+        let focus = self.panel_for(&pid).list_focus.clone();
         window.focus(&focus, cx);
         self.panel_mut_for(&pid).mark_filter_focused();
         cx.notify();
     }
 
-    // ---- M5a：设置（覆盖层 Dialog + 24 项实时生效） ----
+    // ---- M5a：设置（覆盖层 Dialog + 各项实时生效） ----
 
     pub fn settings(&self) -> &Settings {
         &self.settings
@@ -2009,7 +2139,7 @@ impl RootView {
         Ok(applied)
     }
 
-    /// 恢复默认：24 项回默认值，所有生效点重新套一遍，并立刻落盘。
+    /// 恢复默认：各项回默认值，所有生效点重新套一遍，并立刻落盘。
     pub fn reset_settings(&mut self, cx: &mut Context<Self>) {
         self.settings.reset_to_defaults();
         self.apply_panel_settings(cx);
@@ -2045,6 +2175,10 @@ impl RootView {
     }
 
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.begin_pointer_gesture();
+        self.end_shell_drag(cx);
+        if self.scroll_drag.is_some() { self.finish_scroll_drag(cx); }
+        self.file_menu = None;
         if self.settings_ui.is_none() {
             self.settings_ui = Some(crate::settings_window::SettingsWindow::new(cx));
         }
@@ -2058,6 +2192,10 @@ impl RootView {
 
     /// 没有 Window 时打开设置（命令面板入口）：焦点由下一次 render 补。
     pub fn open_settings_without_window(&mut self, cx: &mut Context<Self>) {
+        self.begin_pointer_gesture();
+        self.end_shell_drag(cx);
+        if self.scroll_drag.is_some() { self.finish_scroll_drag(cx); }
+        self.file_menu = None;
         if self.settings_ui.is_none() {
             self.settings_ui = Some(crate::settings_window::SettingsWindow::new(cx));
         }
@@ -2080,7 +2218,7 @@ impl RootView {
         }
     }
 
-    /// `state.settingsOpen` / `settingsPage` / `settings`（24 项快照）的唯一数据源。
+    /// `state.settingsOpen` / `settingsPage` / `settings`（各项快照）的唯一数据源。
     pub fn settings_state(&self) -> Value {
         let snapshot = self.settings_snapshot();
         json!({
@@ -2098,7 +2236,7 @@ impl RootView {
                     "subtitle": page.subtitle(),
                 }))
                 .collect::<Vec<_>>(),
-            // 24 项快照：脚本按 state.settings["scroll.wheelStep"] 直接断言。
+            // 各项快照：脚本按 state.settings["scroll.wheelStep"] 直接断言。
             "settings": serde_json::to_value(&snapshot).unwrap_or(Value::Null),
             // 哪几项只是占位（只存值不生效）也一并给出，汇报与断言都不靠猜。
             "settingsApplied": SETTING_DEFS
@@ -2167,6 +2305,13 @@ impl RootView {
     }
 
     /// 该窗格是不是活动窗格：行的选中底色/竖条要按它分 #2f4d76 / #3a3a3a。
+    pub fn probe_popup(&mut self, target: &str, cx: &mut Context<Self>) -> Result<Value,String> {
+        let start = Instant::now();
+        let pid = self.active_pane.clone();
+        self.show_file_menu(&pid, target, gpui::point(px(380.), px(155.)), false, cx)?;
+        Ok(json!({"open":true, "prepareUs":start.elapsed().as_micros()}))
+    }
+
     pub(crate) fn is_active_pane(&self, pid: &str) -> bool {
         self.active_pane == pid
     }
@@ -2222,6 +2367,7 @@ impl RootView {
     /// - 复位「双击已消费」标记：它只能保护双击之后的那一次 release，
     ///   留到下一次普通单击会把那次单击的延迟清除吞掉（Qt 同样在按下时复位）。
     pub(crate) fn begin_pointer_gesture(&mut self) {
+        self.cancel_workspace_band();
         self.pending_blank_clear = None;
         self.blank_click_consumed = false;
     }
@@ -2277,7 +2423,7 @@ impl RootView {
         if generation != self.band_scroll_generation {
             return false;
         }
-        let keep = self
+        let keep = !self.band_over_peer() && self
             .panes
             .get_mut(pid)
             .map(|panel| panel.band_autoscroll_tick())
@@ -2379,7 +2525,7 @@ impl RootView {
         div()
             .absolute()
             .left(px(12.0))
-            // 浮在状态栏上方 8 DIP：toast 高 30，状态栏 26，压在一起会互相盖住。
+            // 浮在状态栏上方 8 DIP：压在一起会互相盖住。
             .bottom(px(theme::STATUS_BAR_HEIGHT + 8.0))
             .child(crate::status_bar::render_toast(toast, max_chars))
             .into_any_element()
@@ -2801,6 +2947,10 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
         let modifiers = parse_modifiers(modifier);
+        if self.file_menu.is_some() {
+            self.menu_key(&normalize_probe_key(key), window, cx);
+            return Ok(json!({"handled":true, "menuOpen":self.file_menu.is_some()}));
+        }
         // 设置窗口打开时键盘先归它（Esc 关闭、←/→ 换分类），与真实按键同一条逻辑。
         if self.settings_ui.is_some() && crate::settings_window::key_down(self, key, window, cx) {
             let mut result = self.selection_result();
@@ -2814,6 +2964,22 @@ impl RootView {
                 .unwrap_or("appearance"));
             return Ok(result);
         }
+        if self.settings_open() {
+            return Ok(json!({"handled":false, "settingsOpen":true}));
+        }
+        // 编辑路径时 Delete、剪切和粘贴只作用于文本，探针也不得落到文件操作上。
+        if self.active_panel().editing_address() && self.palette.is_none() {
+            let normalized = normalize_probe_key(key);
+            let text = if normalized == "space" { " " } else { key };
+            let typed = (text.chars().count() == 1).then_some(text);
+            if self.active_panel_mut().address_key(&normalized, modifiers, typed, window, cx) {
+                let mut result = self.selection_result();
+                result["key"] = json!(key);
+                result["handled"] = json!(true);
+                result["addressText"] = json!(self.active_panel().address_text(cx));
+                return Ok(result);
+            }
+        }
         // 带 Ctrl/Alt 的键先交给外壳快捷键：与真实按键同一段逻辑。
         if (modifiers.control || modifiers.alt) && self.palette.is_none() {
             let normalized = normalize_probe_key(key);
@@ -2823,14 +2989,21 @@ impl RootView {
                 result["handled"] = json!(true);
                 result["shortcut"] = json!(true);
                 result["layoutSummary"] = self.layout_summary();
+                result["addressText"] = json!(self.active_panel().address_text(cx));
                 return Ok(result);
             }
+        }
+        if self.active_panel().editing_address() {
+            let mut result = self.selection_result();
+            result["key"] = json!(key);
+            result["handled"] = json!(false);
+            result["addressText"] = json!(self.active_panel().address_text(cx));
+            return Ok(result);
         }
         // 焦点决定这个键归谁：过滤框有焦点时，按键必须先落到过滤框。
         // 这正是 Qt 的 textInputFocused() 守卫；探针照这条真路走，
         // 否则"窗口级快捷键把输入框里的按键吞了"这个回归根本测不出来。
-        let filter_focused = self.active_panel().filter_focused;
-        let handled = if filter_focused && !modifiers.control && !modifiers.alt {
+        let handled = {
             let normalized = normalize_probe_key(key);
             let key_char = if normalized.chars().count() == 1 {
                 Some(normalized.clone())
@@ -2847,10 +3020,7 @@ impl RootView {
                 prefer_character_input: false,
             };
             let pid = self.active_pane.clone();
-            self.panel_mut_for(&pid).filter_key_down(&event, window, cx);
-            true
-        } else {
-            self.active_panel_mut().handle_key(key, modifiers, cx)
+            self.panel_mut_for(&pid).list_key_down(&event, true, window, cx)
         };
         self.persist_after_action();
         let mut result = self.selection_result();
@@ -2955,6 +3125,9 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
+        if self.settings_open() || self.file_menu.is_some() || self.palette.is_some() {
+            return Err("浮层已打开，不能直接点击列表".into());
+        }
         let pid = self.active_pane.clone();
         let origin = self
             .panel_for(&pid)
@@ -3075,8 +3248,18 @@ impl RootView {
         value: Option<f64>,
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
+        if let Some(raw) = target.strip_prefix("split:") {
+            let index = raw.parse::<usize>().map_err(|_| "invalid split index")?;
+            let ratio = match action {
+                "size" => value.ok_or("layout size needs value")? as f32,
+                "reset" => 0.5,
+                _ => return Err("split supports size or reset".into()),
+            };
+            self.set_pane_ratio(index, ratio, cx)?;
+            return Ok(self.layout_summary());
+        }
         let target = ShellTarget::parse(target)
-            .ok_or_else(|| format!("layout target must be left|right|panel, got {target}"))?;
+            .ok_or_else(|| format!("layout target must be left|right|panel|split:N, got {target}"))?;
         match action {
             "toggle" => self.toggle_shell(target, cx),
             "size" => {
@@ -3166,6 +3349,33 @@ impl RootView {
         };
         SharedString::from(text)
     }
+
+    fn status_summary(&self) -> SharedString {
+        let panel = self.active_panel();
+        if !panel.location().starts_with("fs:") {
+            return format!("{} 个窗格", self.panes.len()).into();
+        }
+        let model = &panel.model;
+        let count = model.row_count();
+        let visible = model.visible_selected_count();
+        let hidden = model.selected_count() - visible;
+        let mut summary = if model.filter().is_empty() {
+            format!("{count} 项")
+        } else {
+            format!("筛选 {count} / {} 项", model.entry_count())
+        };
+        if hidden > 0 {
+            summary.push_str(&format!("　可见已选 {visible}　隐藏已选 {hidden}"));
+        } else if visible > 0 {
+            summary.push_str(&format!("　已选 {visible} 项"));
+            let bytes = model.selected_bytes();
+            if bytes > 0 {
+                summary.push_str(&format!("　{}", bosun_core::entry::format_size(bytes)));
+            }
+        }
+        summary.into()
+    }
+
     /// `state.layoutSummary`：左右宽度/可见性、下栏高度/可见/活动页签、窗格与页签数。
     ///
     /// **对外只有三个视图名**：tree / quickaccess / thispc。
@@ -3615,6 +3825,7 @@ impl RootView {
         let model = &self.active_panel().model;
         json!({
             "selectedCount": model.selected_count(),
+            "visibleSelectedCount": model.visible_selected_count(),
             "selectedBytes": model.selected_bytes(),
             "selected": model.selected_paths(16),
             "selectedRows": model.selected_rows(16),
@@ -3634,9 +3845,12 @@ impl RootView {
             return palette::key_down(self, event, window, cx);
         }
         // 设置窗口是覆盖层 Dialog：Esc/←/→ 先归它，否则 Esc 会被文件列表吃掉。
-        if self.settings_ui.is_some()
-            && crate::settings_window::key_down(self, &event.keystroke.key, window, cx)
-        {
+        if self.settings_open() {
+            if event.keystroke.modifiers.control && matches!(event.keystroke.key.as_str(), "," | "comma") {
+                self.close_settings(window, cx);
+            } else {
+                crate::settings_window::key_down(self, &event.keystroke.key, window, cx);
+            }
             cx.stop_propagation();
             return true;
         }
@@ -3666,6 +3880,14 @@ impl RootView {
             // 真实按键是 ","，探针/脚本习惯写 "comma"。
             (",", true, false, _) | ("comma", true, false, _) => {
                 self.toggle_settings(window, cx);
+            }
+            ("h" | "v", false, true, true) => {
+                let pid = self.active_pane.clone();
+                let direction = if key == "h" { SplitDirection::Horizontal } else { SplitDirection::Vertical };
+                if let Err(err) = self.split_pane(&pid, direction, cx) {
+                    eprintln!("[bosun] {err}");
+                    cx.notify();
+                }
             }
             ("b", true, false, true) => toggle(self, ShellTarget::Right, cx),
             ("b", true, false, false) => toggle(self, ShellTarget::Left, cx),
@@ -3698,6 +3920,7 @@ impl RootView {
             }
             // Ctrl+F：Qt 的 StandardKey.Find 把焦点交给过滤框。
             ("f", true, false, false) => self.focus_filter(window, cx),
+            ("l", true, false, false) => self.active_panel_mut().edit_address(window, cx),
             // Ctrl+Shift+N：新建文件夹（走 file_ops 队列，与右键菜单同一个引擎）。
             ("n", true, true, false) => {
                 let pid = self.active_pane.clone();
@@ -3739,6 +3962,8 @@ impl RootView {
         let geometry = self.layout.geometry(area);
         let mut layer = div()
             .id("pane-layer")
+            // Mica 只合成一次。各叶子和分隔条重复涂半透明背景会产生深浅接缝。
+            .bg(theme::panel_background(self.mica()))
             .relative()
             .w_full()
             .h_full()
@@ -3749,7 +3974,10 @@ impl RootView {
             let rect = pane.rect;
             layer = layer.child(file_panel::render_pane(self, &pid, rect, active, window, cx));
         }
-        layer.into_any_element()
+        for split in geometry.splitters {
+            layer = layer.child(self.render_pane_splitter(split, cx));
+        }
+        layer.child(self.workspace_band_layer(cx)).into_any_element()
     }
 }
 
@@ -3893,7 +4121,10 @@ impl Render for RootView {
         // 真实交互（点选/滚轮/键盘/拖分隔条）只置 dirty，落盘在这里节流：
         // 连续滚动或拖动时每秒几十次写盘没有意义，150ms 合并一次足够。
         let panels_dirty = self.panes.values().any(|panel| panel.dirty);
-        if (self.dirty || panels_dirty) && self.last_saved.elapsed() >= Duration::from_millis(150) {
+        if self.pane_drag.is_none()
+            && (self.dirty || panels_dirty)
+            && self.last_saved.elapsed() >= Duration::from_millis(150)
+        {
             self.dirty = false;
             for panel in self.panes.values_mut() {
                 panel.dirty = false;
@@ -3949,20 +4180,10 @@ impl Render for RootView {
             cx,
         );
 
-        // 状态栏三段：toast / 当前路径 / 版本。路径的字符预算取窗口一半——
-        // 再长就只剩省略号，再短会把工作目录截得认不出来。
         let shell_status = status_bar::ShellStatus {
             path: self.status_path(),
-            version: SharedString::from(format!(
-                "Bosun {} · {}",
-                env!("CARGO_PKG_VERSION"),
-                status_bar::BACKEND_LABEL
-            )),
-            toast: self
-                .toast
-                .as_ref()
-                .map(|toast| (toast.text.clone(), toast.kind == status_bar::ToastKind::Error)),
-            path_chars: ((total_width * 0.5) / 7.0).max(8.0) as usize,
+            summary: self.status_summary(),
+            path_chars: ((total_width * 0.55) / 7.0).max(8.0) as usize,
         };
 
         let mut content = div()
@@ -3990,6 +4211,7 @@ impl Render for RootView {
         center_column = center_column.child(
             div()
                 .id("pane-area")
+                .rounded(px(8.))
                 .relative()
                 .flex_1()
                 .min_h(px(0.0))
@@ -4041,12 +4263,29 @@ impl Render for RootView {
 
         let root = div()
             .id("bosun-root")
+            .font_family("Segoe UI Variable Text")
+            .text_color(theme::text_primary())
             .relative()
             .size_full()
             .flex()
             .flex_col()
             // 根不设底色：Mica 下必须让系统材质从透明像素透出来。
             .bg(theme::titlebar_background(mica))
+            .on_modifiers_changed(cx.listener(|root, event: &gpui::ModifiersChangedEvent, _, cx| {
+                root.update_band_alt(event.modifiers.alt, cx);
+            }))
+            .capture_key_down(cx.listener(|root, event: &KeyDownEvent, window, cx| {
+                if root.file_menu.is_some() {
+                    root.menu_key(&event.keystroke.key, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if event.keystroke.key == "escape" && root.workspace_band.is_some() {
+                    root.cancel_workspace_band();
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .on_mouse_move(cx.listener(|root, event: &MouseMoveEvent, _window, cx| {
                 root.update_shell_drag(event, cx);
             }))
@@ -4061,12 +4300,16 @@ impl Render for RootView {
                     root.handle_shortcut(event, window, cx);
                 },
             ))
-            .child(titlebar::render(mica, self.title.clone(), self.caption_hover))
+            .child(titlebar::render(self, self.title.clone(), self.caption_hover, total_width, cx))
             .child(content)
-            .child(status_bar::render(mica, &shell_status));
+            .child(status_bar::render(mica, &shell_status))
+            .child(Self::scroll_drag_layer(cx));
         // toast 浮在状态栏上方：绝对定位，不占布局高度（状态栏 therefore 不会被顶上去）。
         let toast_layer = self.toast_layer();
         let root = root.child(toast_layer);
+        let root = if self.file_menu.is_some() {
+            root.child(file_panel::file_menu::render(self, total_width, total_height, cx))
+        } else { root };
         let root = if palette_open {
             root.child(palette_layer)
         } else {

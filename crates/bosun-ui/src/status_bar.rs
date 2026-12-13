@@ -1,12 +1,4 @@
-//! 状态栏：**三段式**（toast / 当前路径 / 版本），照 Qt 的 footer 重排。
-//!
-//! 为什么不用原来那条"项目数 · 详情 · 窗格 1 · 页签 2 · 队列 0 · 侧栏 左开…"长文本：
-//! 它把三种不同寿命的信息塞在同一行——操作反馈（几秒就没）、当前位置（随时变）、
-//! 版本（永远不变）——结果是反馈被挤在行尾看不见。Qt 的结论是拆成三段，
-//! 并且把"项目数/选中数"这类统计留给下栏输出，不占状态栏。
-//!
-//! 数据与探针同源：toast 来自 root 的 `toast`（与 `state.toast` 同一对象），
-//! 路径来自活动页签 location，版本来自 `runtime::VERSION`。
+//! 状态栏常驻当前目录与选择信息，操作反馈只在上方显示一次。
 
 use std::time::{Duration, Instant};
 
@@ -23,7 +15,7 @@ use crate::theme;
 // 结果是"已删除 3 项"这种反馈被挤在 200 多字的行尾，用户根本看不见。
 
 /// toast 高度（DIP）。比状态栏 26 高一档，浮在它上方才像个"提示"而不是状态栏文本。
-pub const TOAST_HEIGHT: f32 = 30.0;
+pub const TOAST_HEIGHT: f32 = 36.0;
 /// 自动消失时间（毫秒）。与 Qt 的 toastTimer 一致。
 pub const TOAST_DURATION_MS: u64 = 2800;
 /// 最大宽度 = 窗口宽 × 60%（Qt 的 `Math.min(主题宽, footer.width * 0.6)`）。
@@ -68,9 +60,7 @@ impl ToastKind {
     /// 没有独立的错误码通道；按失败词表判定，判错方向刻意偏向"红"
     /// —— 把成功说成失败只是难看，把失败说成成功会让人以为文件还在。
     pub fn classify(text: &str) -> Self {
-        const ERROR_WORDS: [&str; 7] = [
-            "失败", "错误", "无法", "不存在", "拒绝", "失败：", "未能",
-        ];
+        const ERROR_WORDS: [&str; 7] = ["失败", "错误", "无法", "不存在", "拒绝", "失败：", "未能"];
         if ERROR_WORDS.iter().any(|word| text.contains(word)) {
             ToastKind::Error
         } else {
@@ -142,17 +132,18 @@ pub fn render_toast(toast: &Toast, max_chars: usize) -> AnyElement {
         .rounded_md()
         .bg(toast.kind.background())
         .border_1()
-        .border_color(toast.kind.color())
+        .border_color(theme::divider())
         .text_size(px(12.5))
         .text_color(toast.kind.color())
-        .child(
-            div()
-                .w(px(6.0))
-                .h(px(6.0))
-                .flex_shrink_0()
-                .rounded_full()
-                .bg(toast.kind.color()),
-        )
+        .child(crate::icon_font::icon(
+            if toast.kind == ToastKind::Error {
+                "warning"
+            } else {
+                "check"
+            },
+            16.0,
+            toast.kind.color(),
+        ))
         .child(
             div()
                 .min_w(px(0.0))
@@ -163,74 +154,37 @@ pub fn render_toast(toast: &Toast, max_chars: usize) -> AnyElement {
         .into_any_element()
 }
 
-/// 状态栏三段。Qt 的 footer 也是这三段（toast / 路径 / 版本）：
-///
-/// - 左段 toast：最近一次操作反馈，绿成功 / 红失败；没有 toast 时留空（不写"就绪"占位，
-///   否则每次操作完都会闪一下没意义的字）；
-/// - 中段当前路径：中间省略 + 0.55 透明。路径的区分度常在尾部（盘符/末级目录），
-///   尾部省略等于先丢掉最有用的信息，所以这里用 `elide_middle`；
-/// - 右段版本："Bosun 版本 · GPUI x"。GPUI 版本是产物的一部分，写死在二进制里
-///   而不是运行时探测——探针要能用它断言"跑的是新线"。
 pub struct ShellStatus {
-    /// 活动窗格的位置，可读形式（fs: 去掉前缀；thispc:/recycle: 保留成页面名）。
     pub path: SharedString,
-    /// 版本行（右段）。
-    pub version: SharedString,
-    /// 当前 toast（左段）：文案 + 是否失败。
-    pub toast: Option<(String, bool)>,
-    /// 路径段最多显示多少个字符（由窗口宽换算，root 每帧算好）。
+    pub summary: SharedString,
     pub path_chars: usize,
 }
 
-/// 版本行里固定写死的后端部分。改 GPUI 版本必须同步这里（Cargo.toml 锁 `=0.3.0`）。
-pub const BACKEND_LABEL: &str = "GPUI 0.3.0";
-
-/// 三段式状态栏。
 pub fn render(mica: bool, shell: &ShellStatus) -> AnyElement {
-    let toast_segment = match &shell.toast {
-        Some((text, failed)) => {
-            let color = if *failed {
-                ToastKind::Error.color()
-            } else {
-                ToastKind::Success.color()
-            };
-            div()
-                .flex_shrink_0()
-                .max_w(px(320.0))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .child(
-                    div()
-                        .text_color(color)
-                        .child(SharedString::from(elide_middle(text, 24))),
-                )
-                .into_any_element()
-        }
-        None => div().flex_shrink_0().into_any_element(),
-    };
-
     div()
         .id("status-bar")
         .h(theme::status_bar_height())
+        .flex_shrink_0()
         .flex()
-        .flex_row()
         .items_center()
-        .gap_2()
-        .px(px(12.0))
+        .gap(px(8.))
+        .px(px(15.))
+        .border_t_1()
+        .border_color(theme::divider())
         .bg(theme::status_bar_background(mica))
-        .text_size(px(12.0))
+        .text_size(px(12.))
         .text_color(theme::text_secondary())
-        // 三段按"左固定 / 中弹性 / 右固定"排。中段必须 min_w(0)：否则长路径会把
-        // 右段的版本挤出窗口（flex 的默认 min-width 是内容宽）。
-        .child(toast_segment)
+        .child(crate::icon_font::icon(
+            "folder-open",
+            15.,
+            theme::icon_color(),
+        ))
         .child(
             div()
                 .flex_1()
-                .min_w(px(0.0))
+                .min_w(px(0.))
                 .overflow_hidden()
                 .whitespace_nowrap()
-                // 0.55 透明：路径是"我在哪"的旁证，不该和选中数一样抢视线（Qt 同值）。
-                .opacity(0.55)
                 .child(SharedString::from(elide_middle(
                     &shell.path,
                     shell.path_chars.max(8),
@@ -240,8 +194,7 @@ pub fn render(mica: bool, shell: &ShellStatus) -> AnyElement {
             div()
                 .flex_shrink_0()
                 .whitespace_nowrap()
-                .text_color(theme::text_secondary())
-                .child(shell.version.clone()),
+                .child(shell.summary.clone()),
         )
         .into_any_element()
 }

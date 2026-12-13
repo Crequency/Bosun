@@ -9,7 +9,7 @@ use gpui::{
 };
 
 use crate::root::RootView;
-use crate::theme;
+use crate::{icon_font, theme};
 
 /// 面板模式：命令集 / 位置跳转。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,8 +153,8 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         id: "settings.open",
-        label: "打开设置（占位）",
-        shortcut: "",
+        label: "打开设置",
+        shortcut: "Ctrl+,",
     },
     Command {
         id: "help.about",
@@ -256,32 +256,54 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
     let items = entries(root, palette);
     let count = items.len();
     let limit = 10usize;
+    // 滚动窗口跟随键盘选择，保留原索引供鼠标与 Enter 执行同一条命令。
+    let start = selected.saturating_sub(limit - 1);
     let window_items: Vec<(usize, Entry)> = items
         .into_iter()
-        .take(limit)
         .enumerate()
+        .skip(start)
+        .take(limit)
         .collect();
 
     let rows = window_items
         .into_iter()
         .map(|(index, entry)| {
             let active = index == selected;
+            let icon = match entry.id.as_str() {
+                "view.details" => "view-details",
+                "view.icons" => "view-grid",
+                "split.horizontal" => "split-side-by-side",
+                "split.vertical" => "split-stacked",
+                "pane.close" | "tab.close" => "close",
+                "tab.new" => "add",
+                "tab.next" => "forward",
+                "sidebar.left" => "panel-left",
+                "sidebar.right" => "panel-right",
+                "panel.bottom" => "panel-bottom",
+                "panel.queue" => "clock",
+                "panel.output" => "document",
+                "settings.open" => "settings",
+                "edit.undo" => "back",
+                "nav.goto" => "search",
+                _ if mode == PaletteMode::Goto => "folder",
+                _ => "chevron-right",
+            };
             div()
                 .id(SharedString::from(format!("palette-item-{index}")))
-                .h(px(26.0))
+                .h(px(30.0))
                 .w_full()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap_2()
                 .px(px(10.0))
-                .rounded_sm()
+                .rounded(px(5.0))
                 .bg(if active {
                     theme::palette_selected()
                 } else {
                     gpui::rgba(0x00000000)
                 })
-                .text_size(px(12.5))
+                .text_size(px(13.0))
                 .text_color(if active {
                     theme::text_primary()
                 } else {
@@ -292,6 +314,11 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
                 .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
                     root.palette_run_at(index, cx).ok();
                 }))
+                .child(icon_font::icon(
+                    icon,
+                    15.0,
+                    if active { theme::accent() } else { theme::icon_color() },
+                ))
                 .child(
                     div()
                         .flex_1()
@@ -314,7 +341,7 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
     let footer = if count == 0 {
         "没有匹配项".to_string()
     } else if count > limit {
-        format!("{count} 项匹配，显示前 {limit} 项")
+        format!("第 {}–{} 项，共 {count} 项", start + 1, start + limit)
     } else {
         format!("{count} 项匹配")
     };
@@ -343,15 +370,16 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
             div()
                 .id("palette-card")
                 .w(px(560.0))
-                .max_h(px(420.0))
+                .max_w(gpui::relative(0.94))
+                .max_h(px(440.0))
                 .flex()
                 .flex_col()
                 .gap_1()
                 .p(px(8.0))
-                .rounded_md()
+                .rounded(px(8.0))
                 .bg(theme::palette_card())
                 .border_1()
-                .border_color(theme::accent())
+                .border_color(theme::settings_panel_border())
                 .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(|_root, _event: &gpui::MouseDownEvent, _window, cx| {
@@ -362,13 +390,17 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
                 .child(
                     div()
                         .id("palette-input")
-                        .h(px(28.0))
+                        .h(px(36.0))
                         .flex()
                         .items_center()
                         .px(px(8.0))
-                        .rounded_sm()
-                        .bg(gpui::rgba(0x1b1b1bff))
-                        .text_size(px(12.5))
+                        .rounded(px(5.0))
+                        .gap_2()
+                        .bg(theme::settings_card())
+                        .border_1()
+                        .border_color(theme::accent())
+                        .child(icon_font::icon("search", 16.0, theme::accent()))
+                        .text_size(px(13.0))
                         .text_color(if text.is_empty() {
                             theme::text_tertiary()
                         } else {

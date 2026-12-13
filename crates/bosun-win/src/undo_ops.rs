@@ -72,18 +72,27 @@ pub fn can_undo() -> bool {
 /// 一次调用**只消费一步**：即使这一步包含 3 个文件，也只在栈上退一格 —— 与 Explorer 的
 /// Ctrl+Z 一致（一次复制 3 个文件，一次撤销就是"这 3 个"）。
 pub fn undo_now(timeout: Duration) -> UndoOutcome {
+    // 队列快照仅保留最近几项，多目录撤销可能超出此限制。
+    let completed = file_ops::subscribe_results();
     let mut outcome = undo_submit();
     if !outcome.pending {
         return outcome;
     }
-    let snapshot = file_ops::wait_idle(timeout);
-    let results: Vec<&file_ops::OpResult> = snapshot
-        .recent
-        .iter()
-        .filter(|result| outcome.op_ids.contains(&result.op_id))
-        .collect();
+    let started = std::time::Instant::now();
+    let mut results = Vec::new();
+    while results.len() < outcome.op_ids.len() {
+        let Ok(item) = completed.recv_timeout(timeout.saturating_sub(started.elapsed())) else {
+            break;
+        };
+        if outcome.op_ids.contains(&item.op_id) {
+            results.push(item);
+        }
+    }
+    outcome.waited_ms += started.elapsed().as_millis() as u64;
     outcome.pending = false;
-    outcome.ok = !results.is_empty() && results.iter().all(|result| result.ok);
+    outcome.ok = outcome.error.is_none()
+        && results.len() == outcome.op_ids.len()
+        && results.iter().all(|result| result.ok);
     if !outcome.ok {
         outcome.error = results
             .iter()
@@ -94,7 +103,8 @@ pub fn undo_now(timeout: Duration) -> UndoOutcome {
                     .clone()
                     .unwrap_or_else(|| format!("{} 项未完成", result.failed))
             })
-            .or(outcome.error);
+            .or(outcome.error)
+            .or_else(|| Some("撤销结果不完整，未能确认全部操作完成".into()));
     }
     outcome
 }
@@ -129,12 +139,10 @@ pub fn undo_submit() -> UndoOutcome {
     let started = std::time::Instant::now();
     let mut note: Option<String> = None;
     match entry.action {
-        UndoAction::RemoveCopies { paths } => {
-            let existing: Vec<String> = paths.into_iter().filter(|path| Path::new(path).exists()).collect();
-            if existing.is_empty() {
-                outcome.reason = Some("副本已不在原处".to_string());
-            } else {
-                submit(&mut outcome, &mut note, Op::delete(existing, true));
+        UndoAction::RemoveCopies { items } => {
+            match file_ops::submit_copy_undo(items) {
+                Ok(op_id) => outcome.op_ids.push(op_id),
+                Err(err) => note = Some(err),
             }
         }
         UndoAction::MoveBack { items } => {
@@ -224,10 +232,9 @@ pub fn undo_submit() -> UndoOutcome {
         return outcome;
     }
     // 逆操作已经进了队列，结果还没出来：调用方按 pending 决定是等还是先播报。
-    // 部分提交失败（note 有值）不单独报 —— 撤销的终态以队列结果为准。
-    let _ = note;
+    outcome.error = note;
     outcome.pending = true;
-    outcome.ok = true;
+    outcome.ok = outcome.error.is_none();
     outcome
 }
 

@@ -326,7 +326,7 @@ fn render_body(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
 
     let strip = div()
         .id("recycle-strip")
-        .h(px(24.0))
+        .h(px(36.0))
         .flex_shrink_0()
         .flex()
         .flex_row()
@@ -437,13 +437,14 @@ fn action_chip(
 ) -> AnyElement {
     let mut chip = div()
         .id(SharedString::from(id))
-        .h(px(18.0))
-        .px(px(6.0))
+        .h(px(26.0))
+        .px(px(7.0))
         .flex_shrink_0()
         .flex()
         .items_center()
-        .rounded_sm()
-        .text_size(px(10.5))
+        .rounded(px(4.0))
+        .bg(if enabled { theme::settings_card() } else { gpui::rgba(0) })
+        .text_size(px(12.0))
         .text_color(if enabled {
             theme::text_secondary()
         } else {
@@ -469,6 +470,7 @@ fn render_item(
     let mut row = div()
         .id(SharedString::from(format!("recycle-row-{index}")))
         .h(px(RECYCLE_ROW_HEIGHT))
+        .rounded(px(5.0))
         .w_full()
         .flex()
         .flex_col()

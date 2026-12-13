@@ -1,331 +1,279 @@
-//! 图标字体：Fluent System Icons（Resizable 版）+ 语义名 → 码位。
-//!
-//! 为什么要有这一层：界面上的"小图标"以前是字符（\u{2190} / \u{00d7} / \u{25b8} / "详情" 文字）。
-//! 字符不是图标——它跟正文字体走，笔画粗细/字宽/基线全看系统装了什么字体；
-//! 而 Material 文件图标（`file_icons`）是**按类型着色**的位图，两者语义不同，
-//! 不能互相顶替。这里补的是"单色、跟主题色走"的那一类：caption 三键、工具栏、页签关闭。
-//!
-//! ## 字体怎么进程序
-//!
-//! TTF 用 `include_bytes!` 编进二进制（1.58 MB，便携包不会漏拷），启动时用
-//! `AddFontMemResourceExW` 注册成**进程私有内存字体**（不需要磁盘文件，不污染系统字体表），
-//! 随后用 GDI 按码位把字形光栅化成位图（`bosun-win::glyph_font`）。
-//!
-//! 为什么不是"给元素设 font_family 让 GPUI 画文本"——本轮实测的硬约束，写在
-//! docs/notes-rust-chrome.md §2.3：GPUI 0.3 的 DirectWrite 后端在 `layout_line` 里先用
-//! **首个 font run 的空格字形**算 tab 步长，图标字体没有 U+0020 → .notdef 的 advance = 0 →
-//! `SetIncrementalTabStop(0)` 失败 → 整行布局失败 → 平台层吞掉错误 → 文本元素**什么都不画**。
-//! 探针实测 `state.iconFont.advanceSpacePx = 0`（同一个字形 `advanceClosePx = 12`），
-//! 换成不带字体族的默认字体就会画成豆腐块——三条证据合起来锁定了这条路径不可用。
-//!
-//! ## 为什么用 Resizable 版
-//!
-//! Regular 版里 20/24/32px 是三套**不同码位**，改字号就要改映射；Resizable 版一套字形按字号
-//! 缩放，码位与字号彻底解耦（见 assets/fonts/README.md）。所以这里的表只有
-//! `_20_regular` / `_20_filled` 两档。
-//!
-//! ## 单色约束
-//!
-//! 字形是单色填充路径，颜色完全由 `.text_color()` 决定——这正是与 Material 文件图标的分工：
-//! 文件类型靠自带颜色区分，控件图标只染主题色。加 `.font_weight()` 会让引擎合成粗体、
-//! 小字号下糊，所以本模块不给字重入口。
-
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+//! 控件图标沿用原来的语义名。窗口按当前设备像素生成 SVG 掩码，绘制时再染主题色。
+//! 文件类型图标有自己的配色，仍由 file_icons 负责。
 
 use gpui::{
-    div, img, px, AnyElement, ImageSource, IntoElement, ObjectFit, Rgba, SharedString, Styled,
-    StyledImage,
+    canvas, div, px, AnyElement, DevicePixels, IntoElement, Rgba, Size, Styled, SvgRenderer,
+    SvgSize,
 };
+use std::sync::Arc;
 
-/// 字体族名：TTF `name` 表 nameID 1（实测 `FluentSystemIcons-Resizable`）。
-///
-/// 只在这里写一次：码位表、渲染、自检都读它，升级字体时只改这一行 + 码位表。
-pub const FAMILY: &str = "FluentSystemIcons-Resizable";
+pub const SIZE_CAPTION: f32 = 13.0;
+pub const SIZE_TOOLBAR: f32 = 16.0;
+pub const SIZE_TAB_CLOSE: f32 = 12.0;
+pub const SIZE_NAV: f32 = 14.0;
+pub const SIZE_RAIL: f32 = 18.0;
 
-/// 字体二进制。嵌进 exe 的原因见模块头：没有运行时资源目录查找，也就没有"漏拷 assets"。
-const FONT_BYTES: &[u8] = include_bytes!("../../../assets/fonts/FluentSystemIcons-Resizable.ttf");
+struct Shape {
+    key: &'static str,
+    data: &'static str,
+}
 
-/// 字号档位（逻辑像素）。Fluent 的原始设计基准是 20px，这几个值都是缩到界面尺寸后
-/// 仍然"笔画不断、字形不糊"的档：caption 按钮 46×48 配 12；工具条 22×22 配 14；
-/// 页签关闭 15×15 配 11。
-pub const SIZE_CAPTION: f32 = 11.0;
-pub const SIZE_TOOLBAR: f32 = 14.0;
-pub const SIZE_TAB_CLOSE: f32 = 11.0;
-pub const SIZE_NAV: f32 = 13.0;
-pub const SIZE_RAIL: f32 = 15.0;
+struct Control {
+    name: &'static str,
+    regular: Shape,
+    filled: Shape,
+}
 
-/// 语义名 → (regular 码位, filled 码位)。
-///
-/// 语义名用连字符小写，**不直接用上游 `ic_fluent_*` 名字**：上游改名/重排时，
-/// 替换范围从一个文件收敛到这张表。码位全部从 assets/fonts/FluentSystemIcons-Resizable.json
-/// 逐条查得（该文件与 TTF cmap 一致，5706 条），不是按"filled = regular - 1"算的——
-/// 上游当前恰好成对相邻，但没有这个约定。
-///
-/// filled 只给"选中/激活"用（等宽替换，不改变布局）。
-const GLYPHS: &[(&str, u32, u32)] = &[
-    // ---- caption 三键（Win11 布局：min / max(restore) / close）----
-    // min = subtract（一条横线）；max = square（方框）；restore = square_multiple（两个错位方框）
-    ("min", 0xF1A3, 0xF1A2),
-    ("max", 0xF133, 0xF132),
-    ("restore", 0xF149, 0xF148),
-    ("close", 0xE6D3, 0xE6D2),
-    // ---- 工具条 ----
-    ("back", 0xE115, 0xE114),
-    ("forward", 0xE141, 0xE140),
-    ("up", 0xE1A7, 0xE1A6),
-    ("view-details", 0xF30C, 0xF30B),
-    ("view-grid", 0xE9C1, 0xE9C0),
-    // 语义按"分隔线的方向"取：左右分栏 = 一条竖线（split_vertical），上下分栏 = 一条横线。
-    ("split-side-by-side", 0xF121, 0xF120),
-    ("split-stacked", 0xF11F, 0xF11E),
-    ("filter", 0xE8A7, 0xE8A6),
-    ("search", 0xEFD7, 0xEFD6),
-    ("add", 0xE00D, 0xE00C),
-    // ---- 侧栏 ----
-    ("folder", 0xE8EB, 0xE8EA),
-    ("folder-open", 0xE90B, 0xE90A),
-    ("clock", 0xE508, 0xE507),
-    ("desktop", 0xE685, 0xE684),
-    ("hard-drive", 0xE9EF, 0xE9EE),
-    ("delete", 0xE66D, 0xE66C),
-    ("eye", 0xE883, 0xE882),
-    ("panel-right", 0xED3F, 0xED3E),
-    ("history", 0xEA2E, 0xEA2D),
-    ("chevron-down", 0xE488, 0xE487),
-    ("chevron-right", 0xE48E, 0xE48D),
+// 16 × 16 设计网格。闭合图形有实心轮廓及镂空细节，箭头等开放图形靠加粗表达激活态。
+macro_rules! line {
+    ($path:literal, $weight:literal) => {
+        concat!(
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' width='16' height='16'>",
+            "<path fill='none' stroke='black' stroke-linecap='round' stroke-linejoin='round' stroke-width='",
+            $weight, "' d='", $path, "'/></svg>"
+        )
+    };
+}
+
+macro_rules! control {
+    ($name:literal, $path:literal) => {
+        control!(@pair $name, $path, line!($path, "2.15"))
+    };
+    ($name:literal, $path:literal, $solid:literal) => {
+        control!(@pair $name, $path, concat!(
+            "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' width='16' height='16'>",
+            "<path fill-rule='evenodd' d='", $solid, "'/></svg>"
+        ))
+    };
+    (@pair $name:literal, $path:literal, $filled:expr) => {
+        Control {
+            name: $name,
+            regular: Shape {
+                key: concat!("bosun/controls/", $name, "/regular.svg"),
+                data: line!($path, "1.4"),
+            },
+            filled: Shape {
+                key: concat!("bosun/controls/", $name, "/filled.svg"),
+                data: $filled,
+            },
+        }
+    };
+}
+
+#[rustfmt::skip]
+const CONTROLS: &[Control] = &[
+    control!("copy", "M5 5H14V14H5ZM2 11V2H11"),
+    control!("cut", "M6 12A2.25 2.25 0 1 1 1.5 12A2.25 2.25 0 1 1 6 12ZM14.5 12A2.25 2.25 0 1 1 10 12A2.25 2.25 0 1 1 14.5 12ZM5.5 10.5L13 1.5M10.5 10.5L3 1.5"),
+    control!("rename", "M6 1.5H10M8 1.5V14.5M6 14.5H10M5 4H1.5V12H5M11 4H14.5V12H11"),
+    control!("share", "M8 10V1.5M4.5 5L8 1.5L11.5 5M4 7.5H2V14H14V7.5H12"),
+    control!("paste", "M5 3H3V14H13V3H11M5 1.5H11V5H5ZM6 8H10M6 11H9"),
+    control!("more", "M2.5 8H3M7.75 8H8.25M13 8H13.5"),
+    control!("refresh", "M14 6A6 6 0 1 0 13.5 11M14 2V6H10"),
+    control!("info", "M14.5 8A6.5 6.5 0 1 1 1.5 8A6.5 6.5 0 1 1 14.5 8ZM8 7V11M8 4.5V4.8"),
+    control!("min", "M2 8H14"),
+    control!("max", "M2 2H14V14H2Z", "M1.5 1.5H14.5V14.5H1.5Z"),
+    control!("restore", "M2 5H11V14H2ZM5 3V2H14V11H13",
+        "M1.5 4.5H11.5V14.5H1.5ZM4.5 1.5H14.5V11.5H13V3H4.5Z"),
+    control!("close", "M2.5 2.5L13.5 13.5M13.5 2.5L2.5 13.5"),
+
+    control!("back", "M14 8H2M7 3L2 8L7 13"),
+    control!("forward", "M2 8H14M9 3L14 8L9 13"),
+    control!("up", "M8 14V2M3 7L8 2L13 7"),
+    control!("chevron-down", "M3.5 5.75L8 10.25L12.5 5.75"),
+    control!("chevron-up", "M3.5 10.25L8 5.75L12.5 10.25"),
+    control!("chevron-left", "M10.25 3.5L5.75 8L10.25 12.5"),
+    control!("chevron-right", "M5.75 3.5L10.25 8L5.75 12.5"),
+    control!("add", "M2.5 8H13.5M8 2.5V13.5"),
+    control!("check", "M2 8L6 12L14 4"),
+    control!("search", "M11.5 6.75A4.75 4.75 0 1 1 2 6.75A4.75 4.75 0 1 1 11.5 6.75ZM10.25 10.25L14 14"),
+    control!("filter", "M1.5 2.5H14.5L9.5 8.5V12L6.5 14V8.5Z",
+        "M1 2H15L10 8.5V12.5L6 15V8.5Z"),
+    control!("view-details", "M2 3.5H3M6 3.5H14M2 8H3M6 8H14M2 12.5H3M6 12.5H14"),
+    control!("view-grid", "M2 2H6.5V6.5H2ZM9.5 2H14V6.5H9.5ZM2 9.5H6.5V14H2ZM9.5 9.5H14V14H9.5Z",
+        "M1.5 1.5H7V7H1.5ZM9 1.5H14.5V7H9ZM1.5 9H7V14.5H1.5ZM9 9H14.5V14.5H9Z"),
+    control!("split-side-by-side", "M3 2H13Q14.5 2 14.5 3.5V12.5Q14.5 14 13 14H3Q1.5 14 1.5 12.5V3.5Q1.5 2 3 2ZM8 2V14",
+        "M1 1.5H7.25V14.5H1ZM8.75 1.5H15V14.5H8.75Z"),
+    control!("split-stacked", "M3 2H13Q14.5 2 14.5 3.5V12.5Q14.5 14 13 14H3Q1.5 14 1.5 12.5V3.5Q1.5 2 3 2ZM1.5 8H14.5",
+        "M1 1.5H15V7.25H1ZM1 8.75H15V14.5H1Z"),
+
+    control!("folder", "M1.5 4Q1.5 2.5 3 2.5H6L8 4.5H13Q14.5 4.5 14.5 6V12Q14.5 13.5 13 13.5H3Q1.5 13.5 1.5 12ZM1.5 6.5H14.5",
+        "M1 3Q1 2 2 2H6L8 4H14Q15 4 15 5V13Q15 14 14 14H2Q1 14 1 13Z"),
+    control!("folder-open", "M1.5 12V4Q1.5 2.5 3 2.5H6L8 4.5H12Q13 4.5 13 5.5M1.5 13L3.5 7H14.75L12.75 13Z",
+        "M1 3Q1 2 2 2H6L8 4H13Q14 4 14 5V5.5H2.5L1 10ZM1 14L3.5 7H15L12.5 14Z"),
+    control!("clock", "M14.25 8A6.25 6.25 0 1 1 1.75 8A6.25 6.25 0 1 1 14.25 8ZM8 4V8L11 9.75",
+        "M15 8A7 7 0 1 1 1 8A7 7 0 1 1 15 8ZM7.25 3.5V8.5L11 10.75L11.75 9.5L8.75 7.75V3.5Z"),
+    control!("desktop", "M3 2.5H13Q14.5 2.5 14.5 4V10Q14.5 11.5 13 11.5H3Q1.5 11.5 1.5 10V4Q1.5 2.5 3 2.5ZM8 11.5V14M5 14H11",
+        "M2 2H14Q15 2 15 3V11Q15 12 14 12H9V13.5H11.5V15H4.5V13.5H7V12H2Q1 12 1 11V3Q1 2 2 2Z"),
+    control!("hard-drive", "M1.5 9L3.5 3H12.5L14.5 9V13H1.5ZM1.5 9H14.5M11 11H12",
+        "M1 8L3 2.5H13L15 8ZM1 9.5H15V14H1ZM10 11H13V12.5H10Z"),
+    control!("delete", "M2 4H14M6 4V2H10V4M3.5 4L4.25 14H11.75L12.5 4M6.5 7V11M9.5 7V11",
+        "M1.5 3H5V1.5H11V3H14.5V4.5H1.5ZM3 5.5H13L12 14.5H4ZM6 7V12.5H7V7ZM9 7V12.5H10V7Z"),
+    control!("eye", "M1 8Q8 -2 15 8Q8 18 1 8ZM10.25 8A2.25 2.25 0 1 1 5.75 8A2.25 2.25 0 1 1 10.25 8Z",
+        "M.5 8Q8 -3 15.5 8Q8 19 .5 8ZM11 8A3 3 0 1 1 5 8A3 3 0 1 1 11 8ZM9.5 8A1.5 1.5 0 1 1 6.5 8A1.5 1.5 0 1 1 9.5 8Z"),
+    control!("panel-right", "M1.5 2.5H14.5V13.5H1.5ZM10 2.5V13.5",
+        "M1 2H15V14H1ZM2.5 3.5H9.5V12.5H2.5Z"),
+    control!("panel-left", "M1.5 2.5H14.5V13.5H1.5ZM6 2.5V13.5",
+        "M1 2H15V14H1ZM6.5 3.5H13.5V12.5H6.5Z"),
+    control!("panel-bottom", "M1.5 2.5H14.5V13.5H1.5ZM1.5 9.5H14.5",
+        "M1 2H15V14H1ZM2.5 3.5H13.5V9H2.5Z"),
+    control!("history", "M2 2.5V6H5.5M2 6A6.2 6.2 0 1 1 2.5 11M8 4.75V8L10.75 9.75"),
+    control!("document", "M3 1.5H9L13 5.5V14.5H3ZM9 1.5V5.5H13M5.75 8.25H10.25M5.75 11H9",
+        "M2.5 1H8.5V6H13.5V15H2.5ZM10 1.5L13 4.5H10ZM5 8V9.25H11V8ZM5 11V12.25H9V11Z"),
+    control!("settings", "M6.5 1.5H9.5L10 3.25L11.5 4.1L13.25 3.75L14.75 6.25L13.5 7.5V8.5L14.75 9.75L13.25 12.25L11.5 11.9L10 12.75L9.5 14.5H6.5L6 12.75L4.5 11.9L2.75 12.25L1.25 9.75L2.5 8.5V7.5L1.25 6.25L2.75 3.75L4.5 4.1L6 3.25ZM10.5 8A2.5 2.5 0 1 1 5.5 8A2.5 2.5 0 1 1 10.5 8Z",
+        "M6 1H10L10.5 3L12 4L14 3.5L15.5 6.5L14 8L15.5 9.5L14 12.5L12 12L10.5 13L10 15H6L5.5 13L4 12L2 12.5L.5 9.5L2 8L.5 6.5L2 3.5L4 4L5.5 3ZM11 8A3 3 0 1 1 5 8A3 3 0 1 1 11 8Z"),
+    control!("warning", "M8 1.75L15 14H1ZM8 6V9M8 11.5V11.6",
+        "M8 1L15.75 14.75H.25ZM7.25 5.5H8.75V10H7.25ZM7.25 11.25H8.75V12.75H7.25Z"),
 ];
 
-/// 语义名是否登记过。
+fn lookup(name: &str, filled: bool) -> Option<&'static Shape> {
+    let control = CONTROLS.iter().find(|c| c.name == name)?;
+    Some(if filled {
+        &control.filled
+    } else {
+        &control.regular
+    })
+}
+
+pub fn names() -> Vec<&'static str> {
+    CONTROLS.iter().map(|c| c.name).collect()
+}
+
 pub fn has(name: &str) -> bool {
-    GLYPHS.iter().any(|(known, _, _)| *known == name)
+    lookup(name, false).is_some()
 }
 
-/// 语义名的码位（filled = 实心档）。
-pub fn codepoint(name: &str, filled: bool) -> Option<u32> {
-    GLYPHS
-        .iter()
-        .find(|(known, _, _)| *known == name)
-        .map(|(_, regular, solid)| if filled { *solid } else { *regular })
-}
-
-/// 直接把字形塞进 `.child()` 的字符。
-///
-/// 图标字符是 Unicode 私用区码位：**只能进元素文本**，不要拼进会被复制/搜索/写日志的字符串
-/// （拷到别处就是豆腐块）。
-pub fn glyph(name: &str) -> Option<SharedString> {
-    let code = codepoint(name, false)?;
-    char::from_u32(code).map(|ch| SharedString::from(ch.to_string()))
-}
-
-/// caption 槽位 → 当前该画的图标名。
-///
-/// 只有最大化/还原这一格随窗口状态变；min 与 close 恒定。**标题栏与 `state.captionGlyph`
-/// 必须从这里取**——各写一份三元表达式，迟早出现"按钮画着 restore、state 报 max"。
 pub fn caption_glyph(slot: &str, maximized: bool) -> &'static str {
     match slot {
         "min" => "min",
-        "max" => {
-            if maximized {
-                "restore"
-            } else {
-                "max"
-            }
-        }
+        "max" if maximized => "restore",
         "close" => "close",
         _ => "max",
     }
 }
 
-/// 已登记的语义名（自检与 state 用）。
-pub fn names() -> Vec<&'static str> {
-    GLYPHS.iter().map(|(known, _, _)| *known).collect()
-}
-
-/// 编进二进制的字体长度（自检用：证明"字体真的在 exe 里"，而不是只留了一句注释）。
-pub fn font_len() -> usize {
-    FONT_BYTES.len()
-}
-
-/// TTF 头部魔数是否为 `00 01 00 00`（TrueType outlines）。文件被截断/替换错时返回 false。
-pub fn font_magic_ok() -> bool {
-    FONT_BYTES.starts_with(&[0x00, 0x01, 0x00, 0x00])
-}
-
-/// 把字体注册进 GDI（进程私有内存字体）。启动时调用一次，重复调用无副作用。
-///
-/// 失败（字体损坏 / GDI 拒绝）不 panic：图标位图画不出来，界面只是少几个字形，
-/// 而 `state.iconFont.ready=false` 让自动化能直接断言"字体没装上"，不用靠看图。
-pub fn register() -> Result<(), String> {
-    if bosun_win::glyph_font::register(FONT_BYTES) {
-        Ok(())
-    } else {
-        Err("AddFontMemResourceExW 拒绝了这份字体（内嵌 TTF 损坏？）".to_string())
-    }
-}
-
-// ---- DPI ----
-
-/// 当前 UI 缩放比（f32 位模式）。
-///
-/// 为什么要有全局：图标在位图里按**设备像素**光栅化，而 caption 标题栏的渲染路径
-/// （`titlebar::render`）拿不到 `Window`。把缩放比在 `refresh_metrics` 里写一次，
-/// 全应用读同一个值——换 DPI 会重新光栅化（缓存键含像素尺寸）。
-static SCALE_BITS: AtomicU32 = AtomicU32::new(0x3f80_0000);
-
-/// 写入 UI 缩放比（bridge 每轮 state 从 `window.scale_factor()` 抄一份）。
-pub fn set_scale_factor(scale: f32) {
-    let scale = if scale.is_finite() && scale > 0.1 { scale } else { 1.0 };
-    SCALE_BITS.store(scale.to_bits(), Ordering::Relaxed);
-}
-
-/// 读当前 UI 缩放比。
-pub fn scale_factor() -> f32 {
-    f32::from_bits(SCALE_BITS.load(Ordering::Relaxed))
-}
-
-/// 已经光栅化的字形缓存。
-///
-/// 键 = (语义名, 像素边长, RGB)。上限 256 项：真实界面同时出现的图标不超过二十来种、
-/// 三四种颜色、两三个尺寸；超过就整表清空（重新光栅化一张 16px 位图是微秒级），
-/// 与 `file_icons::MaterialIcons` 同一套策略。
-struct GlyphCache {
-    images: HashMap<(&'static str, u32, u32), Arc<gpui::RenderImage>>,
-}
-
-static CACHE: LazyLock<Mutex<GlyphCache>> = LazyLock::new(|| {
-    Mutex::new(GlyphCache {
-        images: HashMap::new(),
-    })
-});
-
-const MAX_CACHED_GLYPHS: usize = 256;
-
-/// 一个单色图标元素：边长 `size`（逻辑像素）的方盒，字形在盒内居中。
-///
-/// 为什么要固定方盒：caption/工具条按钮的命中区与图标尺寸无关，图标自己撑开会让
-/// 按钮内的对齐每换一个字形就漂一像素。
 pub fn icon(name: &str, size: f32, color: Rgba) -> AnyElement {
     icon_inner(name, size, color, false)
 }
 
-/// 实心档（选中/激活态）。
 pub fn icon_filled(name: &str, size: f32, color: Rgba) -> AnyElement {
     icon_inner(name, size, color, true)
 }
 
-/// 把一个字形光栅化成可绘制的位图（按缓存）。失败返回 None，调用方给空占位。
-fn glyph_image(
-    name: &'static str,
-    ch: char,
-    size: f32,
-    rgb: (u8, u8, u8),
-) -> Option<Arc<gpui::RenderImage>> {
-    // 设备像素 = 逻辑尺寸 × 缩放比：位图按物理像素光栅化，1:1 贴到屏幕上才是锐的。
-    let pixels = ((size * scale_factor()).round() as i32).clamp(4, 128) as u32;
-    let packed = ((rgb.0 as u32) << 16) | ((rgb.1 as u32) << 8) | rgb.2 as u32;
-    let key = (name, pixels, packed);
-    {
-        let cache = CACHE.lock().ok()?;
-        if let Some(image) = cache.images.get(&key) {
-            return Some(image.clone());
-        }
-    }
-    let bitmap = bosun_win::glyph_font::rasterize(FAMILY, ch, pixels as i32, rgb)?;
-    let image = Arc::new(render_image(&bitmap));
-    let mut cache = CACHE.lock().ok()?;
-    if cache.images.len() >= MAX_CACHED_GLYPHS {
-        cache.images.clear();
-    }
-    cache.images.insert(key, image.clone());
-    Some(image)
-}
-
-/// `GlyphBitmap`（RGBA，直通 alpha）→ GPUI 的 `RenderImage`。
-///
-/// GPUI 的 RenderImage 存的是 **BGRA**（它的 PNG 解码器也是先 swap 再存），所以要换序。
-/// 与 `icons::render_image` 同一条转换；那个函数是私有的，这里只有 6 行，不值得为复用去动
-/// 图标子系统的公开面。
-fn render_image(bitmap: &bosun_win::glyph_font::GlyphBitmap) -> gpui::RenderImage {
-    let mut bytes = bitmap.rgba.clone();
-    for pixel in bytes.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
-    let buffer = image::RgbaImage::from_raw(bitmap.width.max(1), bitmap.height.max(1), bytes)
-        .unwrap_or_else(|| image::RgbaImage::new(1, 1));
-    gpui::RenderImage::new(vec![image::Frame::new(buffer)])
-}
-
 fn icon_inner(name: &str, size: f32, color: Rgba, filled: bool) -> AnyElement {
-    let key = match GLYPHS.iter().find(|(known, _, _)| *known == name) {
-        Some((known, _, _)) => *known,
-        None => {
-            // 未登记的语义名：给同尺寸空盒，布局不塌，界面上不会出现一个错位的字。
-            return div().w(px(size)).h(px(size)).flex_shrink_0().into_any_element();
-        }
+    let Some(shape) = lookup(name, filled) else {
+        return div().size(px(size)).flex_shrink_0().into_any_element();
     };
-    let ch = codepoint(name, filled)
-        .and_then(char::from_u32)
-        .unwrap_or('\u{FFFD}');
-    let rgb = (
-        (color.r * 255.0).round().clamp(0.0, 255.0) as u8,
-        (color.g * 255.0).round().clamp(0.0, 255.0) as u8,
-        (color.b * 255.0).round().clamp(0.0, 255.0) as u8,
-    );
-    match glyph_image(key, ch, size, rgb) {
-        Some(image) => img(ImageSource::Render(image))
-            .w(px(size))
-            .h(px(size))
-            .flex_shrink_0()
-            .object_fit(ObjectFit::Contain)
-            .into_any_element(),
-        None => div().w(px(size)).h(px(size)).flex_shrink_0().into_any_element(),
-    }
+    // GPUI 的图集以路径和设备像素尺寸为键。两种状态必须分键，颜色和透明度则可共享掩码。
+    // 直接交给窗口绘制静态字节，免去每帧 Svg::data() 为每个控件复制、哈希 SVG。
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, cx| {
+            let _ = window.paint_svg(
+                bounds,
+                shape.key.into(),
+                Some(shape.data.as_bytes()),
+                Default::default(),
+                color.into(),
+                cx,
+            );
+        },
+    )
+    .size(px(size))
+    .flex_shrink_0()
+    .into_any_element()
 }
 
-/// 一次真实的光栅化自检：样本字形真的画出了像素吗。
-///
-/// "字体注册成功"与"字形能画出来"是两件事，分开报——否则界面空白时无从定位。
-pub fn render_probe() -> serde_json::Value {
-    let sample = codepoint("close", false)
-        .and_then(char::from_u32)
-        .map(|ch| bosun_win::glyph_font::rasterize(FAMILY, ch, 16, (0xe8, 0xe8, 0xe8)));
-    match sample {
-        Some(Some(bitmap)) => serde_json::json!({
-            "ok": true,
-            "ink": bitmap.has_ink(),
-            "size": bitmap.width,
-            "scale": scale_factor() as f64,
-        }),
-        _ => serde_json::json!({
-            "ok": false,
-            "ink": false,
-            "size": 0,
-            "scale": scale_factor() as f64,
-        }),
-    }
+fn raster(renderer: &SvgRenderer, shape: &Shape, side: i32) -> Option<Arc<gpui::RenderImage>> {
+    let parsed = renderer.parse_svg(shape.data.as_bytes()).ok()?;
+    let size = Size::new(DevicePixels(side), DevicePixels(side));
+    renderer
+        .render_parsed(&parsed, SvgSize::ExactSize(size))
+        .ok()
 }
 
-/// `state.iconFont`：字体与码位表快照。
-///
-/// `ready` 由真正的注册结果决定（见 `RootView`/bridge 的启动路径），
-/// 这里只报"表本身是否自洽"：每个语义名都有码位、码位都在私用区。
-pub fn state_json(ready: bool) -> serde_json::Value {
-    let entries: Vec<serde_json::Value> = GLYPHS
+fn has_ink(renderer: &SvgRenderer, shape: &Shape, side: i32) -> bool {
+    raster(renderer, shape, side).is_some_and(|image| {
+        image
+            .as_bytes(0)
+            .is_some_and(|data| data.chunks_exact(4).any(|p| p[3] != 0))
+    })
+}
+
+/// 自检实际栅格化每条轮廓。即使 XML 能解析，截断的路径也可能完全透明。
+pub fn invalid_shapes() -> Vec<&'static str> {
+    let renderer = SvgRenderer::new(Arc::new(()));
+    CONTROLS
         .iter()
-        .map(|(name, regular, solid)| {
+        .flat_map(|c| [&c.regular, &c.filled])
+        .filter(|shape| !has_ink(&renderer, shape, 12))
+        .map(|shape| shape.key)
+        .collect()
+}
+
+/// 继续提供旧探针名 iconFont。图标由当前窗口绘制，scale 只用于探针样本。
+pub fn state_json(scale: f32) -> serde_json::Value {
+    let side = (SIZE_CAPTION * scale).round().clamp(1., 128.) as i32;
+    let renderer = SvgRenderer::new(Arc::new(()));
+    let ready = lookup("close", false).is_some_and(|shape| has_ink(&renderer, shape, side));
+    let entries: Vec<_> = CONTROLS
+        .iter()
+        .map(|c| {
             serde_json::json!({
-                "name": name,
-                "regular": format!("0x{regular:04X}"),
-                "filled": format!("0x{solid:04X}"),
+                "name": c.name, "regular": c.regular.key, "filled": c.filled.key
             })
         })
         .collect();
     serde_json::json!({
-        "family": FAMILY,
-        "ready": ready,
-        "glyphs": entries.len(),
-        "map": entries,
+        "backend": "gpui-svg", "ready": ready, "ok": ready, "ink": ready,
+        "size": side, "scale": scale, "glyphs": entries.len(), "map": entries,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atlas_keys_are_distinct_and_every_name_resolves_to_both_shapes() {
+        let mut keys = std::collections::HashSet::new();
+        for c in CONTROLS {
+            for filled in [false, true] {
+                let shape = lookup(c.name, filled).unwrap();
+                assert!(keys.insert(shape.key), "duplicate key {}", shape.key);
+                assert!(!shape.data.contains("<text"));
+            }
+        }
+        assert!(lookup("missing", false).is_none());
+    }
+
+    #[test]
+    fn masks_have_ink_and_distinct_states_at_small_and_high_dpi_sizes() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        for c in CONTROLS {
+            for side in [11, 12, 16, 21, 24, 32, 48] {
+                let normal = raster(&renderer, &c.regular, side).unwrap();
+                let active = raster(&renderer, &c.filled, side).unwrap();
+                for image in [&normal, &active] {
+                    let data = image.as_bytes(0).unwrap();
+                    assert_eq!(data.len(), (side * side * 4) as usize);
+                    assert!(
+                        data.chunks_exact(4).any(|p| p[3] > 64),
+                        "{} at {side}",
+                        c.name
+                    );
+                    assert!(
+                        data.chunks_exact(4).any(|p| p[3] == 0),
+                        "{} at {side}",
+                        c.name
+                    );
+                }
+                assert_ne!(
+                    normal.as_bytes(0),
+                    active.as_bytes(0),
+                    "{} at {side}",
+                    c.name
+                );
+            }
+        }
+    }
 }

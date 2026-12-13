@@ -58,8 +58,8 @@ fn skip(name: &'static str, detail: impl Into<String>) -> Check {
 }
 
 /// 跑完全部断言并打印结果。
-pub fn run(_args: &AppArgs, data_dir: &str) -> ExitCode {
-    let checks = collect(data_dir);
+pub fn run(args: &AppArgs, data_dir: &str) -> ExitCode {
+    let checks = collect(data_dir, args.skip_clipboard_test);
     let skipped = checks.iter().filter(|check| check.skipped).count();
     let failed = checks
         .iter()
@@ -101,7 +101,7 @@ pub fn run(_args: &AppArgs, data_dir: &str) -> ExitCode {
     }
 }
 
-fn collect(data_dir: &str) -> Vec<Check> {
+fn collect(data_dir: &str, skip_clipboard_test: bool) -> Vec<Check> {
     let mut checks = Vec::new();
 
     // 1. Location：fs 解析会规范化路径，并保留 scheme。
@@ -157,11 +157,11 @@ fn collect(data_dir: &str) -> Vec<Check> {
         format!("{unc:?}"),
     ));
 
-    // 7. Settings：默认值与旧线 definitions() 逐项一致（24 项）。
+    // 7. Settings：默认值与定义表一致。
     let settings = Settings::default();
     checks.push(check(
-        "settings: 24 项默认值",
-        settings.len() == 24
+        "settings: 25 项默认值",
+        settings.len() == bosun_core::settings::SETTING_DEFS.len()
             && settings.mica()
             && settings.view_mode() == "details"
             && !settings.show_hidden()
@@ -273,7 +273,8 @@ fn collect(data_dir: &str) -> Vec<Check> {
         data_dir.to_string(),
     );
     runtime.set_dpi_scale(1.5);
-    runtime.set_mica_enabled(true);
+    use crate::runtime::Backdrop;
+    runtime.set_backdrop(Backdrop::Mica, Backdrop::Mica);
     runtime.set_window_rect(Some(crate::runtime::RectPx {
         x: 100,
         y: 100,
@@ -295,6 +296,7 @@ fn collect(data_dir: &str) -> Vec<Check> {
             && state["dataDir"] == json!(data_dir)
             && state["dpiScale"] == json!(1.5)
             && state["micaEnabled"] == json!(true)
+            && state["backdrop"] == json!("mica")
             && state["paneCount"] == json!(1)
             && state["windowRect"]["width"] == json!(1920)
             && state["windowGeometry"]["width"] == json!(1280.0)
@@ -612,7 +614,7 @@ fn collect(data_dir: &str) -> Vec<Check> {
     let bg_dir = Path::new("D:\\Temp\\Bosun-Test");
     let (shift_ok, shift_detail) = if bg_dir.is_dir() {
         let dir = bg_dir.to_string_lossy().into_owned();
-        // 进程内第一次 QueryContextMenu 会漏掉一部分延迟注册的扩展（实测 25 项 → 之后 36 项），
+        // 进程内第一次 QueryContextMenu 会漏掉一部分延迟注册的扩展（实测 24 项 → 之后 36 项），
         // 先热身一次再把两档放在同一条起跑线上比较。
         let _ = bosun_win::context_menu::query_background(&dir, false);
         let normal = bosun_win::context_menu::query_background(&dir, false);
@@ -900,6 +902,59 @@ fn collect(data_dir: &str) -> Vec<Check> {
         ),
     ));
 
+    // 同名冲突必须以 Shell 实际创建的文件为准，原文件即使同名也不能进入逆操作。
+    let existing = std::fs::write(&copied_path, b"existing");
+    let conflict = bosun_win::file_ops::submit(bosun_win::file_ops::Op::copy(
+        vec![undo_source.to_string_lossy().into_owned()],
+        undo_dst_dir.to_string_lossy().into_owned(),
+    ));
+    let _ = bosun_win::file_ops::wait_idle(Duration::from_secs(30));
+    let files_in_dest = || std::fs::read_dir(&undo_dst_dir).map(|dir| dir.count()).ok();
+    let count_before = files_in_dest();
+    let undone = bosun_win::undo_ops::undo_now(Duration::from_secs(30));
+    checks.push(check(
+        "undo: 同名冲突只回收新建的副本",
+        existing.is_ok() && conflict.is_ok() && count_before == Some(2)
+            && undone.ok && files_in_dest() == Some(1)
+            && std::fs::read(&copied_path).is_ok_and(|data| data == b"existing")
+            && std::fs::read(&undo_source).is_ok_and(|data| data == b"undo-copy"),
+        format!("before={count_before:?} undo={undone:?}"),
+    ));
+
+    // 相同长度的原地编辑、同路径替换和目录追加都不能被 Ctrl+Z 清除。
+    for scenario in ["edit", "replace", "folder"] {
+        bosun_core::undo::clear();
+        let source = undo_src_dir.join(scenario);
+        let target = undo_dst_dir.join(scenario);
+        let setup = if scenario == "folder" {
+            std::fs::create_dir(&source)
+        } else {
+            std::fs::write(&source, b"original")
+        };
+        let submitted = bosun_win::file_ops::submit(bosun_win::file_ops::Op::copy(
+            vec![source.to_string_lossy().into_owned()],
+            undo_dst_dir.to_string_lossy().into_owned(),
+        ));
+        let _ = bosun_win::file_ops::wait_idle(Duration::from_secs(30));
+        let protected = if scenario == "folder" { target.join("new.txt") } else { target.clone() };
+        let replaced = scenario != "replace" || std::fs::rename(&target, undo_dst_dir.join("old")).is_ok();
+        let before = bosun_core::undo::state();
+        let edited = std::fs::write(&protected, b"modified");
+        let outcome = bosun_win::undo_ops::undo_now(Duration::from_secs(30));
+        checks.push(check(
+            match scenario {
+                "edit" => "undo: 保留已编辑副本",
+                "replace" => "undo: 保留同路径替换的新文件",
+                _ => "undo: 保留新增内容的目录",
+            },
+            setup.is_ok() && submitted.is_ok() && replaced && edited.is_ok()
+                && before.depth == 1 && !outcome.ok && !outcome.empty
+                && (scenario == "folder" || before.last_reversible)
+                && std::fs::read(&protected).is_ok_and(|data| data == b"modified"),
+            format!("record={before:?} outcome={outcome:?}"),
+        ));
+    }
+
     // 34. 撤销栈：删除到回收站后**从回收站还原**（M2c 最难的一条）。
     //     走的是 PostDeleteItem 给的回收站条目解析名 + IFileOperation::MoveItem。
     bosun_core::undo::clear();
@@ -967,12 +1022,13 @@ fn collect(data_dir: &str) -> Vec<Check> {
     //     - 打得开但往返内容不对 → FAIL，这是我们的 bug；
     //     - 往返中途被别的程序抢走（第二次探测也打不开）→ SKIP，理由写"中途被抢占"。
     let clip_name = "clipboard: CF_HDROP + Preferred DropEffect 往返";
-    match bosun_win::clipboard::can_open() {
-        Err(code) => checks.push(skip(
+    match (!skip_clipboard_test).then(bosun_win::clipboard::can_open) {
+        None => checks.push(skip(clip_name, "按参数跳过系统剪贴板写入")),
+        Some(Err(code)) => checks.push(skip(
             clip_name,
             format!("环境占用: Win32 0x{code:08X}，可能被远控/剪贴板管理器持有"),
         )),
-        Ok(()) => {
+        Some(Ok(())) => {
             let clip_a = undo_src_dir.join("clip-a.txt");
             let clip_b = undo_src_dir.join("clip-b.txt");
             let _ = std::fs::write(&clip_a, b"a");
@@ -1295,11 +1351,11 @@ fn collect(data_dir: &str) -> Vec<Check> {
         "visual: 竖条 == 选中集 + hover/选中/accent 色值",
         bars == selected_rows
             && bars == vec![0, 1, 2]
-            && active_row.background == gpui::rgb(0x2f4d76)
-            && inactive_row.background == gpui::rgb(0x3a3a3a)
-            && hover_row.background == gpui::rgb(0x242424)
+            && active_row.background == gpui::rgb(0x303b43)
+            && inactive_row.background == gpui::rgb(0x363636)
+            && hover_row.background == gpui::rgb(0x2d2d2d)
             && plain_row.background.a == 0.0
-            && active_row.accent_bar == gpui::rgb(0x4c9aff)
+            && active_row.accent_bar == gpui::rgb(0x60cdff)
             && inactive_row.accent_bar.a == 0.0
             && bosun_ui::theme::ACCENT_BAR_WIDTH == 3.0
             && bosun_ui::theme::GUTTER_WIDTH == 28.0
@@ -1437,7 +1493,7 @@ fn collect(data_dir: &str) -> Vec<Check> {
     checks.push(check(
         "toast: 2800ms 超时 + 绿/红语气 + 中间省略",
         bosun_ui::status_bar::TOAST_DURATION_MS == 2800
-            && bosun_ui::status_bar::TOAST_HEIGHT == 30.0
+            && bosun_ui::status_bar::TOAST_HEIGHT == 36.0
             && bosun_ui::status_bar::TOAST_MAX_WIDTH_RATIO == 0.6
             && alive
             && gone
@@ -1534,7 +1590,23 @@ fn collect(data_dir: &str) -> Vec<Check> {
             "luma {luma_black:.3}/{luma_mid:.3}/{luma_white:.3} → alpha {alpha_black:.3}/{alpha_mid:.3}/{alpha_white:.3}"
         ),
     ));
-    // 54. M5a 设置：定义表与默认表逐项对齐，且 24 项都能往返落盘。
+    let mut materials = Settings::defaults();
+    let material_ok = Backdrop::requested(&materials) == Backdrop::Acrylic
+        && materials.set_clamped("appearance.backdrop", json!("mica")).is_ok()
+        && Backdrop::requested(&materials) == Backdrop::Mica
+        && materials.set_clamped("appearance.mica", json!(false)).is_ok()
+        && Backdrop::requested(&materials) == Backdrop::Solid;
+    runtime.set_backdrop(Backdrop::Mica, Backdrop::Solid);
+    let fallback = runtime.snapshot();
+    checks.push(check(
+        "settings: 亚克力、云母、纯色切换及不可用时的状态",
+        material_ok && fallback["backdropRequested"] == "mica"
+            && fallback["backdrop"] == "solid" && fallback["backdropFallback"] == true
+            && fallback["micaEnabled"] == false,
+        format!("request={:?} actual={}", Backdrop::requested(&materials), fallback["backdrop"]),
+    ));
+
+    // 54. M5a 设置：定义表与默认表逐项对齐，且 25 项都能往返落盘。
     //
     // 设置窗口是**按定义表画的**：表里少一项就画不出来，多一项就是死键；
     // 所以这里不只看 defaults().len()，而是把 SETTING_DEFS 的键逐个拿去查默认值。
@@ -1544,9 +1616,10 @@ fn collect(data_dir: &str) -> Vec<Check> {
             && bosun_core::settings::definition(def.key).map(|found| found.key) == Some(def.key)
     });
     let mut roundtrip = Settings::defaults();
-    let mut roundtrip_ok = roundtrip
-        .set_clamped("scroll.wheelStep", json!(1.35))
-        .is_ok()
+    let mut roundtrip_ok = roundtrip.set_clamped("appearance.backdrop", json!("mica")).is_ok()
+        && roundtrip
+            .set_clamped("scroll.wheelStep", json!(1.35))
+            .is_ok()
         && roundtrip
             .set_clamped("view.showHidden", json!(true))
             .is_ok()
@@ -1561,10 +1634,11 @@ fn collect(data_dir: &str) -> Vec<Check> {
         && reloaded.get("scroll.wheelStep").and_then(|v| v.as_f64()) == Some(1.35)
         && reloaded.bool_value("view.showHidden")
         && reloaded.text_value("preview.backend") == "native"
+        && reloaded.text_value("appearance.backdrop") == "mica"
         // 其余 21 项没有被动过，必须仍是默认值（写文件不能顺手改别的键）。
         && reloaded.get("appearance.mica") == Some(&json!(true));
     checks.push(check(
-        "settings: 定义表 24 项与默认表对齐 + JSON 往返",
+        "settings: 定义表 25 项与默认表对齐 + JSON 往返",
         defs_complete && roundtrip_ok,
         format!(
             "defs={} saved={} wheelStep={} showHidden={} backend={}",
@@ -1576,7 +1650,7 @@ fn collect(data_dir: &str) -> Vec<Check> {
         ),
     ));
 
-    // 55. M5a 设置：恢复默认把 24 项全部改回来（含写错过的类型也被纠正）。
+    // 55. M5a 设置：恢复默认把 25 项全部改回来（含写错过的类型也被纠正）。
     let mut reset = reloaded.clone();
     reset.reset_to_defaults();
     let reset_ok = reset == Settings::defaults()
@@ -1584,7 +1658,7 @@ fn collect(data_dir: &str) -> Vec<Check> {
         && (reset.number_value("scroll.wheelStep") - 0.7).abs() < 0.0001
         && reset.text_value("preview.backend") == "web";
     checks.push(check(
-        "settings: 恢复默认回到旧线 24 项默认值",
+        "settings: 恢复默认回到默认值",
         reset_ok,
         format!(
             "showHidden={} wheelStep={} backend={} mica={}",
@@ -1817,51 +1891,18 @@ fn collect(data_dir: &str) -> Vec<Check> {
         ));
     }
 
-    // 65. 图标字体：码位表的自洽性 + 字体真的被编进二进制。
-    //     码位不是"填一个像样的十六进制"就对：这里同时钉住"每一条都落在 Unicode 私用区"、
-    //     "regular 与 filled 成对且不相等"（等宽替换的前提）、以及关键码位与
-    //     assets/fonts/FluentSystemIcons-Resizable.json 的实测值一致（dismiss = 0xE6D3 等）。
-    //     升级字体后码位被上游重排，这一条会先红，界面随后才会出现豆腐块。
+    // 65. 不经过系统字体，在小尺寸下检查每组控件图标的两种状态。
     {
         use bosun_ui::icon_font;
+        let invalid = icon_font::invalid_shapes();
+        let required = ["close", "max", "min", "restore", "search", "settings", "panel-left",
+            "panel-bottom", "panel-right", "document", "check", "warning", "chevron-up"];
         let names = icon_font::names();
-        let all_private = names.iter().all(|name| {
-            [false, true].iter().all(|filled| {
-                icon_font::codepoint(name, *filled)
-                    .map(|code| (0xE000..=0xF8FF).contains(&code))
-                    .unwrap_or(false)
-            })
-        });
-        let pairs_differ = names
-            .iter()
-            .all(|name| icon_font::codepoint(name, false) != icon_font::codepoint(name, true));
-        let key_codes = icon_font::codepoint("close", false) == Some(0xE6D3)
-            && icon_font::codepoint("min", false) == Some(0xF1A3)
-            && icon_font::codepoint("max", false) == Some(0xF133)
-            && icon_font::codepoint("restore", false) == Some(0xF149)
-            && icon_font::codepoint("search", false) == Some(0xEFD7);
-        let glyph_ok = icon_font::glyph("close")
-            .map(|text| text.to_string().chars().count() == 1)
-            .unwrap_or(false);
-        let font_ok = icon_font::font_len() > 1_000_000 && icon_font::font_magic_ok();
         checks.push(check(
-            "iconFont: 语义名 → 码位映射（私用区 / 成对 / 关键码位 / 字体已编入）",
-            all_private
-                && pairs_differ
-                && key_codes
-                && glyph_ok
-                && font_ok
+            "iconFont: 内嵌 SVG 控件在 12px 下可见，普通与激活态均可栅格化",
+            invalid.is_empty() && required.iter().all(|name| icon_font::has(name))
                 && !icon_font::has("no-such-icon"),
-            format!(
-                "family={} glyphs={} fontBytes={} magic={} private={} pairs={} key={}",
-                icon_font::FAMILY,
-                names.len(),
-                icon_font::font_len(),
-                icon_font::font_magic_ok(),
-                all_private,
-                pairs_differ,
-                key_codes,
-            ),
+            format!("backend=gpui-svg icons={} invalid={invalid:?}", names.len()),
         ));
     }
 

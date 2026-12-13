@@ -149,12 +149,7 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// 无边框 + Mica 的窗口配置。
-///
-/// appears_transparent: true 是"无边框"的开关（GPUI 在 Windows 上用 WS_POPUP 建窗）；
-/// MicaBackdrop 让 GPUI 先设一次 DWMWA_SYSTEMBACKDROP_TYPE，
-/// bosun-win::mica 在窗口就绪后再补暗色模式与 DwmExtendFrameIntoClientArea。
-///
+/// GPUI 建窗后先修正 Win32 样式，再按设置选择系统材质。
 /// 会话里的几何是逻辑像素（与 QML 的 root.x/width 同单位）。没有会话文件时居中，
 /// 避免首次启动落在屏幕左上角的 (0,0)——旧线第一次启动也是居中。
 fn window_options(cx: &App, window_state: &WindowState, restored: bool) -> WindowOptions {
@@ -182,14 +177,8 @@ fn window_options(cx: &App, window_state: &WindowState, restored: bool) -> Windo
         is_minimizable: true,
         is_movable: true,
         window_min_size: Some(size(px(720.0), px(480.0))),
-        // 背景材质的实际结论（M0 真实屏幕实测，见 notes §3.8）：
-        // - `Opaque`：D3D11 清屏 [1,1,1,1]，把一切盖住；
-        // - `MicaBackdrop`：只设 DWMWA_SYSTEMBACKDROP_TYPE，在 DComp 窗口上**不产生材质**，
-        //   客户区退化成纯透明（露下层窗口，没有模糊）；
-        // - `Blurred`：走 `SetWindowCompositionAttribute(ACCENT_ENABLE_ACRYLICBLURBEHIND)`，
-        //   本机实测是唯一能真正拿到"壁纸模糊透出"的路径。
-        // 三者都非 Opaque，清屏都是 [0,0,0,0]（directx_renderer.rs:424）。
-        window_background: WindowBackgroundAppearance::Blurred,
+        // 首帧不要预先打开亚克力，避免 Mica 与 ACCENT_POLICY 同时生效。
+        window_background: WindowBackgroundAppearance::Opaque,
         ..Default::default()
     }
 }

@@ -20,7 +20,7 @@ use gpui::{
 };
 
 use crate::root::RootView;
-use crate::theme;
+use crate::{icon_font, theme};
 
 /// 一行的高度：标题行 + 占用条 + 说明行。
 pub const DRIVE_ROW_HEIGHT: f32 = 64.0;
@@ -149,13 +149,14 @@ fn render_compact_row(index: usize, drive: &DriveInfo, cx: &mut Context<RootView
     };
     let mut card = div()
         .id(SharedString::from(format!("compact-drive-{index}")))
-        .h(px(40.0))
+        .h(px(48.0))
         .w_full()
         .flex()
         .flex_col()
         .justify_center()
         .gap(px(2.0))
-        .px(px(8.0))
+        .px(px(10.0))
+        .rounded(px(5.0))
         .cursor_pointer()
         .hover(|style| style.bg(theme::row_hover_background()))
         .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
@@ -168,13 +169,7 @@ fn render_compact_row(index: usize, drive: &DriveInfo, cx: &mut Context<RootView
                 .flex_row()
                 .items_center()
                 .gap_1()
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(9.0))
-                        .text_color(theme::accent())
-                        .child(SharedString::from("▤")),
-                )
+                .child(icon_font::icon("hard-drive", 14.0, theme::accent()))
                 .child(
                     div()
                         .flex_1()
@@ -182,7 +177,7 @@ fn render_compact_row(index: usize, drive: &DriveInfo, cx: &mut Context<RootView
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .text_size(px(11.5))
+                        .text_size(px(12.5))
                         .text_color(theme::text_primary())
                         .child(SharedString::from(drive.title())),
                 ),
@@ -206,7 +201,7 @@ fn render_compact_row(index: usize, drive: &DriveInfo, cx: &mut Context<RootView
     card.child(
         div()
             .w_full()
-            .text_size(px(9.5))
+            .text_size(px(11.0))
             .text_color(theme::text_tertiary())
             .whitespace_nowrap()
             .overflow_hidden()
@@ -259,6 +254,7 @@ fn render_drive_row(index: usize, drive: &DriveInfo, cx: &mut Context<RootView>)
         .gap_1()
         .px(px(8.0))
         .py(px(4.0))
+        .rounded(px(6.0))
         .cursor_pointer()
         .hover(|style| style.bg(theme::row_hover_background()))
         .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
@@ -273,13 +269,7 @@ fn render_drive_row(index: usize, drive: &DriveInfo, cx: &mut Context<RootView>)
                 .flex_row()
                 .items_center()
                 .gap_1()
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(10.0))
-                        .text_color(theme::accent())
-                        .child(SharedString::from("▤")),
-                )
+                .child(icon_font::icon("hard-drive", 16.0, theme::accent()))
                 .child(
                     div()
                         .flex_1()
@@ -294,7 +284,7 @@ fn render_drive_row(index: usize, drive: &DriveInfo, cx: &mut Context<RootView>)
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(10.0))
+                        .text_size(px(11.5))
                         .text_color(theme::text_secondary())
                         .child(SharedString::from(used_text)),
                 ),
@@ -323,7 +313,7 @@ fn render_drive_row(index: usize, drive: &DriveInfo, cx: &mut Context<RootView>)
     card.child(
         div()
             .w_full()
-            .text_size(px(10.0))
+            .text_size(px(11.5))
             .text_color(theme::text_tertiary())
             .whitespace_nowrap()
             .overflow_hidden()

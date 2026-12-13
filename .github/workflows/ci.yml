@@ -15,5 +15,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: cargo build -j 4
+      - name: Unit tests
+        run: cargo test --workspace --locked -j 4 -- --test-threads=4
       - name: Self-test
         run: .\target\debug\bosun.exe --self-test

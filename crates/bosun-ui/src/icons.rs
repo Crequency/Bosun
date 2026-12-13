@@ -50,6 +50,7 @@ impl IconSpec {
 
 pub struct IconState {
     cache: Arc<IconCache>,
+    missing: LruCache<IconKey, ()>,
     images: LruCache<IconKey, Arc<RenderImage>>,
     workers: Option<IconWorkers>,
     thumbs_enabled: bool,
@@ -64,6 +65,7 @@ impl IconState {
     pub fn new() -> Self {
         Self {
             cache: Arc::new(IconCache::with_defaults()),
+            missing: LruCache::new(IMAGE_CACHE_CAPACITY),
             images: LruCache::new(IMAGE_CACHE_CAPACITY),
             // 线程池起不来（极端资源耗尽）时降级成"永远画占位方块"，列表本身照常可用。
             workers: IconWorkers::new(WORKER_THREADS).ok(),
@@ -88,6 +90,19 @@ impl IconState {
             spec.size,
             pixels,
         );
+        self.request_icon(key, pixels, spec.is_dir, self.thumbs_enabled && variant == IconVariant::Thumb, false)
+    }
+
+    pub(crate) fn folder_icon(&mut self, path: &str, scale: f32) -> Option<Arc<RenderImage>> {
+        self.custom_folder(path, IconVariant::Small.pixels(scale), 0)
+    }
+
+    pub(crate) fn custom_folder(&mut self, path: &str, pixels: u32, modified: u64) -> Option<Arc<RenderImage>> {
+        let key = IconKey::File { variant: IconVariant::Small, path: path.replace('/', "\\"), modified, size: 0, pixels };
+        self.request_icon(key, pixels, true, false, true)
+    }
+
+    fn request_icon(&mut self, key: IconKey, pixels: u32, is_dir: bool, thumbnails: bool, custom_folder_only: bool) -> Option<Arc<RenderImage>> {
         if let Some(image) = self.images.get(&key).cloned() {
             // 已是可绘制对象：这是最快路径，但要计入命中，否则统计只跟到位图缓存这一层。
             self.cache.record_hit();
@@ -99,6 +114,7 @@ impl IconState {
             return Some(image);
         }
 
+        if custom_folder_only && self.missing.get(&key).is_some() { return None; }
         let Some(workers) = &self.workers else {
             return None;
         };
@@ -106,16 +122,17 @@ impl IconState {
         if !self.cache.begin(&key) {
             return None;
         }
-        let job = match &key {
+        let mut job = match &key {
             IconKey::Class { class, .. } => IconJob::for_class(key.clone(), class, pixels),
             IconKey::File { path, .. } => IconJob::for_file(
                 key.clone(),
                 path,
-                spec.is_dir,
+                is_dir,
                 pixels,
-                self.thumbs_enabled && variant == IconVariant::Thumb,
+                thumbnails,
             ),
         };
+        job.custom_folder_only = custom_folder_only;
         if !workers.enqueue(job) {
             // 队列满（快速滚动刷过几百行）：撤销登记，下一帧还会再试；
             // 不撤销的话这个键会永远停在"在途"，再也发不出去。
@@ -134,6 +151,9 @@ impl IconState {
         };
         let mut accepted = 0;
         while let Ok(result) = workers.results().try_recv() {
+            if result.bitmap.is_none() {
+                self.missing.insert(result.key.clone(), ());
+            }
             if self.cache.complete(&result.key, result.bitmap) {
                 accepted += 1;
             }
