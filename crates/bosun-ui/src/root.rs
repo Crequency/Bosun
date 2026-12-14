@@ -3926,6 +3926,7 @@ impl RootView {
                     "kind": drive.kind.as_str(),
                     "state": drive.state.as_str(),
                     "root": drive.root,
+                    "networkPath": drive.network_path,
                 })
             })
             .collect();

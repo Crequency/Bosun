@@ -894,6 +894,7 @@ mod tests {
             letter,
             root: format!("{letter}:\\"),
             kind: DriveKind::Fixed,
+            network_path: None,
             label: String::new(),
             file_system: String::new(),
             total: 0,

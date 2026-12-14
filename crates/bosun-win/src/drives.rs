@@ -17,7 +17,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Foundation::{ERROR_CONNECTION_UNAVAIL, ERROR_MORE_DATA, NO_ERROR};
+use windows::Win32::NetworkManagement::WNet::WNetGetConnectionW;
 use windows::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
 };
@@ -94,6 +96,7 @@ impl DriveKind {
 /// （正常 / 请插入磁盘 / 不可用），挤进一个 Option 就把"没有介质"和"查询失败"混成一样了。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriveState {
+    Loading,
     /// 卷信息读到了。
     Ready,
     /// 设备在，但没介质（空光驱 / 读卡器空槽）。
@@ -105,6 +108,7 @@ pub enum DriveState {
 impl DriveState {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Loading => "loading",
             Self::Ready => "ready",
             Self::NoMedia => "nomedia",
             Self::Unavailable => "unavailable",
@@ -120,6 +124,7 @@ pub struct DriveInfo {
     /// 根路径，如 `C:\`。导航到驱动器就用它。
     pub root: String,
     pub kind: DriveKind,
+    pub network_path: Option<String>,
     /// 卷标（可能为空：未命名卷）。
     pub label: String,
     /// 文件系统名（NTFS / exFAT / …；查询失败为空）。
@@ -134,6 +139,21 @@ pub struct DriveInfo {
 }
 
 impl DriveInfo {
+    fn pending(letter: char, kind: DriveKind) -> Self {
+        Self {
+            letter,
+            root: format!("{letter}:\\"),
+            kind,
+            network_path: None,
+            label: String::new(),
+            file_system: String::new(),
+            total: 0,
+            free: 0,
+            state: DriveState::Loading,
+            note: String::new(),
+        }
+    }
+
     pub fn used(&self) -> u64 {
         self.total.saturating_sub(self.free)
     }
@@ -293,37 +313,51 @@ pub fn spawn_refresh() {
         .name("bosun-drives".to_string())
         .spawn(|| {
             lower_priority();
-            let snapshot = enumerate();
-            store(snapshot);
+            let started = Instant::now();
+            let previous = cached();
+            let mut snapshot = DriveSnapshot {
+                drives: list_fast().into_iter().map(|(letter, kind)| {
+                    previous.as_ref()
+                        .and_then(|snapshot| snapshot.drives.iter().find(|d| d.letter == letter && d.kind == kind))
+                        .cloned()
+                        .unwrap_or_else(|| DriveInfo::pending(letter, kind))
+                }).collect(),
+                list_ms: started.elapsed().as_millis() as u64,
+                volume_ms: 0,
+                generated_ms: now_ms(),
+            };
+            store(snapshot.clone());
+
+            // A disconnected mapping can take seconds. Publish local volume results first.
+            let mut order: Vec<_> = (0..snapshot.drives.len()).collect();
+            order.sort_by_key(|&index| snapshot.drives[index].kind == DriveKind::Remote);
+            let started = Instant::now();
+            for index in order {
+                let drive = &snapshot.drives[index];
+                snapshot.drives[index] = query_volume(drive.letter, drive.kind);
+                snapshot.volume_ms = started.elapsed().as_millis() as u64;
+                snapshot.generated_ms = now_ms();
+                store(snapshot.clone());
+            }
             refreshing().store(false, Ordering::SeqCst);
         });
     if spawned.is_err() {
-        // 线程起不来就退回同步枚举：宁可这一帧慢一点，也不能让"此电脑"永远空着。
         refreshing().store(false, Ordering::SeqCst);
-        let snapshot = enumerate();
-        store(snapshot);
     }
 }
 
 fn query_volume(letter: char, kind: DriveKind) -> DriveInfo {
-    let root = format!("{letter}:\\");
-    let mut drive = DriveInfo {
-        letter,
-        root: root.clone(),
-        kind,
-        label: String::new(),
-        file_system: String::new(),
-        total: 0,
-        free: 0,
-        state: DriveState::Unavailable,
-        note: String::new(),
-    };
+    let mut drive = DriveInfo::pending(letter, kind);
+    drive.state = DriveState::Unavailable;
+    if kind == DriveKind::Remote {
+        drive.network_path = mapped_path(letter);
+    }
     if matches!(kind, DriveKind::Unknown) {
         drive.note = "盘符无根目录".to_string();
         return drive;
     }
 
-    let wide = wide(&root);
+    let wide = wide(&drive.root);
     let mut label = [0u16; 128];
     let mut file_system = [0u16; 64];
     let mut serial = 0u32;
@@ -388,6 +422,26 @@ fn query_volume(letter: char, kind: DriveKind) -> DriveInfo {
         }
     }
     drive
+}
+
+fn mapped_path(letter: char) -> Option<String> {
+    let local = wide(&format!("{letter}:"));
+    let mut remote = vec![0u16; 260];
+    loop {
+        let mut length = remote.len() as u32;
+        let result = unsafe {
+            WNetGetConnectionW(PCWSTR(local.as_ptr()), Some(PWSTR(remote.as_mut_ptr())), &mut length)
+        };
+        if result == ERROR_MORE_DATA && length as usize > remote.len() {
+            remote.resize(length as usize, 0);
+            continue;
+        }
+        if result == NO_ERROR || result == ERROR_CONNECTION_UNAVAIL {
+            let path = trim_nul(&remote);
+            return (!path.is_empty()).then_some(path);
+        }
+        return None;
+    }
 }
 
 /// HRESULT → Win32 错误码。

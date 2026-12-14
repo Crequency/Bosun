@@ -4283,7 +4283,7 @@ fn render_virtual_pane(
     let address = root.panel_for(pid).address.as_ref()
         .map(|_| address_bar::standalone(root, pid, cx));
     let body = if location.starts_with("thispc:") {
-        crate::this_pc_view::render(root, cx)
+        crate::this_pc_view::render(root, pid, cx)
     } else if location.starts_with("preview:") || location.starts_with("git-diff:") {
         let body = div().flex_1().flex().items_center().justify_center();
         if root.viewer_ready(pid, location) {

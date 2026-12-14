@@ -12,7 +12,7 @@
 //!
 //! 所以从 1000 项的盘根进到 10 万项目录，这一页的渲染成本**不变**。
 
-use bosun_win::drives::{DriveInfo, DriveState};
+use bosun_win::drives::{DriveInfo, DriveKind, DriveState};
 use gpui::{
     div, px, relative, uniform_list, AnyElement, ClickEvent, Context, InteractiveElement,
     IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled,
@@ -45,45 +45,44 @@ pub fn usage_level(ratio: f32) -> &'static str {
 }
 
 /// 此电脑视图。
-pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
-    let drives: Vec<DriveInfo> = root.left.drives.to_vec();
-    if drives.is_empty() {
-        // 首帧（或卷查询还没回来）给一句话而不是空白：空白会被当成"没有驱动器"。
-        return div()
-            .flex_1()
-            .flex()
-            .items_center()
-            .justify_center()
-            .px(px(12.0))
-            .text_size(px(12.0))
-            .text_color(theme::text_tertiary())
-            .child(SharedString::from(if root.left.drives_queried() {
-                "没有可用的驱动器"
-            } else {
-                "正在查询驱动器…"
-            }))
-            .into_any_element();
+pub fn render(root: &mut RootView, pid: &str, cx: &mut Context<RootView>) -> AnyElement {
+    let drives = root.left.drives.clone();
+    let mut body = div()
+        .id(SharedString::from(format!("thispc-{pid}")))
+        .flex_1()
+        .min_h(px(0.))
+        .overflow_y_scroll()
+        .px(px(12.))
+        .pb(px(8.));
+    for (network, title) in [(false, "本地及可移动驱动器"), (true, "网络驱动器")] {
+        body = body.child(
+            div()
+                .px(px(8.))
+                .pt(px(12.))
+                .pb(px(3.))
+                .text_size(px(12.))
+                .text_color(theme::text_secondary())
+                .child(title),
+        );
+        let mut rows = drives.iter().enumerate()
+            .filter(|(_, drive)| (drive.kind == DriveKind::Remote) == network)
+            .peekable();
+        if rows.peek().is_none() {
+            body = body.child(
+                div().px(px(8.)).py(px(6.)).text_size(px(11.5))
+                    .text_color(theme::text_tertiary())
+                    .child(if root.left.drives_queried() {
+                        if network { "没有映射的网络驱动器" } else { "没有可用的驱动器" }
+                    } else {
+                        "正在查询驱动器…"
+                    }),
+            );
+        }
+        for (index, drive) in rows {
+            body = body.child(render_drive_row(pid, index, drive, cx));
+        }
     }
-    let count = drives.len();
-    let scroll: UniformListScrollHandle = root.left.scroll_for("thispc");
-    uniform_list(
-        "left-thispc-rows",
-        count,
-        cx.processor(move |root, range: std::ops::Range<usize>, _window, cx| {
-            let drives = root.left.drives.clone();
-            let mut items = Vec::with_capacity(range.len());
-            for index in range {
-                let Some(drive) = drives.get(index).cloned() else {
-                    continue;
-                };
-                items.push(render_drive_row(index, &drive, cx));
-            }
-            items
-        }),
-    )
-    .track_scroll(&scroll)
-    .h_full()
-    .into_any_element()
+    body.into_any_element()
 }
 
 /// 左栏紧凑版：一行装下"盘符 + 占用条 + 剩余"，给 180–480 宽的左栏用。
@@ -91,6 +90,21 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
 /// 为什么单独一份而不复用中央区那份：中央区一行 64 高，塞进 180 宽左栏只剩两行文字；
 /// 紧凑版把标题与"剩余"并排、占用条缩到 3px，同样的数据在小宽度里仍然可读。
 pub fn render_compact(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
+    div().flex_1().min_h(px(0.)).flex().flex_col()
+        .child(
+            div().id("left-open-thispc-tab")
+                .flex_shrink_0().mx(px(8.)).my(px(4.)).px(px(8.)).py(px(5.))
+                .rounded(px(5.)).cursor_pointer()
+                .hover(|style| style.bg(theme::row_hover_background()))
+                .text_size(px(12.)).text_color(theme::text_primary())
+                .on_click(cx.listener(|root, _, _, cx| root.nav_activate("thispc:", false, cx)))
+                .child("在标签页中打开此电脑"),
+        )
+        .child(render_compact_drives(root, cx))
+        .into_any_element()
+}
+
+fn render_compact_drives(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
     let drives: Vec<DriveInfo> = root.left.drives.to_vec();
     if drives.is_empty() {
         return div()
@@ -126,7 +140,8 @@ pub fn render_compact(root: &mut RootView, cx: &mut Context<RootView>) -> AnyEle
         }),
     )
     .track_scroll(&scroll)
-    .h_full()
+    .flex_1()
+    .min_h(px(0.))
     .into_any_element()
 }
 
@@ -144,6 +159,7 @@ fn render_compact_row(index: usize, drive: &DriveInfo, cx: &mut Context<RootView
             drive.file_system,
             crate::recycle_view::format_size(drive.free)
         ),
+        DriveState::Loading => "正在查询…".to_string(),
         DriveState::NoMedia => "无光盘".to_string(),
         DriveState::Unavailable => "不可用".to_string(),
     };
@@ -215,7 +231,7 @@ fn render_compact_row(index: usize, drive: &DriveInfo, cx: &mut Context<RootView
     div().pl(px(5.)).pr(px(10.)).child(card).into_any_element()
 }
 
-fn render_drive_row(index: usize, drive: &DriveInfo, cx: &mut Context<RootView>) -> AnyElement {
+fn render_drive_row(pid: &str, index: usize, drive: &DriveInfo, cx: &mut Context<RootView>) -> AnyElement {
     let ratio = drive.used_ratio();
     let bar_color = match ratio.map(usage_level) {
         Some("danger") => theme::danger(),
@@ -233,7 +249,7 @@ fn render_drive_row(index: usize, drive: &DriveInfo, cx: &mut Context<RootView>)
         (DriveState::NoMedia, _) => "—".to_string(),
         _ => "—".to_string(),
     };
-    let detail = match drive.state {
+    let status = match drive.state {
         DriveState::Ready => {
             let system = if drive.file_system.is_empty() {
                 drive.kind.label().to_string()
@@ -242,12 +258,17 @@ fn render_drive_row(index: usize, drive: &DriveInfo, cx: &mut Context<RootView>)
             };
             format!("剩余 {} · {system}", crate::recycle_view::format_size(drive.free))
         }
+        DriveState::Loading => "正在查询…".to_string(),
         DriveState::NoMedia => "无光盘 · 请插入磁盘".to_string(),
         // 不可用只说"不可用"：Win32 错误码在探针里（drives.note）查，
         // 左栏里塞一行 0x00000057 对人没有意义。
         DriveState::Unavailable => "不可用 · 设备未就绪".to_string(),
     };
 
+    let detail = drive.network_path.as_ref()
+        .map(|path| format!("{path} · {status}"))
+        .unwrap_or(status);
+    let pid = pid.to_owned();
     let mut card = div()
         .id(SharedString::from(format!("thispc-row-{index}")))
         .h(px(DRIVE_ROW_HEIGHT))
@@ -262,11 +283,8 @@ fn render_drive_row(index: usize, drive: &DriveInfo, cx: &mut Context<RootView>)
         .cursor_pointer()
         .hover(|style| style.bg(theme::row_hover_background()))
         .on_click(cx.listener(move |root, event: &ClickEvent, _window, cx| {
-            if event.modifiers().shift && !event.modifiers().control {
-                root.view_item(&target, cx);
-            } else {
-                root.nav_activate(&target, false, cx);
-            }
+            root.activate_pane(&pid, cx);
+            root.nav_activate(&target, !(event.modifiers().control || event.modifiers().shift), cx);
         }))
         .child(
             div()
