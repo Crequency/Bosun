@@ -211,6 +211,32 @@ pub(crate) fn load(path: &Path, encoding_label: Option<&str>) -> (Value, Option<
     (data, None)
 }
 
+pub(crate) fn diff_data(diff: &bosun_core::location::GitDiff) -> Value {
+    let mut data = json!({
+        "kind": "diff",
+        "name": diff.file_name(),
+        "path": diff.root.join(&diff.path),
+        "originalLabel": if diff.staged { "HEAD" } else { "暂存区" },
+        "modifiedLabel": if diff.staged { "暂存区" } else { "工作区" },
+    });
+    match bosun_win::git_workspace::diff_contents(diff) {
+        Ok((original, modified)) => {
+            match (
+                Encoding::decode(&original, None),
+                Encoding::decode(&modified, None),
+            ) {
+                (Some((original, _)), Some((modified, _))) => {
+                    data["original"] = json!(original);
+                    data["modified"] = json!(modified);
+                }
+                _ => data["error"] = json!("此文件不是支持的文本编码，无法显示差异"),
+            }
+        }
+        Err(error) => data["error"] = json!(error),
+    }
+    data
+}
+
 fn in_recycle_bin(path: &Path) -> bool {
     path.iter().any(|part| {
         part.to_str()

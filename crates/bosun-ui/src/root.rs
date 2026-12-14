@@ -84,6 +84,7 @@ pub struct RootView {
     pub(crate) file_menu: Option<file_panel::file_menu::FileMenu>,
     /// 左侧栏的快捷导航（目录树 / 快速访问 / 此电脑三个视图 + 滚动与固定项）。
     pub(crate) left: crate::left_sidebar::LeftSidebar,
+    pub(crate) git_workspace: crate::git_workspace::Workspace,
     /// 回收站页签的数据源。回收站是**中央区页签**（location recycle:），
     /// 状态挂在这里：多个 recycle: 页签共用一份，与资源管理器同一语义。
     pub(crate) recycle: crate::recycle_view::RecycleState,
@@ -324,6 +325,7 @@ impl RootView {
             palette: None,
             file_menu: None,
             left,
+            git_workspace: crate::git_workspace::Workspace::new(cx),
             recycle: crate::recycle_view::RecycleState::new(),
             settings_saved: settings.clone(),
             settings,
@@ -616,6 +618,7 @@ impl RootView {
                 user_data_dir: PathBuf::from(self.data_dir.as_ref()).join("webview2"),
                 url: bosun_preview::webview::DEFAULT_URL.to_string(),
                 viewer_path: None,
+                diff: None,
             };
             self.preview = Some(WebViewHost::spawn(hwnd, rect, scale, config));
             // 新宿主手里没有任何选择集：下一次必然重放。
@@ -760,12 +763,22 @@ impl RootView {
             self.show_toast("此项目没有可预览的文件路径", crate::status_bar::ToastKind::Error, cx);
             return;
         }
-        let location = Location::Preview(path).to_uri();
+        self.open_viewer(Location::Preview(path), cx);
+    }
+
+    pub(crate) fn open_viewer(&mut self, location: Location, cx: &mut Context<Self>) {
+        let reload = matches!(location, Location::GitDiff(_));
+        let location = location.to_uri();
         let pid = self.active_pane.clone();
         let panel = self.panel_for(&pid);
         let existing = (0..panel.tab_count()).find(|&index| panel.tab_location(index) == Some(&location));
         if let Some(index) = existing {
             self.panel_mut_for(&pid).switch_tab(index, cx);
+            if reload {
+                if let Some(host) = self.viewers.get(&(pid, location)) {
+                    host.navigate(bosun_preview::webview::VIEWER_URL);
+                }
+            }
             self.dirty = true;
         } else if let Err(error) = self.open_location_tab(&location, false, cx) {
             self.show_toast(error, crate::status_bar::ToastKind::Error, cx);
@@ -819,7 +832,11 @@ impl RootView {
         if !covered {
             for pane in panes {
                 let uri = self.panel_for(&pane.pane).location();
-                let Ok(Location::Preview(path)) = Location::parse(uri) else { continue };
+                let (path, diff) = match Location::parse(uri) {
+                    Ok(Location::Preview(path)) => (path, None),
+                    Ok(Location::GitDiff(diff)) => (diff.root.join(&diff.path), Some(diff)),
+                    _ => continue,
+                };
                 let bounds = pane.rect;
                 let tab_bar = theme::TAB_BAR_HEIGHT;
                 let rect = RectPx::new(left + bounds.x, theme::TITLEBAR_HEIGHT + bounds.y + tab_bar,
@@ -835,6 +852,7 @@ impl RootView {
                     user_data_dir: PathBuf::from(self.data_dir.as_ref()).join("webview2"),
                     url: bosun_preview::webview::VIEWER_URL.to_owned(),
                     viewer_path: Some(path),
+                    diff,
                 }));
                 host.sync(rect, scale, true);
             }
@@ -850,10 +868,13 @@ impl RootView {
         }
         for (pid, uri, command) in commands {
             if !self.panes.contains_key(&pid) { continue; }
+            if command["command"].as_str() == Some("viewerFocus") {
+                self.activate_pane(&pid, cx);
+                continue;
+            }
             let Ok(Location::Preview(path)) = Location::parse(&uri) else { continue };
             let path = path.to_string_lossy().into_owned();
             match command["command"].as_str() {
-                Some("viewerFocus") => self.activate_pane(&pid, cx),
                 Some("browse") => {
                     self.activate_pane(&pid, cx);
                     self.nav_activate(&path, false, cx);
@@ -1318,8 +1339,16 @@ impl RootView {
     }
 
     /// 每个窗格一条轮询：返回是否有任何一个还在忙（决定下一次轮询间隔）。
+    pub(crate) fn git_source(&self) -> Option<crate::git_workspace::Source> {
+        if self.workspace_empty || !self.shell.right.visible || self.shell.right.view != "git" {
+            return None;
+        }
+        crate::git_workspace::Source::for_location(self.active_panel().location())
+    }
+
     fn any_busy(&self) -> bool {
         self.left.busy()
+            || self.git_workspace.busy()
             || self.palette.as_ref().is_some_and(|palette| palette.search_pending)
             || self.recycle.busy()
             || self.panes.values().any(|panel| {
@@ -1367,6 +1396,10 @@ impl RootView {
         }
         // 左栏：导航树的后台枚举与驱动器快照在这里落地。
         self.left.poll(cx);
+        let git_source = self.git_source();
+        if self.git_workspace.poll(git_source, cx) {
+            cx.notify();
+        }
         if self.palette.as_mut().is_some_and(Palette::poll_search) {
             cx.notify();
         }
@@ -1396,7 +1429,7 @@ impl RootView {
         }
         // 活动窗格的位置变了（导航/后退/切页签）就同步树里的高亮与展开链。
         let location = self.active_panel().location().to_string();
-        if self.left.link_tree && !location.starts_with("preview:") && self.left.tree.set_current(&location) {
+        if self.left.link_tree && !location.starts_with("preview:") && !location.starts_with("git-diff:") && self.left.tree.set_current(&location) {
             // 虚拟位置和空工作区清除高亮，不预约滚动。
             if self.left.tree.current().is_empty() {
                 self.left.cancel_scroll_restore("tree");
@@ -1584,7 +1617,7 @@ impl RootView {
     pub(crate) fn move_tab(&mut self, source: &str, index: usize, destination: &str, window: &mut Window, cx: &mut Context<Self>) {
         if source == destination || !self.panes.contains_key(destination) { return; }
         let Some(panel) = self.panes.get(source) else { return };
-        let viewer = panel.tab_location(index).filter(|uri| uri.starts_with("preview:")).map(str::to_owned);
+        let viewer = panel.tab_location(index).filter(|uri| uri.starts_with("preview:") || uri.starts_with("git-diff:")).map(str::to_owned);
         if let Some(uri) = &viewer {
             let target = self.panel_for(destination);
             if (0..target.tab_count()).any(|index| target.tab_location(index) == Some(uri.as_str())) {
@@ -2181,6 +2214,11 @@ impl RootView {
                     "min": right.min,
                     "max": right.max,
                     "tool": self.shell.right.view,
+                    "gitWorkspace": if self.shell.right.visible && self.shell.right.view == "git" {
+                        self.git_workspace.probe(self.git_source())
+                    } else {
+                        Value::Null
+                    },
                 },
             },
             "widthReady": self.width_ready(),
@@ -2236,11 +2274,11 @@ impl RootView {
             }
             "clicktool" => {
                 let tool = view.unwrap_or(target);
-                if tool.trim().is_empty() {
-                    return Err("shell clickTool needs a tool id".to_string());
+                let tool = tool.trim();
+                if !shell::RIGHT_TOOLS.iter().any(|(key, _, _)| *key == tool) {
+                    return Err(format!("未知的右侧工具：{tool}"));
                 }
-                let tool = tool.trim().to_string();
-                self.click_right_tool(&tool, cx);
+                self.click_right_tool(tool, cx);
             }
             "captionhover" => {
                 if target.eq_ignore_ascii_case("auto") {
@@ -3237,6 +3275,13 @@ impl RootView {
         if self.settings_open() {
             return Ok(json!({"handled":false, "settingsOpen":true}));
         }
+        let git_source = self.git_source();
+        let normalized = normalize_probe_key(key);
+        let text = if normalized == "space" { " " } else { key };
+        let typed = (text.chars().count() == 1).then_some(text);
+        if self.git_workspace.message_key(git_source, &normalized, modifiers, typed, window, cx) {
+            return Ok(json!({"handled": true}));
+        }
         // 编辑路径时 Delete、剪切和粘贴只作用于文本，探针也不得落到文件操作上。
         if self.active_panel().editing_address() && self.palette.is_none() {
             let normalized = normalize_probe_key(key);
@@ -3623,6 +3668,10 @@ impl RootView {
             "thispc" => "此电脑".to_string(),
             "recycle" => "回收站".to_string(),
             "preview" => location.strip_prefix("preview:").unwrap_or(location).to_string(),
+            "git-diff" => match Location::parse(location) {
+                Ok(Location::GitDiff(diff)) => diff.root.join(diff.path).display().to_string(),
+                _ => String::new(),
+            },
             _ => location.to_string(),
         };
         SharedString::from(text)
@@ -3637,6 +3686,9 @@ impl RootView {
             } else {
                 "预览".into()
             };
+        }
+        if panel.location().starts_with("git-diff:") {
+            return "Git 差异".into();
         }
         if !panel.location().starts_with("fs:") {
             return format!("{} 个窗格", self.panes.len()).into();
@@ -4343,6 +4395,7 @@ pub fn location_kind(location: &str) -> &'static str {
         Ok(Location::RecycleBin) => "recycle",
         Ok(Location::Search(_)) => "search",
         Ok(Location::Preview(_)) => "preview",
+        Ok(Location::GitDiff(_)) => "git-diff",
         Err(_) => "unknown",
     }
 }

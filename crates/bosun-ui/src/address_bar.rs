@@ -479,6 +479,12 @@ pub(crate) struct Editor {
 }
 
 impl Editor {
+    pub(crate) fn text_field(focus: FocusHandle) -> Self {
+        let mut editor = Self::search(focus, "");
+        editor.search = false;
+        editor
+    }
+
     pub(crate) fn search(focus: FocusHandle, text: &str) -> Self {
         let mut editor = Self {
             focus,

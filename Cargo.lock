@@ -513,6 +513,8 @@ dependencies = [
 name = "bosun-preview"
 version = "1.0.0-alpha.1"
 dependencies = [
+ "bosun-core",
+ "bosun-win",
  "encoding_rs",
  "flate2",
  "serde_json",

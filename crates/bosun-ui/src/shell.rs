@@ -34,11 +34,11 @@ pub const LEFT_VIEWS: [(&str, &str); 3] = [
 /// 下栏的两个页签。
 pub const BOTTOM_TABS: [(&str, &str); 2] = [("output", "输出"), ("queue", "队列")];
 
-/// 右侧图标栏的工具表。目前只有预览一项（M4 接 WebView2）。
-///
-/// 用数组而不是写死一个按钮：Qt 同样是"往 tools 里追一项、往 StackLayout 里加一个内容项"，
-/// 后续加属性/版本历史/终端不该动这一层的结构。
-pub const RIGHT_TOOLS: [(&str, &str); 1] = [("preview", "预览")];
+/// 右侧工具的标识、标题和图标。
+pub const RIGHT_TOOLS: [(&str, &str, &str); 2] = [
+    ("preview", "预览", "eye"),
+    ("git", "Git 工作区", "git-branch"),
+];
 
 /// 侧栏两侧：左栏只有内容，右栏多一条常驻图标栏。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -286,6 +286,8 @@ pub fn left_sidebar(root: &mut RootView, width: f32, scale: f32, cx: &mut Contex
 /// 一个图标栏按钮：30×30 的命中区，选中态画在按钮底板上。
 fn rail_button(
     tool: &'static str,
+    title: &'static str,
+    icon: &'static str,
     active: bool,
     expanded: bool,
     cx: &mut Context<RootView>,
@@ -308,11 +310,12 @@ fn rail_button(
         })
         .cursor_pointer()
         .hover(|style| style.bg(theme::row_hover_background()))
+        .tooltip(crate::file_panel::toolbar_tip(title))
         .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
             root.click_right_tool(tool, cx);
         }))
         .child(icon_font::icon(
-            "eye",
+            icon,
             icon_font::SIZE_RAIL,
             if highlighted {
                 theme::accent()
@@ -334,11 +337,9 @@ pub fn right_sidebar(
     cx: &mut Context<RootView>,
 ) -> AnyElement {
     let mica = root.mica();
-    let active_tool = RIGHT_TOOLS
-        .iter()
-        .map(|(key, _)| *key)
-        .find(|key| *key == root.shell.right.view.as_str())
-        .unwrap_or("preview");
+    let (active_tool, active_title, _) = RIGHT_TOOLS.into_iter()
+        .find(|(key, _, _)| *key == root.shell.right.view)
+        .unwrap_or(RIGHT_TOOLS[0]);
 
     let mut rail = div()
         .id("right-rail")
@@ -351,8 +352,8 @@ pub fn right_sidebar(
         .pt(px(8.0))
         .gap(px(2.0))
         .bg(theme::sidebar_background(mica));
-    for (key, _title) in RIGHT_TOOLS {
-        rail = rail.child(rail_button(key, active_tool == key, expanded, cx));
+    for (key, title, icon) in RIGHT_TOOLS {
+        rail = rail.child(rail_button(key, title, icon, active_tool == key, expanded, cx));
     }
 
     let content = if expanded {
@@ -368,8 +369,13 @@ pub fn right_sidebar(
                 div()
                     .text_size(px(12.0))
                     .text_color(theme::text_primary())
-                    .child(SharedString::from("预览")),
+                    .child(SharedString::from(active_title)),
             );
+        let body = if active_tool == "git" {
+            crate::git_workspace::render(root, cx)
+        } else {
+            preview_surface(mica, root.preview.as_ref().is_some_and(|preview| preview.is_ready()))
+        };
         div()
             .id("right-sidebar-content")
             .w(px(content_width))
@@ -379,7 +385,7 @@ pub fn right_sidebar(
             .overflow_hidden()
             .bg(theme::sidebar_background(mica))
             .child(header)
-            .child(preview_surface(mica, root.preview.as_ref().is_some_and(|preview| preview.is_ready())))
+            .child(body)
             .into_any_element()
     } else {
         // 收起时**什么都不画**：宽度一起收 0，绝不留一条空条（Qt 的坑）。

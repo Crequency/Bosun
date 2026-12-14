@@ -1504,6 +1504,7 @@ impl FilePanel {
             Ok(Location::Preview(path)) => path.parent()
                 .map(|parent| Location::Fs(parent.to_path_buf()).to_uri())
                 .unwrap_or_else(|| Location::ThisPc.to_uri()),
+            Ok(Location::GitDiff(diff)) => Location::Fs(diff.root).to_uri(),
             _ => current.location,
         };
         self.tabs.push(TabState {
@@ -4047,7 +4048,7 @@ fn parse_location(target: &str) -> Result<Location, String> {
     };
     match Location::parse(&raw) {
         // 文件系统与两个虚拟位置都放行；搜索等还没实现的 scheme 继续报错。
-        Ok(location @ Location::Fs(_)) | Ok(location @ Location::ThisPc) | Ok(location @ Location::RecycleBin) | Ok(location @ Location::Preview(_)) => {
+        Ok(location @ Location::Fs(_)) | Ok(location @ Location::ThisPc) | Ok(location @ Location::RecycleBin) | Ok(location @ Location::Preview(_)) | Ok(location @ Location::GitDiff(_)) => {
             Ok(location)
         }
         Ok(other) => Err(format!("不支持的位置：{}", other.scheme())),
@@ -4206,6 +4207,9 @@ impl RootView {
 
 /// 页签标题：目录名（过长在渲染时省略），盘符根本身就用 "D:"。
 pub fn tab_title(location: &str) -> String {
+    if let Ok(Location::GitDiff(diff)) = Location::parse(location) {
+        return format!("{} ({})", diff.file_name(), if diff.staged { "已暂存" } else { "未暂存" });
+    }
     // 虚拟位置有固定名字：页签上"此电脑"比"thispc:"可读。
     if location.starts_with("thispc:") {
         return "此电脑".to_string();
@@ -4240,7 +4244,7 @@ fn render_virtual_pane(
         .map(|_| address_bar::standalone(root, pid, cx));
     let body = if location.starts_with("thispc:") {
         crate::this_pc_view::render(root, cx)
-    } else if location.starts_with("preview:") {
+    } else if location.starts_with("preview:") || location.starts_with("git-diff:") {
         let body = div().flex_1().flex().items_center().justify_center();
         if root.viewer_ready(pid, location) {
             body.into_any_element()
@@ -4289,7 +4293,7 @@ pub fn render_pane(
     // 非文件系统的位置（此电脑 / 回收站）走另一条渲染路径：没有工具条/列标题/列表，
     // 也没有枚举器 —— 它们的页面本身就是内容。
     let location = root.panel_for(pid).location.clone();
-    if let Ok(Location::ThisPc | Location::RecycleBin | Location::Preview(_)) = Location::parse(&location) {
+    if let Ok(Location::ThisPc | Location::RecycleBin | Location::Preview(_) | Location::GitDiff(_)) = Location::parse(&location) {
         let _ = active;
         let _ = window;
         return render_virtual_pane(root, pid, rect, &location, cx);
@@ -4877,6 +4881,8 @@ fn render_tab_bar(root: &mut RootView, pid: &str, cx: &mut Context<RootView>) ->
             "desktop"
         } else if location.starts_with("recycle:") {
             "delete"
+        } else if location.starts_with("git-diff:") {
+            "git-branch"
         } else if location.starts_with("preview:") {
             "eye"
         } else if active_tab {

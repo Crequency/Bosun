@@ -19,6 +19,8 @@ pub mod root;
 // M5a：设置窗口（覆盖层 Dialog，7 分类，写值即落盘）。
 pub mod settings_window;
 pub mod shell;
+mod git_workspace;
+mod git_history;
 pub mod status_bar;
 pub mod theme;
 pub mod this_pc_view;

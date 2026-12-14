@@ -154,6 +154,7 @@ pub struct WebViewConfig {
     pub user_data_dir: PathBuf,
     pub url: String,
     pub viewer_path: Option<PathBuf>,
+    pub diff: Option<bosun_core::location::GitDiff>,
 }
 
 impl Default for WebViewConfig {
@@ -162,6 +163,7 @@ impl Default for WebViewConfig {
             user_data_dir: std::env::temp_dir().join("bosun-webview2"),
             url: DEFAULT_URL.to_string(),
             viewer_path: None,
+            diff: None,
         }
     }
 }
@@ -241,6 +243,7 @@ pub struct ForwardKey {
 #[derive(Default)]
 struct Resources {
     viewer_path: Option<PathBuf>,
+    diff: Option<bosun_core::location::GitDiff>,
     document: Option<viewer::Document>,
     editor_dirty: bool,
     editor_reply: Option<String>,
@@ -334,6 +337,7 @@ impl WebViewHost {
         let (tx, rx) = mpsc::channel();
         let resources = Arc::new(Mutex::new(Resources {
             viewer_path: config.viewer_path.clone(),
+            diff: config.diff.clone(),
             local_escape: config.viewer_path.is_some(),
             ..Resources::default()
         }));
@@ -1570,10 +1574,13 @@ fn serve(
         return reply;
     }
 
-    let (roots, viewer_path) = resources.lock()
-        .map(|state| (state.roots.clone(), state.viewer_path.clone()))
+    let (roots, viewer_path, diff) = resources.lock()
+        .map(|state| (state.roots.clone(), state.viewer_path.clone(), state.diff.clone()))
         .unwrap_or_default();
     if path == "/app/viewer-data" && method.eq_ignore_ascii_case("GET") {
+        if let Some(diff) = diff.as_ref() {
+            return Reply::text(200, "OK", path, "application/json; charset=utf-8", viewer::diff_data(diff).to_string());
+        }
         let Some(viewer_path) = viewer_path.as_deref() else { return Reply::forbidden(path); };
         let (data, document) = viewer::load(viewer_path, target.get("encoding"));
         if let Ok(mut state) = resources.lock() {
@@ -1581,7 +1588,7 @@ fn serve(
         }
         return Reply::text(200, "OK", path, "application/json; charset=utf-8", data.to_string());
     }
-    if path == "/app/viewer-member" && method.eq_ignore_ascii_case("GET") {
+    if path == "/app/viewer-member" && diff.is_none() && method.eq_ignore_ascii_case("GET") {
         let Some(viewer_path) = viewer_path.as_deref() else { return Reply::forbidden(path); };
         let Some(name) = target.get("name") else { return Reply::not_found(path); };
         return match viewer::container_member(viewer_path, name) {
@@ -1589,7 +1596,7 @@ fn serve(
             Err(error) => Reply::text(404, "Not Found", path, "text/plain; charset=utf-8", error),
         };
     }
-    let allowed = |path: &str| match viewer_path.as_deref() {
+    let allowed = |path: &str| diff.is_none() && match viewer_path.as_deref() {
         Some(viewer_path) => viewer_path.as_os_str() == path,
         None => route::path_allowed(path, &roots),
     };

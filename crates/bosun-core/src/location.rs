@@ -9,6 +9,20 @@ use std::path::PathBuf;
 
 use crate::path::normalize;
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GitDiff {
+    pub root: PathBuf,
+    pub path: String,
+    pub previous_path: Option<String>,
+    pub staged: bool,
+}
+
+impl GitDiff {
+    pub fn file_name(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or(&self.path)
+    }
+}
+
 /// 一个位置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Location {
@@ -22,6 +36,7 @@ pub enum Location {
     Search(String),
     /// 内容区内置文件查看器。
     Preview(PathBuf),
+    GitDiff(GitDiff),
 }
 
 /// 解析失败的原因。
@@ -76,6 +91,14 @@ impl Location {
                 }
                 Ok(Location::Preview(path))
             }
+            "git-diff" => {
+                let diff: GitDiff = serde_json::from_str(rest)
+                    .map_err(|_| LocationError::MissingPath(text.to_string()))?;
+                if !diff.root.is_absolute() || diff.path.is_empty() {
+                    return Err(LocationError::MissingPath(text.to_string()));
+                }
+                Ok(Location::GitDiff(diff))
+            }
             "thispc" => Ok(Location::ThisPc),
             "recycle" => Ok(Location::RecycleBin),
             "search" => {
@@ -97,7 +120,13 @@ impl Location {
     pub fn to_uri(&self) -> String {
         match self {
             Location::Fs(path) => format!("fs:{}", path.to_string_lossy().replace('\\', "/")),
-            Location::Preview(path) => format!("preview:{}", path.to_string_lossy().replace('\\', "/")),
+            Location::Preview(path) => {
+                format!("preview:{}", path.to_string_lossy().replace('\\', "/"))
+            }
+            Location::GitDiff(diff) => format!(
+                "git-diff:{}",
+                serde_json::to_string(diff).expect("Git diff location can be serialized")
+            ),
             Location::ThisPc => "thispc:".to_string(),
             Location::RecycleBin => "recycle:".to_string(),
             Location::Search(keyword) => format!("search:{keyword}"),
@@ -112,6 +141,7 @@ impl Location {
             Location::RecycleBin => "recycle",
             Location::Search(_) => "search",
             Location::Preview(_) => "preview",
+            Location::GitDiff(_) => "git-diff",
         }
     }
 }

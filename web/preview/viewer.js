@@ -9,6 +9,7 @@ const color = matchMedia("(prefers-color-scheme: light)");
 let documentData, editor, model, baseline, saving, saveButton, discardButton;
 let selectedEncoding = "";
 let monacoReady;
+let diffEditor, diffModels = [];
 
 function post(type, data = {}) {
   host.postMessage({ type, ...data });
@@ -202,6 +203,42 @@ async function renderText() {
   }
 }
 
+async function renderDiff() {
+  try {
+    const monaco = await (monacoReady ||= loadMonaco());
+    const file = monaco.Uri.file(documentData.path);
+    const original = monaco.editor.createModel(documentData.original, undefined, file.with({ scheme: "git-original" }));
+    const modified = monaco.editor.createModel(documentData.modified, original.getLanguageId(), file.with({ scheme: "git-modified" }));
+    diffModels = [original, modified];
+
+    const headings = document.createElement("div");
+    headings.className = "diff-headings";
+    for (const text of [documentData.originalLabel, documentData.modifiedLabel]) {
+      const heading = document.createElement("span");
+      heading.textContent = text;
+      headings.append(heading);
+    }
+    const surface = document.createElement("div");
+    surface.className = "diff-surface";
+    stage.className = "editor diff";
+    stage.replaceChildren(headings, surface);
+    monaco.editor.setTheme(editorTheme());
+    diffEditor = monaco.editor.createDiffEditor(surface, {
+      readOnly: true, originalEditable: false, automaticLayout: true,
+      renderSideBySide: true, useInlineViewWhenSpaceIsLimited: false,
+      renderMarginRevertIcon: false, renderOverviewRuler: false,
+      ignoreTrimWhitespace: false, minimap: { enabled: false },
+      fontFamily: '"Cascadia Mono", Consolas, monospace', fontSize: 14,
+      scrollBeyondLastLine: false,
+    });
+    diffEditor.setModel({ original, modified });
+    status.textContent = "Git 差异 · 只读";
+    action("重新读取", () => boot());
+  } catch {
+    notice("Monaco 差异查看器无法加载。");
+  }
+}
+
 async function readMember(name) {
   const response = await fetch("/app/viewer-member?name=" + encodeURIComponent(name));
   if (!response.ok) throw new Error(await response.text());
@@ -358,6 +395,10 @@ async function boot() {
     if (!editor) notice(status.textContent);
     return;
   }
+  diffEditor?.dispose();
+  for (const side of diffModels) side.dispose();
+  diffEditor = undefined;
+  diffModels = [];
   editor?.dispose();
   model?.dispose();
   model = editor = saveButton = discardButton = undefined;
@@ -365,7 +406,7 @@ async function boot() {
   post("editorDirty", { dirty: false });
   status.textContent = "";
   const { kind, name, path, size, error, reason } = documentData;
-  document.body.classList.toggle("text-viewer", kind === "text" && typeof documentData.text === "string");
+  document.body.classList.toggle("text-viewer", kind === "diff" || (kind === "text" && typeof documentData.text === "string"));
   document.querySelector("#name").textContent = name;
   document.querySelector("#path").textContent = path;
   document.querySelector("#path").title = path;
@@ -373,6 +414,8 @@ async function boot() {
   detail.textContent = sizeText;
   if (error) {
     notice(error);
+  } else if (kind === "diff") {
+    await renderDiff();
   } else if (kind === "text" && typeof documentData.text === "string") {
     await renderText();
   } else if (kind === "pdf") {
@@ -391,8 +434,10 @@ async function boot() {
   if (["text", "other", "executable", "office"].includes(kind) && !error && size <= 4 * 1024 * 1024) {
     encodingPicker();
   }
-  if (kind !== "folder") action("外部打开", () => command("open"));
-  action("复制路径", () => command("copyPath"));
+  if (kind !== "diff") {
+    if (kind !== "folder") action("外部打开", () => command("open"));
+    action("复制路径", () => command("copyPath"));
+  }
   document.querySelector("header").inert = false;
   stage.inert = false;
 }

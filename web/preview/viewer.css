@@ -69,7 +69,7 @@ main {
 }
 main.editor { overflow: hidden; }
 /* Monaco draws a focus outline around its entire editor surface. */
-#stage.editor > .monaco-editor { outline: none; }
+#stage.editor > .monaco-editor, .diff-surface .monaco-editor { outline: none; }
 main.centered { display: grid; place-items: safe center; }
 .notice { max-width: 46ch; margin: 20px auto; color: var(--muted); text-align: center; padding: 0 12px; }
 .media {
@@ -111,3 +111,15 @@ article {
 .member-list li { padding: 6px 8px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 table { border-collapse: collapse; margin: 12px; }
 td { border: 1px solid var(--line); padding: 6px 9px; min-width: 4em; white-space: pre-wrap; }
+
+main.diff { display: flex; flex-direction: column; }
+.diff-headings {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  border-bottom: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 11px;
+}
+.diff-headings span { padding: 5px 12px; }
+.diff-headings span + span { border-left: 1px solid var(--line); }
+.diff-surface { flex: 1; min-height: 0; position: relative; }

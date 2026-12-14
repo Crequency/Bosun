@@ -43,3 +43,4 @@ pub mod wgc;
 pub mod share;
 
 pub mod everything;
+pub mod git_workspace;
