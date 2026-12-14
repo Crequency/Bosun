@@ -62,10 +62,10 @@ fn main() -> ExitCode {
         Some(path) => Session::load(path),
         None => Session::default(),
     };
-    // 首次启动（或旧会话停在"此电脑"）时用命令行默认目录；页签与顶层位置一起改，
+    // 首次启动时用命令行默认目录；页签与顶层位置一起改，
     // 否则 normalize 会拿旧页签把顶层字段又覆盖回去。
     if let Some(pane) = session.panes.first_mut() {
-        if pane.location.trim().is_empty() || pane.location == "thispc:" {
+        if !restored && (pane.location.trim().is_empty() || pane.location == "thispc:") {
             let default_location = args.default_location();
             pane.location = default_location.clone();
             if pane.tabs.is_empty() {
