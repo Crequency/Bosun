@@ -198,7 +198,7 @@ fn render_compact_row(index: usize, drive: &DriveInfo, cx: &mut Context<RootView
                 ),
         );
     }
-    card.child(
+    let card = card.child(
         div()
             .w_full()
             .text_size(px(11.0))
@@ -207,8 +207,8 @@ fn render_compact_row(index: usize, drive: &DriveInfo, cx: &mut Context<RootView
             .overflow_hidden()
             .text_ellipsis()
             .child(SharedString::from(detail)),
-    )
-    .into_any_element()
+    );
+    div().pl(px(5.)).pr(px(10.)).child(card).into_any_element()
 }
 
 fn render_drive_row(index: usize, drive: &DriveInfo, cx: &mut Context<RootView>) -> AnyElement {

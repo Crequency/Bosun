@@ -4978,9 +4978,7 @@ fn render_toolbar(
     let panel = root.panel_for(pid);
     let view_mode = panel.view_mode;
     let narrow = width < 520.;
-    // 显示筛选框和视图按钮后，刚跨过 520 的窗格留给面包屑的空间反而更少。
-    let compact_address = if narrow { width < 430. } else { width < 690. };
-    if (narrow || compact_address) && panel.address.is_some() {
+    if width < 690. && panel.address.is_some() {
         return address_bar::standalone(root, pid, cx);
     }
     let can_back = panel.can_go_back();
@@ -5087,7 +5085,7 @@ fn render_toolbar(
         .child(back)
         .child(forward)
         .child(up)
-        .child(address_bar::render(root, pid, compact_address, cx))
+        .child(address_bar::render(root, pid, cx))
         .child(split_button(
             "左右分栏",
             "split-side-by-side",

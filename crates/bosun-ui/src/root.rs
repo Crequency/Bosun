@@ -4263,7 +4263,7 @@ impl Render for RootView {
 
         let root = div()
             .id("bosun-root")
-            .font_family("Segoe UI Variable Text")
+            .font_family("Consolas")
             .text_color(theme::text_primary())
             .relative()
             .size_full()

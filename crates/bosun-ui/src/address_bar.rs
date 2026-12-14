@@ -7,7 +7,7 @@ use gpui::{
     canvas, div, fill, point, prelude::*, px, size, AnyElement, Bounds, ClickEvent, Context,
     CursorStyle, ElementInputHandler, EntityInputHandler, FocusHandle, KeyDownEvent, Modifiers,
     MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ShapedLine, SharedString, TextRun,
-    UTF16Selection, Window,
+    UTF16Selection, Window, container_query,
 };
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
@@ -171,19 +171,18 @@ pub(super) fn standalone(root: &RootView, pid: &str, cx: &mut Context<RootView>)
         .flex()
         .items_center()
         .flex_shrink_0()
-        .child(render(root, pid, true, cx))
+        .child(render(root, pid, cx))
         .into_any_element()
 }
 
 pub(super) fn render(
     root: &RootView,
     pid: &str,
-    narrow: bool,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
     let panel = root.panel_for(pid);
     let id = SharedString::from(pid);
-    let mut bar = div()
+    let bar = div()
         .id(SharedString::from(format!("address-{pid}")))
         .flex_1()
         .min_w(px(0.))
@@ -239,66 +238,108 @@ pub(super) fn render(
         .as_ref()
         .and_then(|p| p.to_str())
         .unwrap_or(&panel.location);
-    let parts = crumbs(path);
-    let len = parts.len();
-    for (i, (label, prefix)) in parts.into_iter().enumerate() {
-        let remaining = len - i;
-        // 深目录优先展示根和末两级。省略号仍能返回被折叠的最近一级。
-        if (narrow && remaining > 1) || (i > 0 && remaining > 3) {
-            continue;
-        }
-        let label = if i > 0 && remaining == 3 && len > 4 {
-            "…"
-        } else {
-            label
-        };
-        if i > 0 && !narrow {
-            bar = bar.child(icon_font::icon(
-                "chevron-right",
-                11.,
-                theme::text_secondary(),
-            ));
-        }
-        let dest = prefix.to_owned();
-        let pane = id.clone();
-        bar = bar.child(
-            div()
-                .id(SharedString::from(format!("crumb-{pid}-{i}")))
-                .min_w(px(0.))
-                .max_w(px(if remaining == 1 { 280. } else { 152. }))
-                .px(px(4.))
-                .h(px(22.))
-                .flex()
-                .items_center()
-                .rounded(px(3.))
-                .cursor_pointer()
-                .hover(|s| s.bg(theme::row_hover_background()))
-                .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
-                    cx.stop_propagation();
-                    root.activate_pane(pane.as_ref(), cx);
-                    let panel = root.panel_mut_for(pane.as_ref());
-                    if let Err(e) = panel.navigate(&dest, cx) {
-                        panel.status_message = Some(e);
-                    }
-                    window.focus(&panel.list_focus, cx);
-                    cx.notify();
-                }))
-                .child(
-                    div()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(SharedString::from(label.to_owned())),
-                ),
-        );
-    }
-    bar.child(div().w(px(16.)).flex_shrink_0())
+    bar.child(render_crumbs(path.to_string(), id.clone(), cx))
         .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
             root.activate_pane(id.as_ref(), cx);
             root.panel_mut_for(id.as_ref()).edit_address(window, cx);
         }))
         .into_any_element()
+}
+
+const CRUMB_PADDING: f32 = 8.;
+const CRUMB_GAP: f32 = 3.;
+const CHEVRON_WIDTH: f32 = 11.;
+const CRUMB_SEPARATOR: f32 = CHEVRON_WIDTH + 2. * CRUMB_GAP;
+
+/// 先尝试完整路径。需要折叠时，保留当前目录和尽可能多的上级。
+fn visible_crumbs(widths: &[f32], ellipsis: f32, budget: f32) -> Vec<(usize, bool)> {
+    let Some(last) = widths.len().checked_sub(1) else { return Vec::new() };
+    let complete = widths.iter().sum::<f32>() + last as f32 * CRUMB_SEPARATOR;
+    if complete <= budget {
+        return (0..=last).map(|index| (index, false)).collect();
+    }
+
+    let mut suffix_width = 0.;
+    let mut suffix = None;
+    for start in (1..=last).rev() {
+        suffix_width += widths[start] + CRUMB_SEPARATOR;
+        if suffix_width + ellipsis > budget {
+            break;
+        }
+        let root_width = widths[0] + CRUMB_SEPARATOR;
+        let show_root = start > 1 && root_width + ellipsis + suffix_width <= budget;
+        suffix = Some((start, show_root));
+    }
+
+    let Some((start, show_root)) = suffix else { return vec![(last, false)] };
+    let mut shown = Vec::new();
+    if show_root {
+        shown.push((0, false));
+    }
+    shown.push((start - 1, true));
+    shown.extend((start..=last).map(|index| (index, false)));
+    shown
+}
+
+fn render_crumbs(path: String, pane: SharedString, cx: &Context<RootView>) -> AnyElement {
+    let root = cx.weak_entity();
+    // 这个回调在布局后运行，使用路径栏的实际内宽。
+    container_query(move |space, window, _| {
+        let parts = crumbs(&path);
+        let style = window.text_style();
+        let measure = |label: &str| {
+            let run = TextRun {
+                len: label.len(),
+                font: style.font(),
+                color: theme::text_primary().into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let text = window.text_system().shape_line(SharedString::from(label.to_owned()), px(12.5), &[run], None);
+            f32::from(text.width()).ceil() + CRUMB_PADDING
+        };
+        let widths: Vec<_> = parts.iter().map(|(label, _)| measure(label)).collect();
+        let ellipsis = measure("…");
+        let budget = f32::from(space.width).max(0.);
+        let selected = visible_crumbs(&widths, ellipsis, budget);
+        let mut row = div().size_full().flex().items_center().gap(px(CRUMB_GAP)).overflow_hidden();
+        for (position, (index, collapsed)) in selected.into_iter().enumerate() {
+            let (label, destination) = parts[index];
+            let width = if collapsed { ellipsis } else { widths[index] }.min(budget);
+            if position > 0 {
+                row = row.child(icon_font::icon("chevron-right", CHEVRON_WIDTH, theme::text_secondary()));
+            }
+            let root = root.clone();
+            let pane = pane.clone();
+            let dest = destination.to_owned();
+            row = row.child(
+                div().id(SharedString::from(format!("crumb-{pane}-{index}-{collapsed}")))
+                    .w(px(width)).flex_shrink_0().px(px(CRUMB_PADDING / 2.)).h(px(22.))
+                    .flex().items_center().rounded(px(3.)).cursor_pointer()
+                    .hover(|s| s.bg(theme::row_hover_background()))
+                    .on_click(move |_: &ClickEvent, window, app| {
+                        app.stop_propagation();
+                        let _ = root.update(app, |root, cx| {
+                            root.activate_pane(pane.as_ref(), cx);
+                            let panel = root.panel_mut_for(pane.as_ref());
+                            if let Err(err) = panel.navigate(&dest, cx) {
+                                panel.status_message = Some(err);
+                            }
+                            window.focus(&panel.list_focus, cx);
+                            cx.notify();
+                        });
+                    })
+                    .child(div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis()
+                        .child(SharedString::from(if collapsed { "…" } else { label }.to_owned()))),
+            );
+        }
+        row
+    })
+    .flex_1()
+    .min_w(px(0.))
+    .h(px(22.))
+    .into_any_element()
 }
 
 /// 内部索引使用 UTF-8 字节，只有输入法协议需要转换为 UTF-16。
@@ -717,6 +758,17 @@ impl EntityInputHandler for Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn breadcrumbs_fit_the_measured_width() {
+        let widths = [24., 90., 50., 35., 40.];
+        let complete = widths.iter().sum::<f32>() + 4. * CRUMB_SEPARATOR;
+        assert_eq!(visible_crumbs(&widths, 16., complete), vec![(0, false), (1, false), (2, false), (3, false), (4, false)]);
+        assert_eq!(visible_crumbs(&widths, 16., 240.), vec![(0, false), (1, true), (2, false), (3, false), (4, false)]);
+        assert_eq!(visible_crumbs(&widths, 16., 128.), vec![(2, true), (3, false), (4, false)]);
+        assert_eq!(visible_crumbs(&widths, 16., 60.), vec![(4, false)]);
+        assert_eq!(visible_crumbs(&[30., 40., 30., 40., 30.], 16., 240.).len(), 5);
+    }
+
     #[test]
     fn crumbs_preserve_drive_and_unc_prefixes() {
         assert_eq!(
