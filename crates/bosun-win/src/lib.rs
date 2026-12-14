@@ -41,3 +41,5 @@ pub mod wallpaper;
 pub mod window_chrome;
 pub mod wgc;
 pub mod share;
+
+pub mod everything;

@@ -470,7 +470,7 @@ impl Buffer {
     }
 }
 
-pub(super) struct Editor {
+pub(crate) struct Editor {
     focus: FocusHandle,
     buffer: Buffer,
     layout: Rc<RefCell<Option<(ShapedLine, Point<Pixels>)>>>,
@@ -479,7 +479,7 @@ pub(super) struct Editor {
 }
 
 impl Editor {
-    pub(super) fn search(focus: FocusHandle, text: &str) -> Self {
+    pub(crate) fn search(focus: FocusHandle, text: &str) -> Self {
         let mut editor = Self {
             focus,
             buffer: Buffer::default(),
@@ -491,7 +491,7 @@ impl Editor {
         editor
     }
 
-    pub(super) fn set_search_text(&mut self, text: &str) {
+    pub(crate) fn set_search_text(&mut self, text: &str) {
         self.buffer = Buffer { text: text.to_string(), anchor: text.len(), cursor: text.len(), marked: None };
         self.search_cancelled = false;
     }
@@ -500,15 +500,15 @@ impl Editor {
         std::mem::take(&mut self.search_cancelled)
     }
 
-    pub(super) fn has_composition(&self) -> bool {
+    pub(crate) fn has_composition(&self) -> bool {
         self.buffer.marked.is_some()
     }
 
-    pub(super) fn committed_search_text(&self) -> Option<&str> {
+    pub(crate) fn committed_search_text(&self) -> Option<&str> {
         (!self.has_composition()).then_some(self.buffer.text.as_str())
     }
 
-    pub(super) fn search_key(&mut self, key: &str, modifiers: Modifiers, probe: Option<&str>) -> Result<bool, String> {
+    pub(crate) fn search_key(&mut self, key: &str, modifiers: Modifiers, probe: Option<&str>) -> Result<bool, String> {
         if key == "l" && modifiers.control { return Ok(false); }
         self.buffer.key(key, modifiers, probe)
     }

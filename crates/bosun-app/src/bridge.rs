@@ -1273,9 +1273,9 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
             index,
         } => {
             let action = action.trim().to_ascii_lowercase();
-            if !matches!(action.as_str(), "open" | "close" | "run") {
+            if !matches!(action.as_str(), "open" | "close" | "run" | "get" | "type") {
                 return error_json(format!(
-                    "palette action must be open|close|run, got {action}"
+                    "palette action must be open|close|run|get|type, got {action}"
                 ));
             }
             dispatch(

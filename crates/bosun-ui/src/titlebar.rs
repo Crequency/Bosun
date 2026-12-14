@@ -192,10 +192,10 @@ pub fn render(
                 .text_color(theme::text_secondary())
                 .text_size(px(12.))
                 .child(icon_font::icon("search", 15., theme::icon_color()))
-                .child(div().flex_1().child("搜索命令"))
-                .child(div().text_size(px(11.)).child("Ctrl + Shift + P"))
+                .child(div().flex_1().child("搜索文件 · Everything"))
+                .child(div().text_size(px(11.)).child("Ctrl + E"))
                 .on_click(cx.listener(|root, _, window, cx| {
-                    root.open_palette(PaletteMode::Commands, None, window, cx);
+                    root.open_palette(PaletteMode::Everything, None, window, cx);
                 })),
         );
     }

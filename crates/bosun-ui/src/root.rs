@@ -1179,6 +1179,7 @@ impl RootView {
     /// 每个窗格一条轮询：返回是否有任何一个还在忙（决定下一次轮询间隔）。
     fn any_busy(&self) -> bool {
         self.left.busy()
+            || self.palette.as_ref().is_some_and(|palette| palette.search_pending)
             || self.recycle.busy()
             || self.panes.values().any(|panel| {
                 panel.is_loading() || panel.icons_busy() || panel.file_ops_busy()
@@ -1225,6 +1226,9 @@ impl RootView {
         }
         // 左栏：导航树的后台枚举与驱动器快照在这里落地。
         self.left.poll(cx);
+        if self.palette.as_mut().is_some_and(Palette::poll_search) {
+            cx.notify();
+        }
         if self.recycle.poll() {
             cx.notify();
         }
@@ -2089,6 +2093,7 @@ impl RootView {
         if let Some(text) = text {
             palette.text = text.to_string();
         }
+        palette.init_search(cx);
         self.palette = Some(palette);
         // 面板输入必须拿到焦点：列表的 key_down 会把字母当成"首字母跳转"吃掉。
         if let Some(palette) = &self.palette {
@@ -2653,6 +2658,17 @@ impl RootView {
             let opened = self.open_location_tab(&location, true, cx)?;
             let location_value = &opened["location"];
             json!({ "command": "goto", "location": location_value })
+        } else if let Some(index) = entry.id.strip_prefix("everything:").and_then(|index| index.parse::<usize>().ok()) {
+            let (path, folder) = self.palette.as_ref()
+                .and_then(|palette| palette.search_results.as_ref()?.as_ref().ok()?.hits.get(index))
+                .map(|hit| (hit.path.clone(), hit.folder))
+                .ok_or_else(|| "Everything 搜索结果已更新".to_string())?;
+            if folder {
+                self.open_location_tab(&path, false, cx)?;
+            } else {
+                bosun_win::shell_open::open(&path)?;
+            }
+            json!({ "command": "everything.open", "path": path, "folder": folder })
         } else {
             self.run_command(&entry.id, cx)?
         };
@@ -2770,6 +2786,8 @@ impl RootView {
             "open": true,
             "mode": palette.mode.as_str(),
             "text": palette.text,
+            "searchTotal": palette.search_results.as_ref().and_then(|result| result.as_ref().ok()).map(|result| result.total),
+            "searchError": palette.search_results.as_ref().and_then(|result| result.as_ref().err()),
             "selected": palette.selected,
             "count": entries.len(),
             "entries": entries
@@ -3352,11 +3370,17 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
         match action {
+            "get" => Ok(self.palette_summary()),
+            "type" => {
+                let palette = self.palette.as_ref().ok_or_else(|| "搜索面板未打开".to_string())?;
+                palette.probe_insert_text(text.unwrap_or_default(), window, cx)?;
+                Ok(json!({ "typed": true }))
+            }
             "open" => {
                 let mode = mode
                     .map(|mode| {
                         PaletteMode::parse(mode)
-                            .ok_or_else(|| format!("palette mode must be command|goto, got {mode}"))
+                            .ok_or_else(|| format!("palette mode must be command|goto|everything, got {mode}"))
                     })
                     .transpose()?
                     .unwrap_or(PaletteMode::Commands);
@@ -3373,7 +3397,7 @@ impl RootView {
                 }
                 if let Some(mode) = mode {
                     let mode = PaletteMode::parse(mode).ok_or_else(|| {
-                        format!("palette mode must be command|goto, got {mode}")
+                        format!("palette mode must be command|goto|everything, got {mode}")
                     })?;
                     if let Some(palette) = self.palette.as_mut() {
                         palette.mode = mode;
@@ -3397,7 +3421,7 @@ impl RootView {
                 result
             }
             other => Err(format!(
-                "palette action must be open|close|run, got {other}"
+                "palette action must be open|close|run|get|type, got {other}"
             )),
         }
     }
@@ -3964,6 +3988,7 @@ impl RootView {
                 self.open_palette(PaletteMode::Commands, None, window, cx)
             }
             ("p", true, false, _) => self.open_palette(PaletteMode::Goto, None, window, cx),
+            ("e", true, false, false) => self.open_palette(PaletteMode::Everything, None, window, cx),
             ("t", true, false, _) => {
                 let pid = self.active_pane.clone();
                 self.new_tab(&pid, cx);

@@ -53,7 +53,7 @@ pub(crate) mod file_menu;
 #[path = "split_band.rs"]
 pub(crate) mod split_band;
 #[path = "address_bar.rs"]
-mod address_bar;
+pub(crate) mod address_bar;
 
 // ---- 交互常量：全部来自 Qt 版 FilePane.qml / PaneArea.qml ----
 

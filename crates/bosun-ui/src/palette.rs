@@ -8,7 +8,9 @@ use gpui::{
     KeyDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
 };
 
-use crate::root::RootView;
+use crate::{file_panel::address_bar::Editor, root::RootView};
+use gpui::AppContext;
+use std::time::Duration;
 use crate::{icon_font, theme};
 
 /// 面板模式：命令集 / 位置跳转。
@@ -16,6 +18,7 @@ use crate::{icon_font, theme};
 pub enum PaletteMode {
     Commands,
     Goto,
+    Everything,
 }
 
 impl PaletteMode {
@@ -24,6 +27,7 @@ impl PaletteMode {
             // 探针协议（docs/notes-rust-m3.md §5）用单数 command；parse 两种都收。
             Self::Commands => "command",
             Self::Goto => "goto",
+            Self::Everything => "everything",
         }
     }
 
@@ -31,6 +35,7 @@ impl PaletteMode {
         match raw.trim().to_ascii_lowercase().as_str() {
             "commands" | "command" | "cmd" | "" => Some(Self::Commands),
             "goto" | "paths" | "path" => Some(Self::Goto),
+            "everything" | "search" => Some(Self::Everything),
             _ => None,
         }
     }
@@ -39,6 +44,7 @@ impl PaletteMode {
         match self {
             Self::Commands => "输入命令（例如 视图 / 页签 / 分栏）",
             Self::Goto => "输入路径或位置（fs:D:/Temp）",
+            Self::Everything => "搜索文件和文件夹 · Everything",
         }
     }
 }
@@ -49,6 +55,12 @@ pub struct Palette {
     pub text: String,
     pub selected: usize,
     pub focus: FocusHandle,
+    editor: Option<gpui::Entity<Editor>>,
+    _editor_subscription: Option<gpui::Subscription>,
+    pub search_results: Option<Result<bosun_win::everything::Results, String>>,
+    search_worker: Option<SearchWorker>,
+    search_revision: u64,
+    pub(crate) search_pending: bool,
 }
 
 impl Palette {
@@ -58,7 +70,113 @@ impl Palette {
             text: String::new(),
             selected: 0,
             focus: cx.focus_handle(),
+            editor: None,
+            _editor_subscription: None,
+            search_results: None,
+            search_worker: None,
+            search_revision: 0,
+            search_pending: false,
         }
+    }
+    pub(crate) fn init_search(&mut self, cx: &mut Context<RootView>) {
+        if self.mode != PaletteMode::Everything { return; }
+        let editor = cx.new(|_| Editor::search(self.focus.clone(), &self.text));
+        self._editor_subscription = Some(cx.observe(&editor, |root, editor, cx| {
+            let Some(palette) = &mut root.palette else { return; };
+            if palette.editor.as_ref().map(|current| current.entity_id()) != Some(editor.entity_id()) { return; }
+            if let Some(query) = editor.read(cx).committed_search_text() {
+                if palette.text != query {
+                    palette.text = query.to_string();
+                    palette.update_search();
+                }
+            }
+            cx.notify();
+        }));
+        self.editor = Some(editor);
+        self.update_search();
+    }
+
+    pub(crate) fn probe_insert_text(&self, text: &str, window: &mut Window, cx: &mut Context<RootView>) -> Result<(), String> {
+        use gpui::EntityInputHandler;
+        let editor = self.editor.as_ref().ok_or_else(|| "请先打开 Everything 搜索".to_string())?;
+        editor.update(cx, |editor, cx| editor.replace_text_in_range(None, text, window, cx));
+        Ok(())
+    }
+
+    fn update_search(&mut self) {
+        self.selected = 0;
+        self.search_results = None;
+        self.search_revision = self.search_revision.wrapping_add(1);
+        let query = self.text.trim();
+        self.search_pending = !query.is_empty();
+        if !self.search_pending {
+            if let Some(worker) = &self.search_worker {
+                let _ = worker.request.send((self.search_revision, String::new()));
+            }
+            return;
+        }
+
+        if self.search_worker.is_none() {
+            match SearchWorker::spawn() {
+                Ok(worker) => self.search_worker = Some(worker),
+                Err(err) => {
+                    self.search_pending = false;
+                    self.search_results = Some(Err(err.to_string()));
+                    return;
+                }
+            }
+        }
+        if self.search_worker.as_ref().unwrap().request.send((self.search_revision, query.to_owned())).is_err() {
+            self.search_worker = None;
+            self.search_pending = false;
+            self.search_results = Some(Err("Everything 搜索线程已退出，请重试".into()));
+        }
+    }
+
+    pub(crate) fn poll_search(&mut self) -> bool {
+        let Some(worker) = &self.search_worker else { return false; };
+        let mut changed = false;
+        while let Ok((revision, result)) = worker.results.try_recv() {
+            if revision == self.search_revision && self.search_pending {
+                self.search_pending = false;
+                self.search_results = Some(result);
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+type SearchReply = Result<bosun_win::everything::Results, String>;
+
+struct SearchWorker {
+    request: std::sync::mpsc::Sender<(u64, String)>,
+    results: std::sync::mpsc::Receiver<(u64, SearchReply)>,
+}
+
+impl SearchWorker {
+    fn spawn() -> std::io::Result<Self> {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        let (request, inbox) = channel::<(u64, String)>();
+        let (outbox, results) = channel();
+        std::thread::Builder::new().name("bosun-everything".into()).spawn(move || {
+            while let Ok(mut latest) = inbox.recv() {
+                // 搜索线程独占 Win32 消息泵。输入停顿后只处理最新请求。
+                loop {
+                    match inbox.recv_timeout(Duration::from_millis(140)) {
+                        Ok(next) => latest = next,
+                        Err(RecvTimeoutError::Timeout) => break,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+                let (revision, query) = latest;
+                if query.is_empty() { continue; }
+                if outbox.send((revision, bosun_win::everything::search(&query))).is_err() {
+                    return;
+                }
+            }
+        })?;
+        Ok(Self { request, results })
     }
 }
 
@@ -242,6 +360,15 @@ pub fn entries(root: &RootView, palette: &Palette) -> Vec<Entry> {
     match palette.mode {
         PaletteMode::Commands => command_entries(&palette.text),
         PaletteMode::Goto => root.goto_entries(&palette.text),
+        PaletteMode::Everything => match &palette.search_results {
+            Some(Ok(results)) => results.hits.iter().enumerate().map(|(index, hit)| Entry {
+                id: format!("everything:{index}"),
+                label: std::path::Path::new(&hit.path).file_name()
+                    .and_then(|name| name.to_str()).unwrap_or(&hit.path).to_string(),
+                shortcut: hit.path.clone(),
+            }).collect(),
+            _ => Vec::new(),
+        },
     }
 }
 
@@ -253,6 +380,7 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
     let text = palette.text.clone();
     let selected = palette.selected;
     let focus = palette.focus.clone();
+    let editor = palette.editor.clone();
     let items = entries(root, palette);
     let count = items.len();
     let limit = 10usize;
@@ -286,6 +414,7 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
                 "edit.undo" => "back",
                 "nav.goto" => "search",
                 _ if mode == PaletteMode::Goto => "folder",
+                _ if mode == PaletteMode::Everything => "document",
                 _ => "chevron-right",
             };
             div()
@@ -311,8 +440,12 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
                 })
                 .cursor_pointer()
                 .hover(|style| style.bg(theme::row_hover_background()))
-                .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
-                    root.palette_run_at(index, cx).ok();
+                .on_click(cx.listener(move |root, _event: &ClickEvent, window, cx| {
+                    match root.palette_run_at(index, cx) {
+                        Ok(_) if root.palette.is_none() => root.focus_active_list(window, cx),
+                        Err(err) => root.show_toast(err, crate::status_bar::ToastKind::Error, cx),
+                        _ => {}
+                    }
                 }))
                 .child(icon_font::icon(
                     icon,
@@ -331,6 +464,8 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
                 .child(
                     div()
                         .flex_shrink_0()
+                        .max_w(gpui::relative(0.65))
+                        .whitespace_nowrap().overflow_hidden().text_ellipsis()
                         .text_size(px(11.0))
                         .text_color(theme::text_tertiary())
                         .child(SharedString::from(entry.shortcut)),
@@ -338,7 +473,14 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
         })
         .collect::<Vec<_>>();
 
-    let footer = if count == 0 {
+    let footer = if mode == PaletteMode::Everything {
+        match &palette.search_results {
+            Some(Ok(results)) => format!("Everything · 显示 {} / {} 项", results.hits.len(), results.total),
+            Some(Err(err)) => err.clone(),
+            None if text.trim().is_empty() => "Everything · 支持 ext:pdf、通配符和原生查询语法".into(),
+            None => "正在查询 Everything…".into(),
+        }
+    } else if count == 0 {
         "没有匹配项".to_string()
     } else if count > limit {
         format!("第 {}–{} 项，共 {count} 项", start + 1, start + limit)
@@ -348,6 +490,7 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
 
     div()
         .id("palette-backdrop")
+        .occlude()
         .absolute()
         .top(px(0.0))
         .left(px(0.0))
@@ -362,8 +505,9 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
         // 的点击也会走到这里，用一个标记区分不值得，直接保留"点外面关闭"的行为。
         .on_mouse_down(
             gpui::MouseButton::Left,
-            cx.listener(|root, _event: &gpui::MouseDownEvent, _window, cx| {
+            cx.listener(|root, _event: &gpui::MouseDownEvent, window, cx| {
                 root.close_palette(cx);
+                root.focus_active_list(window, cx);
             }),
         )
         .child(
@@ -409,14 +553,16 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .track_focus(&focus)
-                        .on_key_down(cx.listener(|root, event: &KeyDownEvent, window, cx| {
-                            key_down(root, event, window, cx);
-                        }))
-                        .child(SharedString::from(if text.is_empty() {
-                            mode.placeholder().to_string()
+
+                        .child(if let Some(editor) = editor {
+                            editor.into_any_element()
                         } else {
-                            text
-                        })),
+                            div().child(SharedString::from(if text.is_empty() {
+                                mode.placeholder().to_string()
+                            } else {
+                                text
+                            })).into_any_element()
+                        }),
                 )
                 .children(rows)
                 .child(
@@ -438,8 +584,6 @@ pub fn key_down(
     window: &mut Window,
     cx: &mut Context<RootView>,
 ) -> bool {
-    // 面板打开时键盘归它：掐断冒泡，否则 root 的全局快捷键会把同一个键再处理一遍。
-    cx.stop_propagation();
     // 先把面板搬出来：接下来既要改它的查询串，又要调用 root 上会读写 panel 的方法，
     // 直接借 root.palette 会立刻撞上第二笔可变借用。
     let Some(mut palette) = root.palette.take() else {
@@ -448,12 +592,39 @@ pub fn key_down(
     let key = event.keystroke.key.to_ascii_lowercase();
     let modifiers = event.keystroke.modifiers;
     let mut keep = true;
+    if let Some(editor) = palette.editor.clone() {
+        if editor.read(cx).has_composition() && key != "escape" {
+            root.palette = Some(palette);
+            cx.stop_propagation();
+            return true;
+        }
+        if !matches!(key.as_str(), "escape" | "enter" | "up" | "down") {
+            let handled = editor.update(cx, |editor, cx| {
+                let result = editor.search_key(&key, modifiers, None).unwrap_or(false);
+                if result { cx.notify(); }
+                result
+            });
+            if handled {
+                window.notify_text_input_changed(&palette.focus);
+                cx.stop_propagation();
+            }
+            root.palette = Some(palette);
+            return handled;
+        }
+    }
+    cx.stop_propagation();
     match key.as_str() {
         "escape" => keep = false,
         "enter" => {
+            if palette.mode == PaletteMode::Everything && entries(root, &palette).is_empty() {
+                root.palette = Some(palette);
+                return true;
+            }
             let index = palette.selected;
             root.palette = Some(palette);
-            root.palette_run_at(index, cx).ok();
+            if let Err(err) = root.palette_run_at(index, cx) {
+                root.show_toast(err, crate::status_bar::ToastKind::Error, cx);
+            }
             // 执行完一般会收起面板：焦点要还给列表，否则接下来的按键没有落点。
             if root.palette.is_none() {
                 root.focus_active_list(window, cx);
