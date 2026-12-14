@@ -14,6 +14,7 @@
 //!   `visible: false` 时不会把子项摘掉，只收 preferred 会留一条空条。
 
 use bosun_core::{ShellTarget, SPLITTER_SIZE};
+use gpui::prelude::FluentBuilder;
 use gpui::{
     div, px, relative, AnyElement, ClickEvent, Context, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled,
@@ -649,6 +650,7 @@ fn hover_forced(target: ShellTarget) -> bool {
 pub fn sidebar_splitter(
     root: &mut RootView,
     target: ShellTarget,
+    host_hovered: bool,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
     let idle = theme::splitter_idle(root.mica());
@@ -660,7 +662,7 @@ pub fn sidebar_splitter(
         .h_full()
         .flex_shrink_0()
         .bg(if forced { hover } else { idle })
-        .hover(move |style| style.bg(hover))
+        .when(host_hovered, |bar| bar.hover(move |style| style.bg(hover)))
         .cursor_ew_resize()
         .on_mouse_down(
             MouseButton::Left,
@@ -678,7 +680,11 @@ pub fn sidebar_splitter(
 }
 
 /// 下栏上方的分隔条（水平，拖高度）。
-pub fn bottom_splitter(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
+pub fn bottom_splitter(
+    root: &mut RootView,
+    host_hovered: bool,
+    cx: &mut Context<RootView>,
+) -> AnyElement {
     let idle = theme::splitter_idle(root.mica());
     let hover = theme::splitter_hover();
     let forced = hover_forced(ShellTarget::Panel) || root.shell_dragging(ShellTarget::Panel);
@@ -688,7 +694,7 @@ pub fn bottom_splitter(root: &mut RootView, cx: &mut Context<RootView>) -> AnyEl
         .w_full()
         .flex_shrink_0()
         .bg(if forced { hover } else { idle })
-        .hover(move |style| style.bg(hover))
+        .when(host_hovered, |bar| bar.hover(move |style| style.bg(hover)))
         .cursor_ns_resize()
         .on_mouse_down(
             MouseButton::Left,

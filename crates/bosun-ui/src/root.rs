@@ -4291,7 +4291,7 @@ impl RootView {
             layer = layer.child(file_panel::render_pane(self, &pid, rect, active, window, cx));
         }
         for split in geometry.splitters {
-            layer = layer.child(self.render_pane_splitter(split, cx));
+            layer = layer.child(self.render_pane_splitter(split, window.is_window_hovered(), cx));
         }
         layer.child(self.workspace_band_layer(cx)).into_any_element()
     }
@@ -4504,6 +4504,9 @@ impl Render for RootView {
             path_chars: ((total_width * 0.55) / 7.0).max(8.0) as usize,
         };
 
+        // WebView2 owns the pointer over a preview. GPUI refreshes on native window leave,
+        // but the last client position can still hit a splitter until another mouse move.
+        let host_hovered = window.is_window_hovered();
         let mut content = div()
             .id("bosun-content")
             .flex_1()
@@ -4515,7 +4518,7 @@ impl Render for RootView {
         if self.shell.left.visible {
             content = content
                 .child(shell::left_sidebar(self, left_width.preferred, window.scale_factor(), cx))
-                .child(shell::sidebar_splitter(self, ShellTarget::Left, cx));
+                .child(shell::sidebar_splitter(self, ShellTarget::Left, host_hovered, cx));
         }
 
         let mut center_column = div()
@@ -4538,7 +4541,7 @@ impl Render for RootView {
         );
         if self.shell.panel.visible {
             center_column = center_column
-                .child(shell::bottom_splitter(self, cx))
+                .child(shell::bottom_splitter(self, host_hovered, cx))
                 .child(shell::bottom_panel(
                     self,
                     self.shell.panel.height as f32,
@@ -4549,7 +4552,7 @@ impl Render for RootView {
 
         // 右栏永远渲染（rail 常驻）；内容区是否展开由 right_sidebar 自己决定画不画。
         if self.shell.right.visible {
-            content = content.child(shell::sidebar_splitter(self, ShellTarget::Right, cx));
+            content = content.child(shell::sidebar_splitter(self, ShellTarget::Right, host_hovered, cx));
         }
         content = content.child(shell::right_sidebar(
             self,

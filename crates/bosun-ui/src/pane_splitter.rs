@@ -1,6 +1,7 @@
 use super::RootView;
 use crate::{shell, theme};
 use bosun_core::SplitterRect;
+use gpui::prelude::FluentBuilder;
 use gpui::{
     div, px, AnyElement, ClickEvent, Context, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, Pixels, Point, SharedString, StatefulInteractiveElement, Styled,
@@ -47,6 +48,7 @@ impl RootView {
     pub(super) fn render_pane_splitter(
         &self,
         split: SplitterRect,
+        host_hovered: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let rect = split.rect;
@@ -68,7 +70,7 @@ impl RootView {
             } else {
                 gpui::rgba(0)
             })
-            .hover(|style| style.bg(theme::splitter_hover()));
+            .when(host_hovered, |bar| bar.hover(|style| style.bg(theme::splitter_hover())));
         let bar = if split.direction.is_horizontal() {
             bar.cursor_ew_resize()
         } else {
