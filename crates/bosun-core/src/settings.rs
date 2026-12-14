@@ -203,9 +203,9 @@ pub const SETTING_DEFS: [SettingDef; 25] = [
         key: "view.rememberZoomPerFolder",
         page: SettingPage::View,
         label: "按文件夹记住缩放",
-        hint: "为每个文件夹单独保留缩放档。本轮未实现：档位只按窗格记住，本项仅保存取值。",
+        hint: "重新打开文件夹时恢复上次的视图和缩放档。",
         kind: SettingKind::Bool,
-        applied: false,
+        applied: true,
         risk_when_off: "",
     },
     SettingDef {

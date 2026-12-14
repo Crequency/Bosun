@@ -100,6 +100,8 @@ impl WindowState {
 pub struct TabState {
     pub location: String,
     pub view_mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_zoom_level: Option<i32>,
     /// 垂直滚动位置（逻辑像素，向下为正）。
     pub scroll_offset: f64,
     /// 选中项按完整路径持久化（排序/过滤变化不影响）。
@@ -116,6 +118,7 @@ impl Default for TabState {
         Self {
             location: "thispc:".to_string(),
             view_mode: "details".to_string(),
+            file_zoom_level: None,
             scroll_offset: 0.0,
             selected: Vec::new(),
             sort_key: "name".to_string(),
@@ -222,6 +225,8 @@ impl TabState {
                 "details"
             });
         }
+        tab.file_zoom_level = object.get("fileZoomLevel").and_then(Value::as_i64)
+            .map(|level| level.clamp(-2, 5) as i32);
         if let Some(offset) = object.get("scrollOffset").and_then(Value::as_f64) {
             tab.scroll_offset = offset.max(0.0);
         }
@@ -269,6 +274,11 @@ impl TabState {
             self.location = "thispc:".to_string();
         }
         self.scroll_offset = self.scroll_offset.max(0.0);
+        if let Some(zoom) = self.file_zoom_level {
+            let zoom = clamp_zoom(zoom);
+            self.file_zoom_level = Some(zoom);
+            self.set_view_mode(if zoom == -1 { "details" } else { "icons" });
+        }
         if self.view_mode != "icons" {
             self.view_mode = "details".to_string();
         }
@@ -358,6 +368,7 @@ impl PaneState {
             self.tabs.push(TabState {
                 location: std::mem::take(&mut self.location),
                 view_mode: std::mem::take(&mut self.view_mode),
+                file_zoom_level: Some(self.file_zoom_level),
                 scroll_offset: self.scroll_offset,
                 selected: std::mem::take(&mut self.selected),
                 sort_key: std::mem::take(&mut self.sort_key),
@@ -397,6 +408,9 @@ impl PaneState {
         };
         self.location = tab.location.clone();
         self.view_mode = tab.view_mode.clone();
+        if let Some(zoom) = tab.file_zoom_level {
+            self.file_zoom_level = clamp_zoom(zoom);
+        }
         self.scroll_offset = tab.scroll_offset;
         self.selected = tab.selected.clone();
         self.sort_key = tab.sort_key.clone();
@@ -542,6 +556,9 @@ impl PaneState {
             }
             if has("viewMode") {
                 tab.view_mode = pane.view_mode.clone();
+            }
+            if stored_zoom.is_some() && tab.file_zoom_level.is_some() {
+                tab.file_zoom_level = Some(pane.file_zoom_level);
             }
             if has("scrollOffset") {
                 tab.scroll_offset = pane.scroll_offset;

@@ -407,6 +407,9 @@ pub fn accent_bar_rows(model: &DirModel) -> Vec<usize> {
 /// 会话恢复/初始化的输入。
 #[derive(Debug, Clone)]
 pub struct PanelInit {
+    pub(crate) folder_views: crate::folder_views::SharedFolderViews,
+    pub(crate) remember_folder_zoom: bool,
+    pub(crate) restore_folder_view: bool,
     pub location: String,
     pub view_mode: String,
     /// 缩放档位（0..5 网格 / −1 列表 / −2 双栏）。视图名与它必须一致，
@@ -426,6 +429,9 @@ pub struct PanelInit {
 impl Default for PanelInit {
     fn default() -> Self {
         Self {
+            folder_views: crate::folder_views::FolderViews::open(None),
+            remember_folder_zoom: true,
+            restore_folder_view: false,
             location: String::new(),
             view_mode: "details".to_string(),
             zoom_level: -1,
@@ -453,6 +459,7 @@ impl PanelInit {
             tuning: ScrollTuning::default(),
             tabs: pane.tabs.clone(),
             active_tab: pane.active_tab,
+            ..Self::default()
         }
     }
 }
@@ -948,6 +955,10 @@ pub struct FilePanel {
     pub(crate) scrollbar: ScrollBarState,
     location: String,
     path: Option<PathBuf>,
+    folder_views: crate::folder_views::SharedFolderViews,
+    remember_folder_zoom: bool,
+    recorded_view: Option<crate::folder_views::FolderView>,
+    unfiltered_scroll: Option<f32>,
     loader: Option<Loader>,
     watched_refresh_pending: bool,
     load_started: Instant,
@@ -1023,6 +1034,7 @@ impl FilePanel {
             tabs.push(TabState {
                 location: init.location.clone(),
                 view_mode: init.view_mode.clone(),
+                file_zoom_level: Some(init.zoom_level),
                 scroll_offset: init.scroll_offset.max(0.0) as f64,
                 selected: init.selected.clone(),
                 sort_key: init.sort.key.as_str().to_string(),
@@ -1075,6 +1087,10 @@ impl FilePanel {
             },
             location: String::new(),
             path: None,
+            folder_views: init.folder_views,
+            remember_folder_zoom: init.remember_folder_zoom,
+            recorded_view: None,
+            unfiltered_scroll: None,
             loader: None,
             watched_refresh_pending: false,
             load_started: Instant::now(),
@@ -1131,6 +1147,11 @@ impl FilePanel {
         } else {
             None
         };
+        if init.restore_folder_view {
+            panel.restore_folder_view();
+        } else {
+            panel.recorded_view = Some(panel.folder_view());
+        }
         // 初始载入不是"用户动作"：不置 dirty，否则首帧会把还没恢复的选中/滚动
         // （都是 0）写回会话，进程被强杀时就把用户的会话冲掉了。
         panel.dirty = false;
@@ -1146,6 +1167,13 @@ impl FilePanel {
         self.search_open = false;
         self.filter_text.clear();
         self.filter_focused = false;
+        self.unfiltered_scroll = None;
+        self.recorded_view = None;
+        self.scroll_anim = None;
+        self.pending_zoom_anchor = None;
+        self.restore_scroll = None;
+        self.pending_scroll_apply = None;
+        self.set_scroll_offset(0.0);
         // 切到虚拟页时也要结束手势，旧列表的下标不能留给下一次导航。
         self.band = None;
         // 导航和后台刷新都会替换模型，旧对话框里的路径不能继续生效。
@@ -1173,12 +1201,68 @@ impl FilePanel {
         self.first_batch_ms = 0;
         self.load_ms = 0;
         self.restore_selection.clear();
-        self.restore_scroll = None;
-        self.pending_scroll_apply = None;
         // 旧目录的图标还在排队时结果已经没有意义；作废掉，别让它们占住 4 个线程。
         self.icons.abandon();
         self.loader = Some(spawn_loader(path.clone()));
         self.dirty = true;
+    }
+
+    fn folder_view(&self) -> crate::folder_views::FolderView {
+        let sort = self.model.sort_spec();
+        crate::folder_views::FolderView {
+            zoom: self.remember_folder_zoom.then_some(self.zoom_level),
+            sort_key: sort.key.as_str().to_owned(),
+            descending: sort.descending,
+            scroll: self.unfiltered_scroll.unwrap_or_else(|| self.restorable_scroll()).round(),
+        }
+    }
+
+    fn restorable_scroll(&self) -> f32 {
+        self.restore_scroll.or(self.pending_scroll_apply).unwrap_or_else(|| self.scroll_offset()).max(0.0)
+    }
+
+    pub(crate) fn remember_folder_view(&mut self) {
+        let Some(path) = self.path.as_deref() else { return };
+        if self.error.is_some() {
+            return;
+        }
+        let state = self.folder_view();
+        let mut views = self.folder_views.borrow_mut();
+        if self.recorded_view.as_ref() != Some(&state) || views.get(path).is_none() {
+            views.record(path, state.clone());
+        }
+        self.recorded_view = Some(state);
+    }
+
+    pub(crate) fn set_remember_folder_zoom(&mut self, enabled: bool) {
+        if self.remember_folder_zoom != enabled {
+            self.remember_folder_zoom = enabled;
+            if let Some(recorded) = self.recorded_view.as_mut() {
+                recorded.zoom = enabled.then_some(self.zoom_level);
+            }
+        }
+    }
+
+    fn restore_folder_view(&mut self) {
+        let state = self.path.as_deref().and_then(|path| self.folder_views.borrow().get(path).cloned());
+        if let Some(state) = state {
+            if let Some(zoom) = state.zoom.filter(|_| self.remember_folder_zoom) {
+                self.apply_zoom(zoom);
+            }
+            if let Some(key) = SortKey::parse(&state.sort_key) {
+                self.model.set_sort(key, state.descending);
+            }
+            self.restore_scroll = (state.scroll > 0.0).then_some(state.scroll);
+        }
+        // Merely loading a path in another split must not overwrite a more
+        // recent view saved by the split where the user was working.
+        self.recorded_view = Some(self.folder_view());
+    }
+
+    fn navigate_to(&mut self, location: &Location) {
+        self.remember_folder_view();
+        self.begin_load(location);
+        self.restore_folder_view();
     }
 
     pub(crate) fn directory_path(&self) -> Option<&std::path::Path> {
@@ -1430,8 +1514,9 @@ impl FilePanel {
     }
 
     fn sync_active_tab(&mut self) {
+        self.remember_folder_view();
         let spec = self.model.sort_spec();
-        let scroll = self.scroll_offset().max(0.0) as f64;
+        let scroll = self.unfiltered_scroll.unwrap_or_else(|| self.restorable_scroll()) as f64;
         let selected = self
             .model
             .selection_for_session(SESSION_SELECTION_LIMIT)
@@ -1439,6 +1524,7 @@ impl FilePanel {
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             tab.location = self.location.clone();
             tab.view_mode = self.view_mode.to_string();
+            tab.file_zoom_level = Some(self.zoom_level);
             tab.scroll_offset = scroll;
             tab.selected = selected;
             tab.sort_key = spec.key.as_str().to_string();
@@ -1452,7 +1538,7 @@ impl FilePanel {
             location: self.location.clone(),
             view_mode: self.view_mode.to_string(),
             file_zoom_level: self.zoom_level,
-            scroll_offset: self.scroll_offset().max(0.0) as f64,
+            scroll_offset: self.unfiltered_scroll.unwrap_or_else(|| self.restorable_scroll()) as f64,
             selected: self
                 .model
                 .selection_for_session(SESSION_SELECTION_LIMIT)
@@ -1466,6 +1552,7 @@ impl FilePanel {
         if let Some(tab) = pane.tabs.get_mut(pane.active_tab) {
             tab.location = pane.location.clone();
             tab.view_mode = pane.view_mode.clone();
+            tab.file_zoom_level = Some(pane.file_zoom_level);
             tab.scroll_offset = pane.scroll_offset;
             tab.selected = pane.selected.clone();
             tab.sort_key = pane.sort_key.clone();
@@ -1523,7 +1610,12 @@ impl FilePanel {
     }
 
     fn record_history(&mut self, uri: &str) {
-        self.active_tab_state_mut().push_history(uri);
+        let current = self.location.clone();
+        let tab = self.active_tab_state_mut();
+        if tab.history.is_empty() && !current.is_empty() && current != uri {
+            tab.push_history(&current);
+        }
+        tab.push_history(uri);
     }
 
     /// 切到某个页签：先把当前页签的实时状态存回快照，再按目标页签的位置/视图/选中/滚动重新载入。
@@ -1551,23 +1643,30 @@ impl FilePanel {
         self.tabs.push(TabState {
             location,
             view_mode: current.view_mode,
+            file_zoom_level: current.file_zoom_level,
             sort_key: current.sort_key,
             sort_descending: current.sort_descending,
             ..TabState::default()
         });
         self.active_tab = self.tabs.len() - 1;
         self.apply_active_tab(cx);
+        self.restore_folder_view();
         true
     }
 
-    /// 在**新页签**里打开一个位置（左栏点击的默认行为）。
-    ///
-    /// 复用 new_tab + navigate 而不自己拼 TabState：新页签要继承视图/排序、要写历史、
-    /// 要经过 begin_load 的清理 —— 这些语义只应该有一份实现。
+    /// 打开一个新位置时直接载入目标，避免先枚举当前目录再取消。
     pub fn new_tab_at(&mut self, target: &str, cx: &mut Context<RootView>) -> Result<String, String> {
         let location = parse_location(target)?;
-        self.new_tab(cx);
-        self.navigate(&location.to_uri(), cx)
+        let uri = location.to_uri();
+        self.sync_active_tab();
+        let mut tab = TabState::new(&uri);
+        tab.push_history(&uri);
+        self.tabs.push(tab);
+        self.active_tab = self.tabs.len() - 1;
+        self.begin_load(&location);
+        self.restore_folder_view();
+        cx.notify();
+        Ok(uri)
     }
 
     pub fn close_tab(&mut self, index: usize, cx: &mut Context<RootView>) -> bool {
@@ -1589,6 +1688,7 @@ impl FilePanel {
     }
 
     pub(crate) fn reset_for_empty_workspace(&mut self, cx: &mut Context<RootView>) {
+        self.remember_folder_view();
         self.tabs = vec![TabState::default()];
         self.active_tab = 0;
         self.apply_active_tab(cx);
@@ -1616,7 +1716,10 @@ impl FilePanel {
         match parse_location(&tab.location) {
             Ok(location) => {
                 self.begin_load(&location);
-                self.view_mode = tab.view_mode();
+                let zoom = tab.file_zoom_level.unwrap_or_else(|| {
+                    if tab.view_mode() == "icons" { theme::ZOOM_DEFAULT } else { -1 }
+                });
+                self.apply_zoom(zoom);
                 let spec = tab.sort_spec();
                 self.model.set_sort(spec.key, spec.descending);
                 // begin_load 清空了恢复队列，目标页签的选中/滚动要在它之后补回去。
@@ -1626,6 +1729,7 @@ impl FilePanel {
                 } else {
                     None
                 };
+                self.recorded_view = Some(self.folder_view());
             }
             Err(message) => {
                 self.location = tab.location.clone();
@@ -1646,7 +1750,7 @@ impl FilePanel {
         let Ok(location) = parse_location(&target) else {
             return false;
         };
-        self.begin_load(&location);
+        self.navigate_to(&location);
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             tab.history_index -= 1;
         }
@@ -1662,7 +1766,7 @@ impl FilePanel {
         let Ok(location) = parse_location(&target) else {
             return false;
         };
-        self.begin_load(&location);
+        self.navigate_to(&location);
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             tab.history_index += 1;
         }
@@ -1702,7 +1806,7 @@ impl FilePanel {
             return Ok(uri);
         }
         self.record_history(&uri);
-        self.begin_load(&parsed);
+        self.navigate_to(&parsed);
         cx.notify();
         Ok(uri)
     }
@@ -1729,7 +1833,7 @@ impl FilePanel {
         let location = Location::Fs(parent);
         let uri = location.to_uri();
         self.record_history(&uri);
-        self.begin_load(&location);
+        self.navigate_to(&location);
         cx.notify();
         true
     }
@@ -1744,7 +1848,7 @@ impl FilePanel {
         let location = Location::Fs(PathBuf::from(entry.path.as_ref()));
         let uri = location.to_uri();
         self.record_history(&uri);
-        self.begin_load(&location);
+        self.navigate_to(&location);
         cx.notify();
         true
     }
@@ -1759,7 +1863,7 @@ impl FilePanel {
         let location = Location::Fs(PathBuf::from(path));
         let uri = location.to_uri();
         self.record_history(&uri);
-        self.begin_load(&location);
+        self.navigate_to(&location);
         cx.notify();
         true
     }
@@ -1877,9 +1981,13 @@ impl FilePanel {
 
     fn apply_search_text(&mut self, text: &str, cx: &mut Context<RootView>) {
         if self.filter_text == text { return; }
+        if !text.is_empty() && self.filter_text.is_empty() {
+            self.unfiltered_scroll = Some(self.restorable_scroll());
+        }
         self.filter_text = text.to_string();
         self.model.set_filter(text);
-        self.set_scroll_offset(0.0);
+        let offset = if text.is_empty() { self.unfiltered_scroll.take().unwrap_or(0.0) } else { 0.0 };
+        self.pending_scroll_apply = Some(offset);
         cx.notify();
     }
 
@@ -2304,6 +2412,16 @@ impl FilePanel {
             return false;
         }
         let anchor = self.anchor_row();
+        self.apply_zoom(level);
+        self.pending_zoom_anchor = Some(anchor);
+        self.last_zoom_anchor = Some(anchor);
+        self.dirty = true;
+        cx.notify();
+        true
+    }
+
+    fn apply_zoom(&mut self, level: i32) {
+        let level = theme::clamp_zoom(level);
         self.zoom_level = level;
         self.view_mode = if level == -1 { "details" } else { "icons" };
         self.icon_size = if level == -2 {
@@ -2311,11 +2429,6 @@ impl FilePanel {
         } else {
             theme::zoom_geometry(level).1
         };
-        self.pending_zoom_anchor = Some(anchor);
-        self.last_zoom_anchor = Some(anchor);
-        self.dirty = true;
-        cx.notify();
-        true
     }
 
     /// Ctrl+滚轮：每格 ±1 档。返回换档后的档位（到边界时不变）。
@@ -3174,7 +3287,11 @@ impl FilePanel {
         let selected = self.model.selected_paths(SESSION_SELECTION_LIMIT);
         let scroll = self.scroll_offset();
         let filter = self.filter_text.clone();
+        let unfiltered_scroll = self.unfiltered_scroll;
+        let recorded_view = self.recorded_view.take();
         self.begin_load(&location);
+        self.unfiltered_scroll = unfiltered_scroll;
+        self.recorded_view = recorded_view;
         // begin_load 会清空过滤并重置模型；批次到达时 append 只认模型自己的 filter。
         self.filter_text = filter.clone();
         self.search_open = !filter.is_empty();

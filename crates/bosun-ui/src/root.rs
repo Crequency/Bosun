@@ -112,6 +112,7 @@ pub struct RootView {
     focus_initialized: bool,
     /// `None` = 不读写会话（`--path` 隔离模式且没有 `--session-dir`）。
     pub(crate) session_file: Option<PathBuf>,
+    folder_views: crate::folder_views::SharedFolderViews,
     /// 最近一帧的窗口几何（逻辑像素），会话保存用。
     pub(crate) geometry: WindowState,
     last_saved: Instant,
@@ -216,9 +217,24 @@ impl RootView {
         if let Some(width) = session_file.as_deref().and_then(read_shell_sidecar) {
             session.shell.right.width = width;
         }
+        let folder_views = crate::folder_views::FolderViews::open(session_file.as_deref());
+        let remember_folder_zoom = settings.bool_value("view.rememberZoomPerFolder");
+        let initial_zoom = if settings.view_mode() == "icons" {
+            let zoom = settings.int_value("view.zoomLevel") as i32;
+            if zoom < 0 { theme::ZOOM_DEFAULT } else { zoom }
+        } else {
+            -1
+        };
         let mut panes = BTreeMap::new();
         for pane in &session.panes {
             let mut init = PanelInit::from_pane(pane);
+            init.folder_views = folder_views.clone();
+            init.remember_folder_zoom = remember_folder_zoom;
+            init.restore_folder_view = !session_restored;
+            if !session_restored {
+                init.zoom_level = initial_zoom;
+                init.view_mode = settings.view_mode().to_owned();
+            }
             init.show_hidden = show_hidden;
             init.sort.folders_first = folders_first;
             init.tuning = tuning;
@@ -226,27 +242,14 @@ impl RootView {
         }
         if panes.is_empty() {
             let mut init = PanelInit::default();
+            init.folder_views = folder_views.clone();
+            init.remember_folder_zoom = remember_folder_zoom;
+            init.zoom_level = initial_zoom;
+            init.view_mode = settings.view_mode().to_owned();
             init.show_hidden = show_hidden;
             init.sort.folders_first = folders_first;
             init.tuning = tuning;
             panes.insert("p1".to_string(), FilePanel::new(init, cx));
-        }
-        // 视图默认值只在**没有会话可恢复**时套用：会话里每个窗格自己的档位是 P2 的语义，
-        // 被全局默认值覆盖等于重启后把用户调好的缩放全部冲掉。
-        if !session_restored {
-            let zoom = settings.int_value("view.zoomLevel") as i32;
-            let target = if settings.view_mode() == "icons" {
-                if zoom < 0 {
-                    crate::theme::ZOOM_DEFAULT
-                } else {
-                    zoom
-                }
-            } else {
-                -1
-            };
-            for panel in panes.values_mut() {
-                panel.set_zoom_level(target, cx);
-            }
         }
         // 删除确认策略不来自会话，直接按设置推给所有窗格。
         let confirm_trash = settings.bool_value("files.confirmTrash");
@@ -372,6 +375,7 @@ impl RootView {
             dirty: false,
             focus_initialized: false,
             session_file,
+            folder_views,
             geometry: WindowState::default(),
             last_saved: Instant::now() - Duration::from_secs(1),
             pending_blank_clear: None,
@@ -1613,6 +1617,17 @@ impl RootView {
     /// 宽度**不是**无条件写：首帧 700ms 内与拖动分隔条中途都只改内存，
     /// 落盘用的是 `shell_saved`（上一次真正确认过的宽度）。见 `shell_for_disk`。
     pub fn save_session(&mut self) {
+        if !self.workspace_empty {
+            for (id, panel) in &mut self.panes {
+                if id != &self.active_pane {
+                    panel.remember_folder_view();
+                }
+            }
+            self.active_panel_mut().remember_folder_view();
+        }
+        if let Err(error) = self.folder_views.borrow_mut().save() {
+            eprintln!("[bosun] folder views save failed: {error}");
+        }
         let Some(path) = self.session_file.clone() else {
             return;
         };
@@ -1975,6 +1990,8 @@ impl RootView {
         self.layout.split(pid, direction, &new_id)?;
         self.pane_drag = None;
         let mut init = PanelInit::from_pane(&source);
+        init.folder_views = self.folder_views.clone();
+        init.remember_folder_zoom = self.settings.bool_value("view.rememberZoomPerFolder");
         init.tabs = Vec::new();
         init.active_tab = 0;
         init.selected = Vec::new();
@@ -2012,7 +2029,9 @@ impl RootView {
         if matches!(&self.scroll_drag, Some(ScrollDrag::Pane(pane)) if pane == pid) {
             self.finish_scroll_drag(cx);
         }
-        self.panes.remove(pid);
+        if let Some(mut panel) = self.panes.remove(pid) {
+            panel.remember_folder_view();
+        }
         if self.active_pane == pid {
             self.active_pane = neighbor;
         }
@@ -2543,7 +2562,9 @@ impl RootView {
         let folders_first = self.settings.bool_value("view.foldersFirst");
         let confirm_trash = self.settings.bool_value("files.confirmTrash");
         let permanent_confirm = self.settings.bool_value("files.permanentDeleteConfirm");
+        let remember_folder_zoom = self.settings.bool_value("view.rememberZoomPerFolder");
         for panel in self.panes.values_mut() {
+            panel.set_remember_folder_zoom(remember_folder_zoom);
             panel.set_tuning(tuning);
             panel.set_show_hidden(show_hidden, cx);
             panel.set_folders_first(folders_first, cx);
