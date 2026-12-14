@@ -1299,9 +1299,10 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
             if !matches!(
                 action.as_str(),
                 "activateview" | "view" | "opentab" | "expand" | "collapse" | "navigate" | "pin"
+                    | "togglelink" | "togglemagnet"
             ) {
                 return error_json(format!(
-                    "nav action must be activateView|openTab|expand|collapse|navigate|pin, got {action}"
+                    "nav action must be activateView|openTab|expand|collapse|navigate|pin|toggleLink|toggleMagnet, got {action}"
                 ));
             }
             dispatch(

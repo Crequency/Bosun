@@ -20,7 +20,7 @@ use std::time::Duration;
 use bosun_win::drives::DriveInfo;
 use gpui::{point, px, Context, UniformListScrollHandle};
 
-use crate::nav_tree::NavTree;
+use crate::nav_tree::{NavTree, RowsMode};
 use crate::root::RootView;
 
 /// 滚动 handle 的登记键：三个左栏视图 + 中央区 recycle: 页签。
@@ -30,13 +30,21 @@ use crate::root::RootView;
 pub const VIEWS: [&str; 4] = ["tree", "quickaccess", "thispc", "recycle"];
 
 /// 侧车持久化内容。
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct Sidecar {
     /// 视图 key → 滚动偏移（逻辑像素）。
     scroll: BTreeMap<String, f32>,
     /// 快速访问里的"固定项"（绝对路径）。
     pinned: Vec<String>,
+    link_tree: bool,
+    pin_drives: bool,
+}
+
+impl Default for Sidecar {
+    fn default() -> Self {
+        Self { scroll: BTreeMap::new(), pinned: Vec::new(), link_tree: true, pin_drives: false }
+    }
 }
 
 /// 左栏状态。
@@ -44,6 +52,7 @@ pub struct LeftSidebar {
     /// 当前视图：tree / quickaccess / thispc（规范名，映射见 root.rs）。
     pub view: String,
     pub tree: NavTree,
+    pub link_tree: bool,
     pub drives: Vec<DriveInfo>,
     /// 左栏的 Material 图标缓存（目录树的 folder/folder-open）。
     ///
@@ -72,12 +81,12 @@ impl LeftSidebar {
     /// 构造：读侧车的滚动/固定项，起一次驱动器后台查询。
     ///
     /// `session_view` 是 session.json 里的槽位值（nav/thispc/recycle），不是规范名。
-    pub fn new(session_view: &str, session_file: Option<&Path>) -> Self {
+    pub fn new(session_view: &str, session_file: Option<&Path>, data_dir: &Path) -> Self {
         let sidecar_path = session_file.map(|path| {
             path.parent()
                 .unwrap_or_else(|| Path::new("."))
                 .join("left-sidebar.json")
-        });
+        }).or_else(|| Some(data_dir.join("left-sidebar.json")));
         let sidecar = sidecar_path
             .as_deref()
             .and_then(read_sidecar)
@@ -86,12 +95,14 @@ impl LeftSidebar {
         // 唯一证据，就让它赢一次（只这一次，之后导航照常滚到目标行）。
         let suppress_reveal = sidecar.scroll.contains_key("tree");
         let places = bosun_win::places::quick_access();
-        let tree = NavTree::new(places, sidecar.pinned);
+        let mut tree = NavTree::new(places, sidecar.pinned);
+        tree.set_pin_drives(sidecar.pin_drives);
         // 卷枚举放后台：构造发生在窗口首帧之前，主线程上不能碰设备。
         bosun_win::drives::spawn_refresh();
         Self {
             view: crate::root::view_of_session(session_view).to_string(),
             tree,
+            link_tree: sidecar.link_tree,
             drives: Vec::new(),
             shell_nav_icons: crate::icons::IconState::new(),
             nav_icons: crate::file_icons::MaterialIcons::new(),
@@ -142,7 +153,10 @@ impl LeftSidebar {
         let layout = handle.0.borrow();
         let Some(measured) = layout.last_item_size else { return };
         if view == "tree" {
-            let expected = self.nav_visible_rows() as f32 * crate::nav_tree::NAV_ROW_HEIGHT;
+            let count = self.tree.rows(RowsMode::Tree).iter()
+                .filter(|row| !self.tree.pin_drives() || row.depth > 0)
+                .count();
+            let expected = count as f32 * crate::nav_tree::NAV_ROW_HEIGHT;
             if f32::from(measured.contents.height) < expected {
                 return;
             }
@@ -254,6 +268,8 @@ impl LeftSidebar {
         let sidecar = Sidecar {
             scroll,
             pinned: self.tree.pinned().to_vec(),
+            link_tree: self.link_tree,
+            pin_drives: self.tree.pin_drives(),
         };
         let Ok(text) = serde_json::to_string_pretty(&sidecar) else {
             return;
@@ -291,13 +307,13 @@ fn read_sidecar(path: &Path) -> Option<Sidecar> {
 // ---- 渲染 ----
 
 /// 左栏正文（页头由 shell.rs 画，三个视图按钮也在那边）。
-pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> gpui::AnyElement {
+pub fn render(root: &mut RootView, scale: f32, cx: &mut Context<RootView>) -> gpui::AnyElement {
     let view = root.left.view.clone();
     root.left.apply_pending_scroll(&view);
     match view.as_str() {
         "quickaccess" => crate::nav_tree::render(root, cx),
         "thispc" => crate::this_pc_view::render_compact(root, cx),
-        _ => crate::nav_tree::render_tree(root, cx),
+        _ => crate::nav_tree::render_tree(root, scale, cx),
     }
 }
 
@@ -318,8 +334,35 @@ impl RootView {
         }
     }
 
+    pub(crate) fn toggle_tree_option(&mut self, pin: bool, cx: &mut Context<Self>) {
+        if pin {
+            self.left.tree.set_pin_drives(!self.left.tree.pin_drives());
+            self.left.cancel_scroll_restore("tree");
+        } else {
+            self.left.link_tree = !self.left.link_tree;
+            self.left.take_reveal_pending();
+            if self.left.link_tree {
+                let location = self.active_panel().location().to_owned();
+                self.left.tree.set_current(&location);
+                let current = self.left.tree.current().to_owned();
+                self.left.tree.reveal(&current);
+            }
+        }
+        if self.left.link_tree && !self.left.tree.current().is_empty() {
+            self.left.mark_reveal();
+        }
+        self.left.save();
+        cx.notify();
+    }
+
     /// 点展开箭头：只展开/折叠，不导航。
     pub(crate) fn nav_toggle(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.left.tree.pin_drives() && self.left.tree.drives().iter().any(|drive| {
+            crate::nav_tree::key_of(&drive.root) == crate::nav_tree::key_of(path)
+        }) {
+            self.left.cancel_scroll_restore("tree");
+            self.left.scroll_for("tree").0.borrow().base_handle.set_offset(point(px(0.), px(0.)));
+        }
         self.left.tree.toggle(path);
         self.left.mark_dirty(cx);
     }

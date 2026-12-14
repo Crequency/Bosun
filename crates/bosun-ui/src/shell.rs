@@ -212,7 +212,7 @@ fn preview_surface(mica: bool) -> AnyElement {
 ///
 /// 与 Qt 一致的点击语义：点**已激活**的页签收起整条左栏，点别的页签切换并展开。
 /// 所以这里没有独立的折叠按钮——那个按钮会让"图标/页签就是开关"这条设计出现两个入口。
-pub fn left_sidebar(root: &mut RootView, width: f32, cx: &mut Context<RootView>) -> AnyElement {
+pub fn left_sidebar(root: &mut RootView, width: f32, scale: f32, cx: &mut Context<RootView>) -> AnyElement {
     let mica = root.mica();
 
     // 当前视图的高亮来自 shell.left.view（会话里的槽位值），
@@ -279,7 +279,7 @@ pub fn left_sidebar(root: &mut RootView, width: f32, cx: &mut Context<RootView>)
     header = header.child(div().flex_1());
 
     // 正文交给左栏模块按当前视图渲染；三个视图各自的滚动位置由它持有。
-    let body = crate::left_sidebar::render(root, cx);
+    let body = crate::left_sidebar::render(root, scale, cx);
 
     div()
         .id("left-sidebar")

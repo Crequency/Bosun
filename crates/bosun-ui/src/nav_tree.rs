@@ -144,6 +144,7 @@ pub struct NavTree {
     quick: Vec<Place>,
     pinned: Vec<String>,
     drives: Vec<DriveInfo>,
+    pin_drives: bool,
     /// 已展开目录的归一化 key。
     expanded: BTreeSet<String>,
     /// 已枚举的子目录：key → 结果。Err 是枚举失败的原因（展开后显示一行灰字）。
@@ -168,6 +169,7 @@ impl NavTree {
             quick,
             pinned,
             drives: Vec::new(),
+            pin_drives: false,
             expanded: BTreeSet::new(),
             children: BTreeMap::new(),
             loading: BTreeSet::new(),
@@ -178,6 +180,34 @@ impl NavTree {
 
     pub fn set_drives(&mut self, drives: Vec<DriveInfo>) {
         self.drives = drives;
+        self.set_pin_drives(self.pin_drives);
+    }
+
+    pub fn pin_drives(&self) -> bool {
+        self.pin_drives
+    }
+
+    pub fn set_pin_drives(&mut self, enabled: bool) {
+        self.pin_drives = enabled;
+        if !enabled {
+            return;
+        }
+        let current_root = ancestors(&self.current).first().map(|path| key_of(path));
+        let roots = self.drives.iter().map(|drive| key_of(&drive.root));
+        let keep = roots.clone().filter(|root| self.expanded.contains(root))
+            .min_by_key(|root| Some(root) != current_root.as_ref());
+        if let Some(keep) = keep {
+            self.collapse_other_drives(&keep);
+        }
+    }
+
+    fn collapse_other_drives(&mut self, root: &str) {
+        for drive in &self.drives {
+            let key = key_of(&drive.root);
+            if key != root {
+                self.expanded.remove(&key);
+            }
+        }
     }
 
     pub fn drives(&self) -> &[DriveInfo] {
@@ -249,13 +279,7 @@ impl NavTree {
     /// 展开到目标路径的父链（每一层都发起一次枚举；各层并行回来，不必串行等）。
     pub fn reveal(&mut self, path: &str) {
         for ancestor in ancestors(path) {
-            let key = key_of(&ancestor);
-            if self.expanded.insert(key.clone()) {
-                self.request_load(&ancestor);
-            } else if !self.children.contains_key(&key) && !self.loading.contains(&key) {
-                // 展开过但当时失败/没回来：再要一次，否则用户看到的永远是空节点。
-                self.request_load(&ancestor);
-            }
+            self.expand(&ancestor);
         }
     }
 
@@ -265,8 +289,14 @@ impl NavTree {
 
     /// 只展开不折叠（探针 §nav expand§ 与"展开到当前目录"共用）。
     pub fn expand(&mut self, path: &str) {
-        self.expanded.insert(key_of(path));
-        self.request_load(path);
+        let key = key_of(path);
+        if self.pin_drives && self.drives.iter().any(|drive| key_of(&drive.root) == key) {
+            self.collapse_other_drives(&key);
+        }
+        self.expanded.insert(key.clone());
+        if !self.children.contains_key(&key) {
+            self.request_load(path);
+        }
     }
 
     /// 展开/折叠。展开时才枚举这一层（懒加载的唯一入口）。
@@ -275,10 +305,7 @@ impl NavTree {
         if self.expanded.remove(&key) {
             return true;
         }
-        self.expanded.insert(key);
-        if !self.children.contains_key(&key_of(path)) {
-            self.request_load(path);
-        }
+        self.expand(path);
         true
     }
 
@@ -541,20 +568,54 @@ fn last_segment(path: &str) -> Option<String> {
 // ---- 渲染 ----
 
 /// 目录树视图：一条 uniform_list，行数与 rows(Tree) 同源。
-pub fn render_tree(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
-    render_rows(root, cx, RowsMode::Tree)
+pub fn render_tree(root: &mut RootView, scale: f32, cx: &mut Context<RootView>) -> AnyElement {
+    let mut toolbar = div().h(px(32.)).flex_shrink_0().flex().items_center().gap_1().px(px(6.));
+    for (pin, enabled, icon, label) in [
+        (false, root.left.link_tree, "link", "跟随活动目录"),
+        (true, root.left.tree.pin_drives(), "magnet", "固定驱动器"),
+    ] {
+        let button = div().id(icon).w(px(26.)).h(px(26.)).rounded(px(5.))
+            .flex().items_center().justify_center().cursor_pointer()
+            .hover(|style| style.bg(theme::row_hover_background()))
+            .tooltip(crate::file_panel::toolbar_tip(label))
+            .child(icon_font::icon(icon, 15., if enabled { theme::accent() } else { theme::text_secondary() }))
+            .on_click(cx.listener(move |root, _, _, cx| root.toggle_tree_option(pin, cx)));
+        toolbar = toolbar.child(if enabled { button.bg(theme::shell_active_background()) } else { button });
+    }
+    let body = render_rows(root, cx, RowsMode::Tree, scale);
+    div().flex().flex_col().flex_1().min_h(px(0.)).overflow_hidden().child(toolbar).child(body).into_any_element()
 }
 
 /// 快速访问视图。
 pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
-    render_rows(root, cx, RowsMode::QuickAccess)
+    render_rows(root, cx, RowsMode::QuickAccess, 1.)
 }
 
-fn render_rows(root: &mut RootView, cx: &mut Context<RootView>, mode: RowsMode) -> AnyElement {
-    let rows = root.left.tree.rows(mode);
+fn render_rows(root: &mut RootView, cx: &mut Context<RootView>, mode: RowsMode, scale: f32) -> AnyElement {
+    let magnetic = mode == RowsMode::Tree && root.left.tree.pin_drives() && !root.left.tree.drives().is_empty();
+    let all_rows = root.left.tree.rows(mode);
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    let mut rows = Vec::new();
+    if magnetic {
+        let mut expanded_seen = false;
+        for (index, row) in all_rows.into_iter().enumerate() {
+            if row.depth == 0 {
+                let expanded = row.expanded == Some(true);
+                let root_row = render_row(root, index, &row, scale, cx);
+                if expanded_seen { after.push(root_row); } else { before.push(root_row); }
+                expanded_seen |= expanded;
+            } else {
+                rows.push((index, row));
+            }
+        }
+    } else {
+        rows.extend(all_rows.into_iter().enumerate());
+    }
     let count = rows.len();
     if count == 0 {
-        return div().flex_1().into_any_element();
+        root.left.take_reveal_pending();
+        return div().flex().flex_col().flex_1().children(before).children(after).into_any_element();
     }
     // 两个视图各有一条 uniform_list（id 与 scroll handle 都必须分开，否则滚动会串）。
     let (list_id, scroll_key) = match mode {
@@ -563,11 +624,12 @@ fn render_rows(root: &mut RootView, cx: &mut Context<RootView>, mode: RowsMode) 
     };
     let scroll: UniformListScrollHandle = root.left.scroll_for(scroll_key);
     // 导航到新目录后把它的行滚进来：只做一次，之后用户自己滚不会被抢。
-    if mode == RowsMode::Tree && root.left.take_reveal_pending() {
-        match rows.iter().position(|row| row.current) {
+    if mode == RowsMode::Tree && root.left.take_reveal_pending() && !root.left.tree.current().is_empty() {
+        match rows.iter().position(|(_, row)| row.current) {
             Some(index) => scroll.scroll_to_item(index, gpui::ScrollStrategy::Top),
             // 父链还在枚举/树里没有这个路径（例如无盘符的 UNC）：留着标志等下一帧。
-            None => root.left.keep_reveal_pending(),
+            None if root.left.tree.busy() => root.left.keep_reveal_pending(),
+            None => {},
         }
     }
     let list = uniform_list(
@@ -575,21 +637,13 @@ fn render_rows(root: &mut RootView, cx: &mut Context<RootView>, mode: RowsMode) 
         count,
         cx.processor(
             move |root, range: std::ops::Range<usize>, window, cx| {
-                // 行数据每帧现算：它只包含"可见节点"，成本与展开深度成正比，
-                // 与磁盘上有多少目录无关。
-                let rows = if mode == RowsMode::Tree {
-                    root.left.tree.rows(RowsMode::Tree)
-                } else {
-                    root.left.tree.rows(RowsMode::QuickAccess)
-                };
                 // Material 图标按**设备像素**光栅化：DPI 缩放比在这里抄一份（uni-list 的
                 // 行渲染闭包拿不到 Window，与 file_panel 的 icon_scale 同一做法）。
                 let scale = window.scale_factor();
                 let mut items = Vec::with_capacity(range.len());
                 for index in range {
-                    let row = rows.get(index).cloned();
-                    if let Some(row) = row {
-                        items.push(render_row(root, index, &row, scale, cx));
+                    if let Some((row_index, row)) = rows.get(index) {
+                        items.push(render_row(root, *row_index, row, scale, cx));
                     }
                 }
                 items
@@ -612,7 +666,7 @@ fn render_rows(root: &mut RootView, cx: &mut Context<RootView>, mode: RowsMode) 
         }
     }).size_full();
     let handle = scroll.0.borrow().base_handle.clone();
-    div().id(SharedString::from(format!("{list_id}-viewport")))
+    let viewport = div().id(SharedString::from(format!("{list_id}-viewport")))
         .relative().flex_1().min_h(px(0.))
         .on_scroll(cx.listener(move |root, _: &gpui::ScrollEvent, _, _| {
             root.left.cancel_scroll_restore(scroll_key);
@@ -637,7 +691,9 @@ fn render_rows(root: &mut RootView, cx: &mut Context<RootView>, mode: RowsMode) 
                 cx.stop_propagation();
                 cx.notify();
             })).child(rail)
-    ).into_any_element()
+    );
+    div().flex().flex_col().flex_1().min_h(px(0.)).children(before)
+        .child(viewport).children(after).into_any_element()
 }
 
 fn render_row(
@@ -751,7 +807,7 @@ fn render_row(
             );
     }
 
-    div().pl(px(5.)).pr(px(10.)).child(element).into_any_element()
+    div().flex_shrink_0().pl(px(5.)).pr(px(10.)).child(element).into_any_element()
 }
 
 fn render_row_icon(
@@ -825,4 +881,50 @@ fn render_row_icon(
 /// 探针/自检用的窄入口：祖先链的归一化 key（纯函数，可离线断言）。
 pub fn ancestor_keys(path: &str) -> Vec<String> {
     ancestors(path).iter().map(|item| key_of(item)).collect()
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bosun_win::drives::{DriveKind, DriveState};
+
+    fn drive(letter: char) -> DriveInfo {
+        DriveInfo {
+            letter,
+            root: format!("{letter}:\\"),
+            kind: DriveKind::Fixed,
+            label: String::new(),
+            file_system: String::new(),
+            total: 0,
+            free: 0,
+            state: DriveState::Ready,
+            note: String::new(),
+        }
+    }
+
+    #[test]
+    fn pinned_drives_share_one_expanded_root_and_keep_nested_state() {
+        let mut tree = NavTree::default();
+        tree.set_drives(vec![drive('C'), drive('D')]);
+        for path in ["C:\\", "C:\\nested", "C:\\nested\\leaf", "D:\\"] {
+            tree.children.insert(key_of(path), Ok(Vec::new()));
+        }
+        tree.expand("C:\\");
+        tree.expand("C:\\nested");
+        tree.expand("D:\\");
+        assert!(tree.is_expanded("C:\\") && tree.is_expanded("D:\\"));
+
+        tree.set_current("fs:D:/");
+        tree.set_pin_drives(true);
+        assert!(!tree.is_expanded("C:\\"));
+        assert!(tree.is_expanded("D:\\"));
+
+        tree.reveal("C:\\nested\\leaf");
+        assert!(tree.is_expanded("C:\\"));
+        assert!(tree.is_expanded("C:\\nested"));
+        assert!(!tree.is_expanded("D:\\"));
+
+        tree.set_pin_drives(false);
+        tree.expand("D:\\");
+        assert!(tree.is_expanded("C:\\") && tree.is_expanded("D:\\"));
+    }
 }

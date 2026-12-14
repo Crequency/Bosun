@@ -68,6 +68,8 @@ const CONTROLS: &[Control] = &[
     control!("share", "M8 10V1.5M4.5 5L8 1.5L11.5 5M4 7.5H2V14H14V7.5H12"),
     control!("paste", "M5 3H3V14H13V3H11M5 1.5H11V5H5ZM6 8H10M6 11H9"),
     control!("more", "M2.5 8H3M7.75 8H8.25M13 8H13.5"),
+    control!("link", "M6 10L10 6M5 11L4 12A2.8 2.8 0 0 1 0 8L4 4A2.8 2.8 0 0 1 8 4M11 5L12 4A2.8 2.8 0 0 1 16 8L12 12A2.8 2.8 0 0 1 8 12"),
+    control!("magnet", "M2 3H5V9A3 3 0 0 0 11 9V3H14V9A6 6 0 0 1 2 9ZM2 6H5M11 6H14"),
     control!("refresh", "M14 6A6 6 0 1 0 13.5 11M14 2V6H10"),
     control!("info", "M14.5 8A6.5 6.5 0 1 1 1.5 8A6.5 6.5 0 1 1 14.5 8ZM8 7V11M8 4.5V4.8"),
     control!("min", "M2 8H14"),

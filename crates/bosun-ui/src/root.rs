@@ -284,9 +284,10 @@ impl RootView {
         let mut left = crate::left_sidebar::LeftSidebar::new(
             &session.shell.left.view,
             session_file.as_deref(),
+            std::path::Path::new(data_dir.as_ref()),
         );
         if let Some(panel) = panes.get(&active_pane) {
-            if left.tree.set_current(panel.location()) && !left.tree.current().is_empty() {
+            if left.link_tree && left.tree.set_current(panel.location()) && !left.tree.current().is_empty() {
                 left.mark_reveal();
             }
         }
@@ -1244,7 +1245,7 @@ impl RootView {
         }
         // 活动窗格的位置变了（导航/后退/切页签）就同步树里的高亮与展开链。
         let location = self.active_panel().location().to_string();
-        if self.left.tree.set_current(&location) {
+        if self.left.link_tree && self.left.tree.set_current(&location) {
             // 虚拟位置和空工作区清除高亮，不预约滚动。
             if self.left.tree.current().is_empty() {
                 self.left.cancel_scroll_restore("tree");
@@ -3587,6 +3588,8 @@ impl RootView {
                 "visibleRows": self.left.nav_visible_rows(),
                 "expanded": self.left.tree.expanded_paths(),
                 "current": self.left.tree.current(),
+                "linkTree": self.left.link_tree,
+                "pinDrives": self.left.tree.pin_drives(),
             },
             "drives": drives,
             "drivesQueried": self.left.drives_queried(),
@@ -3627,6 +3630,10 @@ impl RootView {
                     .or(path)
                     .ok_or_else(|| "nav openTab 需要 target".to_string())?;
                 detail = self.open_location_tab(&target, false, cx)?;
+            }
+            "togglelink" | "togglemagnet" => {
+                self.toggle_tree_option(action == "togglemagnet", cx);
+                detail = json!({ "linkTree": self.left.link_tree, "pinDrives": self.left.tree.pin_drives() });
             }
             "expand" => {
                 let path = path.ok_or_else(|| "nav expand 需要 path".to_string())?;
@@ -4299,7 +4306,7 @@ impl Render for RootView {
 
         if self.shell.left.visible {
             content = content
-                .child(shell::left_sidebar(self, left_width.preferred, cx))
+                .child(shell::left_sidebar(self, left_width.preferred, window.scale_factor(), cx))
                 .child(shell::sidebar_splitter(self, ShellTarget::Left, cx));
         }
 
