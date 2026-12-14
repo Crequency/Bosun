@@ -126,10 +126,6 @@ impl Workspace {
         self.running.is_some() || self.operation.is_some() || self.history.busy()
     }
 
-    pub(crate) fn has_changes(&self) -> bool {
-        self.repository().is_some_and(|status| !status.changes.is_empty())
-    }
-
     fn repository(&self) -> Option<&GitStatus> {
         self.result.as_ref()?.as_ref().ok()?.as_ref()
     }

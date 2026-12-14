@@ -68,6 +68,11 @@ main {
   scrollbar-width: thin;
 }
 main.editor { overflow: hidden; }
+.initial-text {
+  margin: 0;
+  padding: 8px 12px;
+  font: 14px/1.45 "Cascadia Mono", Consolas, monospace;
+}
 /* Monaco draws a focus outline around its entire editor surface. */
 #stage.editor > .monaco-editor, .diff-surface .monaco-editor { outline: none; }
 main.centered { display: grid; place-items: safe center; }

@@ -194,9 +194,18 @@ host.addEventListener("message", ({ data }) => {
   refreshFromDisk();
 });
 
+function showInitialText() {
+  const text = document.createElement("pre");
+  text.className = "initial-text";
+  text.textContent = documentData.text.slice(0, 32768);
+  stage.className = "";
+  stage.replaceChildren(text);
+}
+
 async function renderText() {
   detail.textContent = documentData.encoding;
   status.textContent = "正在加载 Monaco…";
+  const initialText = setTimeout(showInitialText, 80);
   try {
     const monaco = await (monacoReady ||= loadMonaco());
     model = monaco.editor.createModel(documentData.text, undefined, monaco.Uri.file(documentData.path));
@@ -227,8 +236,10 @@ async function renderText() {
     updateDirty();
     status.textContent = documentData.readOnly ? "只读" : model.getLanguageId();
   } catch {
-    notice("Monaco 无法加载。");
-    status.textContent = "";
+    showInitialText();
+    status.textContent = "Monaco 无法加载 · 只读预览";
+  } finally {
+    clearTimeout(initialText);
   }
 }
 

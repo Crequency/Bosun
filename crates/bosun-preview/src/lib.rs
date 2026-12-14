@@ -27,3 +27,5 @@ pub mod route;
 pub mod pdf;
 #[cfg(target_os = "windows")]
 mod viewer;
+#[cfg(target_os = "windows")]
+pub use viewer::warms_editor;

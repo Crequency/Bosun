@@ -156,6 +156,7 @@ pub struct RootView {
     pub(crate) preview: Option<WebViewHost>,
     viewers: std::collections::BTreeMap<(String, String), WebViewHost>,
     viewer_spare: Option<WebViewHost>,
+    editor_warmup_enabled: bool,
     tool_warmup_pending: bool,
     directory_watch: crate::directory_watch::DirectoryWatch,
     /// 探针显式销毁后挂起自动重建：否则下一帧 render 会立刻把预览面重新创建回来，
@@ -288,6 +289,14 @@ impl RootView {
             });
         }).detach();
 
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(1200)).await;
+            let _ = this.update(cx, |root, cx| {
+                root.editor_warmup_enabled = true;
+                cx.notify();
+            });
+        }).detach();
+
         let (directory_watch, mut file_events) = crate::directory_watch::DirectoryWatch::new();
         cx.spawn(async move |this, cx| {
             use futures::StreamExt;
@@ -386,6 +395,7 @@ impl RootView {
             preview: None,
             viewers: Default::default(),
             viewer_spare: None,
+            editor_warmup_enabled: false,
             tool_warmup_pending: false,
             directory_watch,
             preview_suspended: false,
@@ -828,9 +838,9 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         let Some(hwnd) = bosun_win::host_window::hwnd_of(window) else { return };
+        let minimized = bosun_win::host_window::is_minimized(hwnd);
         let covered = self.workspace_empty || self.palette.is_some() || self.file_menu.is_some()
-            || self.settings_ui.is_some() || self.closing.is_some()
-            || bosun_win::host_window::is_minimized(hwnd);
+            || self.settings_ui.is_some() || self.closing.is_some() || minimized;
         let scale = window.scale_factor();
         let mut forwarded = Vec::new();
         let mut commands = Vec::new();
@@ -870,34 +880,33 @@ impl RootView {
                 }
                 let key = (pane.pane.clone(), uri.to_owned());
                 let host = self.viewers.entry(key).or_insert_with(|| {
-                    if let Some(host) = self.viewer_spare.take().filter(WebViewHost::is_alive) {
-                        host.bind_warm_viewer(path, diff);
-                        host
-                    } else {
-                        WebViewHost::spawn(hwnd, rect, scale, WebViewConfig {
-                            user_data_dir: PathBuf::from(self.data_dir.as_ref()).join("webview2"),
-                            url: bosun_preview::webview::VIEWER_URL.to_owned(),
-                            viewer_path: Some(path),
-                            diff,
-                        })
+                    if diff.is_some() || bosun_preview::warms_editor(&path) {
+                        if let Some(host) = self.viewer_spare.take().filter(WebViewHost::is_alive) {
+                            host.bind_warm_viewer(path, diff);
+                            return host;
+                        }
                     }
+                    WebViewHost::spawn(hwnd, rect, scale, WebViewConfig {
+                        user_data_dir: PathBuf::from(self.data_dir.as_ref()).join("webview2"),
+                        url: bosun_preview::webview::VIEWER_URL.to_owned(),
+                        viewer_path: Some(path),
+                        diff,
+                    })
                 });
                 host.sync(rect, scale, true);
             }
         }
-        let warm_editor = !covered && self.shell.right.visible && self.shell.right.view == "git"
-            && self.git_workspace.has_changes();
-        if warm_editor && self.viewers.is_empty() {
-            if self.viewer_spare.is_none() {
-                self.viewer_spare = Some(WebViewHost::spawn(hwnd, RectPx::default(), scale, WebViewConfig {
-                    user_data_dir: PathBuf::from(self.data_dir.as_ref()).join("webview2"),
-                    url: bosun_preview::webview::VIEWER_URL.to_owned(),
-                    viewer_path: None,
-                    diff: None,
-                }));
-            }
-        } else {
+        // Keep one unbound document prepared for the next text or diff tab.
+        // A new editor replenishes the spare even if other viewers remain open.
+        if minimized || self.closing.is_some() {
             self.viewer_spare = None;
+        } else if self.editor_warmup_enabled && self.viewer_spare.is_none() {
+            self.viewer_spare = Some(WebViewHost::spawn(hwnd, RectPx::default(), scale, WebViewConfig {
+                user_data_dir: PathBuf::from(self.data_dir.as_ref()).join("webview2"),
+                url: bosun_preview::webview::VIEWER_URL.to_owned(),
+                viewer_path: None,
+                diff: None,
+            }));
         }
         for (pid, command) in forwarded {
             if !self.panes.contains_key(&pid) { continue; }

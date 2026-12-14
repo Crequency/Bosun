@@ -65,7 +65,7 @@ pub(crate) fn monaco_asset(name: &str) -> Option<(&'static [u8], &'static str)> 
     (!bytes.is_empty()).then_some((bytes.as_ref(), mime))
 }
 
-pub(crate) fn warms_editor(path: &Path) -> bool {
+pub fn warms_editor(path: &Path) -> bool {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
