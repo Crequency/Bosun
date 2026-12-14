@@ -179,14 +179,10 @@ pub fn clean_path(path: &str) -> Option<String> {
     let mut text = path.replace('/', "\\");
     // UNC：\\server\share 的前两个反斜杠有语义，先摘出来。
     let unc = text.starts_with("\\\\");
-    let drive_absolute = !unc
-        && text.len() >= 3
-        && text.as_bytes()[1] == b':'
-        && text.as_bytes()[2] == b'\\';
-    let drive_relative = !unc
-        && text.len() >= 2
-        && text.as_bytes()[1] == b':'
-        && !text.starts_with("\\\\");
+    let drive_absolute =
+        !unc && text.len() >= 3 && text.as_bytes()[1] == b':' && text.as_bytes()[2] == b'\\';
+    let drive_relative =
+        !unc && text.len() >= 2 && text.as_bytes()[1] == b':' && !text.starts_with("\\\\");
     if !unc && !drive_absolute && !drive_relative {
         return None;
     }
@@ -254,10 +250,57 @@ pub fn path_allowed(path: &str, roots: &[String]) -> bool {
     })
 }
 
+fn media_format(extension: &str) -> Option<(&'static str, &'static str)> {
+    Some(match extension {
+        "png" => ("image", "image/png"),
+        "jpg" | "jpeg" | "jpe" | "jfif" => ("image", "image/jpeg"),
+        "gif" => ("image", "image/gif"),
+        "webp" => ("image", "image/webp"),
+        "avif" => ("image", "image/avif"),
+        "bmp" | "dib" => ("image", "image/bmp"),
+        "svg" => ("image", "image/svg+xml"),
+        "ico" => ("image", "image/x-icon"),
+        "tif" | "tiff" => ("image", "image/tiff"),
+        "heic" | "heif" => ("image", "image/heif"),
+        "jxl" => ("image", "image/jxl"),
+        "mp4" | "m4v" | "mp4v" => ("video", "video/mp4"),
+        "webm" => ("video", "video/webm"),
+        "mkv" => ("video", "video/x-matroska"),
+        "mov" | "qt" => ("video", "video/quicktime"),
+        "avi" | "divx" => ("video", "video/x-msvideo"),
+        "flv" => ("video", "video/x-flv"),
+        "ts" | "mts" | "m2ts" | "m2t" => ("video", "video/mp2t"),
+        "mpg" | "mpeg" | "mpe" | "m2v" | "vob" => ("video", "video/mpeg"),
+        "wmv" | "asf" => ("video", "video/x-ms-asf"),
+        "3gp" | "3gpp" => ("video", "video/3gpp"),
+        "3g2" => ("video", "video/3gpp2"),
+        "ogv" => ("video", "video/ogg"),
+        "rm" | "rmvb" => ("video", "application/vnd.rn-realmedia"),
+        "mp3" | "mp2" | "mpa" => ("audio", "audio/mpeg"),
+        "wav" | "wave" => ("audio", "audio/wav"),
+        "flac" => ("audio", "audio/flac"),
+        "ogg" | "oga" | "opus" => ("audio", "audio/ogg"),
+        "m4a" | "m4b" | "alac" => ("audio", "audio/mp4"),
+        "aac" | "adts" => ("audio", "audio/aac"),
+        "aif" | "aiff" | "aifc" => ("audio", "audio/aiff"),
+        "wma" => ("audio", "audio/x-ms-wma"),
+        "ape" => ("audio", "audio/ape"),
+        "mka" => ("audio", "audio/x-matroska"),
+        "weba" => ("audio", "audio/webm"),
+        "ac3" | "eac3" => ("audio", "audio/ac3"),
+        "amr" => ("audio", "audio/amr"),
+        "mid" | "midi" => ("audio", "audio/midi"),
+        _ => return None,
+    })
+}
+
 /// 扩展名 → MIME。命中不了就 application/octet-stream（视频/图片容器都能被 Chromium 嗅探）。
 pub fn mime_for(path: &str) -> &'static str {
     let lower = path.to_ascii_lowercase();
-    let ext = lower.rsplit('.').next().unwrap_or("");
+    let ext = lower.rsplit_once('.').map_or("", |(_, ext)| ext);
+    if let Some((_, mime)) = media_format(ext) {
+        return mime;
+    }
     match ext {
         "html" | "htm" => "text/html; charset=utf-8",
         "js" => "text/javascript; charset=utf-8",
@@ -266,25 +309,6 @@ pub fn mime_for(path: &str) -> &'static str {
         "txt" | "md" | "log" | "ini" | "yaml" | "yml" | "csv" | "xml" => {
             "text/plain; charset=utf-8"
         }
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "avif" => "image/avif",
-        "bmp" => "image/bmp",
-        "svg" => "image/svg+xml",
-        "mp4" | "m4v" => "video/mp4",
-        "mp3" => "audio/mpeg",
-        "wav" => "audio/wav",
-        "flac" => "audio/flac",
-        "ogg" | "oga" | "opus" => "audio/ogg",
-        "m4a" => "audio/mp4",
-        "aac" => "audio/aac",
-        "ico" => "image/x-icon",
-        "webm" => "video/webm",
-        "mkv" => "video/x-matroska",
-        "mov" => "video/quicktime",
-        "avi" => "video/x-msvideo",
         "pdf" => "application/pdf",
         "doc" => "application/msword",
         "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -302,14 +326,19 @@ pub fn mime_for(path: &str) -> &'static str {
 /// 与"页面怎么分组"只有一处定义，探针断言也更好写。
 pub fn kind_for(name_or_path: &str) -> &'static str {
     let lower = name_or_path.to_ascii_lowercase();
-    let ext = lower.rsplit('.').next().unwrap_or("");
+    let ext = lower.rsplit_once('.').map_or("", |(_, ext)| ext);
     if lower.ends_with('\\') {
         return "folder";
     }
+    // TypeScript and transport streams share .ts. The central viewer
+    // distinguishes their contents before choosing an editor or player.
+    if ext == "ts" {
+        return "other";
+    }
+    if let Some((kind, _)) = media_format(ext) {
+        return kind;
+    }
     match ext {
-        "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "svg" | "avif" | "ico" => "image",
-        "mp3" | "wav" | "flac" | "ogg" | "oga" | "opus" | "m4a" | "aac" => "audio",
-        "mp4" | "mkv" | "mov" | "webm" | "avi" | "m4v" => "video",
         "txt" | "md" | "json" | "xml" | "log" | "csv" | "ini" | "yaml" | "yml" => "text",
         "pdf" => "pdf",
         "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "rtf" | "odt" => "office",
@@ -321,4 +350,22 @@ pub fn kind_for(name_or_path: &str) -> &'static str {
 /// 从 `Content-Range` 生成响应头（测试与探针共用同一份格式）。
 pub fn content_range(start: u64, end: u64, size: u64) -> String {
     format!("bytes {start}-{end}/{size}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routes_flv_and_new_media_formats_consistently() {
+        assert_eq!(
+            (kind_for("CLIP.FLV"), mime_for("CLIP.FLV")),
+            ("video", "video/x-flv")
+        );
+        assert_eq!(kind_for("clip.M2TS"), "video");
+        assert_eq!(kind_for("clip.OGV"), "video");
+        assert_eq!(kind_for("recording.WMA"), "audio");
+        assert_eq!(kind_for("picture.TIFF"), "image");
+        assert_eq!(kind_for("code.ts"), "other");
+    }
 }

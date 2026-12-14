@@ -9,7 +9,7 @@ const color = matchMedia("(prefers-color-scheme: light)");
 let documentData, editor, model, baseline, saving, saveButton, discardButton;
 let selectedEncoding = "";
 let monacoReady;
-let diffEditor, diffModels = [];
+let diffEditor, diffModels = [], releaseMedia;
 let loading = false, pendingDiskChange = false, applyingDiskText = false, assetRevision = 0;
 
 function hasEdits() {
@@ -69,8 +69,14 @@ function renderMedia(kind) {
     media.controls = true;
     media.preload = "metadata";
   }
-  media.addEventListener("error", () => notice("无法加载该文件，或当前 WebView2 不支持其编码。"));
-  media.src = localUrl("file", documentData.path);
+  const url = localUrl("file", documentData.path);
+  const onError = () => notice("无法播放或显示此格式，请使用外部程序打开。");
+  if (kind === "image") {
+    media.addEventListener("error", onError);
+    media.src = url;
+  } else {
+    releaseMedia = BosunMedia.attach(media, url, documentData.name, onError);
+  }
   stage.className = "centered";
   stage.replaceChildren(media);
 }
@@ -452,6 +458,8 @@ async function loadDocument(preserveEditor) {
     return;
   }
   documentData = next;
+  releaseMedia?.();
+  releaseMedia = undefined;
   diffEditor?.dispose();
   for (const side of diffModels) side.dispose();
   diffEditor = undefined;

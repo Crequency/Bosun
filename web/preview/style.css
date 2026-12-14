@@ -389,3 +389,6 @@ button svg { display: block; margin: auto; width: 14px; height: 14px; pointer-ev
 .image-stage img.load-failed { display: none; }
 .image-stage img.load-failed + .image-error { display: block; }
 .splitter { touch-action: none; }
+
+.audio-wrap { display: flex; flex-direction: column; justify-content: center; gap: 5px; height: 100%; padding: 8px; }
+.audio-wrap audio { width: 100%; }

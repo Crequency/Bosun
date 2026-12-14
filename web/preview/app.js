@@ -5,13 +5,13 @@
 (function () {
   "use strict";
 
-  const KIND_ORDER = ["image", "video", "text", "pdf", "office", "folder", "executable", "other"];
+  const KIND_ORDER = ["image", "video", "audio", "text", "pdf", "office", "folder", "executable", "other"];
   const KIND_TITLE = {
-    info: "文件信息", image: "图片", video: "视频", text: "文本", pdf: "PDF",
+    info: "文件信息", image: "图片", video: "视频", audio: "音频", text: "文本", pdf: "PDF",
     office: "Office 文档", folder: "文件夹", executable: "程序", other: "其他"
   };
   const MIN_HEIGHT = 96;
-  const DEFAULT_HEIGHT = { info: 240, image: 220, video: 220, text: 170, pdf: 220, office: 140, folder: 120, executable: 120, other: 120 };
+  const DEFAULT_HEIGHT = { info: 240, image: 220, video: 220, audio: 96, text: 170, pdf: 220, office: 140, folder: 120, executable: 120, other: 120 };
   const INFO_ROW_LIMIT = 40;
   const TEXT_BYTES = 128 * 1024;
   const TEXT_LINES = 2048;
@@ -272,25 +272,32 @@
     return wrap;
   }
 
-  function renderVideoBody(tool) {
+  function renderPlaybackBody(tool) {
     const item = tool.items[tool.index];
-    const wrap = el("div", "video-wrap");
-    let video = media.video && media.video.node;
-    if (!video) {
-      video = el("video");
-      video.controls = true;
-      video.preload = "metadata";
-      media.video = { node: video, path: "" };
+    const kind = tool.kind;
+    const wrap = el("div", kind + "-wrap");
+    let preview = media[kind];
+    if (!preview) {
+      const node = el(kind);
+      node.controls = true;
+      node.preload = "metadata";
+      preview = media[kind] = { node, path: "" };
     }
-    const videoKey = contentKey(item);
-    if (media.video.path !== videoKey) {
-      media.video.path = videoKey;
-      assignSrc(video, fileUrl(item), "video");
+    const bar = el("div", "video-bar", item.name);
+    const key = contentKey(item);
+    if (preview.path !== key) {
+      preview.dispose?.();
+      preview.path = key;
+      requests.srcSets += 1;
+      preview.failed = false;
+      preview.dispose = BosunMedia.attach(preview.node, fileUrl(item), item.name, () => {
+        preview.failed = true;
+        if (preview.bar) preview.bar.textContent = "无法播放此编码，可用默认程序打开";
+      });
     }
-    wrap.appendChild(video);
-    const bar = el("div", "video-bar");
-    bar.appendChild(el("span", "", item.name));
-    wrap.appendChild(bar);
+    preview.bar = bar;
+    if (preview.failed) bar.textContent = "无法播放此编码，可用默认程序打开";
+    wrap.append(preview.node, bar);
     return wrap;
   }
 
@@ -539,7 +546,7 @@
   function bodyFor(tool) {
     if (tool.kind === "info") { return renderInfoBody(tool); }
     if (tool.kind === "image") { return renderImageBody(tool); }
-    if (tool.kind === "video") { return renderVideoBody(tool); }
+    if (tool.kind === "video" || tool.kind === "audio") { return renderPlaybackBody(tool); }
     if (tool.kind === "text") { return renderTextBody(tool); }
     if (tool.kind === "office") { return renderPlaceholder("Office 预览暂用系统预览器", "📄"); }
     return renderIconBody(tool);
@@ -686,7 +693,7 @@
     const kinds = new Set(list.map(tool => tool.kind));
     Object.keys(nodes).forEach(function (kind) {
       if (kinds.has(kind)) { return; }
-      if (kind === "video") { media.video?.node.pause(); }
+      if (kind === "video" || kind === "audio") { media[kind]?.dispose?.(); }
       if (kind === "pdf") { closePdfFullscreen(); nodes.pdf.pdf?.metadataRequest?.abort(); }
       if (kind === "text" && textRequest) { textRequest.abort(); textRequest = null; }
       nodes[kind].section.remove();
@@ -722,7 +729,7 @@
       } else if (tool.kind === "pdf" && node.pdf && !hidden && !collapsed) {
         updatePdfCard(node, tool);
       }
-      if ((hidden || collapsed) && tool.kind === "video") { media.video?.node.pause(); }
+      if ((hidden || collapsed) && (tool.kind === "video" || tool.kind === "audio")) { media[tool.kind]?.node.pause(); }
       const slot = stack.children[index] || null;
       if (slot !== node.section) { stack.insertBefore(node.section, slot); }
     });

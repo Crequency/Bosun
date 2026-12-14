@@ -1604,6 +1604,8 @@ fn serve(
         "/app/app.js" => Some((APP_JS.as_bytes(), "text/javascript; charset=utf-8")),
         "/app/style.css" => Some((STYLE_CSS.as_bytes(), "text/css; charset=utf-8")),
         "/app/mock.js" => Some((MOCK_JS.as_bytes(), "text/javascript; charset=utf-8")),
+        "/app/media.js" => Some((include_bytes!("../../../web/preview/media.js"), "text/javascript; charset=utf-8")),
+        "/app/mpegts/mpegts.js" => Some((include_bytes!("../../../web/preview/mpegts/mpegts.js"), "text/javascript; charset=utf-8")),
         "/app/viewer.js" => Some((include_bytes!("../../../web/preview/viewer.js"), "text/javascript; charset=utf-8")),
         "/app/viewer.css" => Some((include_bytes!("../../../web/preview/viewer.css"), "text/css; charset=utf-8")),
         _ => path.strip_prefix("/app/monaco/").and_then(viewer::monaco_asset),
@@ -1651,7 +1653,9 @@ fn serve(
             reply.range = range.to_string();
             return reply;
         }
-        if viewer_path.is_some() && !matches!(route::kind_for(&file_path), "image" | "video" | "audio") {
+        if viewer_path.is_some()
+            && !matches!(route::kind_for(&file_path), "image" | "video" | "audio")
+            && !file_path.to_ascii_lowercase().ends_with(".ts") {
             return Reply::forbidden(file_path);
         }
         let mut reply = serve_file(&file_path, method, range);

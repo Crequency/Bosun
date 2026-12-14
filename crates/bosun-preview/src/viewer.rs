@@ -189,6 +189,12 @@ fn read_limited(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+pub(crate) fn is_transport_stream(bytes: &[u8]) -> bool {
+    [(0, 188), (4, 192), (0, 204)].into_iter().any(|(start, stride)| {
+        (0..3).all(|packet| bytes.get(start + packet * stride) == Some(&0x47))
+    })
+}
+
 pub(crate) fn load(path: &Path, encoding_label: Option<&str>) -> (Value, Option<Document>) {
     let name = path
         .file_name()
@@ -208,6 +214,12 @@ pub(crate) fn load(path: &Path, encoding_label: Option<&str>) -> (Value, Option<
     } else {
         crate::route::kind_for(&name)
     };
+    let transport_stream = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ts"))
+        && metadata.is_file() && File::open(path).is_ok_and(|file| {
+            let mut header = Vec::new();
+            file.take(192 * 4).read_to_end(&mut header).is_ok() && is_transport_stream(&header)
+        });
+    let kind = if transport_stream { "video" } else { kind };
     data["kind"] = json!(kind);
     if metadata.is_dir() {
         if let Ok(entries) = fs::read_dir(path) {
