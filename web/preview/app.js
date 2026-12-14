@@ -110,24 +110,30 @@
     return (scaled >= 100 ? scaled.toFixed(0) : scaled.toFixed(1)) + " " + units[unit];
   }
 
+  const fileVersions = new Map();
+  function contentVersion(item) { return fileVersions.get(item.path) || 0; }
+  function contentKey(item) { return itemKey(item) + "#" + contentVersion(item); }
+
   /// PDF 封面图与页数端点（宿主提供；mock 下走本地占位）。
   function coverUrl(item) {
     if (item.coverSrc) { return item.coverSrc; }
     const path = String(item.path || "");
-    const suffix = "/pdfthumb/" + encodeURIComponent(path) + "?page=0&w=360";
+    const suffix = "/pdfthumb/" + encodeURIComponent(path) + "?page=0&w=360&v=" + contentVersion(item);
     return BASE ? BASE + suffix : suffix;
   }
 
   function infoUrl(item) {
     const path = String(item.path || "");
-    const suffix = "/pdfinfo/" + encodeURIComponent(path);
+    const suffix = "/pdfinfo/" + encodeURIComponent(path) + "?v=" + contentVersion(item);
     return BASE ? BASE + suffix : suffix;
   }
 
   function fileUrl(item) {
     // 宿主给的 src 优先（mock 的 data URI / 本地 http 也都走这里）；否则按 BASE 拼。
     if (item.src) { return item.src; }
-    return assetUrl(item.path);
+    const url = assetUrl(item.path);
+    const version = contentVersion(item);
+    return version ? url + "?v=" + version : url;
   }
 
   function groupItems() {
@@ -254,7 +260,7 @@
       media.image = { node: img, path: "" };
     }
     img.alt = item.name;
-    const imageKey = itemKey(item);
+    const imageKey = contentKey(item);
     if (media.image.path !== imageKey) {
       media.image.path = imageKey;
       img.classList.remove("load-failed");
@@ -276,7 +282,7 @@
       video.preload = "metadata";
       media.video = { node: video, path: "" };
     }
-    const videoKey = itemKey(item);
+    const videoKey = contentKey(item);
     if (media.video.path !== videoKey) {
       media.video.path = videoKey;
       assignSrc(video, fileUrl(item), "video");
@@ -400,7 +406,7 @@
     const item = tool.items[tool.index];
     const pdf = node.pdf;
     if (!pdf) { return; }
-    const key = itemKey(item);
+    const key = contentKey(item);
     pdf.item = item;
     if (pdf.path !== key) {
       pdf.path = key;
@@ -700,7 +706,7 @@
         renderHeader(node, tool);
       }
       const item = tool.items && tool.items[tool.index];
-      const key = item ? JSON.stringify([itemKey(item), item.size, item.modified, item.text]) : String(state.revision);
+      const key = item ? JSON.stringify([contentKey(item), item.size, item.modified, item.text]) : String(state.revision);
       if (!collapsed && !hidden && node.bodyKey !== key) {
         if (tool.kind === "pdf") {
           if (!node.pdf) { buildPdfCard(node, tool); }
@@ -836,6 +842,10 @@
       .map(tool => [tool.kind, itemKey(tool.items[tool.index])]));
     state.activeIndex = activeIndex;
     state.items = next;
+    const selectedPaths = new Set(next.map(item => item.path));
+    for (const path of fileVersions.keys()) {
+      if (!selectedPaths.has(path)) fileVersions.delete(path);
+    }
     state.revision += 1;
     state.indexes = {};
     const current = next[activeIndex];
@@ -913,6 +923,13 @@
       host.addEventListener("message", function (event) {
         const data = event.data || {};
         if (data.type === "selection") { setSelection(data.items || [], Number(data.index)); }
+        if (data.type === "filesChanged") {
+          const affected = new Set(data.paths || []);
+          for (const item of state.items) {
+            if (affected.has(item.path)) fileVersions.set(item.path, contentVersion(item) + 1);
+          }
+          render();
+        }
       });
       render();
       host.postMessage({ type: "pageReady" });

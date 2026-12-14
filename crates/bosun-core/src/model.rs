@@ -83,6 +83,34 @@ impl DirModel {
         }
     }
 
+    /// Replace a background snapshot without dropping the filter or stable
+    /// selection and navigation anchors for entries still present.
+    pub fn refresh_entries(&mut self, entries: Vec<Entry>) {
+        let selected = self.selected_paths(self.selected.len());
+        let path_at = |index: Option<u32>| {
+            index.and_then(|index| self.entries.get(index as usize)).map(|entry| entry.path.clone())
+        };
+        let current = path_at(self.current);
+        let anchor = path_at(self.anchor);
+        self.entries.clear();
+        self.visible.clear();
+        self.row_by_entry.clear();
+        self.selected.clear();
+        self.current = None;
+        self.anchor = None;
+        self.append(entries);
+        self.finish_load();
+        self.select_paths(&selected);
+        let find = |path: Option<_>| {
+            path.and_then(|path| self.entries.iter().position(|entry| entry.path == path))
+                .map(|index| index as u32)
+        };
+        let current = find(current);
+        let anchor = find(anchor);
+        self.current = current.or(self.current);
+        self.anchor = anchor.or(self.anchor);
+    }
+
     /// 载入完成：按当前过滤/排序重建一次，之后数值才可信。
     pub fn finish_load(&mut self) {
         self.loading = false;
@@ -580,6 +608,22 @@ mod tests {
         model.set_filter("通知");
         assert!(!model.filter_invalid());
         assert_eq!(model.row_count(), 2);
+    }
+
+    #[test]
+    fn watched_snapshot_preserves_filter_selection_and_current_item() {
+        let mut model = DirModel::new(false, SortSpec::default());
+        model.append(vec![file("a.txt", 1), file("b.txt", 2), file("ignore.md", 3)]);
+        model.finish_load();
+        model.set_filter("txt");
+        model.select_only(0);
+        model.toggle_row(1);
+        model.refresh_entries(vec![file("b.txt", 20), file("ignore.md", 3), file("c.txt", 4)]);
+        assert_eq!(model.filter(), "txt");
+        assert_eq!(model.row_count(), 2);
+        assert_eq!(model.selected_paths(10), vec![r"C:\tmp\b.txt"]);
+        assert_eq!(model.current_row(), Some(0));
+        assert_eq!(model.entry_at(0).unwrap().size, 20);
     }
 
     #[test]

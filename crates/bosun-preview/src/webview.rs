@@ -291,6 +291,7 @@ enum Cmd {
         visible: bool,
     },
     Navigate(String),
+    FilesChanged(Vec<String>),
     Probe {
         reply: mpsc::Sender<Value>,
     },
@@ -569,6 +570,10 @@ impl WebViewHost {
             .map_err(|_| "capture timed out".to_string())?
     }
 
+    pub fn files_changed(&self, paths: &[String]) {
+        let _ = self.cmd.send(Cmd::FilesChanged(paths.to_vec()));
+    }
+
     pub fn navigate(&self, url: &str) {
         let _ = self.cmd.send(Cmd::Navigate(url.to_string()));
     }
@@ -812,6 +817,13 @@ fn run_loop(
                     scale,
                     visible,
                 }) => inner.apply_rect(rect, scale, visible),
+                Ok(Cmd::FilesChanged(paths)) => {
+                    if let Ok(mut state) = resources.lock() {
+                        state.thumbs.clear();
+                        state.infos.clear();
+                    }
+                    inner.post_json(&json!({ "type": "filesChanged", "paths": paths }).to_string());
+                }
                 Ok(Cmd::Navigate(url)) => {
                     let wide = wide(&url);
                     unsafe {

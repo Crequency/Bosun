@@ -589,6 +589,7 @@ enum LoadMsg {
 struct Loader {
     rx: Receiver<LoadMsg>,
     cancel: Arc<AtomicBool>,
+    replacement: Option<Vec<Entry>>,
 }
 
 impl Drop for Loader {
@@ -634,7 +635,7 @@ fn spawn_loader(path: PathBuf) -> Loader {
         // 线程起不来时让接收端立刻断开，poll 会把它当作失败而不是永远"载入中"。
         drop(tx);
     }
-    Loader { rx, cancel }
+    Loader { rx, cancel, replacement: None }
 }
 
 /// 一次框选手势。
@@ -948,6 +949,7 @@ pub struct FilePanel {
     location: String,
     path: Option<PathBuf>,
     loader: Option<Loader>,
+    watched_refresh_pending: bool,
     load_started: Instant,
     first_batch_seen: bool,
     first_batch_ms: u64,
@@ -1074,6 +1076,7 @@ impl FilePanel {
             location: String::new(),
             path: None,
             loader: None,
+            watched_refresh_pending: false,
             load_started: Instant::now(),
             first_batch_seen: false,
             first_batch_ms: 0,
@@ -1137,6 +1140,7 @@ impl FilePanel {
     // ---- 载入 ----
 
     fn begin_load(&mut self, location: &Location) {
+        self.watched_refresh_pending = false;
         self.address = None;
         self.search_editor = None;
         self.search_open = false;
@@ -1177,9 +1181,29 @@ impl FilePanel {
         self.dirty = true;
     }
 
+    pub(crate) fn directory_path(&self) -> Option<&std::path::Path> {
+        self.path.as_deref()
+    }
+
+    pub(crate) fn refresh_watched_directory(&mut self) {
+        let Some(path) = self.path.clone() else { return };
+        if self.loader.is_some() {
+            self.watched_refresh_pending = true;
+            return;
+        }
+        let mut loader = spawn_loader(path);
+        loader.replacement = Some(Vec::new());
+        self.loader = Some(loader);
+    }
+
     /// 主线程收批次。返回是否应该重绘。
-    pub fn poll_loader(&mut self, cx: &mut Context<RootView>) -> bool {
-        let Some(loader) = self.loader.take() else {
+    pub fn poll_loader(&mut self, workspace_band: bool, cx: &mut Context<RootView>) -> bool {
+        if self.loader.as_ref().is_some_and(|loader| loader.replacement.is_some())
+            && (workspace_band || self.band.is_some() || self.drag_press.is_some())
+        {
+            return false;
+        }
+        let Some(mut loader) = self.loader.take() else {
             return false;
         };
 
@@ -1189,12 +1213,16 @@ impl FilePanel {
         loop {
             match loader.rx.try_recv() {
                 Ok(LoadMsg::Batch(batch)) => {
-                    if !batch.is_empty() && !self.first_batch_seen {
-                        self.first_batch_seen = true;
-                        self.first_batch_ms = self.load_started.elapsed().as_millis() as u64;
+                    if let Some(replacement) = &mut loader.replacement {
+                        replacement.extend(batch);
+                    } else {
+                        if !batch.is_empty() && !self.first_batch_seen {
+                            self.first_batch_seen = true;
+                            self.first_batch_ms = self.load_started.elapsed().as_millis() as u64;
+                        }
+                        self.model.append(batch);
+                        changed = true;
                     }
-                    self.model.append(batch);
-                    changed = true;
                     drained += 1;
                     // 一帧最多搬 8 块（≈1.6 万项），避免单帧被十万项的反序列化/搬移卡住。
                     if drained >= 8 {
@@ -1214,8 +1242,18 @@ impl FilePanel {
         }
 
         if let Some(result) = done {
-            self.load_ms = self.load_started.elapsed().as_millis() as u64;
-            self.model.finish_load();
+            if let Some(entries) = loader.replacement.take() {
+                // Keep showing the old snapshot while enumerating. Preserve the
+                // live filter and the selection by path when swapping snapshots.
+                self.restore_scroll = Some(self.scroll_offset());
+                self.band = None;
+                self.drag_press = None;
+                self.hover_row = None;
+                self.model.refresh_entries(entries);
+            } else {
+                self.load_ms = self.load_started.elapsed().as_millis() as u64;
+                self.model.finish_load();
+            }
             match result {
                 Ok(()) => self.error = None,
                 Err(err) => self.error = Some(err.message()),
@@ -1228,6 +1266,9 @@ impl FilePanel {
                 // 这里只排队；真正 set_offset 放在下一帧 render 里——那一帧列表已经
                 // 按全量行数布局，prepaint 的 max_offset 才是对的，否则会被夹成 0。
                 self.pending_scroll_apply = Some(offset);
+            }
+            if std::mem::take(&mut self.watched_refresh_pending) {
+                self.refresh_watched_directory();
             }
             changed = true;
         } else {
@@ -3125,9 +3166,7 @@ impl FilePanel {
 
     /// 重新枚举当前目录。
     ///
-    /// 为什么整个重来而不是增量：Shell 的菜单命令（新建/重命名/删除/解压）不会通知我们，
-    /// 没有 ReadDirectoryChangesW，而菜单关闭后这一帧本来就要重绘。选中集按路径恢复，
-    /// 被改名的条目自然落空，不会留下错位的选中。
+    /// 菜单命令仍可主动请求刷新。选中集按路径恢复，被改名的条目自然落空。
     pub fn refresh_from_shell(&mut self, cx: &mut Context<RootView>) {
         let Ok(location) = parse_location(&self.location) else {
             return;
@@ -4350,7 +4389,7 @@ pub fn render_pane(
     let error = root.panel_for(pid).error.clone();
     let sort_spec = root.panel_for(pid).model.sort_spec();
     let row_count = root.panel_for(pid).model.row_count();
-    let loading = root.panel_for(pid).is_loading();
+    let loading = root.panel_for(pid).loader.as_ref().is_some_and(|loader| loader.replacement.is_none());
     let tab_bar = render_tab_bar(root, pid, cx);
     let toolbar = render_toolbar(root, pid, rect, cx);
     let panel = root.panel_mut_for(pid);

@@ -156,6 +156,7 @@ pub struct RootView {
     pub(crate) preview: Option<WebViewHost>,
     viewers: std::collections::BTreeMap<(String, String), WebViewHost>,
     viewer_spare: Option<WebViewHost>,
+    directory_watch: crate::directory_watch::DirectoryWatch,
     /// 探针显式销毁后挂起自动重建：否则下一帧 render 会立刻把预览面重新创建回来，
     /// "销毁"就永远观察不到（第一次实测就是这样：destroy 返回时新实例已经在加载了）。
     preview_suspended: bool,
@@ -278,6 +279,18 @@ impl RootView {
         })
         .detach();
 
+        let (directory_watch, mut file_events) = crate::directory_watch::DirectoryWatch::new();
+        cx.spawn(async move |this, cx| {
+            use futures::StreamExt;
+            while file_events.next().await.is_some() {
+                cx.background_executor().timer(Duration::from_millis(90)).await;
+                while file_events.try_recv().is_ok() {}
+                if this.update(cx, |root, cx| root.apply_disk_changes(cx)).is_err() {
+                    break;
+                }
+            }
+        }).detach();
+
         let quit_subscription = cx.on_app_quit(|root, _cx| {
             root.save_session();
             async {}
@@ -364,6 +377,7 @@ impl RootView {
             preview: None,
             viewers: Default::default(),
             viewer_spare: None,
+            directory_watch,
             preview_suspended: false,
             preview_ready: false,
             preview_items: json!([]),
@@ -668,6 +682,7 @@ impl RootView {
             if let Some(entry) = model.entry_at(row) {
                 entry.path.hash(&mut hasher);
                 entry.size.hash(&mut hasher);
+                entry.modified.hash(&mut hasher);
             }
         }
         hasher.finish()
@@ -1369,6 +1384,86 @@ impl RootView {
         crate::git_workspace::Source::for_location(self.active_panel().location())
     }
 
+    fn sync_directory_watches(&mut self) {
+        let mut paths = std::collections::BTreeSet::new();
+        let mut watch_path = |path: &std::path::Path, watch_children: bool| {
+            if watch_children {
+                paths.insert(path.to_path_buf());
+            }
+            if let Some(parent) = path.parent() {
+                paths.insert(parent.to_path_buf());
+            }
+        };
+        if !self.workspace_empty {
+            for panel in self.panes.values() {
+                if let Some(path) = panel.directory_path() {
+                    watch_path(path, true);
+                }
+                for index in 0..panel.tab_count() {
+                    match panel.tab_location(index).and_then(|uri| Location::parse(uri).ok()) {
+                        Some(Location::Preview(path)) => watch_path(&path, true),
+                        Some(Location::GitDiff(diff)) => {
+                            watch_path(&diff.root.join(&diff.path), false);
+                            watch_path(&diff.root.join(".git").join("refs").join("heads"), true);
+                            watch_path(&diff.root.join(".git"), true);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if self.shell.right.visible && self.shell.right.view == "preview" {
+            for path in &self.preview_paths {
+                watch_path(std::path::Path::new(path), true);
+            }
+        }
+        self.directory_watch.update(paths);
+    }
+
+    fn apply_disk_changes(&mut self, cx: &mut Context<Self>) {
+        let changes = self.directory_watch.take();
+        let mut redraw = false;
+        if !self.workspace_empty {
+            for panel in self.panes.values_mut() {
+                if panel.directory_path().is_some_and(|path| changes.directory(path)) {
+                    panel.refresh_watched_directory();
+                    redraw = true;
+                }
+            }
+        }
+        for ((_, uri), host) in &self.viewers {
+            let affected = match Location::parse(uri) {
+                Ok(Location::Preview(path)) => changes.directory(&path),
+                Ok(Location::GitDiff(diff)) => {
+                    changes.file(&diff.root.join(&diff.path))
+                        || changes.directory(&diff.root.join(".git"))
+                        || changes.directory(&diff.root.join(".git").join("refs").join("heads"))
+                }
+                _ => false,
+            };
+            if affected {
+                host.files_changed(&[]);
+            }
+        }
+        if self.shell.right.visible && self.shell.right.view == "preview" {
+            let affected: Vec<_> = self.preview_paths.iter()
+                .filter(|path| changes.directory(std::path::Path::new(path.as_str())))
+                .cloned().collect();
+            if !affected.is_empty() {
+                if let Some(host) = &self.preview {
+                    host.files_changed(&affected);
+                }
+                self.preview_suspended = false;
+                self.preview_await_activity = false;
+                self.preview_last_activity = Instant::now();
+                redraw = true;
+            }
+        }
+        if redraw {
+            cx.notify();
+        }
+    }
+
     fn any_busy(&self) -> bool {
         self.left.busy()
             || self.git_workspace.busy()
@@ -1388,7 +1483,7 @@ impl RootView {
         let mut results: Vec<_> = self.io_results.try_iter().collect();
         results.sort_unstable_by_key(|result| result.op_id);
         for (id, panel) in self.panes.iter_mut() {
-            panel.poll_loader(cx);
+            panel.poll_loader(self.workspace_band.is_some(), cx);
             panel.poll_icons(cx);
             panel.poll_file_ops(version, &progress, &results, cx);
             let status = panel.metrics().status_message;
@@ -4573,6 +4668,8 @@ impl Render for RootView {
             window,
             cx,
         );
+
+        self.sync_directory_watches();
 
         let shell_status = status_bar::ShellStatus {
             path: self.status_path(),

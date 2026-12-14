@@ -10,6 +10,21 @@ let documentData, editor, model, baseline, saving, saveButton, discardButton;
 let selectedEncoding = "";
 let monacoReady;
 let diffEditor, diffModels = [];
+let loading = false, pendingDiskChange = false, applyingDiskText = false, assetRevision = 0;
+
+function hasEdits() {
+  return model && model.getAlternativeVersionId() !== baseline;
+}
+
+function refreshFromDisk() {
+  if (!pendingDiskChange || loading || saving) return;
+  if (hasEdits()) {
+    status.textContent = "磁盘文件已更改 · 本地编辑仍保留";
+    status.title = "放弃修改可以重新读取磁盘版本。";
+    return;
+  }
+  boot(true);
+}
 
 function post(type, data = {}) {
   host.postMessage({ type, ...data });
@@ -38,7 +53,7 @@ function notice(text) {
 }
 
 function localUrl(route, path) {
-  return "/" + route + "/" + encodeURIComponent(path);
+  return "/" + route + "/" + encodeURIComponent(path) + "?v=" + assetRevision;
 }
 
 function renderMedia(kind) {
@@ -83,7 +98,7 @@ async function renderPdf() {
     page = Math.max(0, Math.min(index, pages - 1));
     status.textContent = "第 " + (page + 1) + " / " + pages + " 页";
     image.alt = status.textContent;
-    image.src = localUrl("pdfthumb", path) + "?page=" + page + "&w=1600";
+    image.src = localUrl("pdfthumb", path) + "&page=" + page + "&w=1600";
     previous.disabled = page === 0;
     next.disabled = page === pages - 1;
     stage.scrollTop = 0;
@@ -159,12 +174,18 @@ function save() {
 }
 
 host.addEventListener("message", ({ data }) => {
+  if (data.type === "filesChanged") {
+    pendingDiskChange = true;
+    refreshFromDisk();
+    return;
+  }
   if (data.type !== "saved" || data.version !== saving) return;
   if (data.ok) baseline = saving;
   saving = undefined;
   updateDirty();
   status.textContent = data.ok ? "已保存" : data.error || "保存失败";
   status.title = status.textContent;
+  refreshFromDisk();
 });
 
 async function renderText() {
@@ -183,8 +204,10 @@ async function renderText() {
     });
     baseline = model.getAlternativeVersionId();
     model.onDidChangeContent(() => {
+      if (applyingDiskText) return;
       updateDirty();
-      if (!saving) status.textContent = model.getAlternativeVersionId() === baseline ? "" : "未保存";
+      if (!saving) status.textContent = hasEdits() ? "未保存" : "";
+      queueMicrotask(refreshFromDisk);
     });
     editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, save);
     if (!documentData.readOnly) {
@@ -381,20 +404,54 @@ function encodingPicker() {
   actions.append(selector);
 }
 
-async function boot() {
-  document.querySelector("header").inert = true;
+async function boot(preserveEditor = false) {
+  if (loading) return;
+  loading = true;
+  pendingDiskChange = false;
+  const header = document.querySelector("header");
+  const restoreFocus = preserveEditor && editor?.hasTextFocus();
+  header.inert = true;
   stage.inert = true;
   try {
-    const response = await fetch("/app/viewer-data?encoding=" + encodeURIComponent(selectedEncoding), { cache: "no-store" });
-    if (!response.ok) throw new Error();
-    documentData = await response.json();
+    await loadDocument(preserveEditor);
   } catch {
-    document.querySelector("header").inert = false;
-    stage.inert = false;
     status.textContent = "无法加载文件信息。";
     if (!editor) notice(status.textContent);
+  } finally {
+    loading = false;
+    header.inert = false;
+    stage.inert = false;
+    if (restoreFocus && document.hasFocus()) editor?.focus();
+    refreshFromDisk();
+  }
+}
+
+async function loadDocument(preserveEditor) {
+  const response = await fetch("/app/viewer-data?encoding=" + encodeURIComponent(selectedEncoding), { cache: "no-store" });
+  if (!response.ok) throw new Error();
+  const next = await response.json();
+  assetRevision++;
+  if (preserveEditor && editor && next.kind === "text" && typeof next.text === "string"
+      && next.readOnly === documentData.readOnly && next.encoding === documentData.encoding) {
+    const changed = next.text !== documentData.text;
+    documentData = next;
+    if (changed && model.getValue() !== next.text) {
+      const viewState = editor.saveViewState();
+      applyingDiskText = true;
+      try {
+        model.setValue(next.text);
+        baseline = model.getAlternativeVersionId();
+        editor.restoreViewState(viewState);
+      } finally {
+        applyingDiskText = false;
+      }
+    }
+    updateDirty();
+    if (changed) status.textContent = "已从磁盘刷新";
+    status.title = status.textContent;
     return;
   }
+  documentData = next;
   diffEditor?.dispose();
   for (const side of diffModels) side.dispose();
   diffEditor = undefined;
@@ -438,8 +495,6 @@ async function boot() {
     if (kind !== "folder") action("外部打开", () => command("open"));
     action("复制路径", () => command("copyPath"));
   }
-  document.querySelector("header").inert = false;
-  stage.inert = false;
 }
 
 color.addEventListener("change", () => window.monaco?.editor.setTheme(editorTheme()));

@@ -9,6 +9,7 @@ publish = false
 gpui = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+futures = { workspace = true }
 # gpui 的 RenderImage 要 image::Frame，**必须**用 workspace 里的同一份 image：
 # 两个 image 版本会得到不兼容的 Frame 类型。
 image = { workspace = true }
@@ -17,3 +18,4 @@ bosun-core = { workspace = true }
 bosun-win = { workspace = true }
 # M4 spike：右侧栏的 WebView2 预览面（真实 HWND，不是 GPUI 元素）。
 bosun-preview = { workspace = true }
+notify = { version = "9", default-features = false }

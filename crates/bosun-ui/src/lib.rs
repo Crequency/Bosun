@@ -21,6 +21,7 @@ pub mod settings_window;
 pub mod shell;
 mod git_workspace;
 mod git_history;
+mod directory_watch;
 pub mod status_bar;
 pub mod theme;
 pub mod this_pc_view;
