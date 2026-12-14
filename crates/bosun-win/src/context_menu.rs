@@ -78,6 +78,7 @@ const HOST_CLASS: &str = "BosunShellMenuHost";
 /// 分隔线不进这个列表：它们没有 id、也不能执行，混进来只会让"项数"失真。
 #[derive(Debug, Clone)]
 pub struct MenuItem {
+    pub position: u32,
     /// 菜单命令 id（HMENU 里的 wID），invoke_queried 就是拿它定位。
     pub id: u32,
     /// 显示文本，原样来自 Shell（含 & 加速键）。
@@ -359,9 +360,10 @@ fn read_items(hmenu: HMENU) -> Result<Vec<MenuItem>, String> {
         if info.fType.0 & MFT_SEPARATOR.0 != 0 {
             continue;
         }
-        let text = item_text(hmenu, index, &mut info)?;
+        let text = item_text(hmenu, index, &mut MENUITEMINFOW { cbSize: info.cbSize, ..Default::default() })?;
         let bitmap = info.hbmpItem.0 as isize;
         items.push(MenuItem {
+            position: index,
             id: info.wID,
             text,
             enabled: info.fState.0 & MFS_DISABLED.0 == 0,
@@ -726,6 +728,117 @@ pub fn invoke_queried(id: u32) -> Result<(), String> {
         return Err(format!("contextMenu: id {id} is not in the last query"));
     }
     invoke(&menu, hwnd, id, id_first)
+}
+
+// 自绘菜单的会话与探针分开，每次弹出用自己的 STA。线程只传纯菜单数据，
+// IContextMenu 和 HMENU 从创建、懒加载子菜单到执行都留在原线程。
+pub enum MenuSource {
+    Selection(Vec<String>),
+    Background(String),
+}
+
+enum WorkerCommand {
+    List(Vec<u32>, std::sync::mpsc::Sender<Result<Vec<MenuItem>, String>>),
+    Invoke(Vec<u32>, u32, isize, std::sync::mpsc::Sender<Result<(), String>>),
+}
+
+#[derive(Clone)]
+pub struct MenuWorker(std::sync::mpsc::Sender<WorkerCommand>);
+
+impl MenuWorker {
+    pub fn start(source: MenuSource) -> Result<(Self, std::sync::mpsc::Receiver<Result<Vec<MenuItem>, String>>), String> {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        use windows::Win32::System::Com::CoUninitialize;
+        use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};
+
+        let (send, receive) = mpsc::channel();
+        let (ready, pending) = mpsc::channel();
+        std::thread::Builder::new().name("bosun-shell-menu".into()).spawn(move || {
+            let initialized = apartment() == Apartment::Sta;
+            let initial = if !initialized {
+                Err("无法初始化 Windows Shell 菜单".into())
+            } else {
+                match source {
+                    MenuSource::Selection(paths) => query_selection(&paths, false),
+                    MenuSource::Background(path) => query_background(&path, false),
+                }.and_then(|_| worker_list(&[], true))
+            };
+            let ready_to_read = initial.is_ok();
+            if ready.send(initial).is_ok() && ready_to_read {
+                loop {
+                    let mut msg = MSG::default();
+                    unsafe {
+                        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                            DispatchMessageW(&msg);
+                        }
+                    }
+                    match receive.recv_timeout(Duration::from_millis(25)) {
+                        Ok(WorkerCommand::List(path, reply)) => {
+                            let _ = reply.send(worker_list(&path, true));
+                        }
+                        Ok(WorkerCommand::Invoke(path, id, owner, reply)) => {
+                            let result = worker_list(&path, false).and_then(|items| {
+                                if !(CMD_FIRST..=CMD_LAST).contains(&id)
+                                    || !items.iter().any(|item| item.id == id && item.enabled && !item.submenu)
+                                {
+                                    return Err("Windows 菜单项目已改变".into());
+                                }
+                                let menu = QUERY.with(|slot| slot.borrow().as_ref().map(|session| session.menu.clone()))
+                                    .ok_or_else(|| "Windows 菜单已关闭".to_string())?;
+                                invoke(&menu, HWND(owner as *mut c_void), id, CMD_FIRST)
+                            });
+                            let _ = reply.send(result);
+                            break;
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            }
+            close();
+            if initialized { unsafe { CoUninitialize(); } }
+        }).map_err(|err| err.to_string())?;
+        Ok((Self(send), pending))
+    }
+
+    pub fn list(&self, path: Vec<u32>) -> Result<std::sync::mpsc::Receiver<Result<Vec<MenuItem>, String>>, String> {
+        let (send, receive) = std::sync::mpsc::channel();
+        self.0.send(WorkerCommand::List(path, send)).map_err(|_| "Windows 菜单已关闭".to_string())?;
+        Ok(receive)
+    }
+
+    pub fn invoke(&self, path: Vec<u32>, id: u32, owner: isize) -> Result<std::sync::mpsc::Receiver<Result<(), String>>, String> {
+        let (send, receive) = std::sync::mpsc::channel();
+        self.0.send(WorkerCommand::Invoke(path, id, owner, send)).map_err(|_| "Windows 菜单已关闭".to_string())?;
+        Ok(receive)
+    }
+}
+
+fn worker_list(path: &[u32], initialize: bool) -> Result<Vec<MenuItem>, String> {
+    use windows::Win32::UI::WindowsAndMessaging::GetSubMenu;
+    let (mut menu, handler) = QUERY.with(|slot| {
+        let slot = slot.borrow();
+        slot.as_ref().map(|session| (session.hmenu, handler_for(&session.menu)))
+    }).ok_or_else(|| "Windows 菜单已关闭".to_string())?;
+
+    if initialize && path.is_empty() {
+        ACTIVE.with(|slot| *slot.borrow_mut() = Some(handler.clone()));
+        forward_menu_message(WM_INITMENUPOPUP, WPARAM(menu.0 as usize), LPARAM(0));
+        ACTIVE.with(|slot| slot.borrow_mut().take());
+    }
+    for &position in path {
+        menu = unsafe { GetSubMenu(menu, position as i32) };
+        if menu.0.is_null() {
+            return Err("找不到 Windows 子菜单".into());
+        }
+        if initialize {
+            ACTIVE.with(|slot| *slot.borrow_mut() = Some(handler.clone()));
+            forward_menu_message(WM_INITMENUPOPUP, WPARAM(menu.0 as usize), LPARAM(position as isize));
+            ACTIVE.with(|slot| slot.borrow_mut().take());
+        }
+    }
+    read_items(menu)
 }
 
 /// 释放 query 留下的菜单对象与宿主窗口。
