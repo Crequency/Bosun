@@ -570,6 +570,8 @@ pub struct Session {
     pub layout: LayoutNode,
     pub panes: Vec<PaneState>,
     pub active_pane: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub workspace_empty: bool,
     /// 左/右侧栏 + 下栏的宽度与可见性。
     pub shell: ShellLayout,
 }
@@ -581,6 +583,7 @@ impl Default for Session {
             layout: LayoutNode::single("p1"),
             panes: vec![PaneState::default()],
             active_pane: "p1".to_string(),
+            workspace_empty: false,
             shell: ShellLayout::default(),
         }
     }
@@ -620,6 +623,11 @@ impl Session {
     /// 恢复后统一收口：树与窗格对齐、比例夹取、外壳宽度夹取。
     pub fn normalized(&self) -> Session {
         let mut session = self.clone();
+        if session.workspace_empty {
+            session.layout = LayoutNode::single("p1");
+            session.panes = vec![PaneState::default()];
+            session.active_pane = "p1".into();
+        }
         if session.panes.is_empty() {
             session.panes.push(PaneState::default());
         }
@@ -689,6 +697,7 @@ impl Session {
                     .unwrap_or_else(|| "p1".to_string())
             });
 
+        session.workspace_empty = value.get("workspaceEmpty").and_then(Value::as_bool).unwrap_or(false);
         session.shell = shell_from_value(value);
         session.normalized()
     }
@@ -717,8 +726,7 @@ fn reconcile(panes: &mut Vec<PaneState>, layout: &mut LayoutNode) {
 
 /// 没有树（M1a / v0.3.0 会话）或树坏了时的回落：按窗格顺序横向排开。
 ///
-/// 两只窗格各占一半，三只以上按"第一只 1/n，其余再切"递推 —— 等价于均分，
-/// 且每一层比例都在 MIN_RATIO 之上。
+/// 按窗格数量分配比例，单层比例仍受 MIN_RATIO 约束。
 fn layout_from_panes(panes: &[PaneState]) -> LayoutNode {
     let ids: Vec<String> = panes
         .iter()
@@ -730,7 +738,6 @@ fn layout_from_panes(panes: &[PaneState]) -> LayoutNode {
         1 => LayoutNode::single(ids[0].clone()),
         _ => {
             // 从右往左把"第 index 只"与"后面全部"合成一层，比例取 1/剩余数量：
-            // 三只窗格得到 1/3 + 2/3，四只得 1/4 + 3/4，每层都在 MIN_RATIO 之上。
             let mut node = LayoutNode::single(ids[ids.len() - 1].clone());
             for index in (0..ids.len() - 1).rev() {
                 let remaining = (ids.len() - index) as f32;
@@ -1012,6 +1019,37 @@ mod tests {
         assert_eq!(back.panes[1].active_tab().scroll_offset, 1234.5);
         assert!(back.panes[1].active_tab().can_go_back());
         assert_eq!(back.shell.panel.active_tab, 1);
+    }
+
+    #[test]
+    fn empty_workspace_roundtrips_without_reopening_last_path() {
+        let mut session = Session::default();
+        session.panes[0] = PaneState { location: "fs:D:/Temp".into(), ..PaneState::default() };
+        session.workspace_empty = true;
+        let restored = Session::from_json(&session.to_json());
+        assert!(restored.workspace_empty);
+        assert_eq!(restored.panes[0].location, "thispc:");
+    }
+
+    #[test]
+    fn restores_nested_layout_with_more_than_four_panes() {
+        use crate::layout::SplitDirection;
+
+        let mut session = Session::default();
+        for (source, new, direction) in [
+            ("p1", "p2", SplitDirection::Horizontal),
+            ("p2", "p3", SplitDirection::Vertical),
+            ("p2", "p4", SplitDirection::Horizontal),
+            ("p1", "p5", SplitDirection::Vertical),
+        ] {
+            session.layout.split(source, direction, new).unwrap();
+            session.panes.push(PaneState { id: new.to_string(), ..PaneState::default() });
+        }
+        session.active_pane = "p5".to_string();
+        let restored = Session::from_json(&session.to_json());
+        assert_eq!(restored.layout, session.layout);
+        assert_eq!(restored.panes.len(), 5);
+        assert_eq!(restored.active_pane, "p5");
     }
 
     #[test]

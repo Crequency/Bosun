@@ -1511,13 +1511,13 @@ impl FilePanel {
     /// 复用 new_tab + navigate 而不自己拼 TabState：新页签要继承视图/排序、要写历史、
     /// 要经过 begin_load 的清理 —— 这些语义只应该有一份实现。
     pub fn new_tab_at(&mut self, target: &str, cx: &mut Context<RootView>) -> Result<String, String> {
-        self.sync_active_tab();
+        let location = parse_location(target)?;
         self.new_tab(cx);
-        self.navigate(target, cx)
+        self.navigate(&location.to_uri(), cx)
     }
 
     pub fn close_tab(&mut self, index: usize, cx: &mut Context<RootView>) -> bool {
-        // 最后一个页签不关：窗格恒有内容，没有页签的窗格只会在布局里留下一个空洞。
+        // 最后一个标签页由 RootView 关闭整个窗格，保持布局树与窗格状态同步。
         if self.tabs.len() <= 1 || index >= self.tabs.len() {
             return false;
         }
@@ -1532,6 +1532,12 @@ impl FilePanel {
         self.dirty = true;
         cx.notify();
         true
+    }
+
+    pub(crate) fn reset_for_empty_workspace(&mut self, cx: &mut Context<RootView>) {
+        self.tabs = vec![TabState::default()];
+        self.active_tab = 0;
+        self.apply_active_tab(cx);
     }
 
     pub fn next_tab(&mut self, cx: &mut Context<RootView>) -> bool {
@@ -4320,7 +4326,7 @@ pub fn render_pane(
     let row_count = root.panel_for(pid).model.row_count();
     let loading = root.panel_for(pid).is_loading();
     let tab_bar = render_tab_bar(root, pid, cx);
-    let toolbar = render_toolbar(root, pid, rect.width, cx);
+    let toolbar = render_toolbar(root, pid, rect, cx);
     let panel = root.panel_mut_for(pid);
     let can_search = panel.path.is_some() && panel.confirm_delete.is_none() && panel.rename_box.is_none();
     let search_visible = panel.search_open || !panel.filter_text.is_empty();
@@ -4894,8 +4900,10 @@ fn render_tab_bar(root: &mut RootView, pid: &str, cx: &mut Context<RootView>) ->
                     MouseButton::Middle,
                     cx.listener({
                         let pid = pid_key.clone();
-                        move |root, _event: &MouseDownEvent, _window, cx| {
-                            root.close_tab(pid.as_ref(), index, cx);
+                        move |root, _event: &MouseDownEvent, window, cx| {
+                            if root.close_tab(pid.as_ref(), index, cx) {
+                                root.focus_active_list(window, cx);
+                            }
                         }
                     }),
                 )
@@ -4923,15 +4931,17 @@ fn render_tab_bar(root: &mut RootView, pid: &str, cx: &mut Context<RootView>) ->
                         .items_center()
                         .justify_center()
                         .rounded(px(4.0))
-                        .cursor_pointer()
                         .tooltip(toolbar_tip("关闭标签页"))
+                        .cursor_pointer()
                         .hover(|style| style.bg(theme::hover_background()))
                         .on_click(cx.listener({
                             let pid = pid_key.clone();
-                            move |root, _event: &ClickEvent, _window, cx| {
+                            move |root, _event: &ClickEvent, window, cx| {
                                 // 关闭字形在页签里面：不掐断冒泡会连带触发外层页签的切换。
                                 cx.stop_propagation();
-                                root.close_tab(pid.as_ref(), index, cx);
+                                if root.close_tab(pid.as_ref(), index, cx) {
+                                    root.focus_active_list(window, cx);
+                                }
                             }
                         }))
                         .child(icon_font::icon(
@@ -4971,12 +4981,13 @@ fn render_tab_bar(root: &mut RootView, pid: &str, cx: &mut Context<RootView>) ->
 fn render_toolbar(
     root: &mut RootView,
     pid: &str,
-    width: f32,
+    rect: Rect,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
     let pid_key = SharedString::from(pid);
     let panel = root.panel_for(pid);
     let view_mode = panel.view_mode;
+    let width = rect.width;
     let narrow = width < 520.;
     if width < 690. && panel.address.is_some() {
         return address_bar::standalone(root, pid, cx);
@@ -4984,7 +4995,6 @@ fn render_toolbar(
     let can_back = panel.can_go_back();
     let can_forward = panel.can_go_forward();
     let can_up = panel.can_go_up();
-    let can_split = root.pane_count() < bosun_core::MAX_PANES;
 
     let nav_button = |glyph: &'static str, id: &'static str, enabled: bool| {
         let label = match glyph {
@@ -5047,6 +5057,8 @@ fn render_toolbar(
                         id: &'static str,
                         direction: SplitDirection,
                         cx: &mut Context<RootView>| {
+        let blocked = root.split_block_reason(rect, direction);
+        let can_split = blocked.is_none();
         let color = if can_split { theme::icon_color() } else { theme::icon_disabled_color() };
         let mut button = div()
             .id(SharedString::from(format!("{id}-{pid}")))
@@ -5057,16 +5069,18 @@ fn render_toolbar(
             .items_center()
             .justify_center()
             .rounded(px(5.0))
-            .tooltip(toolbar_tip(label));
+            .tooltip(toolbar_tip(blocked.unwrap_or(label)));
         if can_split {
             button = button
                 .cursor_pointer()
                 .hover(|style| style.bg(theme::row_hover_background()))
                 .on_click(cx.listener({
                     let pid = pid_key.clone();
-                    move |root, _event: &ClickEvent, _window, cx| {
-                        // 上限（4 格）由 core 的 split 再拦一道，这里只是不给按钮可点的样子。
-                        root.split_pane(pid.as_ref(), direction, cx).ok();
+                    move |root, _event: &ClickEvent, window, cx| {
+                        match root.split_pane(pid.as_ref(), direction, cx) {
+                            Ok(()) => root.focus_active_list(window, cx),
+                            Err(reason) => root.show_toast(reason, crate::status_bar::ToastKind::Error, cx),
+                        }
                     }
                 }));
         }

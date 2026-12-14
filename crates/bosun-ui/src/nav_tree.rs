@@ -612,10 +612,16 @@ fn render_rows(root: &mut RootView, cx: &mut Context<RootView>, mode: RowsMode) 
         }
     }).size_full();
     let handle = scroll.0.borrow().base_handle.clone();
-    div().relative().flex_1().min_h(px(0.)).child(list).child(
+    div().id(SharedString::from(format!("{list_id}-viewport")))
+        .relative().flex_1().min_h(px(0.))
+        .on_scroll(cx.listener(move |root, _: &gpui::ScrollEvent, _, _| {
+            root.left.cancel_scroll_restore(scroll_key);
+        }))
+        .child(list).child(
         div().id(SharedString::from(format!("{list_id}-scrollbar"))).absolute()
             .top(px(0.)).right(px(0.)).bottom(px(0.)).w(px(8.))
             .on_mouse_down(MouseButton::Left, cx.listener(move |root, event: &gpui::MouseDownEvent, _, cx| {
+                root.left.cancel_scroll_restore(scroll_key);
                 let height = f32::from(handle.bounds().size.height);
                 let max = f32::from(handle.max_offset().y);
                 let offset = -f32::from(handle.offset().y);

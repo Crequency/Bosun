@@ -301,6 +301,7 @@ pub enum UiCommand {
         window_relative: bool,
         right: bool,
         middle: bool,
+        wheel_y: Option<f32>,
         drag: Option<Vec<[f32; 2]>>,
         x: f32,
         y: f32,
@@ -628,6 +629,7 @@ pub enum Request {
         right: bool,
         #[serde(default)]
         middle: bool,
+        wheel_y: Option<f32>,
         drag: Option<Vec<[f32; 2]>>,
         x: f32,
         y: f32,
@@ -1418,6 +1420,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
             window_relative,
             right,
             middle,
+            wheel_y,
             drag,
             x,
             y,
@@ -1429,6 +1432,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 window_relative,
                 right,
             middle,
+                wheel_y,
                 drag,
                 x,
                 y,
@@ -2099,6 +2103,7 @@ pub async fn pump(
                 window_relative,
                 right,
             middle,
+                wheel_y,
                 drag,
                 x,
                 y,
@@ -2114,6 +2119,14 @@ pub async fn pump(
                         let position = point(px(x), px(y));
                         let button = if middle { MouseButton::Middle } else if right { MouseButton::Right } else { MouseButton::Left };
                         let modifiers = gpui::Modifiers {control:ctrl, shift, ..Default::default()};
+                        if let Some(y) = wheel_y {
+                            window.dispatch_event(PlatformInput::Scroll(gpui::ScrollEvent {
+                                position, modifiers,
+                                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(y))),
+                                ..Default::default()
+                            }), app);
+                            return;
+                        }
                         for click_count in 1..=if double {2} else {1} {
                             window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
                                 button, position, modifiers, click_count, first_mouse:false,

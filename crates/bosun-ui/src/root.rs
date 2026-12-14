@@ -72,7 +72,9 @@ pub struct RootView {
     pub(crate) workspace_band: Option<file_panel::split_band::WorkspaceBand>,
     /// 中央区的分栏树（ADR 0006），叶子是窗格 id。
     layout: LayoutNode,
+    center_area: Option<Rect>,
     active_pane: String,
+    workspace_empty: bool,
     /// 左右侧栏 + 下栏的宽度/可见性/页签。
     pub(crate) shell: ShellLayout,
     /// 下栏"输出"页签的数据源：最近的状态消息，最新在末尾，最多保留 200 行。
@@ -279,10 +281,15 @@ impl RootView {
 
         // 左栏要在 session 被读走之前构造：它的视图来自 session.shell.left.view，
         // 侧车路径来自 session_file。驱动器查询在这里就开始后台跑，首帧就有数据。
-        let left = crate::left_sidebar::LeftSidebar::new(
+        let mut left = crate::left_sidebar::LeftSidebar::new(
             &session.shell.left.view,
             session_file.as_deref(),
         );
+        if let Some(panel) = panes.get(&active_pane) {
+            if left.tree.set_current(panel.location()) && !left.tree.current().is_empty() {
+                left.mark_reveal();
+            }
+        }
 
         // 外壳的「已落盘真值」要在 move 进结构体之前抄一份：宽度门未开时写盘用的就是它。
         let session_shell_saved = session.shell.clone();
@@ -306,7 +313,9 @@ impl RootView {
             scroll_drag: None,
             panes,
             layout: session.layout,
+            center_area: None,
             active_pane,
+            workspace_empty: session.workspace_empty,
             shell: session.shell,
             output: Vec::new(),
             palette: None,
@@ -1232,8 +1241,12 @@ impl RootView {
         // 活动窗格的位置变了（导航/后退/切页签）就同步树里的高亮与展开链。
         let location = self.active_panel().location().to_string();
         if self.left.tree.set_current(&location) {
-            // 展开了父链还不够：高亮行可能在视口外，下一帧把它滚进来。
-            self.left.mark_reveal();
+            // 虚拟位置和空工作区清除高亮，不预约滚动。
+            if self.left.tree.current().is_empty() {
+                self.left.cancel_scroll_restore("tree");
+            } else {
+                self.left.mark_reveal();
+            }
             cx.notify();
         }
         // 700ms 门到期：只靠 render 里的 tick 不行——空闲时 GPUI 不出帧，
@@ -1248,6 +1261,7 @@ impl RootView {
     }
 
     pub fn panel_metrics(&self) -> PanelMetrics {
+        if self.workspace_empty { return PanelMetrics::default(); }
         self.panel_for(&self.active_pane).metrics()
     }
 
@@ -1288,6 +1302,7 @@ impl RootView {
             layout: self.layout.clone(),
             panes,
             active_pane: self.active_pane.clone(),
+            workspace_empty: self.workspace_empty,
             shell,
         };
         if let Err(err) = session.save(&path) {
@@ -1393,7 +1408,7 @@ impl RootView {
     }
 
     pub(crate) fn pane_count(&self) -> usize {
-        self.layout.pane_count()
+        if self.workspace_empty { 0 } else { self.layout.pane_count() }
     }
 
     /// 点中某个窗格：它成为"导航/命令/页签快捷键"的作用对象。
@@ -1479,15 +1494,39 @@ impl RootView {
         }
     }
 
-    pub(crate) fn close_tab(&mut self, pid: &str, index: usize, cx: &mut Context<Self>) {
-        self.activate_pane(pid, cx);
-        if self.panel_mut_for(pid).close_tab(index, cx) {
+    pub(crate) fn close_tab(&mut self, pid: &str, index: usize, cx: &mut Context<Self>) -> bool {
+        if self.workspace_empty { return false; }
+        let Some(panel) = self.panes.get(pid) else { return false };
+        if index >= panel.tab_count() {
+            return false;
+        }
+        if panel.tab_count() == 1 {
+            if self.pane_count() > 1 {
+                return self.close_pane(pid, cx).is_ok();
+            }
+            self.begin_pointer_gesture();
+            self.active_panel_mut().reset_for_empty_workspace(cx);
+            self.workspace_empty = true;
+            self.left.cancel_scroll_restore("tree");
+            self.persist_after_action();
+            cx.notify();
+            return true;
+        }
+        let closed = self.panel_mut_for(pid).close_tab(index, cx);
+        if closed {
             self.dirty = true;
             cx.notify();
         }
+        closed
     }
 
     pub(crate) fn new_tab(&mut self, pid: &str, cx: &mut Context<Self>) {
+        if self.workspace_empty {
+            self.workspace_empty = false;
+            self.dirty = true;
+            cx.notify();
+            return;
+        }
         self.activate_pane(pid, cx);
         if self.panel_mut_for(pid).new_tab(cx) {
             self.dirty = true;
@@ -1530,6 +1569,23 @@ impl RootView {
         format!("p{}", self.panes.len() + 1)
     }
 
+    pub(crate) fn split_block_reason(&self, rect: Rect, direction: SplitDirection) -> Option<&'static str> {
+        if self.workspace_empty {
+            return Some("先打开一个标签页");
+        }
+        if self.pane_count() >= MAX_PANES {
+            return Some("已达到窗格数量上限");
+        }
+        // 留下能放下导航按钮和地址栏的宽度，与至少数行文件的高度。
+        if direction.is_horizontal() && rect.width < 2. * 200. + SPLITTER_SIZE {
+            Some("窗格宽度不足，无法左右分栏")
+        } else if !direction.is_horizontal() && rect.height < 2. * 124. + SPLITTER_SIZE {
+            Some("窗格高度不足，无法上下分栏")
+        } else {
+            None
+        }
+    }
+
     /// 切分：新窗格沿用被切分窗格的位置与视图，成为活动窗格（与 VSCode 的 split 一致）。
     pub fn split_pane(
         &mut self,
@@ -1537,8 +1593,13 @@ impl RootView {
         direction: SplitDirection,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        if self.pane_count() >= MAX_PANES {
-            return Err(format!("最多 {MAX_PANES} 个窗格"));
+        if let Some(rect) = self.center_area
+            .and_then(|area| self.layout.geometry(area).panes.into_iter().find(|pane| pane.pane == pid))
+            .map(|pane| pane.rect)
+        {
+            if let Some(reason) = self.split_block_reason(rect, direction) {
+                return Err(reason.to_string());
+            }
         }
         let source = self
             .panes
@@ -1576,16 +1637,15 @@ impl RootView {
         if self.pane_count() <= 1 {
             return Err("至少要保留一个窗格".to_string());
         }
-        self.layout.close(pid)?;
+        let neighbor = self.layout.close(pid)?;
         self.pane_drag = None;
-        let _ = self.panes.remove(pid);
+        self.begin_pointer_gesture();
+        if matches!(&self.scroll_drag, Some(ScrollDrag::Pane(pane)) if pane == pid) {
+            self.finish_scroll_drag(cx);
+        }
+        self.panes.remove(pid);
         if self.active_pane == pid {
-            self.active_pane = self
-                .layout
-                .leaves()
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "p1".to_string());
+            self.active_pane = neighbor;
         }
         self.dirty = true;
         self.save_session();
@@ -2054,6 +2114,7 @@ impl RootView {
     /// 这里先落一次 filter_focused 再 notify：state 探针在下一帧之前就可能被读，
     /// 不能只等 render_pane 那一帧把标记补上。
     fn focus_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace_empty { return; }
         let pid = self.active_pane.clone();
         let focus = self.panel_for(&pid).list_focus.clone();
         window.focus(&focus, cx);
@@ -2589,7 +2650,8 @@ impl RootView {
         };
         let mut result = if let Some(location) = entry.id.strip_prefix("goto:") {
             let location = location.to_string();
-            let location_value = self.active_panel_mut().navigate(&location, cx)?;
+            let opened = self.open_location_tab(&location, true, cx)?;
+            let location_value = &opened["location"];
             json!({ "command": "goto", "location": location_value })
         } else {
             self.run_command(&entry.id, cx)?
@@ -2630,13 +2692,15 @@ impl RootView {
                 Ok(json!({ "command": id, "paneCount": self.pane_count() }))
             }
             "tab.new" => {
-                self.active_panel_mut().new_tab(cx);
+                self.new_tab(&active, cx);
                 Ok(json!({ "command": id, "tabCount": self.active_panel().tab_count() }))
             }
             "tab.close" => {
                 let index = self.active_panel().active_tab_index();
-                self.active_panel_mut().close_tab(index, cx);
-                Ok(json!({ "command": id, "tabCount": self.active_panel().tab_count() }))
+                if !self.close_tab(&active, index, cx) {
+                    return Err("没有打开的标签页".to_string());
+                }
+                Ok(json!({ "command": id, "tabCount": if self.workspace_empty { 0 } else { self.active_panel().tab_count() }, "paneCount": self.pane_count() }))
             }
             "tab.next" => {
                 self.active_panel_mut().next_tab(cx);
@@ -2720,7 +2784,7 @@ impl RootView {
 
     pub fn probe_navigate(&mut self, target: &str, cx: &mut Context<Self>) -> Result<Value, String> {
         let started = Instant::now();
-        let location = self.active_panel_mut().navigate(target, cx)?;
+        let location = self.open_location_tab(target, true, cx)?["location"].clone();
         self.persist_after_action();
         let panel = self.active_panel();
         Ok(json!({
@@ -3340,6 +3404,7 @@ impl RootView {
 
     /// 状态栏中段的路径：fs 页签去掉 scheme 前缀，虚拟位置给页面名。
     fn status_path(&self) -> SharedString {
+        if self.workspace_empty { return "".into(); }
         let location = self.active_panel().location();
         let text = match location_kind(location) {
             "fs" => location.strip_prefix("fs:").unwrap_or(location).to_string(),
@@ -3351,6 +3416,7 @@ impl RootView {
     }
 
     fn status_summary(&self) -> SharedString {
+        if self.workspace_empty { return "".into(); }
         let panel = self.active_panel();
         if !panel.location().starts_with("fs:") {
             return format!("{} 个窗格", self.panes.len()).into();
@@ -3402,12 +3468,12 @@ impl RootView {
                     .map(|(_, label)| *label)
                     .unwrap_or("输出"),
             },
-            "paneCount": self.layout.pane_count(),
-            "tabCount": self.active_panel().tab_count(),
-            "activeTab": self.active_panel().active_tab_index(),
-            "totalTabCount": self.panes.values().map(|panel| panel.tab_count()).sum::<usize>(),
-            "activePane": self.active_pane,
-            "layout": serde_json::to_value(&self.layout).unwrap_or(Value::Null),
+            "paneCount": self.pane_count(),
+            "tabCount": if self.workspace_empty { 0 } else { self.active_panel().tab_count() },
+            "activeTab": if self.workspace_empty { None } else { Some(self.active_panel().active_tab_index()) },
+            "totalTabCount": if self.workspace_empty { 0 } else { self.panes.values().map(|panel| panel.tab_count()).sum::<usize>() },
+            "activePane": if self.workspace_empty { None } else { Some(&self.active_pane) },
+            "layout": if self.workspace_empty { Value::Null } else { serde_json::to_value(&self.layout).unwrap_or(Value::Null) },
         })
     }
 
@@ -3425,12 +3491,14 @@ impl RootView {
     ) -> Result<Value, String> {
         let started = Instant::now();
         let pid = self.active_pane.clone();
+        let reuse = reuse || self.workspace_empty;
         let panel = self.panel_mut_for(&pid);
         let uri = if reuse {
             panel.navigate(target, cx)?
         } else {
             panel.new_tab_at(target, cx)?
         };
+        self.workspace_empty = false;
         self.dirty = true;
         cx.notify();
         Ok(json!({
@@ -3884,9 +3952,9 @@ impl RootView {
             ("h" | "v", false, true, true) => {
                 let pid = self.active_pane.clone();
                 let direction = if key == "h" { SplitDirection::Horizontal } else { SplitDirection::Vertical };
-                if let Err(err) = self.split_pane(&pid, direction, cx) {
-                    eprintln!("[bosun] {err}");
-                    cx.notify();
+                match self.split_pane(&pid, direction, cx) {
+                    Ok(()) => self.focus_active_list(window, cx),
+                    Err(err) => self.show_toast(err, crate::status_bar::ToastKind::Error, cx),
                 }
             }
             ("b", true, false, true) => toggle(self, ShellTarget::Right, cx),
@@ -3902,12 +3970,12 @@ impl RootView {
             }
             ("w", true, true, _) => {
                 let pid = self.active_pane.clone();
-                self.close_pane(&pid, cx).ok();
+                if self.close_pane(&pid, cx).is_ok() { self.focus_active_list(window, cx); }
             }
             ("w", true, false, _) => {
                 let pid = self.active_pane.clone();
                 let index = self.panel_for(&pid).active_tab_index();
-                self.close_tab(&pid, index, cx);
+                if self.close_tab(&pid, index, cx) { self.focus_active_list(window, cx); }
             }
             // Ctrl+Shift+Tab = 反向切页签（Ctrl+Tab 走下一个）。
             ("tab", true, true, _) => {
@@ -3920,6 +3988,9 @@ impl RootView {
             }
             // Ctrl+F：Qt 的 StandardKey.Find 把焦点交给过滤框。
             ("f", true, false, false) => self.focus_filter(window, cx),
+            ("l", true, false, false) if self.workspace_empty => {
+                self.open_palette(PaletteMode::Goto, None, window, cx);
+            }
             ("l", true, false, false) => self.active_panel_mut().edit_address(window, cx),
             // Ctrl+Shift+N：新建文件夹（走 file_ops 队列，与右键菜单同一个引擎）。
             ("n", true, true, false) => {
@@ -3959,7 +4030,14 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.center_area = Some(area);
         let geometry = self.layout.geometry(area);
+        if self.workspace_empty {
+            return div().id("empty-workspace").size_full()
+                .track_focus(&self.active_panel().list_focus)
+                .bg(theme::panel_background(self.mica()))
+                .into_any_element();
+        }
         let mut layer = div()
             .id("pane-layer")
             // Mica 只合成一次。各叶子和分隔条重复涂半透明背景会产生深浅接缝。

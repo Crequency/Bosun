@@ -57,9 +57,6 @@ pub struct LeftSidebar {
     scroll: BTreeMap<String, UniformListScrollHandle>,
     /// 待应用的滚动偏移（重启恢复用；应用一次就清掉）。
     pending_scroll: BTreeMap<String, f32>,
-    /// 首帧只量内容，后续帧才 set_offset：同一帧里 max_offset 还是 0，
-    /// 直接设偏移会被夹回顶部（M1 的滚动恢复踩过同一个坑）。
-    scroll_armed: bool,
     /// 右键菜单延后一帧再弹（与 file_panel 同一做法，见那边的注释）。
     pub(crate) pending_menu: Option<(String, Option<(i32, i32)>)>,
     /// 当前目录刚变：等它在树里出现就滚过去（否则高亮在视口外，等于没高亮）。
@@ -101,7 +98,6 @@ impl LeftSidebar {
             drives_gen: u64::MAX,
             scroll: BTreeMap::new(),
             pending_scroll: sidecar.scroll,
-            scroll_armed: false,
             pending_menu: None,
             reveal_pending: false,
             suppress_reveal,
@@ -139,25 +135,34 @@ impl LeftSidebar {
             .collect()
     }
 
-    /// 渲染前应用一次待恢复的滚动位置（每帧最多一次）。
+    /// 列表完成第一次布局后消费恢复值。重复 set_offset 会覆盖用户滚轮和拖动。
     pub fn apply_pending_scroll(&mut self, view: &str) {
-        if !self.scroll_armed {
-            // 首帧只认"内容量出来了"，不改偏移。
-            self.scroll_armed = true;
-            return;
-        }
-        let Some(offset) = self.pending_scroll.get(view).copied() else {
-            return;
-        };
-        if offset <= 0.0 {
-            return;
-        }
+        let Some(&offset) = self.pending_scroll.get(view) else { return };
         let handle = self.scroll_for(view);
-        handle
-            .0
-            .borrow()
-            .base_handle
-            .set_offset(point(px(0.0), px(-offset)));
+        let layout = handle.0.borrow();
+        let Some(measured) = layout.last_item_size else { return };
+        if view == "tree" {
+            let expected = self.nav_visible_rows() as f32 * crate::nav_tree::NAV_ROW_HEIGHT;
+            if f32::from(measured.contents.height) < expected {
+                return;
+            }
+        }
+        let max = f32::from(layout.base_handle.max_offset().y).max(0.);
+        if offset > max && (self.tree.busy() || !self.drives_queried()) {
+            return;
+        }
+        self.pending_scroll.remove(view);
+        layout.base_handle.set_offset(point(px(0.), px(-offset.clamp(0., max))));
+    }
+
+    pub(crate) fn cancel_scroll_restore(&mut self, view: &str) {
+        self.pending_scroll.remove(view);
+        if view == "tree" {
+            self.reveal_pending = false;
+        }
+        if let Some(handle) = self.scroll.get(view) {
+            handle.0.borrow_mut().deferred_scroll_to_item = None;
+        }
     }
 
     /// 驱动器数据到过没有（空数组有两种含义，界面要分开说）。
@@ -201,7 +206,7 @@ impl LeftSidebar {
         }
         // 待恢复的滚动位置要到"第二帧"才落得上（首帧列表还没量出高度），而空闲时
         // 窗口不一定再出一帧 —— 这里主动催帧，催到 pending_scroll 落完为止。
-        if !self.pending_scroll.is_empty() {
+        if self.pending_scroll.contains_key(self.view.as_str()) {
             cx.notify();
         }
         if changed {
@@ -241,7 +246,7 @@ impl LeftSidebar {
         };
         let mut scroll = BTreeMap::new();
         for view in VIEWS {
-            let offset = self.scroll_offset_of(view);
+            let offset = self.pending_scroll.get(view).copied().unwrap_or_else(|| self.scroll_offset_of(view));
             if offset > 0.0 {
                 scroll.insert(view.to_string(), offset);
             }

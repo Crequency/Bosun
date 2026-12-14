@@ -5,13 +5,14 @@
 //! 直接覆盖，不需要真的开窗口。
 //!
 //! 两个硬约束来自 Qt 线（v0.3.1）：
-//! - 同屏最多 4 个窗格，超过就不再切分（MAX_PANES）；
+//! - 窗格数量由 MAX_PANES 限制；界面另按剩余空间决定能否继续切分；
 //! - 分隔条占 6 DIP：默认 SplitView 给的 1~2 DIP 鼠标抓不住。
 
 use serde::{Deserialize, Serialize};
 
 /// 同屏窗格上限（与 Qt 版一致）。
-pub const MAX_PANES: usize = 4;
+/// 会话恢复与每窗格后台资源的上限。
+pub const MAX_PANES: usize = 16;
 /// 单侧最小比例：再小就点不中窗格，也让分隔条互相压住。
 pub const MIN_RATIO: f32 = 0.15;
 /// 分隔条宽度（逻辑像素）。
@@ -180,36 +181,39 @@ impl LayoutNode {
     /// 关闭一个窗格：它的空间并入兄弟节点。
     ///
     /// 只剩一个窗格时拒绝（每个窗格恒有内容，关掉最后一个等于关窗口，不是布局操作）。
-    pub fn close(&mut self, pane: &str) -> Result<(), String> {
+    pub fn close(&mut self, pane: &str) -> Result<String, String> {
         if self.pane_count() <= 1 {
             return Err("至少要保留一个窗格".to_string());
         }
-        if !self.contains(pane) {
-            return Err(format!("窗格不存在：{pane}"));
-        }
-        self.close_inner(pane);
-        Ok(())
+        self.close_inner(pane).ok_or_else(|| format!("窗格不存在：{pane}"))
     }
 
-    fn close_inner(&mut self, target: &str) {
+    fn edge_leaf(&self, trailing: bool) -> &str {
+        match self {
+            Self::Leaf { pane } => pane,
+            Self::Split { first, second, .. } => {
+                if trailing { second } else { first }.edge_leaf(trailing)
+            }
+        }
+    }
+
+    fn close_inner(&mut self, target: &str) -> Option<String> {
         let Self::Split { first, second, .. } = self else {
-            return;
+            return None;
         };
-        let first_is_target =
-            matches!(**first, Self::Leaf { ref pane } if pane.as_str() == target);
-        let second_is_target =
-            matches!(**second, Self::Leaf { ref pane } if pane.as_str() == target);
-        if first_is_target {
-            // 兄弟节点上提：直接把第二个子树搬到本节点的位置。
-            *self = std::mem::replace(second.as_mut(), Self::Leaf { pane: String::new() });
-            return;
-        }
-        if second_is_target {
-            *self = std::mem::replace(first.as_mut(), Self::Leaf { pane: String::new() });
-            return;
-        }
-        first.close_inner(target);
-        second.close_inner(target);
+        let first_is_target = matches!(**first, Self::Leaf { ref pane } if pane == target);
+        let second_is_target = matches!(**second, Self::Leaf { ref pane } if pane == target);
+        let (sibling, trailing) = if first_is_target {
+            (second, false)
+        } else if second_is_target {
+            (first, true)
+        } else {
+            return first.close_inner(target).or_else(|| second.close_inner(target));
+        };
+        // 把同一分隔条另一侧上提，并返回离原窗格最近的树边界。
+        let neighbor = sibling.edge_leaf(trailing).to_owned();
+        *self = std::mem::replace(sibling.as_mut(), Self::single(""));
+        Some(neighbor)
     }
 
     /// 分隔条数量 = 内部节点数（DFS 顺序，与 geometry().splitters 对齐）。
@@ -635,21 +639,22 @@ mod tests {
         assert_eq!(tree.split_count(), 1);
         tree.split("p2", SplitDirection::Vertical, "p3").unwrap();
         assert_eq!(tree.leaves(), vec!["p1", "p2", "p3"]);
-        tree.close("p2").unwrap();
+        assert_eq!(tree.close("p2").unwrap(), "p3");
         assert_eq!(tree.leaves(), vec!["p1", "p3"]);
-        tree.close("p3").unwrap();
+        assert_eq!(tree.close("p3").unwrap(), "p1");
         assert_eq!(tree, LayoutNode::single("p1"));
         assert!(tree.close("p1").is_err());
     }
 
     #[test]
-    fn four_pane_cap_and_ratio_clamp() {
+    fn additional_panes_and_ratio_clamp() {
         let mut tree = LayoutNode::single("p1");
-        for (target, next) in [("p1", "p2"), ("p2", "p3"), ("p3", "p4")] {
-            tree.split(target, SplitDirection::Horizontal, next).unwrap();
+        for index in 1..MAX_PANES {
+            tree.split(&format!("p{index}"), SplitDirection::Horizontal, &format!("p{}", index + 1)).unwrap();
         }
         assert_eq!(tree.pane_count(), MAX_PANES);
-        assert!(tree.split("p4", SplitDirection::Horizontal, "p5").is_err());
+        assert!(tree.split("p1", SplitDirection::Horizontal, "overflow").is_err());
+        assert_eq!(tree.close(&format!("p{MAX_PANES}")).unwrap(), format!("p{}", MAX_PANES - 1));
         tree.set_ratio(0, 0.9);
         assert_eq!(tree.ratio_at(0), Some(1.0 - MIN_RATIO));
         tree.set_ratio(0, f32::NAN);
