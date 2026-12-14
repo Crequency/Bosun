@@ -293,6 +293,9 @@ fn icon(job: &IconJob) -> Option<IconBitmap> {
             flags,
         )
     } != 0;
+    if job.custom_folder_only && !indexed {
+        return None;
+    }
     if indexed {
         if job.custom_folder_only {
             let ordinary = wide("bosun-folder");
@@ -300,7 +303,7 @@ fn icon(job: &IconJob) -> Option<IconBitmap> {
             let loaded = unsafe { SHGetFileInfoW(PCWSTR(ordinary.as_ptr()), FILE_ATTRIBUTE_DIRECTORY,
                 Some(&mut default), std::mem::size_of::<SHFILEINFOW>() as u32,
                 SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES) } != 0;
-            if loaded && default.iIcon == info.iIcon { return None; }
+            if !loaded || default.iIcon == info.iIcon { return None; }
         }
         if let Some(hicon) = image_list_icon(info.iIcon, job.pixels) {
             let bitmap = hicon_bitmap(hicon, job.pixels);

@@ -4275,10 +4275,11 @@ fn render_virtual_pane(
     pid: &str,
     rect: Rect,
     location: &str,
+    scale: f32,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
     let pid_key = SharedString::from(pid);
-    let tab_bar = render_tab_bar(root, pid, cx);
+    let tab_bar = render_tab_bar(root, pid, scale, cx);
     let address = root.panel_for(pid).address.as_ref()
         .map(|_| address_bar::standalone(root, pid, cx));
     let body = if location.starts_with("thispc:") {
@@ -4335,7 +4336,7 @@ pub fn render_pane(
     if let Ok(Location::ThisPc | Location::RecycleBin | Location::Preview(_) | Location::GitDiff(_)) = Location::parse(&location) {
         let _ = active;
         let _ = window;
-        return render_virtual_pane(root, pid, rect, &location, cx);
+        return render_virtual_pane(root, pid, rect, &location, window.scale_factor(), cx);
     }
 
     let mica = root.mica();
@@ -4390,7 +4391,7 @@ pub fn render_pane(
     let sort_spec = root.panel_for(pid).model.sort_spec();
     let row_count = root.panel_for(pid).model.row_count();
     let loading = root.panel_for(pid).loader.as_ref().is_some_and(|loader| loader.replacement.is_none());
-    let tab_bar = render_tab_bar(root, pid, cx);
+    let tab_bar = render_tab_bar(root, pid, scale, cx);
     let toolbar = render_toolbar(root, pid, rect, cx);
     let panel = root.panel_mut_for(pid);
     let can_search = panel.path.is_some() && panel.confirm_delete.is_none() && panel.rename_box.is_none();
@@ -4898,7 +4899,7 @@ impl gpui::Render for TabDragPreview {
     }
 }
 
-fn render_tab_bar(root: &mut RootView, pid: &str, cx: &mut Context<RootView>) -> AnyElement {
+fn render_tab_bar(root: &mut RootView, pid: &str, scale: f32, cx: &mut Context<RootView>) -> AnyElement {
     let entries = root.panel_for(pid).tab_entries();
     let pid_key = SharedString::from(pid);
 
@@ -4929,7 +4930,15 @@ fn render_tab_bar(root: &mut RootView, pid: &str, cx: &mut Context<RootView>) ->
         } else {
             "folder"
         };
+        let folder = match Location::parse(location) {
+            Ok(Location::Fs(path)) => root.left.shell_nav_icons.folder_icon(&path.to_string_lossy(), scale),
+            _ => None,
+        };
         let active = active_tab && root.is_active_pane(pid);
+        let icon = div().w(px(16.0)).h(px(16.0)).flex_shrink_0().child(match folder {
+            Some(image) => file_icons::icon_element(image, 16.0),
+            None => icon_font::icon(glyph, 16.0, if active { theme::accent() } else { theme::icon_color() }),
+        });
         bar = bar.child(
             div()
                 .id(SharedString::from(format!("tab-{pid}-{index}")))
@@ -4976,11 +4985,7 @@ fn render_tab_bar(root: &mut RootView, pid: &str, cx: &mut Context<RootView>) ->
                         }
                     }),
                 )
-                .child(icon_font::icon(
-                    glyph,
-                    16.0,
-                    if active { theme::accent() } else { theme::icon_color() },
-                ))
+                .child(icon)
                 .child(
                     div()
                         .flex_1()
