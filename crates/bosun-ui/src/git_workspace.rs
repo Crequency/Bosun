@@ -56,6 +56,7 @@ struct Operation {
 
 pub(crate) struct Workspace {
     source: Option<Source>,
+    source_since: Instant,
     resolved: Option<Source>,
     result: Option<ResultState>,
     running: Option<(Source, Receiver<Checked>)>,
@@ -80,6 +81,7 @@ impl Workspace {
         let observer = cx.observe(&message, |_, _, cx| cx.notify());
         Self {
             source: None,
+            source_since: Instant::now(),
             resolved: None,
             result: None,
             running: None,
@@ -132,10 +134,16 @@ impl Workspace {
         self.result.as_ref()?.as_ref().ok()?.as_ref()
     }
 
-    pub(crate) fn poll(&mut self, source: Option<Source>, cx: &mut Context<RootView>) -> bool {
+    pub(crate) fn poll(
+        &mut self,
+        source: Option<Source>,
+        visible: bool,
+        cx: &mut Context<RootView>,
+    ) -> bool {
         let mut changed = self.source != source;
         if changed {
             self.source = source;
+            self.source_since = Instant::now();
             if self.source.is_none() {
                 self.resolved = None;
             }
@@ -213,7 +221,10 @@ impl Workspace {
                 let due = self
                     .last_refresh
                     .is_none_or(|start| start.elapsed() >= Duration::from_secs(5));
-                if resolve_only || due || self.force_refresh {
+                // Warm each stable location once. Periodic status polling is only
+                // needed while the workspace is on screen.
+                let settled = visible || self.source_since.elapsed() >= Duration::from_millis(400);
+                if settled && (resolve_only || self.force_refresh || (visible && due)) {
                     let existing = self.repository().map(|status| status.root.clone());
                     let job = source.clone();
                     let (send, receive) = mpsc::channel();
@@ -460,7 +471,7 @@ pub(crate) fn render(root: &RootView, cx: &mut Context<RootView>) -> AnyElement 
             root.git_workspace.force_refresh = true;
             let source = root.git_source();
             root.git_workspace.history.refresh();
-            root.git_workspace.poll(source, cx);
+            root.git_workspace.poll(source, true, cx);
             cx.notify();
         }))
         .child(icon_font::icon("refresh", 14., theme::icon_color()));

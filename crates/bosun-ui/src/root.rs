@@ -156,6 +156,7 @@ pub struct RootView {
     pub(crate) preview: Option<WebViewHost>,
     viewers: std::collections::BTreeMap<(String, String), WebViewHost>,
     viewer_spare: Option<WebViewHost>,
+    tool_warmup_pending: bool,
     directory_watch: crate::directory_watch::DirectoryWatch,
     /// 探针显式销毁后挂起自动重建：否则下一帧 render 会立刻把预览面重新创建回来，
     /// "销毁"就永远观察不到（第一次实测就是这样：destroy 返回时新实例已经在加载了）。
@@ -279,6 +280,14 @@ impl RootView {
         })
         .detach();
 
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(750)).await;
+            let _ = this.update(cx, |root, cx| {
+                root.tool_warmup_pending = true;
+                cx.notify();
+            });
+        }).detach();
+
         let (directory_watch, mut file_events) = crate::directory_watch::DirectoryWatch::new();
         cx.spawn(async move |this, cx| {
             use futures::StreamExt;
@@ -377,6 +386,7 @@ impl RootView {
             preview: None,
             viewers: Default::default(),
             viewer_spare: None,
+            tool_warmup_pending: false,
             directory_watch,
             preview_suspended: false,
             preview_ready: false,
@@ -457,14 +467,8 @@ impl RootView {
 
     /// 每帧把几何、可见性、白名单、选择集推给 WebView 线程，并执行空闲销毁。
     ///
-    /// 生命周期（M4-C）：
-    /// - 面板收起（右栏切走 / 折叠）→ 立即销毁，展开时自动重建；
-    /// - 可见但 5 分钟没有活动 → 销毁；被覆盖层压住 / 窗口最小化 1 分钟 → 销毁；
-    /// - 销毁后**挂起自动重建**，直到出现新的预览需求（选择集变化 / 面板重新可见 /
-    ///   探针显式要求），重建的第一帧把最近一次选择集重放给页面。
-    ///
-    /// 为什么销毁后要挂起：否则下一帧 render 立刻把它建回来，"空闲销毁"既省不了内存，
-    /// 探针也永远观察不到销毁状态（spike 实测过）。
+    /// 保留最近打开的宿主，以便切回预览时直接复用。隐藏超过一分钟或
+    /// 可见且五分钟没有活动时释放，直到选择变化或工具窗格再次打开。
     fn sync_preview(
         &mut self,
         window: &mut Window,
@@ -580,26 +584,20 @@ impl RootView {
             }
         }
 
-        // 4) 不可见状态机：面板收起立刻销毁；最小化/被覆盖只隐藏并起 1 分钟计时。
-        if !active {
-            self.preview_off_since = None;
-            self.preview_was_active = false;
-            if let Some(mut host) = self.preview.take() {
-                host.destroy();
-            }
-            return;
-        }
+        let warmup = std::mem::take(&mut self.tool_warmup_pending);
         if visible {
             self.preview_off_since = None;
-        } else if self.preview_off_since.is_none() {
-            self.preview_off_since = Some(now);
+        } else {
+            self.preview_off_since.get_or_insert(now);
+            if let Some(host) = self.preview.as_mut() {
+                host.sync(rect, scale, false);
+            }
         }
-        if !self.preview_was_active {
-            // 面板从收起变成可见：这就是"重新需要预览"。
+        if active && !self.preview_was_active {
             self.preview_await_activity = false;
             self.preview_last_activity = now;
         }
-        self.preview_was_active = true;
+        self.preview_was_active = active;
 
         // 5) 空闲销毁。可见看"无活动 5 分钟"，不可见看"不可见 1 分钟"。
         let (idle_for, limit, reason) = match (visible, self.preview_off_since) {
@@ -620,11 +618,16 @@ impl RootView {
         }
 
         // 6) 挂起中不重建（探针 destroy / 空闲销毁之后都停在这里）。
-        if self.preview_suspended || self.preview_await_activity {
+        if self.preview_suspended || self.preview_await_activity
+            || (!visible && !(warmup && !minimized && !covered))
+        {
             return;
         }
 
         // 7) 重建 / 几何 / 白名单 / 选择集。
+        if self.preview.as_ref().is_some_and(|host| !host.is_alive()) {
+            self.preview = None;
+        }
         if self.preview.is_none() {
             let Some(hwnd) = bosun_win::host_window::hwnd_of(window) else {
                 return;
@@ -636,14 +639,15 @@ impl RootView {
                 viewer_path: None,
                 diff: None,
             };
-            self.preview = Some(WebViewHost::spawn(hwnd, rect, scale, config));
+            let initial_rect = if visible { rect } else { RectPx::default() };
+            self.preview = Some(WebViewHost::spawn(hwnd, initial_rect, scale, config));
             // 新宿主手里没有任何选择集：下一次必然重放。
             self.preview_pushed_revision = 0;
         }
         let roots = self.preview_allowed_roots();
         let escape = match self.preview.as_mut() {
             Some(host) => {
-                host.sync(rect, scale, true);
+                host.sync(rect, scale, visible);
                 host.set_allowed_roots(roots);
                 if self.preview_pushed_revision != self.preview_revision {
                     host.set_selection(
@@ -1378,7 +1382,15 @@ impl RootView {
 
     /// 每个窗格一条轮询：返回是否有任何一个还在忙（决定下一次轮询间隔）。
     pub(crate) fn git_source(&self) -> Option<crate::git_workspace::Source> {
-        if self.workspace_empty || !self.shell.right.visible || self.shell.right.view != "git" {
+        self.git_tool_visible().then(|| self.git_candidate()).flatten()
+    }
+
+    fn git_tool_visible(&self) -> bool {
+        self.shell.right.visible && self.shell.right.view == "git"
+    }
+
+    fn git_candidate(&self) -> Option<crate::git_workspace::Source> {
+        if self.workspace_empty {
             return None;
         }
         crate::git_workspace::Source::for_location(self.active_panel().location())
@@ -1514,8 +1526,9 @@ impl RootView {
         }
         // 左栏：导航树的后台枚举与驱动器快照在这里落地。
         self.left.poll(cx);
-        let git_source = self.git_source();
-        if self.git_workspace.poll(git_source, cx) {
+        let git_source = self.git_candidate();
+        let git_visible = self.git_tool_visible();
+        if self.git_workspace.poll(git_source, git_visible, cx) {
             cx.notify();
         }
         if self.palette.as_mut().is_some_and(Palette::poll_search) {
@@ -1529,6 +1542,14 @@ impl RootView {
             cx.notify();
         }
         if self.viewers.values().any(WebViewHost::has_unhandled_activity) {
+            cx.notify();
+        }
+        if self.preview.is_some()
+            && self.preview_off_since.map_or_else(
+                || self.preview_last_activity.elapsed() >= PREVIEW_VISIBLE_IDLE,
+                |since| since.elapsed() >= PREVIEW_HIDDEN_IDLE,
+            )
+        {
             cx.notify();
         }
         if preview_ready != self.preview_ready {
@@ -2048,6 +2069,10 @@ impl RootView {
             self.shell.right.view = tool.to_string();
             self.shell.right.visible = true;
             self.output.push("右侧栏：展开".to_string());
+        }
+        if self.git_tool_visible() {
+            let source = self.git_candidate();
+            self.git_workspace.poll(source, true, cx);
         }
         self.dirty = true;
         cx.notify();
