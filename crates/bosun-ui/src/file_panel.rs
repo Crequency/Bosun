@@ -4402,11 +4402,33 @@ fn render_virtual_pane(
     let body = if location.starts_with("thispc:") {
         crate::this_pc_view::render(root, pid, cx)
     } else if location.starts_with("preview:") || location.starts_with("git-diff:") {
-        let body = div().flex_1().flex().items_center().justify_center();
-        if root.viewer_ready(pid, location) {
-            body.into_any_element()
+        if let Some(text) = root.viewer_initial_text(pid, location) {
+            let title = tab_title(location);
+            let path = location.strip_prefix("preview:").unwrap_or(location);
+            div().flex_1().min_h(px(0.)).flex().flex_col()
+                .child(
+                    div().h(px(50.)).px(px(12.)).flex_shrink_0().flex().flex_col().justify_center()
+                        .border_b_1().border_color(theme::divider())
+                        .child(div().text_size(px(13.)).text_color(theme::text_primary())
+                            .whitespace_nowrap().overflow_hidden().text_ellipsis().child(title))
+                        .child(div().text_size(px(11.)).text_color(theme::text_tertiary())
+                            .whitespace_nowrap().overflow_hidden().text_ellipsis().child(path.to_owned())),
+                )
+                .child(
+                    div().id(SharedString::from(format!("opening-text-{pid}")))
+                        .flex_1().min_h(px(0.)).overflow_y_scroll().px(px(12.)).pt(px(8.))
+                        .font_family("Consolas").text_size(px(14.)).line_height(px(20.))
+                        .text_color(theme::text_primary()).whitespace_nowrap()
+                        .child(SharedString::from(text)),
+                )
+                .into_any_element()
         } else {
-            body.text_color(theme::text_tertiary()).child("正在加载预览…").into_any_element()
+            let body = div().flex_1().flex().items_center().justify_center();
+            if root.viewer_ready(pid, location) {
+                body.into_any_element()
+            } else {
+                body.text_color(theme::text_tertiary()).child("正在加载预览…").into_any_element()
+            }
         }
     } else {
         crate::recycle_view::render(root, cx)

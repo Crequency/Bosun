@@ -151,6 +151,7 @@ function loadMonaco() {
       require.config({ paths: { vs: new URL("/app/monaco/vs", location.origin).href } });
       require(["vs/editor/editor.main"], () => {
         defineEditorThemes(window.monaco);
+        post("monacoReady");
         resolve(window.monaco);
       }, reject);
     };
@@ -217,6 +218,7 @@ async function renderText() {
       fontSize: 14, padding: { top: 8 }, minimap: { enabled: false },
       scrollBeyondLastLine: false, renderWhitespace: "selection",
     });
+    editor.render();
     baseline = model.getAlternativeVersionId();
     model.onDidChangeContent(() => {
       if (applyingDiskText) return;
@@ -438,6 +440,7 @@ async function boot(preserveEditor = false) {
     loading = false;
     header.inert = false;
     stage.inert = false;
+    post("viewerContentReady");
     if (restoreFocus && document.hasFocus()) editor?.focus();
     refreshFromDisk();
   }

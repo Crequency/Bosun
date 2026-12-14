@@ -139,6 +139,11 @@ impl RectPx {
         }
     }
 
+    /// Keep the controller active and laid out while its window is clipped by the parent.
+    pub fn parked(self) -> Self {
+        Self { x: -self.width, y: -self.height, ..self }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.width <= 0 || self.height <= 0
     }
@@ -180,6 +185,8 @@ pub struct Stats {
     pub nav_error: String,
     pub msg_count: u64,
     pub page_ready: bool,
+    pub monaco_ready: bool,
+    pub viewer_content_ready: bool,
     pub focus_probe: String,
     pub last_msg: String,
     pub host_post_count: u64,
@@ -247,6 +254,7 @@ struct Resources {
     viewer_path: Option<PathBuf>,
     diff: Option<bosun_core::location::GitDiff>,
     document: Option<viewer::Document>,
+    initial_text: Option<Arc<str>>,
     editor_dirty: bool,
     editor_reply: Option<String>,
     roots: Vec<String>,
@@ -394,6 +402,31 @@ impl WebViewHost {
 
     pub fn host_hwnd(&self) -> isize {
         self.host_hwnd
+    }
+
+    pub fn monaco_ready(&self) -> bool {
+        self.stats.lock().is_ok_and(|stats| stats.monaco_ready)
+    }
+
+    pub fn viewer_content_ready(&self) -> bool {
+        self.stats.lock().is_ok_and(|stats| stats.viewer_content_ready)
+    }
+
+    pub fn initial_text(&self) -> Option<Arc<str>> {
+        self.resources.lock().ok()?.initial_text.clone()
+    }
+
+    pub fn initial_text_task(&self, path: PathBuf) -> impl FnOnce() + Send + 'static {
+        let resources = self.resources.clone();
+        let stats = self.stats.clone();
+        move || {
+            let Some(text) = viewer::initial_text(&path).filter(|text| !text.is_empty()) else { return };
+            if let Ok(mut resources) = resources.lock() {
+                if stats.lock().is_ok_and(|stats| !stats.viewer_content_ready) {
+                    resources.initial_text = Some(Arc::from(text));
+                }
+            }
+        }
     }
 
     pub fn is_ready(&self) -> bool {
@@ -1377,6 +1410,19 @@ fn register_handlers(
                 }
             }
             match kind {
+                "monacoReady" if central => {
+                    if let Ok(mut stats) = stats_for_msg.lock() {
+                        stats.monaco_ready = true;
+                    }
+                }
+                "viewerContentReady" if central => {
+                    if let Ok(mut stats) = stats_for_msg.lock() {
+                        stats.viewer_content_ready = true;
+                    }
+                    if let Ok(mut state) = resources_for_msg.lock() {
+                        state.initial_text = None;
+                    }
+                }
                 "editorDirty" => {
                     if let Ok(mut state) = resources_for_msg.lock() {
                         state.editor_dirty = value["dirty"].as_bool().unwrap_or(false);

@@ -70,36 +70,8 @@ pub fn warms_editor(path: &Path) -> bool {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("");
-    if crate::route::kind_for(name) == "text" {
-        return true;
-    }
-    let ext = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    matches!(
-        ext.as_str(),
-        "rs" | "toml"
-            | "js"
-            | "mjs"
-            | "ts"
-            | "tsx"
-            | "jsx"
-            | "py"
-            | "go"
-            | "sh"
-            | "ps1"
-            | "cs"
-            | "c"
-            | "cpp"
-            | "h"
-            | "hpp"
-            | "java"
-            | "css"
-            | "html"
-            | "sql"
-    )
+    matches!(crate::route::kind_for(name), "text" | "other") && container_kind(path).is_none()
+        || path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ps1"))
 }
 
 #[derive(Clone, Copy)]
@@ -193,6 +165,36 @@ pub(crate) fn is_transport_stream(bytes: &[u8]) -> bool {
     [(0, 188), (4, 192), (0, 204)].into_iter().any(|(start, stride)| {
         (0..3).all(|packet| bytes.get(start + packet * stride) == Some(&0x47))
     })
+}
+
+/// A bounded read for the native text preview while the WebView is loading.
+pub(crate) fn initial_text(path: &Path) -> Option<String> {
+    const PREFIX: u64 = 16 * 1024;
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > LIMIT as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    File::open(path).ok()?.take(PREFIX).read_to_end(&mut bytes).ok()?;
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ts"))
+        && is_transport_stream(&bytes)
+    {
+        return None;
+    }
+    let truncated = metadata.len() > bytes.len() as u64;
+    let text = if truncated {
+        // The sample can end halfway through a UTF-8 character or a UTF-16 pair.
+        (0..=3).find_map(|tail| {
+            let end = bytes.len().checked_sub(tail)?;
+            Encoding::decode(&bytes[..end], None).map(|(text, _)| text)
+        })?
+    } else {
+        Encoding::decode(&bytes, None)?.0
+    };
+    // Limit layout work too. A minified source may have a single enormous line.
+    Some(text.lines().take(80)
+        .map(|line| line.chars().take(300).collect::<String>())
+        .collect::<Vec<_>>().join("\n"))
 }
 
 pub(crate) fn load(path: &Path, encoding_label: Option<&str>) -> (Value, Option<Document>) {
@@ -486,6 +488,19 @@ fn replace_file(destination: &Path, temporary: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_text_shows_a_bounded_unicode_prefix_and_rejects_binary() {
+        let path = std::env::temp_dir().join(format!("bosun-viewer-prefix-{}.txt", std::process::id()));
+        let text = format!("第一行\n{}尾", "a".repeat(16 * 1024 - 11));
+        fs::write(&path, text).unwrap();
+        let prefix = initial_text(&path).unwrap();
+        assert!(prefix.starts_with("第一行\n"));
+        assert_eq!(prefix.lines().nth(1).unwrap().len(), 300);
+        fs::write(&path, b"content\x00\x01").unwrap();
+        assert!(initial_text(&path).is_none());
+        fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn detects_text_and_preserves_unicode_encoding() {

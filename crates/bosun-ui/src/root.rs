@@ -156,7 +156,7 @@ pub struct RootView {
     /// 它不是 GPUI 元素，而是一个真实子窗口；几何每帧由 sync_preview 推给 WebView 线程。
     pub(crate) preview: Option<WebViewHost>,
     viewers: std::collections::BTreeMap<(String, String), WebViewHost>,
-    viewer_spare: Option<WebViewHost>,
+    viewer_spares: Vec<WebViewHost>,
     editor_warmup_enabled: bool,
     tool_warmup_pending: bool,
     directory_watch: crate::directory_watch::DirectoryWatch,
@@ -398,7 +398,7 @@ impl RootView {
             close_progress: 0.0,
             preview: None,
             viewers: Default::default(),
-            viewer_spare: None,
+            viewer_spares: Vec::new(),
             editor_warmup_enabled: false,
             tool_warmup_pending: false,
             directory_watch,
@@ -824,6 +824,10 @@ impl RootView {
         self.viewers.get(&(pid.to_owned(), location.to_owned())).is_some_and(WebViewHost::is_ready)
     }
 
+    pub(crate) fn viewer_initial_text(&self, pid: &str, location: &str) -> Option<std::sync::Arc<str>> {
+        self.viewers.get(&(pid.to_owned(), location.to_owned()))?.initial_text()
+    }
+
     fn viewer_dirty(&self, pid: &str, location: &str) -> bool {
         location.starts_with("preview:") && self.viewers
             .get(&(pid.to_owned(), location.to_owned()))
@@ -864,6 +868,7 @@ impl RootView {
             }
             keep
         });
+        self.viewer_spares.retain(WebViewHost::is_alive);
         if !covered {
             for pane in panes {
                 let uri = self.panel_for(&pane.pane).location();
@@ -883,29 +888,50 @@ impl RootView {
                     continue;
                 }
                 let key = (pane.pane.clone(), uri.to_owned());
+                let show_initial_text = diff.is_none() && bosun_preview::warms_editor(&path);
                 let host = self.viewers.entry(key).or_insert_with(|| {
-                    if diff.is_some() || bosun_preview::warms_editor(&path) {
-                        if let Some(host) = self.viewer_spare.take().filter(WebViewHost::is_alive) {
-                            host.bind_warm_viewer(path, diff);
-                            return host;
-                        }
+                    let spare = if show_initial_text || diff.is_some() {
+                        self.viewer_spares.iter().position(WebViewHost::monaco_ready)
+                            .or_else(|| (!self.viewer_spares.is_empty()).then_some(0))
+                            .map(|index| self.viewer_spares.remove(index))
+                    } else {
+                        None
+                    };
+                    let host = if let Some(host) = spare {
+                        host.bind_warm_viewer(path.clone(), diff);
+                        host
+                    } else {
+                        WebViewHost::spawn(hwnd, if show_initial_text { rect.parked() } else { rect }, scale, WebViewConfig {
+                            user_data_dir: PathBuf::from(self.data_dir.as_ref()).join("webview2"),
+                            url: bosun_preview::webview::VIEWER_URL.to_owned(),
+                            viewer_path: Some(path.clone()),
+                            diff,
+                        })
+                    };
+                    if show_initial_text {
+                        let read = host.initial_text_task(path);
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor().spawn(async move { read() }).await;
+                            let _ = this.update(cx, |_, cx| cx.notify());
+                        }).detach();
                     }
-                    WebViewHost::spawn(hwnd, rect, scale, WebViewConfig {
-                        user_data_dir: PathBuf::from(self.data_dir.as_ref()).join("webview2"),
-                        url: bosun_preview::webview::VIEWER_URL.to_owned(),
-                        viewer_path: Some(path),
-                        diff,
-                    })
+                    host
                 });
-                host.sync(rect, scale, true);
+                // Let the controller render at its final size while GPUI shows the text.
+                // Keeping it clipped also avoids flashing the browser's loading page.
+                let display_rect = if show_initial_text && !host.viewer_content_ready() { rect.parked() } else { rect };
+                host.sync(display_rect, scale, true);
             }
         }
-        // Keep one unbound document prepared for the next text or diff tab.
-        // A new editor replenishes the spare even if other viewers remain open.
+        // Keep up to two standby pages, and start the next only once the
+        // previous one has actually loaded Monaco.
+        const EDITOR_STANDBY: usize = 2;
         if minimized || self.closing.is_some() {
-            self.viewer_spare = None;
-        } else if self.editor_warmup_enabled && self.viewer_spare.is_none() {
-            self.viewer_spare = Some(WebViewHost::spawn(hwnd, RectPx::default(), scale, WebViewConfig {
+            self.viewer_spares.clear();
+        } else if self.editor_warmup_enabled && self.viewer_spares.len() < EDITOR_STANDBY
+            && self.viewer_spares.iter().all(WebViewHost::monaco_ready)
+        {
+            self.viewer_spares.push(WebViewHost::spawn(hwnd, RectPx::default(), scale, WebViewConfig {
                 user_data_dir: PathBuf::from(self.data_dir.as_ref()).join("webview2"),
                 url: bosun_preview::webview::VIEWER_URL.to_owned(),
                 viewer_path: None,
@@ -1492,6 +1518,7 @@ impl RootView {
     fn any_busy(&self) -> bool {
         self.left.busy()
             || self.git_workspace.busy()
+            || self.viewers.values().any(|host| host.is_alive() && !host.viewer_content_ready())
             || self.palette.as_ref().is_some_and(|palette| palette.search_pending)
             || self.recycle.busy()
             || self.panes.values().any(|panel| {
@@ -1554,7 +1581,10 @@ impl RootView {
         if self.preview.as_ref().is_some_and(|host| host.has_unhandled_activity()) {
             cx.notify();
         }
-        if self.viewers.values().any(WebViewHost::has_unhandled_activity) {
+        if self.viewers.values().any(WebViewHost::has_unhandled_activity)
+            || (self.editor_warmup_enabled && self.viewer_spares.len() == 1
+                && self.viewer_spares.iter().all(WebViewHost::monaco_ready))
+        {
             cx.notify();
         }
         if self.preview.is_some()
@@ -2355,6 +2385,12 @@ impl RootView {
             Some(part) => json!(part.as_str()),
         };
         json!({
+            "viewerStartup": self.viewers.get(&(self.active_pane.clone(), self.active_panel().location().to_owned())).map(|host| json!({
+                "nativeText": host.initial_text().is_some(),
+                "monacoReady": host.monaco_ready(),
+                "pageContent": host.viewer_content_ready(),
+                "standbyReady": self.viewer_spares.iter().filter(|host| host.monaco_ready()).count(),
+            })),
             "sidebar": {
                 "left": {
                     "width": left.preferred,
