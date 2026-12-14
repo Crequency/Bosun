@@ -155,6 +155,7 @@ pub struct RootView {
     /// 它不是 GPUI 元素，而是一个真实子窗口；几何每帧由 sync_preview 推给 WebView 线程。
     pub(crate) preview: Option<WebViewHost>,
     viewers: std::collections::BTreeMap<(String, String), WebViewHost>,
+    viewer_spare: Option<WebViewHost>,
     /// 探针显式销毁后挂起自动重建：否则下一帧 render 会立刻把预览面重新创建回来，
     /// "销毁"就永远观察不到（第一次实测就是这样：destroy 返回时新实例已经在加载了）。
     preview_suspended: bool,
@@ -362,6 +363,7 @@ impl RootView {
             close_progress: 0.0,
             preview: None,
             viewers: Default::default(),
+            viewer_spare: None,
             preview_suspended: false,
             preview_ready: false,
             preview_items: json!([]),
@@ -848,14 +850,35 @@ impl RootView {
                     continue;
                 }
                 let key = (pane.pane.clone(), uri.to_owned());
-                let host = self.viewers.entry(key).or_insert_with(|| WebViewHost::spawn(hwnd, rect, scale, WebViewConfig {
-                    user_data_dir: PathBuf::from(self.data_dir.as_ref()).join("webview2"),
-                    url: bosun_preview::webview::VIEWER_URL.to_owned(),
-                    viewer_path: Some(path),
-                    diff,
-                }));
+                let host = self.viewers.entry(key).or_insert_with(|| {
+                    if let Some(host) = self.viewer_spare.take().filter(WebViewHost::is_alive) {
+                        host.bind_warm_viewer(path, diff);
+                        host
+                    } else {
+                        WebViewHost::spawn(hwnd, rect, scale, WebViewConfig {
+                            user_data_dir: PathBuf::from(self.data_dir.as_ref()).join("webview2"),
+                            url: bosun_preview::webview::VIEWER_URL.to_owned(),
+                            viewer_path: Some(path),
+                            diff,
+                        })
+                    }
+                });
                 host.sync(rect, scale, true);
             }
+        }
+        let warm_editor = !covered && self.shell.right.visible && self.shell.right.view == "git"
+            && self.git_workspace.has_changes();
+        if warm_editor && self.viewers.is_empty() {
+            if self.viewer_spare.is_none() {
+                self.viewer_spare = Some(WebViewHost::spawn(hwnd, RectPx::default(), scale, WebViewConfig {
+                    user_data_dir: PathBuf::from(self.data_dir.as_ref()).join("webview2"),
+                    url: bosun_preview::webview::VIEWER_URL.to_owned(),
+                    viewer_path: None,
+                    diff: None,
+                }));
+            }
+        } else {
+            self.viewer_spare = None;
         }
         for (pid, command) in forwarded {
             if !self.panes.contains_key(&pid) { continue; }

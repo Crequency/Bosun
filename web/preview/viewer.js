@@ -444,4 +444,18 @@ async function boot() {
 
 color.addEventListener("change", () => window.monaco?.editor.setTheme(editorTheme()));
 document.body.addEventListener("pointerdown", () => post("viewerFocus"));
-boot();
+if (document.body.hasAttribute("data-warm-monaco")) {
+  monacoReady = loadMonaco();
+  monacoReady.catch(() => { monacoReady = undefined; });
+}
+if (document.body.hasAttribute("data-await-source")) {
+  let waiting = true;
+  host.addEventListener("message", ({ data }) => {
+    if (waiting && data?.type === "viewerTarget") {
+      waiting = false;
+      boot();
+    }
+  });
+} else {
+  boot();
+}

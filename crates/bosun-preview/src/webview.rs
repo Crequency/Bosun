@@ -242,6 +242,8 @@ pub struct ForwardKey {
 
 #[derive(Default)]
 struct Resources {
+    central: bool,
+    warm: bool,
     viewer_path: Option<PathBuf>,
     diff: Option<bosun_core::location::GitDiff>,
     document: Option<viewer::Document>,
@@ -335,10 +337,13 @@ impl WebViewHost {
             ..Stats::default()
         }));
         let (tx, rx) = mpsc::channel();
+        let central = config.url == VIEWER_URL;
         let resources = Arc::new(Mutex::new(Resources {
+            central,
+            warm: central && config.viewer_path.is_none(),
             viewer_path: config.viewer_path.clone(),
             diff: config.diff.clone(),
-            local_escape: config.viewer_path.is_some(),
+            local_escape: central,
             ..Resources::default()
         }));
         let thread_stats = stats.clone();
@@ -376,6 +381,14 @@ impl WebViewHost {
 
     pub fn editor_dirty(&self) -> bool {
         self.resources.lock().is_ok_and(|state| state.editor_dirty)
+    }
+
+    pub fn bind_warm_viewer(&self, path: PathBuf, diff: Option<bosun_core::location::GitDiff>) {
+        if let Ok(mut state) = self.resources.lock() {
+            state.viewer_path = Some(path);
+            state.diff = diff;
+        }
+        let _ = self.cmd.send(Cmd::Selection(json!({ "type": "viewerTarget" }).to_string()));
     }
 
     pub fn host_hwnd(&self) -> isize {
@@ -1087,7 +1100,8 @@ fn create_container(host_hwnd: isize, rect: RectPx) -> Result<HWND, String> {
             Default::default(),
             w!("BosunWebView2Host"),
             w!("Bosun WebView2 Host"),
-            WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+            WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS
+                | if rect.is_empty() { Default::default() } else { WS_VISIBLE },
             rect.x,
             rect.y,
             rect.width.max(1),
@@ -1157,7 +1171,7 @@ fn register_handlers(
     stats: &Arc<Mutex<Stats>>,
     resources: &Arc<Mutex<Resources>>,
 ) -> Result<(), String> {
-    let central = resources.lock().is_ok_and(|state| state.viewer_path.is_some());
+    let central = resources.lock().is_ok_and(|state| state.central);
     unsafe {
         let filter = w!("https://bosun.local/*");
         let context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
@@ -1338,7 +1352,7 @@ fn register_handlers(
             let mut raw_source = PWSTR::null();
             unsafe { let _ = args.Source(&mut raw_source); }
             let source = unsafe { take_pwstr(raw_source) };
-            let central = resources_for_msg.lock().is_ok_and(|state| state.viewer_path.is_some());
+            let central = resources_for_msg.lock().is_ok_and(|state| state.central);
             if (central && source != VIEWER_URL)
                 || (!central && matches!(kind, "saveText" | "editorDirty"))
             {
@@ -1454,7 +1468,7 @@ fn register_handlers(
                 }
                 // 主窗快捷键（Ctrl+F 等）在页面有焦点时也必须生效：拦下来交给 UI 线程重放，
                 // 并告诉页面"这个键已处理"，否则 Ctrl+F 会同时触发 Chromium 的页内查找。
-                let central = resources_for_key.lock().is_ok_and(|state| state.viewer_path.is_some());
+                let central = resources_for_key.lock().is_ok_and(|state| state.central);
                 if let Some(forward) = accelerator_forward(key).filter(|forward| {
                     !central || matches!(forward.key.as_str(), "w" | "t" | "tab" | ",")
                         || (forward.shift && forward.key == "p")
@@ -1555,7 +1569,22 @@ fn serve(
     let target = route::parse_target(uri);
     let path = target.path.clone();
 
-    // 1) 嵌入前端：只有这四个文件，其余路径 404（不做目录穿越兜底）。
+    if path == "/app/viewer.html" {
+        let shell = include_str!("../../../web/preview/viewer.html");
+        let attributes = resources.lock().ok().map_or("", |state| {
+            if state.warm {
+                " data-warm-monaco data-await-source"
+            } else if state.diff.is_some() || state.viewer_path.as_deref().is_some_and(viewer::warms_editor) {
+                " data-warm-monaco"
+            } else {
+                ""
+            }
+        });
+        let body = shell.replacen("<body>", &format!("<body{attributes}>"), 1);
+        return Reply::text(200, "OK", path, "text/html; charset=utf-8", body);
+    }
+
+    // Embedded assets only. The virtual host does not fall back to disk.
     let embedded: Option<(&[u8], &str)> = match path.as_str() {
         "/app/index.html" | "/app/" | "/" | "/index.html" => {
             Some((INDEX_HTML.as_bytes(), "text/html; charset=utf-8"))
@@ -1563,7 +1592,6 @@ fn serve(
         "/app/app.js" => Some((APP_JS.as_bytes(), "text/javascript; charset=utf-8")),
         "/app/style.css" => Some((STYLE_CSS.as_bytes(), "text/css; charset=utf-8")),
         "/app/mock.js" => Some((MOCK_JS.as_bytes(), "text/javascript; charset=utf-8")),
-        "/app/viewer.html" => Some((include_bytes!("../../../web/preview/viewer.html"), "text/html; charset=utf-8")),
         "/app/viewer.js" => Some((include_bytes!("../../../web/preview/viewer.js"), "text/javascript; charset=utf-8")),
         "/app/viewer.css" => Some((include_bytes!("../../../web/preview/viewer.css"), "text/css; charset=utf-8")),
         _ => path.strip_prefix("/app/monaco/").and_then(viewer::monaco_asset),

@@ -10,23 +10,36 @@ use std::sync::OnceLock;
 const LIMIT: usize = 4 * 1024 * 1024;
 const PACK: &[u8] = include_bytes!("../../../web/preview/monaco/vs.pack");
 
+struct MonacoAsset {
+    compressed: &'static [u8],
+    decoded: OnceLock<Box<[u8]>>,
+}
+
 pub(crate) fn monaco_asset(name: &str) -> Option<(&'static [u8], &'static str)> {
-    static ASSETS: OnceLock<HashMap<String, Box<[u8]>>> = OnceLock::new();
+    static ASSETS: OnceLock<HashMap<&'static str, MonacoAsset>> = OnceLock::new();
     let assets = ASSETS.get_or_init(|| {
-        let mut archive = GzDecoder::new(PACK);
+        // The package stores a gzip member per asset. Index it without loading
+        // worker languages that the current editor never uses.
+        let mut packed = PACK.strip_prefix(b"BMON2").unwrap_or_default();
         let mut files = HashMap::new();
-        let mut header = [0; 6];
-        while archive.read_exact(&mut header).is_ok() {
+        while let Some((header, rest)) = packed.split_at_checked(6) {
             let name_len = u16::from_le_bytes([header[0], header[1]]) as usize;
-            let body_len =
-                u32::from_le_bytes([header[2], header[3], header[4], header[5]]) as usize;
-            let mut name = vec![0; name_len];
-            let mut body = vec![0; body_len];
-            if archive.read_exact(&mut name).is_err() || archive.read_exact(&mut body).is_err() {
+            let size = u32::from_le_bytes([header[2], header[3], header[4], header[5]]) as usize;
+            let Some((name, rest)) = rest.split_at_checked(name_len) else {
                 break;
-            }
-            if let Ok(name) = String::from_utf8(name) {
-                files.insert(name, body.into_boxed_slice());
+            };
+            let Some((compressed, rest)) = rest.split_at_checked(size) else {
+                break;
+            };
+            packed = rest;
+            if let Ok(name) = std::str::from_utf8(name) {
+                files.insert(
+                    name,
+                    MonacoAsset {
+                        compressed,
+                        decoded: OnceLock::new(),
+                    },
+                );
             }
         }
         files
@@ -38,7 +51,55 @@ pub(crate) fn monaco_asset(name: &str) -> Option<(&'static [u8], &'static str)> 
         "json" => "application/json",
         _ => return None,
     };
-    assets.get(name).map(|bytes| (bytes.as_ref(), mime))
+    let asset = assets.get(name)?;
+    let bytes = asset.decoded.get_or_init(|| {
+        let mut bytes = Vec::new();
+        if GzDecoder::new(asset.compressed)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            bytes.clear();
+        }
+        bytes.into_boxed_slice()
+    });
+    (!bytes.is_empty()).then_some((bytes.as_ref(), mime))
+}
+
+pub(crate) fn warms_editor(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if crate::route::kind_for(name) == "text" {
+        return true;
+    }
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "rs" | "toml"
+            | "js"
+            | "mjs"
+            | "ts"
+            | "tsx"
+            | "jsx"
+            | "py"
+            | "go"
+            | "sh"
+            | "ps1"
+            | "cs"
+            | "c"
+            | "cpp"
+            | "h"
+            | "hpp"
+            | "java"
+            | "css"
+            | "html"
+            | "sql"
+    )
 }
 
 #[derive(Clone, Copy)]
