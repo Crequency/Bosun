@@ -2588,8 +2588,10 @@ fn register_close_fade(cx: &mut AsyncApp, handle: AnyWindowHandle) {
                 return true;
             };
             // 已在淡出 / 视图没了：放行，让窗口真的关掉。
-            if entity.update(cx, |root, cx| root.begin_close(cx)) {
-                return true;
+            match entity.update(cx, |root, cx| root.begin_close(cx)) {
+                Some(true) => return true,
+                Some(false) => {}
+                None => return false,
             }
             let Some(hwnd) = hwnd else {
                 return true;

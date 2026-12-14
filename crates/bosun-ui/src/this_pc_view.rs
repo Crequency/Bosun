@@ -159,8 +159,12 @@ fn render_compact_row(index: usize, drive: &DriveInfo, cx: &mut Context<RootView
         .rounded(px(5.0))
         .cursor_pointer()
         .hover(|style| style.bg(theme::row_hover_background()))
-        .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
-            root.nav_activate(&target, false, cx);
+        .on_click(cx.listener(move |root, event: &ClickEvent, _window, cx| {
+            if event.modifiers().shift && !event.modifiers().control {
+                root.view_item(&target, cx);
+            } else {
+                root.nav_activate(&target, false, cx);
+            }
         }))
         .child(
             div()
@@ -257,10 +261,12 @@ fn render_drive_row(index: usize, drive: &DriveInfo, cx: &mut Context<RootView>)
         .rounded(px(6.0))
         .cursor_pointer()
         .hover(|style| style.bg(theme::row_hover_background()))
-        .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
-            // 单击就导航：驱动器行没有"选中"这个中间态。
-            // 点驱动器：在中央区新开一个页签打开它的根目录（不替换当前页签）。
-            root.nav_activate(&target, false, cx);
+        .on_click(cx.listener(move |root, event: &ClickEvent, _window, cx| {
+            if event.modifiers().shift && !event.modifiers().control {
+                root.view_item(&target, cx);
+            } else {
+                root.nav_activate(&target, false, cx);
+            }
         }))
         .child(
             div()

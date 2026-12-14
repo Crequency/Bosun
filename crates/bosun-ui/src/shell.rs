@@ -180,32 +180,19 @@ fn placeholder(title: &str, hint: &str) -> AnyElement {
         .into_any_element()
 }
 
-/// 右侧栏的预览承载区。
-///
-/// 真正的画面是**叠在 GPUI 之上的 WebView2 子窗口**（M4 spike，见
-/// bosun-preview::webview）：它不是 GPUI 元素，这里画的只是子窗口盖住之前的
-/// 底色与提示。底色必须与侧栏一致——WebView2 冷启动要 300–600ms，
-/// 这段空白期如果露出 Mica/桌面，看起来就像"预览区黑了一块"。
-fn preview_surface(mica: bool) -> AnyElement {
-    div()
+/// WebView2 加载完成后只保留背景，让子窗口的透明像素露出系统材质。
+fn preview_surface(mica: bool, ready: bool) -> AnyElement {
+    let mut body = div()
         .id("preview-surface")
-        .flex_1()
-        .min_h(px(0.0))
-        .overflow_hidden()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap_1()
-        .bg(theme::sidebar_background(mica))
-        .child(icon_font::icon("eye", 24.0, theme::icon_color()))
-        .child(
-            div()
-                .text_size(px(12.0))
-                .text_color(theme::text_secondary())
-                .child(SharedString::from("正在载入预览…")),
-        )
-        .into_any_element()
+        .flex_1().min_h(px(0.0)).overflow_hidden()
+        .flex().flex_col().items_center().justify_center().gap_1()
+        .bg(theme::sidebar_background(mica));
+    if !ready {
+        body = body.child(icon_font::icon("eye", 24.0, theme::icon_color())).child(
+            div().text_size(px(12.0)).text_color(theme::text_secondary()).child("正在载入预览…"),
+        );
+    }
+    body.into_any_element()
 }
 
 /// 左侧栏：三个视图按钮（页签本身就是开关）+ 正文。
@@ -391,7 +378,7 @@ pub fn right_sidebar(
             .overflow_hidden()
             .bg(theme::sidebar_background(mica))
             .child(header)
-            .child(preview_surface(mica))
+            .child(preview_surface(mica, root.preview.as_ref().is_some_and(|preview| preview.is_ready())))
             .into_any_element()
     } else {
         // 收起时**什么都不画**：宽度一起收 0，绝不留一条空条（Qt 的坑）。

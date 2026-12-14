@@ -20,6 +20,8 @@ pub enum Location {
     RecycleBin,
     /// 搜索结果的虚拟位置。
     Search(String),
+    /// 内容区内置文件查看器。
+    Preview(PathBuf),
 }
 
 /// 解析失败的原因。
@@ -67,6 +69,13 @@ impl Location {
                 }
                 Ok(Location::Fs(PathBuf::from(normalize(rest))))
             }
+            "preview" => {
+                let path = PathBuf::from(normalize(rest));
+                if !path.is_absolute() {
+                    return Err(LocationError::MissingPath(text.to_string()));
+                }
+                Ok(Location::Preview(path))
+            }
             "thispc" => Ok(Location::ThisPc),
             "recycle" => Ok(Location::RecycleBin),
             "search" => {
@@ -88,6 +97,7 @@ impl Location {
     pub fn to_uri(&self) -> String {
         match self {
             Location::Fs(path) => format!("fs:{}", path.to_string_lossy().replace('\\', "/")),
+            Location::Preview(path) => format!("preview:{}", path.to_string_lossy().replace('\\', "/")),
             Location::ThisPc => "thispc:".to_string(),
             Location::RecycleBin => "recycle:".to_string(),
             Location::Search(keyword) => format!("search:{keyword}"),
@@ -101,6 +111,7 @@ impl Location {
             Location::ThisPc => "thispc",
             Location::RecycleBin => "recycle",
             Location::Search(_) => "search",
+            Location::Preview(_) => "preview",
         }
     }
 }

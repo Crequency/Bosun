@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; media-src 'self'; connect-src 'self'; worker-src 'self' blob:">
+  <link rel="stylesheet" href="/app/viewer.css">
+  <title>Bosun 文件查看器</title>
+  <script src="/app/viewer.js" defer></script>
+</head>
+<body>
+  <header>
+    <div class="file">
+      <strong id="name">文件查看器</strong>
+      <div id="path"></div>
+    </div>
+    <div id="actions"></div>
+  </header>
+  <main id="stage" aria-label="文件预览">
+    <div class="notice">正在读取文件…</div>
+  </main>
+  <footer><span id="status" role="status"></span><span id="detail"></span></footer>
+</body>
+</html>

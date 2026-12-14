@@ -397,6 +397,7 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
         .into_iter()
         .map(|(index, entry)| {
             let active = index == selected;
+            let preview_path = (mode == PaletteMode::Everything).then(|| entry.shortcut.clone());
             let icon = match entry.id.as_str() {
                 "view.details" => "view-details",
                 "view.icons" => "view-grid",
@@ -440,7 +441,13 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
                 })
                 .cursor_pointer()
                 .hover(|style| style.bg(theme::row_hover_background()))
-                .on_click(cx.listener(move |root, _event: &ClickEvent, window, cx| {
+                .on_click(cx.listener(move |root, event: &ClickEvent, window, cx| {
+                    if let Some(path) = preview_path.as_ref().filter(|_| event.modifiers().shift && !event.modifiers().control) {
+                        root.close_palette(cx);
+                        root.view_item(path, cx);
+                        root.focus_active_list(window, cx);
+                        return;
+                    }
                     match root.palette_run_at(index, cx) {
                         Ok(_) if root.palette.is_none() => root.focus_active_list(window, cx),
                         Err(err) => root.show_toast(err, crate::status_bar::ToastKind::Error, cx),

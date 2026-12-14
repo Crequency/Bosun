@@ -153,9 +153,11 @@ pub struct RootView {
     /// M4 spike：右侧栏的 WebView2 预览面。None = 没创建（面板收起 / 还没首帧）。
     /// 它不是 GPUI 元素，而是一个真实子窗口；几何每帧由 sync_preview 推给 WebView 线程。
     pub(crate) preview: Option<WebViewHost>,
+    viewers: std::collections::BTreeMap<(String, String), WebViewHost>,
     /// 探针显式销毁后挂起自动重建：否则下一帧 render 会立刻把预览面重新创建回来，
     /// "销毁"就永远观察不到（第一次实测就是这样：destroy 返回时新实例已经在加载了）。
     preview_suspended: bool,
+    preview_ready: bool,
     /// M4：最近一次下发的选择集（重建后原样重放给页面）。
     preview_items: Value,
     preview_paths: Vec<String>,
@@ -357,7 +359,9 @@ impl RootView {
             closing: None,
             close_progress: 0.0,
             preview: None,
+            viewers: Default::default(),
             preview_suspended: false,
+            preview_ready: false,
             preview_items: json!([]),
             preview_paths: Vec::new(),
             preview_index: 0,
@@ -510,6 +514,13 @@ impl RootView {
                         .collect()
                 })
                 .unwrap_or_default();
+            if paths.is_empty() || paths.iter().any(|path| !self.preview_paths.contains(path)) {
+                continue;
+            }
+            if name == "view" {
+                self.view_item(&paths[0], cx);
+                continue;
+            }
             match self.web_command(&name, &paths) {
                 Ok(result) => {
                     let summary = result
@@ -518,8 +529,12 @@ impl RootView {
                         .unwrap_or("")
                         .to_string();
                     self.output.push(format!("预览命令 {name}：{summary}"));
+                    self.show_toast(summary, crate::status_bar::ToastKind::Success, cx);
                 }
-                Err(err) => self.output.push(format!("预览命令失败 {name}：{err}")),
+                Err(err) => {
+                    self.output.push(format!("预览命令失败 {name}：{err}"));
+                    self.show_toast(err, crate::status_bar::ToastKind::Error, cx);
+                }
             }
         }
 
@@ -600,6 +615,7 @@ impl RootView {
                 // 用户数据放测试/数据目录下：绝不写用户真实的 Edge profile。
                 user_data_dir: PathBuf::from(self.data_dir.as_ref()).join("webview2"),
                 url: bosun_preview::webview::DEFAULT_URL.to_string(),
+                viewer_path: None,
             };
             self.preview = Some(WebViewHost::spawn(hwnd, rect, scale, config));
             // 新宿主手里没有任何选择集：下一次必然重放。
@@ -675,6 +691,7 @@ impl RootView {
                     "name": entry.name.to_string(),
                     "size": entry.size,
                     "kind": kind,
+                    "modified": entry.modified_text(),
                 }));
                 paths.push(path);
             }
@@ -735,6 +752,122 @@ impl RootView {
             idle_for.as_secs(),
             elapsed.as_millis()
         ));
+    }
+
+    pub(crate) fn view_item(&mut self, path: &str, cx: &mut Context<Self>) {
+        let path = PathBuf::from(bosun_core::normalize_path(path));
+        if !path.is_absolute() {
+            self.show_toast("此项目没有可预览的文件路径", crate::status_bar::ToastKind::Error, cx);
+            return;
+        }
+        let location = Location::Preview(path).to_uri();
+        let pid = self.active_pane.clone();
+        let panel = self.panel_for(&pid);
+        let existing = (0..panel.tab_count()).find(|&index| panel.tab_location(index) == Some(&location));
+        if let Some(index) = existing {
+            self.panel_mut_for(&pid).switch_tab(index, cx);
+            self.dirty = true;
+        } else if let Err(error) = self.open_location_tab(&location, false, cx) {
+            self.show_toast(error, crate::status_bar::ToastKind::Error, cx);
+        }
+    }
+
+    pub(crate) fn viewer_ready(&self, pid: &str, location: &str) -> bool {
+        self.viewers.get(&(pid.to_owned(), location.to_owned())).is_some_and(WebViewHost::is_ready)
+    }
+
+    fn viewer_dirty(&self, pid: &str, location: &str) -> bool {
+        location.starts_with("preview:") && self.viewers
+            .get(&(pid.to_owned(), location.to_owned()))
+            .is_some_and(WebViewHost::editor_dirty)
+    }
+
+    fn warn_unsaved_preview(&mut self, cx: &mut Context<Self>) {
+        self.show_toast("请先保存，或在预览页放弃修改", crate::status_bar::ToastKind::Error, cx);
+    }
+
+    fn sync_viewers(
+        &mut self,
+        panes: &[bosun_core::layout::PaneRect],
+        left: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(hwnd) = bosun_win::host_window::hwnd_of(window) else { return };
+        let covered = self.workspace_empty || self.palette.is_some() || self.file_menu.is_some()
+            || self.settings_ui.is_some() || self.closing.is_some()
+            || bosun_win::host_window::is_minimized(hwnd);
+        let scale = window.scale_factor();
+        let mut forwarded = Vec::new();
+        let mut commands = Vec::new();
+        self.viewers.retain(|(pid, uri), host| {
+            let keep = !self.workspace_empty && self.panes.get(pid).is_some_and(|panel| {
+                (0..panel.tab_count()).any(|index| panel.tab_location(index) == Some(uri.as_str()))
+            });
+            if keep {
+                let visible = !covered && self.panes.get(pid).is_some_and(|panel| panel.location() == uri);
+                if !visible {
+                    host.sync(RectPx::new(0., 0., 0., 0., scale), scale, false);
+                }
+                if host.take_activity() {
+                    forwarded.extend(host.take_forwarded_keys().into_iter().map(|key| (pid.clone(), key)));
+                    commands.extend(host.take_page_commands().into_iter().map(|command| (pid.clone(), uri.clone(), command)));
+                }
+            }
+            keep
+        });
+        if !covered {
+            for pane in panes {
+                let uri = self.panel_for(&pane.pane).location();
+                let Ok(Location::Preview(path)) = Location::parse(uri) else { continue };
+                let bounds = pane.rect;
+                let tab_bar = theme::TAB_BAR_HEIGHT;
+                let rect = RectPx::new(left + bounds.x, theme::TITLEBAR_HEIGHT + bounds.y + tab_bar,
+                    bounds.width, (bounds.height - tab_bar).max(0.), scale);
+                if rect.is_empty() {
+                    if let Some(host) = self.viewers.get_mut(&(pane.pane.clone(), uri.to_owned())) {
+                        host.sync(rect, scale, false);
+                    }
+                    continue;
+                }
+                let key = (pane.pane.clone(), uri.to_owned());
+                let host = self.viewers.entry(key).or_insert_with(|| WebViewHost::spawn(hwnd, rect, scale, WebViewConfig {
+                    user_data_dir: PathBuf::from(self.data_dir.as_ref()).join("webview2"),
+                    url: bosun_preview::webview::VIEWER_URL.to_owned(),
+                    viewer_path: Some(path),
+                }));
+                host.sync(rect, scale, true);
+            }
+        }
+        for (pid, command) in forwarded {
+            if !self.panes.contains_key(&pid) { continue; }
+            self.activate_pane(&pid, cx);
+            bosun_win::host_window::focus_window(hwnd);
+            self.focus_active_list(window, cx);
+            self.handle_shortcut_keys(&command.key, Modifiers {
+                control: command.control, shift: command.shift, alt: command.alt, ..Modifiers::default()
+            }, window, cx);
+        }
+        for (pid, uri, command) in commands {
+            if !self.panes.contains_key(&pid) { continue; }
+            let Ok(Location::Preview(path)) = Location::parse(&uri) else { continue };
+            let path = path.to_string_lossy().into_owned();
+            match command["command"].as_str() {
+                Some("viewerFocus") => self.activate_pane(&pid, cx),
+                Some("browse") => {
+                    self.activate_pane(&pid, cx);
+                    self.nav_activate(&path, false, cx);
+                    bosun_win::host_window::focus_window(hwnd);
+                    self.focus_active_list(window, cx);
+                }
+                Some(action @ ("open" | "reveal" | "copyPath")) => {
+                    if let Err(error) = self.web_command(action, &[path]) {
+                        self.show_toast(error, crate::status_bar::ToastKind::Error, cx);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     /// 预览页命令（页面 webCommand 与探针 webCommand 走同一条路径）。
@@ -917,6 +1050,13 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
+        if let Some(script) = script.strip_prefix("/* viewer */") {
+            let key = (self.active_pane.clone(), self.active_panel().location().to_owned());
+            let host = self.viewers.get(&key).ok_or("central viewer is not mounted")?;
+            let raw = host.execute(script)?;
+            let result = serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!(raw));
+            return Ok(json!({ "result": result, "editorDirty": host.editor_dirty(), "surface": "viewer" }));
+        }
         let bounds = window.bounds();
         let total_width = f32::from(bounds.size.width);
         let content_height = (f32::from(bounds.size.height)
@@ -1233,6 +1373,17 @@ impl RootView {
         if self.recycle.poll() {
             cx.notify();
         }
+        let preview_ready = self.preview.as_ref().is_some_and(|host| host.is_ready());
+        if self.preview.as_ref().is_some_and(|host| host.has_unhandled_activity()) {
+            cx.notify();
+        }
+        if self.viewers.values().any(WebViewHost::has_unhandled_activity) {
+            cx.notify();
+        }
+        if preview_ready != self.preview_ready {
+            self.preview_ready = preview_ready;
+            cx.notify();
+        }
         // 打开 thispc: / recycle: 页签才去预热各自的数据源：没开就不该有磁盘查询。
         for panel in self.panes.values() {
             let location = panel.location();
@@ -1245,7 +1396,7 @@ impl RootView {
         }
         // 活动窗格的位置变了（导航/后退/切页签）就同步树里的高亮与展开链。
         let location = self.active_panel().location().to_string();
-        if self.left.link_tree && self.left.tree.set_current(&location) {
+        if self.left.link_tree && !location.starts_with("preview:") && self.left.tree.set_current(&location) {
             // 虚拟位置和空工作区清除高亮，不预约滚动。
             if self.left.tree.current().is_empty() {
                 self.left.cancel_scroll_restore("tree");
@@ -1432,10 +1583,24 @@ impl RootView {
 
     pub(crate) fn move_tab(&mut self, source: &str, index: usize, destination: &str, window: &mut Window, cx: &mut Context<Self>) {
         if source == destination || !self.panes.contains_key(destination) { return; }
-        let Some(panel) = self.panes.get_mut(source) else { return };
+        let Some(panel) = self.panes.get(source) else { return };
+        let viewer = panel.tab_location(index).filter(|uri| uri.starts_with("preview:")).map(str::to_owned);
+        if let Some(uri) = &viewer {
+            let target = self.panel_for(destination);
+            if (0..target.tab_count()).any(|index| target.tab_location(index) == Some(uri.as_str())) {
+                self.show_toast("目标窗格已打开此预览", crate::status_bar::ToastKind::Error, cx);
+                return;
+            }
+        }
+        let panel = self.panel_mut_for(source);
         let close_source = panel.tab_count() == 1;
         let Some(tab) = panel.remove_tab_for_move(index, cx) else { return };
         self.panel_mut_for(destination).receive_tab(tab, cx);
+        if let Some(uri) = viewer {
+            if let Some(host) = self.viewers.remove(&(source.to_owned(), uri.clone())) {
+                self.viewers.insert((destination.to_owned(), uri), host);
+            }
+        }
         self.activate_pane(destination, cx);
         if close_source { self.close_pane(source, cx).ok(); }
         self.focus_pane_list(destination, window, cx);
@@ -1505,6 +1670,12 @@ impl RootView {
         if index >= panel.tab_count() {
             return false;
         }
+        if let Some(location) = panel.tab_location(index) {
+            if self.viewer_dirty(pid, location) {
+                self.warn_unsaved_preview(cx);
+                return false;
+            }
+        }
         if panel.tab_count() == 1 {
             if self.pane_count() > 1 {
                 return self.close_pane(pid, cx).is_ok();
@@ -1540,6 +1711,10 @@ impl RootView {
     }
 
     pub(crate) fn go_back(&mut self, pid: &str, cx: &mut Context<Self>) {
+        if self.viewer_dirty(pid, self.panel_for(pid).location()) {
+            self.warn_unsaved_preview(cx);
+            return;
+        }
         self.activate_pane(pid, cx);
         if self.panel_mut_for(pid).go_back(cx) {
             self.dirty = true;
@@ -1548,6 +1723,10 @@ impl RootView {
     }
 
     pub(crate) fn go_forward(&mut self, pid: &str, cx: &mut Context<Self>) {
+        if self.viewer_dirty(pid, self.panel_for(pid).location()) {
+            self.warn_unsaved_preview(cx);
+            return;
+        }
         self.activate_pane(pid, cx);
         if self.panel_mut_for(pid).go_forward(cx) {
             self.dirty = true;
@@ -1641,6 +1820,10 @@ impl RootView {
     pub fn close_pane(&mut self, pid: &str, cx: &mut Context<Self>) -> Result<(), String> {
         if self.pane_count() <= 1 {
             return Err("至少要保留一个窗格".to_string());
+        }
+        if self.viewers.iter().any(|((pane, _), host)| pane == pid && host.editor_dirty()) {
+            self.warn_unsaved_preview(cx);
+            return Err("预览有未保存的修改".to_owned());
         }
         let neighbor = self.layout.close(pid)?;
         self.pane_drag = None;
@@ -1920,16 +2103,20 @@ impl RootView {
     ///
     /// 返回 true = 已经在淡出（这次 close 放行，让窗口真的关掉）；
     /// false = 第一次（调用方拦下这次 close 并起 130ms 淡出）。
-    pub fn begin_close(&mut self, cx: &mut Context<Self>) -> bool {
+    pub fn begin_close(&mut self, cx: &mut Context<Self>) -> Option<bool> {
+        if self.viewers.values().any(WebViewHost::editor_dirty) {
+            self.warn_unsaved_preview(cx);
+            return None;
+        }
         if self.closing.is_some() {
-            return true;
+            return Some(true);
         }
         self.closing = Some(Instant::now());
         self.close_progress = 0.0;
         // 拦截关闭的这一刻就落一次会话：淡出期间进程可能被强杀，别只等 quit 回调。
         self.save_session();
         cx.notify();
-        false
+        Some(false)
     }
 
     pub fn set_close_progress(&mut self, progress: f32, cx: &mut Context<Self>) {
@@ -3435,6 +3622,7 @@ impl RootView {
             "fs" => location.strip_prefix("fs:").unwrap_or(location).to_string(),
             "thispc" => "此电脑".to_string(),
             "recycle" => "回收站".to_string(),
+            "preview" => location.strip_prefix("preview:").unwrap_or(location).to_string(),
             _ => location.to_string(),
         };
         SharedString::from(text)
@@ -3443,6 +3631,13 @@ impl RootView {
     fn status_summary(&self) -> SharedString {
         if self.workspace_empty { return "".into(); }
         let panel = self.active_panel();
+        if panel.location().starts_with("preview:") {
+            return if self.viewer_dirty(&self.active_pane, panel.location()) {
+                "预览 · 未保存".into()
+            } else {
+                "预览".into()
+            };
+        }
         if !panel.location().starts_with("fs:") {
             return format!("{} 个窗格", self.panes.len()).into();
         }
@@ -3517,6 +3712,9 @@ impl RootView {
         let started = Instant::now();
         let pid = self.active_pane.clone();
         let reuse = reuse || self.workspace_empty;
+        if reuse && self.viewer_dirty(&pid, self.panel_for(&pid).location()) {
+            return Err("预览有未保存的修改".to_string());
+        }
         let panel = self.panel_mut_for(&pid);
         let uri = if reuse {
             panel.navigate(target, cx)?
@@ -3800,6 +3998,12 @@ impl RootView {
         }
         let focus = self.panel_for(pid).list_focus.clone();
         window.focus(&focus, cx);
+        if event.modifiers().shift && !event.modifiers().control {
+            if let Some(path) = self.panel_for(pid).model.entry_at(row).map(|entry| entry.path.to_string()) {
+                self.view_item(&path, cx);
+            }
+            return;
+        }
         self.row_click(pid, row, event.click_count(), cx);
     }
 
@@ -4059,11 +4263,13 @@ impl RootView {
     fn render_center(
         &mut self,
         area: Rect,
+        left_reserve: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.center_area = Some(area);
         let geometry = self.layout.geometry(area);
+        self.sync_viewers(&geometry.panes, left_reserve, window, cx);
         if self.workspace_empty {
             return div().id("empty-workspace").size_full()
                 .track_focus(&self.active_panel().list_focus)
@@ -4136,6 +4342,7 @@ pub fn location_kind(location: &str) -> &'static str {
         Ok(Location::ThisPc) => "thispc",
         Ok(Location::RecycleBin) => "recycle",
         Ok(Location::Search(_)) => "search",
+        Ok(Location::Preview(_)) => "preview",
         Err(_) => "unknown",
     }
 }
@@ -4286,6 +4493,7 @@ impl Render for RootView {
 
         let center = self.render_center(
             Rect::new(0.0, 0.0, center_width, pane_height),
+            left_reserve,
             window,
             cx,
         );

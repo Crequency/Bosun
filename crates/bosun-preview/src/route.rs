@@ -274,6 +274,13 @@ pub fn mime_for(path: &str) -> &'static str {
         "bmp" => "image/bmp",
         "svg" => "image/svg+xml",
         "mp4" | "m4v" => "video/mp4",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "ogg" | "oga" | "opus" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "ico" => "image/x-icon",
         "webm" => "video/webm",
         "mkv" => "video/x-matroska",
         "mov" => "video/quicktime",
@@ -300,7 +307,8 @@ pub fn kind_for(name_or_path: &str) -> &'static str {
         return "folder";
     }
     match ext {
-        "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "svg" | "avif" => "image",
+        "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "svg" | "avif" | "ico" => "image",
+        "mp3" | "wav" | "flac" | "ogg" | "oga" | "opus" | "m4a" | "aac" => "audio",
         "mp4" | "mkv" | "mov" | "webm" | "avi" | "m4v" => "video",
         "txt" | "md" | "json" | "xml" | "log" | "csv" | "ini" | "yaml" | "yml" => "text",
         "pdf" => "pdf",

@@ -12,7 +12,9 @@
   };
   const MIN_HEIGHT = 96;
   const DEFAULT_HEIGHT = { info: 240, image: 220, video: 220, text: 170, pdf: 220, office: 140, folder: 120, executable: 120, other: 120 };
-  const INFO_ROW_LIMIT = 12;
+  const INFO_ROW_LIMIT = 40;
+  const TEXT_BYTES = 128 * 1024;
+  const TEXT_LINES = 2048;
 
   const state = {
     items: [],
@@ -20,6 +22,9 @@
     indexes: {},      // kind -> 当前第几项
     expanded: "",     // 展开的 kind；空串 = 无
     focused: "",      // 聚焦的 kind：←/→ 归它
+    collapsed: new Set(),
+    wrapText: true,
+    revision: 0,
     image: { rotation: 0, flipH: false, flipV: false, zoom: 1 },
     /// PDF：fullscreen 是"预览窗格内覆盖层"，不是浏览器全屏；embed 只在打开时才创建。
     pdf: { fullscreen: false, pages: 0 }
@@ -30,6 +35,7 @@
   /// 每个 kind 的媒体元素缓存：跨多次 render 复用同一个 DOM 节点，
   /// 这样即使外层容器重建，<embed>/<img>/<video> 还是原来那个，Chromium 不会重新拉文件。
   const media = {};
+  const nodes = Object.create(null);
 
   function itemKey(item) { return String(item.path || item.name || ""); }
 
@@ -64,9 +70,6 @@
 
   const stack = document.getElementById("stack");
 
-  /// kind → 工具节点缓存（含 PDF 覆盖层）。
-  /// 用 var：boot() 期间 setSelection 会先调到 closePdfFullscreen，const 的 TDZ 会抛 ReferenceError。
-  var nodes = {};
 
   function isMock() { return new URLSearchParams(location.search).get("mock") === "1"; }
 
@@ -151,7 +154,7 @@
 
     const list = [{
       kind: "info", count: total, index: 0,
-      height: state.heights.info || DEFAULT_HEIGHT.info,
+      height: state.heights.info || (total === 1 ? 158 : Math.min(228, 82 + total * 16)),
       expanded: state.expanded === "info",
       info: { total: total, size: totalSize, kindCount: kinds.length, distribution: distribution }
     }];
@@ -182,6 +185,7 @@
     next: ["下一项", "M7 4l6 6-6 6"],
     close: ["关闭", "M4 4l12 12M16 4L4 16"],
     collapse: ["收起", "M4 8h4V4m8 8h-4v4M8 8L3 3m9 9 5 5"],
+    view: ["在内容区查看", "M2 10q8-11 16 0-8 11-16 0zM13 10a3 3 0 1 0-6 0 3 3 0 1 0 6 0z"],
     expand: ["展开", "M3 8V3h5m9 9v5h-5M3 3l6 6m2 2 6 6"],
     rotate: ["旋转 90°", "M16 7a7 7 0 1 0 .5 5M16 2v5h-5"],
     flipH: ["左右镜像", "M10 2v16M7 5l-5 10h5zM13 5l5 10h-5z"],
@@ -216,25 +220,49 @@
     return node;
   }
 
+  function applyImageTransform() {
+    const img = media.image && media.image.node;
+    if (!img) { return; }
+    const rotation = state.image.rotation;
+    const x = state.image.flipH ? -state.image.zoom : state.image.zoom;
+    const y = state.image.flipV ? -state.image.zoom : state.image.zoom;
+    img.style.transform = "rotate(" + rotation + "deg) scale(" + x + ", " + y + ")";
+    const level = stack.querySelector(".image-zoom-level");
+    if (level) { level.textContent = Math.round(state.image.zoom * 100) + "%"; }
+  }
+
+  function syncEscape() {
+    const host = window.chrome && window.chrome.webview;
+    if (host) { host.postMessage({ type: "previewEsc", local: !!state.expanded || state.pdf.fullscreen }); }
+  }
+
+  function postAction(command, item) {
+    const host = window.chrome && window.chrome.webview;
+    if (host && item && item.path) {
+      host.postMessage({ type: "webCommand", command: command, paths: [item.path] });
+    }
+  }
+
   function renderImageBody(tool) {
     const wrap = el("div", "image-stage");
     const item = tool.items[tool.index];
     let img = media.image && media.image.node;
     if (!img) {
       img = el("img");
+      img.addEventListener("load", function () { img.classList.remove("load-failed"); });
+      img.addEventListener("error", function () { img.classList.add("load-failed"); });
       media.image = { node: img, path: "" };
     }
     img.alt = item.name;
     const imageKey = itemKey(item);
     if (media.image.path !== imageKey) {
       media.image.path = imageKey;
+      img.classList.remove("load-failed");
       assignSrc(img, fileUrl(item), "image");
     }
-    const rotation = state.image.rotation;
-    const scaleX = state.image.flipH ? -1 : 1;
-    const scaleY = state.image.flipV ? -1 : 1;
-    img.style.transform = "rotate(" + rotation + "deg) scale(" + (scaleX * state.image.zoom) + ", " + (scaleY * state.image.zoom) + ")";
     wrap.appendChild(img);
+    wrap.appendChild(el("div", "image-error", "无法预览图片，可用默认程序打开"));
+    applyImageTransform();
     return wrap;
   }
 
@@ -260,7 +288,7 @@
     return wrap;
   }
 
-  // 只读取开头 16 KiB。切换文件时取消旧请求，避免快速浏览堆积读盘。
+  // 限量读取文件开头。切换文件时取消旧请求，避免快速浏览堆积读盘。
   let textRequest;
   function renderTextBody(tool) {
     const item = tool.items[tool.index];
@@ -268,13 +296,18 @@
     const show = function (text) {
       wrap.replaceChildren();
       if (!text) { wrap.textContent = "空文件"; return; }
-      text.split(/\r?\n/, 10).forEach(function (line, index) {
+      const lines = text.split(/\r?\n/);
+      lines.slice(0, TEXT_LINES).forEach(function (line, index) {
         const row = el("div");
         row.appendChild(el("span", "ln", String(index + 1)));
         row.appendChild(el("span", "code", line));
         wrap.appendChild(row);
       });
+      if (item.size > TEXT_BYTES || lines.length > TEXT_LINES) {
+        wrap.appendChild(el("div", "text-limit", "已截取文件开头，打开文件可查看全文"));
+      }
     };
+    wrap.classList.toggle("wrap-lines", state.wrapText);
     if (item.text !== undefined || item.size === 0) {
       show(item.text || "");
       return wrap;
@@ -282,9 +315,9 @@
     const request = new AbortController();
     textRequest = request;
     wrap.textContent = "正在读取…";
-    fetch(fileUrl(item), { headers: { Range: "bytes=0-16383" }, signal: request.signal })
+    fetch(fileUrl(item), { headers: { Range: "bytes=0-" + (TEXT_BYTES - 1) }, signal: request.signal })
       .then(function (response) {
-        if (!response.ok || (response.status !== 206 && item.size > 16384)) {
+        if (!response.ok || (response.status !== 206 && item.size > TEXT_BYTES)) {
           request.abort();
           throw new Error("读取失败");
         }
@@ -302,14 +335,22 @@
     return wrap;
   }
 
-  /// PDF 默认态：封面图 + 名称/大小/页数 + 右下「全屏预览」提示。
+  /// PDF 封面入口直接打开中央预览页签。
   /// <embed> 默认**不创建**（省内存，也避免没点开就拉整份 PDF）。
   function buildPdfCard(node, tool) {
     const item = tool.items[tool.index];
-    const card = el("div", "pdf-card");
+    const card = el("button", "pdf-card");
+    card.type = "button";
     const cover = el("img", "pdf-cover");
     cover.alt = item.name || "";
-    cover.addEventListener("error", function () { cover.classList.add("placeholder-cover"); });
+    cover.addEventListener("load", function () {
+      cover.classList.remove("placeholder-cover");
+      state.pdf.coverState = "ok";
+    });
+    cover.addEventListener("error", function () {
+      cover.classList.add("placeholder-cover");
+      state.pdf.coverState = "failed";
+    });
     card.appendChild(cover);
 
     const meta = el("div", "pdf-meta");
@@ -318,9 +359,9 @@
     meta.appendChild(name);
     meta.appendChild(sub);
     card.appendChild(meta);
-    card.appendChild(el("div", "pdf-hint", "全屏预览 ⤢"));
+    card.appendChild(el("div", "pdf-hint", "在内容区查看"));
 
-    card.addEventListener("click", function () { openPdfFullscreen(); });
+    card.addEventListener("click", () => postAction("view", node.pdf?.item));
     node.body.appendChild(card);
 
     // 覆盖层：结构先建好，<embed> 等打开时才塞进去。
@@ -360,9 +401,26 @@
     const pdf = node.pdf;
     if (!pdf) { return; }
     const key = itemKey(item);
+    pdf.item = item;
     if (pdf.path !== key) {
       pdf.path = key;
+      state.pdf.coverState = "loading";
+      pdf.cover.classList.remove("placeholder-cover");
       assignSrc(pdf.cover, coverUrl(item), "pdf-cover");
+      pdf.metadataRequest?.abort();
+      state.pdf.pages = 0;
+      if (BASE && !item.pages) {
+        const metadata = new AbortController();
+        pdf.metadataRequest = metadata;
+        fetch(infoUrl(item), { signal: metadata.signal }).then(response => response.ok ? response.json() : null)
+          .then(info => {
+            if (info && pdf.path === key && !metadata.signal.aborted) {
+              state.pdf.pages = Number(info.pages || info.pageCount) || 0;
+              updatePdfCard(node, tool);
+            }
+          }).catch(() => {});
+      }
+      if (pdf.embed) { assignSrc(pdf.embed, fileUrl(item), "pdf"); }
       pdf.name.textContent = item.name || "";
       pdf.barName.textContent = item.name || "";
     }
@@ -390,13 +448,16 @@
     assignSrc(pdf.embed, fileUrl(item), "pdf");
     pdf.overlay.classList.add("open");
     state.pdf.fullscreen = true;
+    syncEscape();
     return true;
   }
 
   /// 关闭并**销毁** embed（释放 Chromium 阅读器占的内存）。
   function closePdfFullscreen() {
     const node = nodes.pdf;
+    const wasOpen = state.pdf.fullscreen;
     state.pdf.fullscreen = false;
+    if (wasOpen) { syncEscape(); }
     if (!node || !node.pdf) { return false; }
     const pdf = node.pdf;
     pdf.overlay.classList.remove("open");
@@ -406,66 +467,6 @@
       pdf.embed = null;
     }
     return true;
-  }
-
-  /// PDF：复用同一个 <embed> 节点，只在当前文件真的换了的时候写 src。
-  /// 为什么：每次 render 新建 embed / 重设 src，Chromium 会把整份 PDF 重新拉一遍
-  /// （实测过选 3 个 pdf 被请求 60+ 次）。
-  /// PDF 默认态：封面图 + 名称/大小/页数 + 右下「全屏预览」提示。
-  /// <embed> 不在这里创建——只有点开窗格内全屏才创建，关掉立刻销毁。
-  /// 封面失败（宿主 /pdfthumb 对部分 PDF 会 0x80048207）时退化成占位卡片 + 琥珀提示，
-  /// 并且**不禁用全屏**（Chromium 往往仍能渲染）。
-  function renderPdfBody(tool) {
-    const item = tool.items[tool.index];
-    const card = el("div", "pdf-card");
-
-    const cover = el("img", "pdf-cover");
-    cover.alt = item.name || "";
-    cover.addEventListener("load", function () { state.pdf.coverState = "ok"; });
-    cover.addEventListener("error", function () {
-      state.pdf.coverState = "failed";
-      cover.style.display = "none";
-      const ph = el("div", "pdf-cover placeholder-cover", "📕");
-      ph.style.width = "72px";
-      ph.style.height = "96px";
-      card.insertBefore(ph, cover.nextSibling);
-      if (!card.querySelector(".pdf-cover-warn")) {
-        card.appendChild(el("div", "pdf-cover-warn", "封面不可用，可点击全屏查看"));
-      }
-    });
-    cover.src = coverUrl(item);
-    card.appendChild(cover);
-    state.pdf.coverState = cover.complete ? (cover.naturalWidth > 0 ? "ok" : "failed") : "loading";
-
-    const meta = el("div", "pdf-meta");
-    meta.appendChild(el("div", "name", item.name || ""));
-    const pages = item.pages ? item.pages + " 页" : "—";
-    meta.appendChild(el("div", "sub", prettySize(item.size) + " · " + pages));
-    card.appendChild(meta);
-    card.appendChild(el("div", "pdf-hint", "全屏预览 ⤢"));
-    card.addEventListener("click", function () { openPdfFullscreen(item); });
-
-    const overlay = el("div", "pdf-fs");
-    const bar = el("div", "pdf-fs-bar");
-    const barName = el("span", "name", item.name || "");
-    const closeBtn = iconButton("icon-btn", "close");
-    closeBtn.title = "关闭全屏预览（Esc）";
-    closeBtn.addEventListener("click", function (event) { event.stopPropagation(); closePdfFullscreen(); });
-    const prev = iconButton("icon-btn", "previous");
-    const next = iconButton("icon-btn", "next");
-    prev.addEventListener("click", function (event) { event.stopPropagation(); step("pdf", -1); });
-    next.addEventListener("click", function (event) { event.stopPropagation(); step("pdf", 1); });
-    bar.appendChild(barName);
-    bar.appendChild(prev);
-    bar.appendChild(next);
-    bar.appendChild(closeBtn);
-    const fsBody = el("div", "pdf-fs-body");
-    overlay.appendChild(bar);
-    overlay.appendChild(fsBody);
-    card.appendChild(overlay);
-
-    media.pdfCard = { card: card, overlay: overlay, body: fsBody, embed: null, path: "" };
-    return card;
   }
 
   function renderPlaceholder(text, glyph) {
@@ -488,18 +489,37 @@
     const wrap = el("div", "info-wrap");
     const info = tool.info || { total: 0, size: 0, kindCount: 0, distribution: "" };
     if (info.total === 0) {
-      wrap.appendChild(el("div", "info-empty", "未选择文件"));
+      wrap.appendChild(el("div", "info-empty-title", "选择文件以查看预览"));
+      wrap.appendChild(el("p", "info-empty", "图片、视频、文本和 PDF 会在这里显示。"));
       return wrap;
     }
-    wrap.appendChild(el("div", "info-summary", info.total + " 项 · " + prettySize(info.size) + " · " + info.kindCount + " 种类型"));
-    wrap.appendChild(el("div", "info-dist", info.distribution || ""));
+    if (info.total === 1) {
+      const item = state.items[0];
+      wrap.appendChild(el("div", "info-filename", item.name || item.path));
+      const meta = el("dl", "info-meta");
+      [
+        ["类型", KIND_TITLE[kindOf(item)]],
+        ["大小", kindOf(item) === "folder" ? "—" : prettySize(item.size)],
+        ["修改时间", item.modified || "—"],
+        ["路径", item.path]
+      ].forEach(function ([label, value]) {
+        meta.appendChild(el("dt", "", label));
+        meta.appendChild(el("dd", "", value));
+      });
+      wrap.appendChild(meta);
+      return wrap;
+    }
+    wrap.appendChild(el("div", "info-summary", info.total + " 项 · " + prettySize(info.size)));
+    if (info.distribution) { wrap.appendChild(el("div", "info-dist", info.distribution)); }
     const rows = el("div", "info-rows");
     const shown = Math.min(state.items.length, INFO_ROW_LIMIT);
     for (let i = 0; i < shown; i += 1) {
       const item = state.items[i];
       const row = el("div", "info-row");
       row.appendChild(el("span", "", kindOf(item) === "folder" ? "📁" : "📄"));
-      row.appendChild(el("span", "name", item.name || item.path));
+      const name = el("span", "name", item.name || item.path);
+      name.title = item.path;
+      row.appendChild(name);
       row.appendChild(el("span", "size", kindOf(item) === "folder" ? "" : prettySize(item.size)));
       rows.appendChild(row);
     }
@@ -515,7 +535,6 @@
     if (tool.kind === "image") { return renderImageBody(tool); }
     if (tool.kind === "video") { return renderVideoBody(tool); }
     if (tool.kind === "text") { return renderTextBody(tool); }
-    if (tool.kind === "pdf") { return renderPdfBody(tool); }
     if (tool.kind === "office") { return renderPlaceholder("Office 预览暂用系统预览器", "📄"); }
     return renderIconBody(tool);
   }
@@ -536,20 +555,50 @@
     return pager;
   }
 
+  function textButton(label, title, action) {
+    const button = el("button", "preview-action", label);
+    button.type = "button";
+    button.title = title;
+    button.setAttribute("aria-label", title);
+    button.addEventListener("click", action);
+    return button;
+  }
+
   function makeImageControls() {
-    const wrap = el("div", "pager");
-    const buttons = [
-      { label: "rotate", title: "旋转 90°", action: function () { transform("rotate"); } },
-      { label: "flipH", title: "左右镜像", action: function () { transform("flipH"); } },
-      { label: "flipV", title: "上下镜像", action: function () { transform("flipV"); } }
-    ];
-    buttons.forEach(function (spec) {
-      const button = iconButton("", spec.label);
-      button.title = spec.title;
-      button.addEventListener("click", function (event) { event.stopPropagation(); spec.action(); });
-      wrap.appendChild(button);
+    const controls = el("div", "media-controls");
+    controls.appendChild(textButton("−", "缩小图片", function () { transform("zoomOut"); }));
+    const level = textButton(Math.round(state.image.zoom * 100) + "%", "重置图片", function () { transform("reset"); });
+    level.classList.add("image-zoom-level");
+    controls.appendChild(level);
+    controls.appendChild(textButton("+", "放大图片", function () { transform("zoomIn"); }));
+    ["rotate", "flipH", "flipV"].forEach(function (action) {
+      const button = iconButton("icon-btn", action);
+      button.addEventListener("click", function () { transform(action); });
+      controls.appendChild(button);
     });
-    return wrap;
+    return controls;
+  }
+
+  function makeToolActions(tool) {
+    const item = tool.kind === "info" && tool.count === 1 ? state.items[0] : tool.items && tool.items[tool.index];
+    if (!item) { return null; }
+    const actions = el("div", "tool-actions");
+    if (tool.kind === "image") { actions.appendChild(makeImageControls()); }
+    if (tool.kind === "text") {
+      const wrap = textButton("换行", "切换文本自动换行", function () {
+        state.wrapText = !state.wrapText;
+        wrap.setAttribute("aria-pressed", String(state.wrapText));
+        nodes.text.body.querySelector(".text-wrap")?.classList.toggle("wrap-lines", state.wrapText);
+      });
+      wrap.setAttribute("aria-pressed", String(state.wrapText));
+      actions.appendChild(wrap);
+    }
+    const file = el("div", "file-actions");
+    file.appendChild(textButton("打开", "用默认程序打开", function () { postAction("open", item); }));
+    file.appendChild(textButton("定位", "在资源管理器中定位", function () { postAction("reveal", item); }));
+    file.appendChild(textButton("复制路径", "复制此项目的路径", function () { postAction("copyPath", item); }));
+    actions.appendChild(file);
+    return actions;
   }
 
   /// 窄宽度分档（按 tool-head 的可用宽度）：260 隐藏「· Chromium 阅读器」后缀，
@@ -587,75 +636,152 @@
     };
   }
 
+  function makeSection(kind) {
+    const section = el("section", "tool");
+    section.dataset.kind = kind;
+    const head = el("div", "tool-head");
+    const body = el("div", "tool-body");
+    const splitter = el("div", "splitter");
+    splitter.appendChild(el("div", "handle"));
+    const node = { section, head, body, splitter, headerKey: "", bodyKey: "", actions: null };
+    attachSplitter(splitter, kind, body);
+    section.append(head, body, splitter);
+    section.addEventListener("focusin", function () { focusTool(kind); });
+    section.addEventListener("pointerdown", function () { focusTool(kind); });
+    return node;
+  }
+
+  function renderHeader(node, tool) {
+    const collapsed = state.collapsed.has(tool.kind);
+    const disclosure = iconButton("icon-btn disclosure", collapsed ? "next" : "previous");
+    disclosure.title = collapsed ? "展开" : "折叠";
+    disclosure.setAttribute("aria-label", disclosure.title + KIND_TITLE[tool.kind]);
+    disclosure.setAttribute("aria-expanded", String(!collapsed));
+    disclosure.addEventListener("click", function () {
+      toggleCollapsed(tool.kind);
+      nodes[tool.kind].head.querySelector(".disclosure")?.focus();
+    });
+    const item = tool.kind === "info" && tool.count === 1 ? state.items[0] : tool.items?.[tool.index];
+    const view = item && item.path ? iconButton("icon-btn", "view") : null;
+    if (view) view.addEventListener("click", () => {
+      const current = tools().find((entry) => entry.kind === tool.kind);
+      postAction("view", current?.kind === "info" ? state.items[0] : current?.items?.[current.index]);
+    });
+    node.head.replaceChildren(disclosure, el("span", "tool-title", KIND_TITLE[tool.kind]),
+      el("span", "tool-count", tool.count + " 项"), el("div", "spacer"), makePager(tool));
+    if (view) node.head.append(view);
+  }
+
+  let geometryTools = [];
   function render() {
-    if (textRequest) { textRequest.abort(); textRequest = null; }
-    applyWidthClasses();
+    const width = applyWidthClasses();
     const list = tools();
-    stack.innerHTML = "";
+    geometryTools = list;
+    const kinds = new Set(list.map(tool => tool.kind));
+    Object.keys(nodes).forEach(function (kind) {
+      if (kinds.has(kind)) { return; }
+      if (kind === "video") { media.video?.node.pause(); }
+      if (kind === "pdf") { closePdfFullscreen(); nodes.pdf.pdf?.metadataRequest?.abort(); }
+      if (kind === "text" && textRequest) { textRequest.abort(); textRequest = null; }
+      nodes[kind].section.remove();
+      delete nodes[kind];
+      delete media[kind];
+    });
     list.forEach(function (tool, index) {
-      const section = el("section", "tool");
-      section.dataset.kind = tool.kind;
-      if (state.focused === tool.kind) { section.classList.add("focused"); }
-      if (state.expanded && state.expanded !== tool.kind) { section.classList.add("hidden"); }
-
-      const head = el("div", "tool-head");
-      head.appendChild(el("span", "tool-title", KIND_TITLE[tool.kind]));
-      head.appendChild(el("span", "tool-count", tool.count + " 项"));
-      if (tool.kind === "pdf") { head.appendChild(el("span", "tool-hint", "· Chromium 阅读器")); }
-      head.appendChild(el("div", "spacer"));
-      if (tool.kind === "image") { head.appendChild(makeImageControls()); }
-      head.appendChild(makePager(tool));
-      const expandBtn = iconButton("icon-btn", tool.expanded ? "collapse" : "expand");
-      expandBtn.title = tool.expanded ? "还原（Esc）" : "展开占满";
-      expandBtn.addEventListener("click", function (event) { event.stopPropagation(); expandTool(tool.kind); });
-      head.appendChild(expandBtn);
-      section.appendChild(head);
-
-      const body = el("div", "tool-body");
-      const height = tool.expanded ? Math.max(MIN_HEIGHT, stack.clientHeight - 52) : tool.height;
-      body.style.height = height + "px";
-      body.appendChild(bodyFor(tool));
-      section.appendChild(body);
-
-      if (index < list.length - 1 && !state.expanded) {
-        const splitter = el("div", "splitter");
-        splitter.appendChild(el("div", "handle"));
-        attachSplitter(splitter, tool.kind);
-        section.appendChild(splitter);
+      const node = nodes[tool.kind] || (nodes[tool.kind] = makeSection(tool.kind));
+      const collapsed = state.collapsed.has(tool.kind);
+      const hidden = !!state.expanded && !tool.expanded;
+      node.section.classList.toggle("hidden", hidden);
+      node.section.classList.toggle("focused", state.focused === tool.kind);
+      node.section.classList.toggle("collapsed", collapsed);
+      const headerKey = [collapsed, tool.count, tool.index, tool.expanded, width < 220].join(":");
+      if (node.headerKey !== headerKey) {
+        node.headerKey = headerKey;
+        renderHeader(node, tool);
       }
+      const item = tool.items && tool.items[tool.index];
+      const key = item ? JSON.stringify([itemKey(item), item.size, item.modified, item.text]) : String(state.revision);
+      if (!collapsed && !hidden && node.bodyKey !== key) {
+        if (tool.kind === "pdf") {
+          if (!node.pdf) { buildPdfCard(node, tool); }
+          else { updatePdfCard(node, tool); }
+        } else {
+          if (tool.kind === "text" && textRequest) { textRequest.abort(); textRequest = null; }
+          node.body.replaceChildren(bodyFor(tool));
+        }
+        node.actions?.remove();
+        node.actions = makeToolActions(tool);
+        if (node.actions) { node.section.insertBefore(node.actions, node.splitter); }
+        node.bodyKey = key;
+      } else if (tool.kind === "pdf" && node.pdf && !hidden && !collapsed) {
+        updatePdfCard(node, tool);
+      }
+      if ((hidden || collapsed) && tool.kind === "video") { media.video?.node.pause(); }
+      const slot = stack.children[index] || null;
+      if (slot !== node.section) { stack.insertBefore(node.section, slot); }
+    });
+    updateGeometry();
+  }
 
-      section.addEventListener("mousedown", function () { focusTool(tool.kind); });
-      stack.appendChild(section);
+  function updateGeometry() {
+    const list = geometryTools;
+    // 窗口与工具高度变化时只改布局；保持媒体、选择区和滚动位置。
+    list.forEach(function (tool, index) {
+      const node = nodes[tool.kind];
+      if (!node) { return; }
+      const h = tool.expanded ? Math.max(MIN_HEIGHT, stack.clientHeight - 86) : clampHeight(tool.kind, state.heights[tool.kind] || tool.height);
+      node.body.style.height = h + "px";
+      node.splitter.hidden = index === list.length - 1 || !!state.expanded || state.collapsed.has(tool.kind);
+      node.splitter.setAttribute("aria-valuenow", String(h));
     });
   }
 
-  function attachSplitter(splitter, kind) {
-    splitter.addEventListener("mousedown", function (event) {
+  function attachSplitter(splitter, kind, body) {
+    splitter.tabIndex = 0;
+    splitter.setAttribute("role", "separator");
+    splitter.setAttribute("aria-orientation", "horizontal");
+    splitter.setAttribute("aria-label", "调整" + KIND_TITLE[kind] + "高度");
+    let drag = null;
+    splitter.addEventListener("pointerdown", function (event) {
+      if (event.button !== 0) { return; }
       event.preventDefault();
-      event.stopPropagation();
+      splitter.setPointerCapture(event.pointerId);
+      drag = { y: event.clientY, height: body.getBoundingClientRect().height };
       splitter.classList.add("dragging");
-      const startY = event.clientY;
-      const startHeight = state.heights[kind] || DEFAULT_HEIGHT[kind] || 140;
-      function onMove(moveEvent) {
-        const next = clampHeight(kind, startHeight + (moveEvent.clientY - startY));
-        state.heights[kind] = next;
-        render();
-      }
-      function onUp() {
-        document.removeEventListener("mousemove", onMove);
-        document.removeEventListener("mouseup", onUp);
-        render();
-      }
-      document.addEventListener("mousemove", onMove);
-      document.addEventListener("mouseup", onUp);
     });
+    splitter.addEventListener("pointermove", function (event) {
+      if (drag) { resizeTool(kind, drag.height + event.clientY - drag.y); }
+    });
+    splitter.addEventListener("lostpointercapture", function () {
+      drag = null;
+      splitter.classList.remove("dragging");
+    });
+    splitter.addEventListener("dblclick", function () { resizeTool(kind, DEFAULT_HEIGHT[kind]); });
+    splitter.addEventListener("keydown", function (event) {
+      if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+        event.preventDefault();
+        resizeTool(kind, body.getBoundingClientRect().height + (event.key === "ArrowUp" ? -16 : 16));
+      }
+    });
+  }
+
+  function toggleCollapsed(kind) {
+    if (state.collapsed.has(kind)) { state.collapsed.delete(kind); }
+    else {
+      state.collapsed.add(kind);
+      if (state.expanded === kind) { state.expanded = ""; syncEscape(); }
+      if (kind === "pdf") { closePdfFullscreen(); }
+    }
+    render();
   }
 
   // ---- 交互与 API ----
 
   function focusTool(kind) {
     state.focused = kind;
-    render();
+    Object.values(nodes).forEach(function (node) {
+      node.section.classList.toggle("focused", node.section.dataset.kind === kind);
+    });
   }
 
   function step(kind, delta) {
@@ -675,13 +801,16 @@
     if (kind === "info" && state.expanded) { return state.heights.info; }
     const next = clampHeight(kind, Number(px));
     state.heights[kind] = next;
-    render();
+    updateGeometry();
     return next;
   }
 
   function expandTool(kind) {
     state.expanded = state.expanded === kind ? "" : kind;
+    if (state.expanded) { state.collapsed.delete(kind); }
+    if (state.expanded !== "pdf") { closePdfFullscreen(); }
     state.focused = kind;
+    syncEscape();
     render();
     return state.expanded;
   }
@@ -693,24 +822,34 @@
     else if (action === "zoomIn") { state.image.zoom = Math.min(4, state.image.zoom * 1.25); }
     else if (action === "zoomOut") { state.image.zoom = Math.max(0.25, state.image.zoom / 1.25); }
     else { state.image.rotation = 0; state.image.flipH = false; state.image.flipV = false; state.image.zoom = 1; }
-    render();
+    applyImageTransform();
     return Object.assign({}, state.image);
   }
 
-  function setSelection(items) {
+  function setSelection(items, activeIndex) {
     const next = Array.isArray(items) ? items.slice() : [];
-    // 相同集合（逐项 path/name/size 一致）直接返回：不重建 DOM、不重设任何 src。
-    const same = next.length === state.items.length && next.every(function (item, index) {
-      const old = state.items[index];
-      return old && itemKey(old) === itemKey(item) && old.size === item.size;
-    });
-    if (same) { return state.items.length; }
-    closePdfFullscreen();
-    state.items = next;
-    state.indexes = {};
-    if (state.expanded && !tools().some(function (tool) { return tool.kind === state.expanded; })) {
-      state.expanded = "";
+    const same = JSON.stringify(next) === JSON.stringify(state.items);
+    if (same && (!Number.isInteger(activeIndex) || activeIndex === state.activeIndex)) {
+      return state.items.length;
     }
+    const previous = new Map(tools().filter(tool => tool.items)
+      .map(tool => [tool.kind, itemKey(tool.items[tool.index])]));
+    state.activeIndex = activeIndex;
+    state.items = next;
+    state.revision += 1;
+    state.indexes = {};
+    const current = next[activeIndex];
+    if (current) { previous.set(kindOf(current), itemKey(current)); }
+    let focus = "";
+    for (const tool of tools()) {
+      if (!tool.items) { continue; }
+      const index = tool.items.findIndex(item => itemKey(item) === previous.get(tool.kind));
+      if (index >= 0) { state.indexes[tool.kind] = index; }
+      if (current && tool.kind === kindOf(current)) { focus = tool.kind; }
+    }
+    if (!next.some(item => itemKey(item) === previous.get("pdf"))) { closePdfFullscreen(); }
+    if (state.expanded && !tools().some(tool => tool.kind === state.expanded)) { state.expanded = ""; syncEscape(); }
+    state.focused = focus || (tools().some(tool => tool.kind === state.focused) ? state.focused : "");
     render();
     return state.items.length;
   }
@@ -733,7 +872,8 @@
   document.addEventListener("keydown", function (event) {
     if (event.key === "Escape" && state.pdf.fullscreen) { closePdfFullscreen(); event.preventDefault(); return; }
     if (event.key === "Escape" && state.expanded) { expandTool(state.expanded); event.preventDefault(); return; }
-    if ((event.key === "ArrowLeft" || event.key === "ArrowRight") && state.focused) {
+    if (!event.ctrlKey && !event.altKey && !event.metaKey && !event.target.closest?.("video, input, textarea")
+      && (event.key === "ArrowLeft" || event.key === "ArrowRight") && state.focused) {
       const handled = step(state.focused, event.key === "ArrowRight" ? 1 : -1);
       if (handled) { event.preventDefault(); }
     }
@@ -743,13 +883,27 @@
                          transform: transform, setSelection: setSelection,
                          getRequestCount: getRequestCount, resetRequestCount: resetRequestCount,
                          getLayout: getLayout,
+                         toggleCollapsed: toggleCollapsed,
                          openPdfFullscreen: openPdfFullscreen, closePdfFullscreen: closePdfFullscreen };
 
-  window.addEventListener("resize", function () { render(); });
-
-  /// 窗格宽度变化（不是窗口 resize）也要重排：宿主把 WebView2 拉窄时 window.resize 不一定发。
+  let viewportFrame = 0;
+  let compactPager = null;
+  function queueViewportLayout() {
+    if (viewportFrame) { return; }
+    viewportFrame = requestAnimationFrame(function () {
+      viewportFrame = 0;
+      const compact = applyWidthClasses() < 220;
+      if (compactPager !== compact) {
+        compactPager = compact;
+        render();
+      } else {
+        updateGeometry();
+      }
+    });
+  }
+  window.addEventListener("resize", queueViewportLayout);
   if (typeof ResizeObserver !== "undefined") {
-    new ResizeObserver(function () { applyWidthClasses(); render(); }).observe(stack);
+    new ResizeObserver(queueViewportLayout).observe(stack);
   }
 
   // ---- 宿主接线：WebView2 优先，其次 ?mock=1，最后空状态 ----
@@ -758,9 +912,10 @@
     if (host) {
       host.addEventListener("message", function (event) {
         const data = event.data || {};
-        if (data.type === "selection") { setSelection(data.items || []); }
+        if (data.type === "selection") { setSelection(data.items || [], Number(data.index)); }
       });
-      host.postMessage({ type: "ready" });
+      render();
+      host.postMessage({ type: "pageReady" });
     }
     // 只有 **非宿主**（mock / 直接打开页面）才用假数据初始化。
     // 宿主模式绝不能在这里 setSelection([])：宿主可能在脚本执行时就已经把 selection 消息排队并送达，
@@ -768,6 +923,7 @@
     if (!host) {
       const mock = isMock() ? window.BOSUN_MOCK : null;
       setSelection(mock ? mock.items : []);
+      if (!state.items.length) { render(); }
     }
   }
 

@@ -1,8 +1,7 @@
 /* Bosun 预览窗格：暗色主题变量与工具栈布局。全部用 CSS 像素，150% 缩放下不糊。 */
 :root {
-  --bg: #191919;
-  --panel: #202020;
-  --card: #282828;
+  --panel: #ffffff08;
+  --card: #ffffff0d;
   --line: #404040;
   --title: #f5f5f5;
   --muted: #bcbcbc;
@@ -12,7 +11,10 @@
   --danger: #ff999e;
   --splitter: #3a3a3a;
   --splitter-active: #60cdff;
-  --font: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font: Consolas, "Microsoft YaHei UI", monospace;
+  --scroll-thumb: #ffffff40;
+  --scroll-active: #ffffff78;
+  color-scheme: dark;
 }
 
 * { box-sizing: border-box; }
@@ -20,7 +22,7 @@
 html, body {
   margin: 0;
   height: 100%;
-  background: var(--bg);
+  background: transparent;
   color: var(--text);
   font: 13px/1.45 var(--font);
   overflow: hidden;
@@ -35,31 +37,43 @@ html, body {
   scrollbar-gutter: stable;
   outline: none;
 }
-.stack::-webkit-scrollbar { width: 10px; }
-.stack::-webkit-scrollbar-thumb { background: #3a3a3a; border-radius: 5px; }
-.stack::-webkit-scrollbar-thumb:hover { background: #4a4a4a; }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: var(--scroll-thumb);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+  border-radius: 6px;
+}
+::-webkit-scrollbar-thumb:hover, ::-webkit-scrollbar-thumb:active {
+  background-color: var(--scroll-active);
+}
 
 /* ---- 一个工具段 ---- */
 .tool {
-  border: 1px solid transparent;
-  border-radius: 8px;
-  margin-bottom: 6px;
+  border: 1px solid #ffffff14;
+  border-radius: 9px;
+  background: #ffffff05;
+  margin-bottom: 8px;
 }
 .tool.focused {
-  border-color: var(--accent);
+  border-color: #60cdff70;
   background: rgba(255, 255, 255, 0.02);
 }
-.tool.collapsed-body { opacity: 0.9; }
+[hidden] { display: none !important; }
+.tool.collapsed .tool-body, .tool.collapsed .tool-actions { display: none; }
+.disclosure svg { transform: rotate(-90deg); }
+.tool.collapsed .disclosure svg { transform: none; }
 
 /* 标题行：定高 + flex，文字缩短用省略号，右侧控件永不收缩（窄窗格也不会折行压住按钮）。 */
 .tool-head {
   display: flex;
   align-items: center;
   gap: 6px;
-  height: 28px;
-  min-height: 28px;
-  max-height: 28px;
-  padding: 0 2px;
+  height: 30px;
+  min-height: 30px;
+  max-height: 30px;
+  padding: 0 6px;
   overflow: hidden;
   white-space: nowrap;
 }
@@ -132,8 +146,8 @@ button svg { display: block; margin: auto; width: 14px; height: 14px; pointer-ev
 
 /* ---- 内容区 ---- */
 .tool-body {
-  border: 1px solid var(--line);
-  border-radius: 8px;
+  border-top: 1px solid #ffffff12;
+  border-radius: 0;
   background: var(--card);
   overflow: hidden;
   position: relative;
@@ -185,9 +199,18 @@ button svg { display: block; margin: auto; width: 14px; height: 14px; pointer-ev
 .text-wrap { height: 100%; overflow: auto; padding: 6px 8px; font-family: Consolas, "Cascadia Mono", monospace; font-size: 11px; }
 .text-wrap .ln { color: #a4a4a4; display: inline-block; width: 28px; text-align: right; margin-right: 8px; user-select: none; }
 .text-wrap .code { color: var(--text); white-space: pre; }
+.text-wrap { user-select: text; }
+.text-wrap > div { display: flex; min-height: 1.45em; }
+.text-wrap .ln { flex: 0 0 36px; }
+.text-wrap.wrap-lines .code { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.text-limit { padding: 8px 0; color: var(--muted); }
 
 /* PDF 封面卡片（默认态）：封面图 + 名称/大小/页数 + 右下「全屏预览」提示 */
 .pdf-card {
+  width: 100%;
+  background: transparent;
+  border: 0;
+  font: inherit;
   position: relative;
   height: 100%;
   display: flex;
@@ -319,9 +342,50 @@ button svg { display: block; margin: auto; width: 14px; height: 14px; pointer-ev
   width: 28px;
   height: 4px;
   border-radius: 2px;
-  background: var(--splitter);
+  background: transparent;
 }
 .splitter:hover .handle, .splitter.dragging .handle { background: var(--splitter-active); }
 
 /* 展开态：其余工具隐藏 */
 .tool.hidden { display: none; }
+
+/* 工具快捷操作随窄栏换行，避免挡住分页。 */
+.tool-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  padding: 4px 6px;
+  gap: 3px 8px;
+  border-top: 1px solid #ffffff12;
+}
+.file-actions, .media-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 3px; }
+.preview-action {
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  padding: 3px 5px;
+  font: 11px/1.2 var(--font);
+  cursor: pointer;
+}
+.preview-action:hover, .preview-action[aria-pressed="true"] {
+  background: #ffffff14;
+  color: var(--text);
+}
+.info-empty-title, .info-filename { font-size: 13px; color: var(--title); overflow-wrap: anywhere; }
+.info-empty-title { margin-top: 8px; }
+.info-empty { margin-top: 4px; }
+.info-meta {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  margin: 8px 0 0;
+  gap: 5px 9px;
+  font-size: 11px;
+}
+.info-meta dt { color: var(--muted); }
+.info-meta dd { margin: 0; overflow-wrap: anywhere; user-select: text; }
+.image-error { display: none; color: var(--muted); margin: 8px; }
+.image-stage img.load-failed { display: none; }
+.image-stage img.load-failed + .image-error { display: block; }
+.splitter { touch-action: none; }

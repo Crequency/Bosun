@@ -66,7 +66,8 @@ use webview2_com::{
     AcceleratorKeyPressedEventHandler, AddScriptToExecuteOnDocumentCreatedCompletedHandler,
     CapturePreviewCompletedHandler, CoreWebView2EnvironmentOptions,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    ExecuteScriptCompletedHandler, NavigationCompletedEventHandler, WebMessageReceivedEventHandler,
+    ExecuteScriptCompletedHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    WebMessageReceivedEventHandler,
     WebResourceRequestedEventHandler,
 };
 
@@ -74,11 +75,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, VK_CONT
 use windows::core::BOOL;
 
 use crate::pdf;
-use crate::route;
+use crate::{route, viewer};
 
 /// 虚拟主机名（ADR 0013 §2：https 虚拟主机 + WebResourceRequested 拦截）。
 pub const VIRTUAL_HOST: &str = route::VIRTUAL_HOST;
 /// 首次加载的地址：与旧线 bosun.local/app/index.html 同一路径形状。
+pub const VIEWER_URL: &str = "https://bosun.local/app/viewer.html";
 pub const DEFAULT_URL: &str = "https://bosun.local/app/index.html";
 /// 探针里保留的请求条数（需求：最近 20 条 path+status+bytes）。
 const REQUEST_LOG_LIMIT: usize = 20;
@@ -151,6 +153,7 @@ impl RectPx {
 pub struct WebViewConfig {
     pub user_data_dir: PathBuf,
     pub url: String,
+    pub viewer_path: Option<PathBuf>,
 }
 
 impl Default for WebViewConfig {
@@ -158,6 +161,7 @@ impl Default for WebViewConfig {
         Self {
             user_data_dir: std::env::temp_dir().join("bosun-webview2"),
             url: DEFAULT_URL.to_string(),
+            viewer_path: None,
         }
     }
 }
@@ -236,6 +240,10 @@ pub struct ForwardKey {
 
 #[derive(Default)]
 struct Resources {
+    viewer_path: Option<PathBuf>,
+    document: Option<viewer::Document>,
+    editor_dirty: bool,
+    editor_reply: Option<String>,
     roots: Vec<String>,
     /// (路径, 页, 宽) → 封面 PNG。
     thumbs: HashMap<String, pdf::PdfThumb>,
@@ -248,6 +256,7 @@ struct Resources {
     selection_json: Option<String>,
     /// 页面报过 pageReady / 导航完成：下一轮消息泵里重放选择集。
     replay_pending: bool,
+    local_escape: bool,
 }
 
 impl Resources {
@@ -323,7 +332,11 @@ impl WebViewHost {
             ..Stats::default()
         }));
         let (tx, rx) = mpsc::channel();
-        let resources = Arc::new(Mutex::new(Resources::default()));
+        let resources = Arc::new(Mutex::new(Resources {
+            viewer_path: config.viewer_path.clone(),
+            local_escape: config.viewer_path.is_some(),
+            ..Resources::default()
+        }));
         let thread_stats = stats.clone();
         let thread_resources = resources.clone();
         let thread_config = config.clone();
@@ -357,8 +370,16 @@ impl WebViewHost {
         }
     }
 
+    pub fn editor_dirty(&self) -> bool {
+        self.resources.lock().is_ok_and(|state| state.editor_dirty)
+    }
+
     pub fn host_hwnd(&self) -> isize {
         self.host_hwnd
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.stats.lock().map(|stats| stats.ready).unwrap_or(false)
     }
 
     /// 线程是否还在（创建失败也会置 false，避免 UI 一直等）。
@@ -399,6 +420,12 @@ impl WebViewHost {
     ///
     /// 空闲销毁的"活动"定义必须窄：**只看页面真的收发过东西**，不看 render 帧数，
     /// 否则面板一直重绘就永远不会空闲销毁。
+    pub fn has_unhandled_activity(&self) -> bool {
+        self.stats.lock().map(|stats| {
+            self.last_activity_seen != (stats.msg_count, stats.accelerator_count)
+        }).unwrap_or(false)
+    }
+
     pub fn take_activity(&mut self) -> bool {
         let current = match self.stats.lock() {
             Ok(stats) => (stats.msg_count, stats.accelerator_count),
@@ -756,6 +783,10 @@ fn run_loop(
                 }
             }
         }
+        let reply = resources.lock().ok().and_then(|mut state| state.editor_reply.take());
+        if let Some(reply) = reply {
+            inner.post_json(&reply);
+        }
         let mut destroyed = false;
         loop {
             match rx.try_recv() {
@@ -997,14 +1028,9 @@ fn build(
     let webview =
         unsafe { controller.CoreWebView2() }.map_err(|e| format!("CoreWebView2: {}", e.message()))?;
 
-    // 深色底：WebView2 默认白底，在暗色外壳里首帧会闪一块白。
+    // 透明浏览器底色让 Bosun 窗口自己的 DWM 材质透过预览外壳。
     if let Some(controller2) = controller2.as_ref() {
-        let background = COREWEBVIEW2_COLOR {
-            A: 255,
-            R: 0x1e,
-            G: 0x1e,
-            B: 0x1e,
-        };
+        let background = COREWEBVIEW2_COLOR { A: 0, R: 0, G: 0, B: 0 };
         unsafe {
             let _ = controller2.SetDefaultBackgroundColor(background);
         }
@@ -1127,13 +1153,40 @@ fn register_handlers(
     stats: &Arc<Mutex<Stats>>,
     resources: &Arc<Mutex<Resources>>,
 ) -> Result<(), String> {
+    let central = resources.lock().is_ok_and(|state| state.viewer_path.is_some());
     unsafe {
-        webview
-            .AddWebResourceRequestedFilter(
-                w!("https://bosun.local/*"),
-                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-            )
-            .map_err(|e| format!("AddWebResourceRequestedFilter: {}", e.message()))?;
+        let filter = w!("https://bosun.local/*");
+        let context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
+        let result = if central {
+            if let Ok(worker_aware) = webview.cast::<ICoreWebView2_22>() {
+                worker_aware.AddWebResourceRequestedFilterWithRequestSourceKinds(
+                    filter, context, COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+                )
+            } else {
+                webview.AddWebResourceRequestedFilter(filter, context)
+            }
+        } else {
+            webview.AddWebResourceRequestedFilter(filter, context)
+        };
+        result.map_err(|e| format!("AddWebResourceRequestedFilter: {}", e.message()))?;
+        if central {
+            if let Ok(settings) = webview.Settings().and_then(|settings| settings.cast::<ICoreWebView2Settings3>()) {
+                let _ = settings.SetAreBrowserAcceleratorKeysEnabled(false);
+            }
+            let navigation = NavigationStartingEventHandler::create(Box::new(|_, args| {
+                if let Some(args) = args {
+                    let mut raw = PWSTR::null();
+                    let _ = args.Uri(&mut raw);
+                    if take_pwstr(raw) != VIEWER_URL {
+                        let _ = args.SetCancel(true);
+                    }
+                }
+                Ok(())
+            }));
+            let mut token = 0;
+            webview.add_NavigationStarting(&navigation, &mut token)
+                .map_err(|e| format!("add_NavigationStarting: {}", e.message()))?;
+        }
     }
 
     // 虚拟主机：显式路由表 + 磁盘路径白名单。没有命中就是 404，不做目录穿越兜底
@@ -1276,12 +1329,46 @@ fn register_handlers(
                 let _ = args.WebMessageAsJson(&mut raw);
             }
             let text = unsafe { take_pwstr(raw) };
+            let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            let kind = value["type"].as_str().unwrap_or("");
+            let mut raw_source = PWSTR::null();
+            unsafe { let _ = args.Source(&mut raw_source); }
+            let source = unsafe { take_pwstr(raw_source) };
+            let central = resources_for_msg.lock().is_ok_and(|state| state.viewer_path.is_some());
+            if (central && source != VIEWER_URL)
+                || (!central && matches!(kind, "saveText" | "editorDirty"))
+            {
+                return Ok(());
+            }
             if let Ok(mut s) = stats_for_msg.lock() {
                 s.msg_count += 1;
-                s.last_msg = text.clone();
+                if !central {
+                    s.last_msg = text;
+                }
             }
-            let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-            match value.get("type").and_then(Value::as_str).unwrap_or("") {
+            match kind {
+                "editorDirty" => {
+                    if let Ok(mut state) = resources_for_msg.lock() {
+                        state.editor_dirty = value["dirty"].as_bool().unwrap_or(false);
+                    }
+                }
+                "saveText" => {
+                    let Some(text) = value["text"].as_str() else { return Ok(()); };
+                    let Some((path, mut document)) = resources_for_msg.lock().ok().and_then(|mut state| {
+                        let path = state.viewer_path.clone()?;
+                        state.document.take().map(|document| (path, document))
+                    }) else { return Ok(()); };
+                    let result = document.save(&path, text);
+                    if let Ok(mut state) = resources_for_msg.lock() {
+                        state.document = Some(document);
+                        state.editor_reply = Some(json!({
+                            "type": "saved",
+                            "version": value["version"],
+                            "ok": result.is_ok(),
+                            "error": result.err(),
+                        }).to_string());
+                    }
+                }
                 // 页面 boot() 结束：可以收选择集了。
                 "pageReady" => {
                     if let Ok(mut s) = stats_for_msg.lock() {
@@ -1293,6 +1380,16 @@ fn register_handlers(
                 }
                 // 页面 → 宿主的命令（copyPath / open / reveal）。剪贴板与 Shell 调用只能在
                 // UI 线程做（要和用户的其它线程共用 STA 语义），这里只排队。
+                "previewEsc" => {
+                    if let Ok(mut resources) = resources_for_msg.lock() {
+                        resources.local_escape = value["local"].as_bool().unwrap_or(false);
+                    }
+                }
+                "viewerFocus" if central => {
+                    if let Ok(mut state) = resources_for_msg.lock() {
+                        state.record_command(json!({ "command": "viewerFocus" }));
+                    }
+                }
                 "webCommand" => {
                     let command = value
                         .get("command")
@@ -1342,16 +1439,22 @@ fn register_handlers(
                 let _ = args.VirtualKey(&mut key);
             }
             if kind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN {
+                let local_escape = key == 0x1B
+                    && resources_for_key.lock().map(|resources| resources.local_escape).unwrap_or(false);
                 if let Ok(mut s) = stats_for_key.lock() {
                     s.accelerator_count += 1;
                     // VK_ESCAPE：把「回列表」的请求记在共享状态里，由 GPUI 下一帧取走。
-                    if key == 0x1B {
+                    if key == 0x1B && !local_escape {
                         s.esc_count += 1;
                     }
                 }
                 // 主窗快捷键（Ctrl+F 等）在页面有焦点时也必须生效：拦下来交给 UI 线程重放，
                 // 并告诉页面"这个键已处理"，否则 Ctrl+F 会同时触发 Chromium 的页内查找。
-                if let Some(forward) = accelerator_forward(key) {
+                let central = resources_for_key.lock().is_ok_and(|state| state.viewer_path.is_some());
+                if let Some(forward) = accelerator_forward(key).filter(|forward| {
+                    !central || matches!(forward.key.as_str(), "w" | "t" | "tab" | ",")
+                        || (forward.shift && forward.key == "p")
+                }) {
                     if let Ok(mut resources) = resources_for_key.lock() {
                         while resources.forward_keys.len() >= 8 {
                             resources.forward_keys.remove(0);
@@ -1456,7 +1559,10 @@ fn serve(
         "/app/app.js" => Some((APP_JS.as_bytes(), "text/javascript; charset=utf-8")),
         "/app/style.css" => Some((STYLE_CSS.as_bytes(), "text/css; charset=utf-8")),
         "/app/mock.js" => Some((MOCK_JS.as_bytes(), "text/javascript; charset=utf-8")),
-        _ => None,
+        "/app/viewer.html" => Some((include_bytes!("../../../web/preview/viewer.html"), "text/html; charset=utf-8")),
+        "/app/viewer.js" => Some((include_bytes!("../../../web/preview/viewer.js"), "text/javascript; charset=utf-8")),
+        "/app/viewer.css" => Some((include_bytes!("../../../web/preview/viewer.css"), "text/css; charset=utf-8")),
+        _ => path.strip_prefix("/app/monaco/").and_then(viewer::monaco_asset),
     };
     if let Some((body, mime)) = embedded {
         let mut reply = Reply::text(200, "OK", path, mime, body.to_vec());
@@ -1464,23 +1570,47 @@ fn serve(
         return reply;
     }
 
-    // 白名单在请求到达时取一份快照：渲染 PDF 可能要几百毫秒，不锁着共享状态等它。
-    let roots = resources
-        .lock()
-        .map(|resources| resources.roots.clone())
+    let (roots, viewer_path) = resources.lock()
+        .map(|state| (state.roots.clone(), state.viewer_path.clone()))
         .unwrap_or_default();
+    if path == "/app/viewer-data" && method.eq_ignore_ascii_case("GET") {
+        let Some(viewer_path) = viewer_path.as_deref() else { return Reply::forbidden(path); };
+        let (data, document) = viewer::load(viewer_path, target.get("encoding"));
+        if let Ok(mut state) = resources.lock() {
+            state.document = document;
+        }
+        return Reply::text(200, "OK", path, "application/json; charset=utf-8", data.to_string());
+    }
+    if path == "/app/viewer-member" && method.eq_ignore_ascii_case("GET") {
+        let Some(viewer_path) = viewer_path.as_deref() else { return Reply::forbidden(path); };
+        let Some(name) = target.get("name") else { return Reply::not_found(path); };
+        return match viewer::container_member(viewer_path, name) {
+            Ok(body) => Reply::text(200, "OK", path, "application/octet-stream", body),
+            Err(error) => Reply::text(404, "Not Found", path, "text/plain; charset=utf-8", error),
+        };
+    }
+    let allowed = |path: &str| match viewer_path.as_deref() {
+        Some(viewer_path) => viewer_path.as_os_str() == path,
+        None => route::path_allowed(path, &roots),
+    };
 
     // 2) /file/<percent-encoded 绝对路径>：文件字节 + Range。
     if let Some(rest) = path.strip_prefix("/file/") {
         let Some(file_path) = route::percent_decode(rest) else {
             return Reply::not_found(path);
         };
-        if !route::path_allowed(&file_path, &roots) {
+        if !allowed(&file_path) {
             let mut reply = Reply::forbidden(file_path);
             reply.range = range.to_string();
             return reply;
         }
+        if viewer_path.is_some() && !matches!(route::kind_for(&file_path), "image" | "video" | "audio") {
+            return Reply::forbidden(file_path);
+        }
         let mut reply = serve_file(&file_path, method, range);
+        if viewer_path.is_some() {
+            reply.extra_headers.push_str("Content-Security-Policy: default-src 'none'; sandbox\r\nX-Content-Type-Options: nosniff\r\n");
+        }
         reply.range = range.to_string();
         return reply;
     }
@@ -1490,7 +1620,7 @@ fn serve(
         let Some(file_path) = route::percent_decode(rest) else {
             return Reply::not_found(path);
         };
-        if !route::path_allowed(&file_path, &roots) {
+        if !allowed(&file_path) {
             return Reply::forbidden(file_path);
         }
         let page = target.number("page").unwrap_or(0) as u32;
@@ -1532,7 +1662,7 @@ fn serve(
         let Some(file_path) = route::percent_decode(rest) else {
             return Reply::not_found(path);
         };
-        if !route::path_allowed(&file_path, &roots) {
+        if !allowed(&file_path) {
             return Reply::forbidden(file_path);
         }
         let key = file_path.to_ascii_lowercase();
@@ -1724,7 +1854,7 @@ fn vk_key_name(vk: u32) -> Option<&'static str> {
 fn is_main_window_shortcut(key: &str) -> bool {
     matches!(
         key,
-        "b" | "j" | "p" | "t" | "w" | "f" | "n" | "=" | "-" | "0" | "tab" | "," | "add"
+        "b" | "e" | "j" | "l" | "p" | "t" | "w" | "f" | "n" | "=" | "-" | "0" | "tab" | "," | "add"
             | "subtract" | "numpad0"
     )
 }

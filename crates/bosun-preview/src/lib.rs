@@ -25,3 +25,5 @@ pub mod webview;
 pub mod route;
 // M4：PDF 封面与页数（WinRT Windows.Data.Pdf，MTA 工作线程）。
 pub mod pdf;
+#[cfg(target_os = "windows")]
+mod viewer;
