@@ -5652,11 +5652,20 @@ fn render_header(
                   right: bool,
                   cx: &mut Context<RootView>| {
         let active = sort_spec.key == key;
+        // The outer cell keeps the same width as the data column. Extend the
+        // button past the text anchor on its aligned side to preserve alignment.
+        let padding = px(7.0);
+        let gap = px(9.0);
         let mut cell = div()
             .id(SharedString::from(format!("sort-{pid}-{}", key.as_str())))
+            .absolute()
+            .top(px(2.0))
+            .bottom(px(2.0))
+            .left(if right { gap } else { -padding })
+            .right(if right { -padding } else { gap })
+            .px(padding)
             .flex()
             .items_center()
-            .h_full()
             .gap(px(5.0))
             .rounded(px(4.0))
             .text_size(px(12.0))
@@ -5684,12 +5693,13 @@ fn render_header(
         if right {
             cell = cell.justify_end();
         }
-        if let Some(width) = width {
-            cell = cell.w(px(width)).flex_shrink_0();
+        let column = div().relative().h_full();
+        let column = if let Some(width) = width {
+            column.w(px(width)).flex_shrink_0()
         } else {
-            cell = cell.flex_1().min_w(px(0.0));
-        }
-        cell
+            column.flex_1().min_w(px(0.0))
+        };
+        column.child(cell)
     };
 
     div()
