@@ -7,6 +7,22 @@
 //! "画出来的按钮"和"点得到的按钮"迟早错位。所以这里只做转发。
 
 use gpui::{px, rgb, rgba, Pixels, Rgba};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static DARK: AtomicBool = AtomicBool::new(true);
+
+pub fn is_dark() -> bool { DARK.load(Ordering::Relaxed) }
+
+pub(crate) fn set_dark(dark: bool) { DARK.store(dark, Ordering::Relaxed); }
+
+fn tone(dark: u32, light: u32) -> u32 {
+    if is_dark() { dark } else { light }
+}
+
+pub(crate) fn resolve_dark(override_dark: Option<bool>, system: gpui::WindowAppearance) -> bool {
+    override_dark.unwrap_or(matches!(system, gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark))
+}
+
 
 /// 标题栏高度（逻辑像素）。旧线 QML 的 captionRow 也是 48。
 pub const TITLEBAR_HEIGHT: f32 = bosun_win::window_chrome::TITLEBAR_HEIGHT_DIP;
@@ -98,10 +114,10 @@ pub const SCROLL_FADE_DELAY_MS: u64 = 1200;
 pub const SCROLL_FADE_MS: f32 = 160.0;
 /// 滑块颜色：静置 / 悬停或拖动。
 pub fn scroll_handle() -> Rgba {
-    rgb(0x9aa0a6)
+    rgb(tone(0x9aa0a6, 0x73777a))
 }
 pub fn scroll_handle_active() -> Rgba {
-    rgb(0xc8ccd0)
+    rgb(tone(0xc8ccd0, 0x51555a))
 }
 
 /// 滚轮一格（angleDelta=120）折算的基准像素：120 × 0.7 = 84。
@@ -230,19 +246,19 @@ fn surface(mica: bool, color: u32, opacity: f32) -> Rgba {
 }
 
 pub fn titlebar_background(mica: bool) -> Rgba {
-    if mica { translucent(0x202020, surface_alpha() * 0.45) } else { rgb(0x191919) }
+    if mica { translucent(tone(0x202020, 0xf6f8fb), surface_alpha() * 0.45) } else { rgb(tone(0x191919, 0xf1f3f5)) }
 }
 
 pub fn panel_background(mica: bool) -> Rgba {
-    if mica { rgba(0) } else { rgb(0x202020) }
+    if mica { rgba(0) } else { rgb(tone(0x202020, 0xffffff)) }
 }
 
 pub fn chrome_background(mica: bool) -> Rgba {
-    surface(mica, 0x252525, 0.26)
+    surface(mica, tone(0x252525, 0xf5f7fa), 0.26)
 }
 
 pub fn sidebar_background(mica: bool) -> Rgba {
-    if mica { rgba(0) } else { rgb(0x191919) }
+    if mica { rgba(0) } else { rgb(tone(0x191919, 0xf1f3f5)) }
 }
 
 pub fn status_bar_background(mica: bool) -> Rgba {
@@ -254,87 +270,87 @@ pub fn splitter_idle(mica: bool) -> Rgba {
 }
 
 pub fn text_primary() -> Rgba {
-    rgb(0xf5f5f5)
+    rgb(tone(0xf5f5f5, 0x202124))
 }
 
 pub fn text_secondary() -> Rgba {
-    rgb(0xbcbcbc)
+    rgb(tone(0xbcbcbc, 0x535960))
 }
 
 pub fn text_tertiary() -> Rgba {
-    rgb(0xa9a9a9)
+    rgb(tone(0xa9a9a9, 0x646a71))
 }
 
 pub fn text_hidden() -> Rgba {
-    rgb(0x909090)
+    rgb(tone(0x909090, 0x72777b))
 }
 
 pub fn row_selected_background() -> Rgba {
-    rgb(0x303b43)
+    rgb(tone(0x303b43, 0xdcecf7))
 }
 
 pub fn row_hover_background() -> Rgba {
-    rgba(0xffffff10)
+    rgba(tone(0xffffff10, 0x172b4010))
 }
 
 pub fn list_row_hover() -> Rgba {
-    rgb(0x2d2d2d)
+    rgb(tone(0x2d2d2d, 0xe9ebed))
 }
 
 pub fn row_selected_inactive() -> Rgba {
-    rgb(0x363636)
+    rgb(tone(0x363636, 0xe4e7eb))
 }
 
 pub fn accent() -> Rgba {
-    rgb(0x60cdff)
+    rgb(tone(0x60cdff, 0x005e9c))
 }
 
 pub fn divider() -> Rgba {
-    rgba(0xffffff17)
+    rgba(tone(0xffffff17, 0x172b4021))
 }
 
 pub fn input_border() -> Rgba {
-    rgb(0x414141)
+    rgb(tone(0x414141, 0xbfc6cc))
 }
 
 pub fn band_fill() -> Rgba {
-    rgba(0x60cdff30)
+    rgba(tone(0x60cdff30, 0x0066b335))
 }
 
 pub fn view_mode_active_background() -> Rgba {
-    rgba(0x60cdff22)
+    rgba(tone(0x60cdff22, 0x0066b322))
 }
 
 pub fn danger() -> Rgba {
-    rgb(0xff999e)
+    rgb(tone(0xff999e, 0xaa291f))
 }
 
 pub fn danger_background() -> Rgba {
-    rgba(0x602427a6)
+    rgba(tone(0x602427a6, 0xb437251b))
 }
 
 pub fn folder_icon() -> Rgba {
-    rgb(0xffcb64)
+    rgb(tone(0xffcb64, 0x9a5c12))
 }
 
 pub fn file_icon() -> Rgba {
-    rgb(0xa7c5ed)
+    rgb(tone(0xa7c5ed, 0x315e91))
 }
 
 pub fn hover_background() -> Rgba {
-    rgba(0xffffff15)
+    rgba(tone(0xffffff15, 0x172b4015))
 }
 
 pub fn caption_glyph_color() -> Rgba {
-    rgb(0xf5f5f5)
+    rgb(tone(0xf5f5f5, 0x202124))
 }
 
 pub fn icon_color() -> Rgba {
-    rgb(0xe2e2e2)
+    rgb(tone(0xe2e2e2, 0x353a41))
 }
 
 pub fn icon_disabled_color() -> Rgba {
-    rgb(0x838383)
+    rgb(tone(0x838383, 0x858a90))
 }
 
 pub fn close_hover_background() -> Rgba {
@@ -342,7 +358,7 @@ pub fn close_hover_background() -> Rgba {
 }
 
 pub fn splitter_hover() -> Rgba {
-    rgba(0x60cdff99)
+    rgba(tone(0x60cdff99, 0x0066b399))
 }
 
 pub fn palette_backdrop() -> Rgba {
@@ -350,7 +366,7 @@ pub fn palette_backdrop() -> Rgba {
 }
 
 pub fn palette_card() -> Rgba {
-    rgb(0x282828)
+    rgb(tone(0x282828, 0xf8f9fa))
 }
 
 pub fn palette_selected() -> Rgba {
@@ -365,28 +381,24 @@ pub fn rail_active_background() -> Rgba {
     row_selected_background()
 }
 
-pub fn settings_backdrop() -> Rgba {
-    rgba(0x00000066)
-}
-
 pub fn settings_panel() -> Rgba {
-    rgb(0x252525)
+    rgb(tone(0x252525, 0xf7f8f9))
 }
 
 pub fn settings_panel_border() -> Rgba {
-    rgba(0xffffff26)
+    rgba(tone(0xffffff26, 0x172b4030))
 }
 
 pub fn settings_column() -> Rgba {
-    rgb(0x202020)
+    rgb(tone(0x202020, 0xffffff))
 }
 
 pub fn settings_card() -> Rgba {
-    rgb(0x303030)
+    rgb(tone(0x303030, 0xfcfcfd))
 }
 
 pub fn settings_card_border() -> Rgba {
-    rgba(0xffffff13)
+    rgba(tone(0xffffff13, 0x172b401c))
 }
 
 pub fn settings_page_active() -> Rgba {
@@ -394,25 +406,25 @@ pub fn settings_page_active() -> Rgba {
 }
 
 pub fn settings_title() -> Rgba {
-    rgb(0xf5f5f5)
+    rgb(tone(0xf5f5f5, 0x202124))
 }
 
 pub fn settings_row_title() -> Rgba {
-    rgb(0xefefef)
+    rgb(tone(0xefefef, 0x24272a))
 }
 
 pub fn settings_value() -> Rgba {
-    rgb(0xc6c6c6)
+    rgb(tone(0xc6c6c6, 0x444b51))
 }
 
 pub fn switch_off() -> Rgba {
-    rgb(0x484848)
+    rgb(tone(0x484848, 0xc2c8ce))
 }
 
 pub fn switch_knob() -> Rgba {
-    rgb(0xfafafa)
+    rgb(tone(0xfafafa, 0xffffff))
 }
 
 pub fn settings_risk() -> Rgba {
-    rgb(0xff999e)
+    rgb(tone(0xff999e, 0xaa291f))
 }

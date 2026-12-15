@@ -144,10 +144,22 @@ pub fn render(
             ))
             .child(div().mx(px(5.)).w(px(1.)).h(px(16.)).bg(theme::divider()));
     }
-    actions = actions.child(layout_button("settings", None, root.settings_open(), cx));
+    let color = theme::icon_color();
+    let (glyph, description) = match root.theme_override() {
+        None => (icon_font::icon_filled("theme-auto", 17., color), "主题：跟随系统"),
+        Some(false) => (icon_font::icon("sun", 17., color), "主题：浅色"),
+        Some(true) => (icon_font::icon("moon", 17., color), "主题：深色"),
+    };
+    actions = actions.child(
+        div().id("cycle-theme").size(px(32.)).flex().items_center().justify_center()
+            .rounded(px(5.)).cursor_pointer().hover(|style| style.bg(theme::hover_background()))
+            .tooltip(crate::file_panel::toolbar_tip(description))
+            .child(glyph)
+            .on_click(cx.listener(|root, _, _, cx| root.cycle_theme(cx)))
+    ).child(layout_button("settings", None, root.settings_open(), cx));
     let command_width = (width * 0.34).min(450.);
     // 预留右侧布局开关与窗口按钮的最小宽度，宽窗口中命令入口对齐窗口中心。
-    let action_width = if width >= 780. { 300. } else { 186. };
+    let action_width = if width >= 780. { 332. } else { 218. };
     let brand_width = ((width - command_width) * 0.5)
         .min(width - command_width - action_width)
         .max(100.);

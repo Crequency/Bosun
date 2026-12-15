@@ -23,10 +23,14 @@ pub fn backdrop_type(raw: isize) -> Option<i32> {
     Some(value)
 }
 
+pub fn set_dark(raw: isize, dark: bool) {
+    let _ = attribute(HWND(raw as *mut _), DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(dark));
+}
+
 pub fn reset(raw: isize) {
     let hwnd = HWND(raw as *mut _);
     let _ = attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE.0);
-    let _ = attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
+
     let _ = attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0);
 }
 

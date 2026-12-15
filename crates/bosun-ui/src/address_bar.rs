@@ -193,7 +193,7 @@ pub(super) fn render(
         .items_center()
         .gap(px(3.))
         .rounded(px(5.))
-        .bg(gpui::rgb(0x303030))
+        .bg(theme::settings_card())
         .border_1()
         .border_color(if panel.address.is_some() {
             theme::accent()

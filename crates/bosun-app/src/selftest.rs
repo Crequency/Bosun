@@ -160,9 +160,10 @@ fn collect(data_dir: &str, skip_clipboard_test: bool) -> Vec<Check> {
     // 7. Settings：默认值与定义表一致。
     let settings = Settings::default();
     checks.push(check(
-        "settings: 25 项默认值",
+        "settings: 默认值与定义表一致",
         settings.len() == bosun_core::settings::SETTING_DEFS.len()
             && settings.mica()
+            && settings.text_value("appearance.theme") == "system"
             && settings.view_mode() == "details"
             && !settings.show_hidden()
             && settings.get("scroll.wheelStep").and_then(|v| v.as_f64()) == Some(0.7),
@@ -1606,7 +1607,7 @@ fn collect(data_dir: &str, skip_clipboard_test: bool) -> Vec<Check> {
         format!("request={:?} actual={}", Backdrop::requested(&materials), fallback["backdrop"]),
     ));
 
-    // 54. M5a 设置：定义表与默认表逐项对齐，且 25 项都能往返落盘。
+    // 54. M5a 设置：定义表与默认表逐项对齐，且 全部设置都能往返落盘。
     //
     // 设置窗口是**按定义表画的**：表里少一项就画不出来，多一项就是死键；
     // 所以这里不只看 defaults().len()，而是把 SETTING_DEFS 的键逐个拿去查默认值。
@@ -1638,7 +1639,7 @@ fn collect(data_dir: &str, skip_clipboard_test: bool) -> Vec<Check> {
         // 其余 21 项没有被动过，必须仍是默认值（写文件不能顺手改别的键）。
         && reloaded.get("appearance.mica") == Some(&json!(true));
     checks.push(check(
-        "settings: 定义表 25 项与默认表对齐 + JSON 往返",
+        "settings: 定义表与默认表对齐 + JSON 往返",
         defs_complete && roundtrip_ok,
         format!(
             "defs={} saved={} wheelStep={} showHidden={} backend={}",
@@ -1650,7 +1651,7 @@ fn collect(data_dir: &str, skip_clipboard_test: bool) -> Vec<Check> {
         ),
     ));
 
-    // 55. M5a 设置：恢复默认把 25 项全部改回来（含写错过的类型也被纠正）。
+    // 55. M5a 设置：恢复默认把各项设置全部改回来（含写错过的类型也被纠正）。
     let mut reset = reloaded.clone();
     reset.reset_to_defaults();
     let reset_ok = reset == Settings::defaults()

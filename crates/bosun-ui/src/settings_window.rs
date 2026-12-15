@@ -17,6 +17,7 @@ const COLUMN_WIDTH: f32 = 208.0;
 /// 设置窗口的打开状态。
 pub struct SettingsWindow {
     main: WeakEntity<RootView>,
+    caption_dark: Option<bool>,
     /// 当前分类。
     pub page: SettingPage,
     /// 键盘落点：打开时把焦点交给它，Esc 才能进来（列表会先把 Esc 吃掉）。
@@ -29,6 +30,7 @@ impl SettingsWindow {
     pub fn new(main: WeakEntity<RootView>, cx: &mut Context<Self>) -> Self {
         Self {
             main,
+            caption_dark: None,
             page: SettingPage::Appearance,
             focus: cx.focus_handle(),
             open_dropdown: None,
@@ -534,6 +536,13 @@ fn footer_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let dark = theme::is_dark();
+        if self.caption_dark != Some(dark) {
+            if let Some(hwnd) = bosun_win::host_window::hwnd_of(window) {
+                bosun_win::mica::set_dark(hwnd, dark);
+            }
+            self.caption_dark = Some(dark);
+        }
         if window.focused(cx).is_none() {
             window.focus(&self.focus, cx);
         }

@@ -5092,7 +5092,7 @@ impl gpui::Render for ToolbarTip {
             .rounded(px(5.0))
             .border_1()
             .border_color(theme::input_border())
-            .bg(gpui::rgb(0x303030))
+            .bg(theme::settings_card())
             .text_color(theme::text_primary())
             .text_size(px(12.0))
             .shadow_lg()
@@ -5170,7 +5170,7 @@ fn render_tab_bar(root: &mut RootView, pid: &str, scale: f32, cx: &mut Context<R
                 .overflow_hidden()
                 .border_1()
                 .border_color(if active_tab { theme::input_border() } else { gpui::rgba(0) })
-                .bg(if active_tab { gpui::rgb(0x303030) } else { gpui::rgba(0) })
+                .bg(if active_tab { theme::settings_card() } else { gpui::rgba(0) })
                 .text_size(px(12.5))
                 .text_color(if active_tab { theme::text_primary() } else { theme::text_secondary() })
                 .cursor_pointer()
@@ -5456,7 +5456,7 @@ fn render_filter(
         .children(completions).child(
         div().id(SharedString::from(format!("filter-box-{pid}")))
             .w_full().h(px(30.)).flex().items_center().gap(px(8.)).px(px(9.))
-            .rounded(px(5.)).bg(gpui::rgb(0x303030)).border_1()
+            .rounded(px(5.)).bg(theme::settings_card()).border_1()
             .border_color(if invalid { theme::danger() } else if focused { theme::accent() } else { theme::input_border() })
             .on_mouse_down(MouseButton::Left, cx.listener(move |root, _, window, cx| {
                 root.activate_pane(pane.as_ref(), cx);
@@ -5642,7 +5642,7 @@ fn rename_overlay(
                 .child(
                     div()
                         .id("rename-input")
-                        .bg(gpui::rgb(0x202020))
+                        .bg(theme::panel_background(false))
                         .h(px(34.0))
                         .flex()
                         .items_center()

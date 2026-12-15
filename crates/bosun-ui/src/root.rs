@@ -99,6 +99,7 @@ pub struct RootView {
     settings_page: SettingPage,
     settings_opening: bool,
     settings_request: u64,
+    applied_theme: Option<(Option<bool>, bool)>,
     /// 上一帧看到的各窗格状态栏文案：变了才往 output 追加一行，避免轮询刷屏。
     last_status: BTreeMap<String, Option<String>>,
     /// 完成消息只消费一次，所有窗格共享同一批结果。
@@ -370,6 +371,7 @@ impl RootView {
             settings_page: SettingPage::Appearance,
             settings_opening: false,
             settings_request: 0,
+            applied_theme: None,
             last_status: BTreeMap::new(),
             io_results: bosun_win::file_ops::subscribe_results(),
             pending_undo: Vec::new(),
@@ -653,6 +655,7 @@ impl RootView {
                 user_data_dir: PathBuf::from(self.data_dir.as_ref()).join("webview2"),
                 url: bosun_preview::webview::DEFAULT_URL.to_string(),
                 viewer_path: None,
+                dark_mode: self.theme_override(),
                 diff: None,
             };
             let initial_rect = if visible { rect } else { RectPx::default() };
@@ -871,6 +874,7 @@ impl RootView {
             keep
         });
         self.viewer_spares.retain(WebViewHost::is_alive);
+        let dark_mode = self.theme_override();
         if !covered {
             for pane in panes {
                 let uri = self.panel_for(&pane.pane).location();
@@ -907,6 +911,7 @@ impl RootView {
                             user_data_dir: PathBuf::from(self.data_dir.as_ref()).join("webview2"),
                             url: bosun_preview::webview::VIEWER_URL.to_owned(),
                             viewer_path: Some(path.clone()),
+                            dark_mode,
                             diff,
                         })
                     };
@@ -937,6 +942,7 @@ impl RootView {
                 user_data_dir: PathBuf::from(self.data_dir.as_ref()).join("webview2"),
                 url: bosun_preview::webview::VIEWER_URL.to_owned(),
                 viewer_path: None,
+                dark_mode: self.theme_override(),
                 diff: None,
             }));
         }
@@ -2568,6 +2574,43 @@ impl RootView {
 
     // ---- M5a：独立设置窗口与即时设置 ----
 
+    pub(crate) fn theme_override(&self) -> Option<bool> {
+        match self.settings.get("appearance.theme").and_then(Value::as_str) {
+            Some("light") => Some(false),
+            Some("dark") => Some(true),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn cycle_theme(&mut self, cx: &mut Context<Self>) {
+        let next = match self.theme_override() {
+            None => "light",
+            Some(false) => "dark",
+            Some(true) => "system",
+        };
+        let _ = self.set_setting("appearance.theme", json!(next), cx);
+    }
+
+    fn sync_theme(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let choice = self.theme_override();
+        let dark = theme::resolve_dark(choice, window.appearance());
+        if self.applied_theme == Some((choice, dark)) { return; }
+        if self.applied_theme.is_none() {
+            window.observe_window_appearance(|_, cx| cx.refresh_windows()).detach();
+        }
+        theme::set_dark(dark);
+        if let Some(hwnd) = bosun_win::host_window::hwnd_of(window) {
+            bosun_win::mica::set_dark(hwnd, dark);
+        }
+        if self.applied_theme.is_none_or(|(previous, _)| previous != choice) {
+            for host in self.preview.iter().chain(self.viewers.values()).chain(&self.viewer_spares) {
+                host.set_color_scheme(choice);
+            }
+        }
+        self.applied_theme = Some((choice, dark));
+        cx.refresh_windows();
+    }
+
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
@@ -2623,6 +2666,10 @@ impl RootView {
     ) -> Result<Value, String> {
         let applied = self.settings.set_clamped(key, value)?;
         match key {
+            "appearance.theme" => {
+                theme::set_dark(theme::resolve_dark(self.theme_override(), cx.window_appearance()));
+                cx.refresh_windows();
+            }
             "view.mode" => {
                 let mode = self.settings.text_value("view.mode");
                 self.active_panel_mut().set_view_mode(&mode, cx)?;
@@ -2649,6 +2696,8 @@ impl RootView {
     /// 恢复默认：各项回默认值，所有生效点重新套一遍，并立刻落盘。
     pub fn reset_settings(&mut self, cx: &mut Context<Self>) {
         self.settings.reset_to_defaults();
+        theme::set_dark(theme::resolve_dark(None, cx.window_appearance()));
+        cx.refresh_windows();
         self.apply_panel_settings(cx);
         let mode = self.settings.text_value("view.mode");
         if let Err(err) = self.active_panel_mut().set_view_mode(&mode, cx) {
@@ -2755,6 +2804,7 @@ impl RootView {
         let snapshot = self.settings_snapshot();
         json!({
             "settingsOpen": self.settings_open(),
+            "effectiveTheme": if theme::is_dark() { "dark" } else { "light" },
             "settingsPage": self.settings_page.key(),
             "settingsPages": SettingPage::ALL
                 .iter()
@@ -4708,6 +4758,7 @@ fn parse_modifiers(text: &str) -> gpui::Modifiers {
 
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_theme(window, cx);
         let bounds = window.bounds();
         self.geometry = WindowState {
             x: f64::from(bounds.origin.x),

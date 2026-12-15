@@ -61,6 +61,28 @@ html, body {
   background: rgba(255, 255, 255, 0.02);
 }
 [hidden] { display: none !important; }
+
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --panel: #28384808;
+    --card: #2838480d;
+    --line: #b8c0ca;
+    --title: #202124;
+    --muted: #505963;
+    --text: #20262d;
+    --accent: #005e9c;
+    --warn: #8b5108;
+    --danger: #aa291f;
+    --splitter: #c4cad1;
+    --splitter-active: #005e9c;
+    --scroll-thumb: #253a5040;
+    --scroll-active: #253a5078;
+  }
+  .tool { border-color: #172b4021; background: #172b4008; }
+  .tool.focused { border-color: #005e9c66; background: #172b400c; }
+}
+
 .tool.collapsed .tool-body, .tool.collapsed .tool-actions { display: none; }
 .disclosure svg { transform: rotate(-90deg); }
 .tool.collapsed .disclosure svg { transform: none; }

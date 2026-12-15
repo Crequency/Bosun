@@ -159,6 +159,7 @@ pub struct WebViewConfig {
     pub user_data_dir: PathBuf,
     pub url: String,
     pub viewer_path: Option<PathBuf>,
+    pub dark_mode: Option<bool>,
     pub diff: Option<bosun_core::location::GitDiff>,
 }
 
@@ -168,6 +169,7 @@ impl Default for WebViewConfig {
             user_data_dir: std::env::temp_dir().join("bosun-webview2"),
             url: DEFAULT_URL.to_string(),
             viewer_path: None,
+            dark_mode: None,
             diff: None,
         }
     }
@@ -299,6 +301,7 @@ enum Cmd {
         visible: bool,
     },
     Navigate(String),
+    ColorScheme(Option<bool>),
     FilesChanged(Vec<String>),
     Probe {
         reply: mpsc::Sender<Value>,
@@ -402,6 +405,10 @@ impl WebViewHost {
 
     pub fn host_hwnd(&self) -> isize {
         self.host_hwnd
+    }
+
+    pub fn set_color_scheme(&self, dark: Option<bool>) {
+        let _ = self.cmd.send(Cmd::ColorScheme(dark));
     }
 
     pub fn monaco_ready(&self) -> bool {
@@ -857,6 +864,7 @@ fn run_loop(
                     }
                     inner.post_json(&json!({ "type": "filesChanged", "paths": paths }).to_string());
                 }
+                Ok(Cmd::ColorScheme(dark)) => apply_color_scheme(&inner.webview, dark),
                 Ok(Cmd::Navigate(url)) => {
                     let wide = wide(&url);
                     unsafe {
@@ -1098,6 +1106,7 @@ fn build(
         }
     }
 
+    apply_color_scheme(&webview, config.dark_mode);
     register_handlers(&env, &webview, &controller, stats, resources)?;
     if let Ok(mut s) = stats.lock() {
         s.controller = true;
@@ -1117,6 +1126,20 @@ fn build(
         container,
         visible: true,
     })
+}
+
+fn apply_color_scheme(webview: &ICoreWebView2, dark: Option<bool>) {
+    let Ok(webview) = webview.cast::<ICoreWebView2_13>() else { return };
+    let scheme = match dark {
+        Some(true) => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_DARK,
+        Some(false) => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_LIGHT,
+        None => COREWEBVIEW2_PREFERRED_COLOR_SCHEME_AUTO,
+    };
+    unsafe {
+        if let Ok(profile) = webview.Profile() {
+            let _ = profile.SetPreferredColorScheme(scheme);
+        }
+    }
 }
 
 fn create_container(host_hwnd: isize, rect: RectPx) -> Result<HWND, String> {

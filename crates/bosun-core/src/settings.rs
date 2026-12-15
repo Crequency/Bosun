@@ -147,7 +147,19 @@ const PREVIEW_OPTIONS: &[&str] = &["web", "native"];
 const PREVIEW_LABELS: &[&str] = &["WebView2（默认）", "原生（回退）"];
 
 /// 设置定义表（顺序即写入顺序，与旧线 `definitions()` 一致）。
-pub const SETTING_DEFS: [SettingDef; 25] = [
+pub const SETTING_DEFS: [SettingDef; 26] = [
+    SettingDef {
+        key: "appearance.theme",
+        page: SettingPage::Appearance,
+        label: "主题",
+        hint: "切换主窗口、预览和编辑器的配色。",
+        kind: SettingKind::Choice {
+            options: &["system", "light", "dark"],
+            labels: &["跟随系统", "浅色", "深色"],
+        },
+        applied: true,
+        risk_when_off: "",
+    },
     SettingDef {
         key: "appearance.mica",
         page: SettingPage::Appearance,
@@ -483,6 +495,7 @@ impl Settings {
             ("appearance.mica", true.into()),
             // 旧版的开关虽叫 mica，实际使用 GPUI Blurred。升级不应改变既有外观。
             ("appearance.backdrop", "acrylic".into()),
+            ("appearance.theme", "system".into()),
             ("appearance.wallpaperTint", true.into()),
             ("view.mode", "details".into()),
             ("view.zoomLevel", (-1).into()),
