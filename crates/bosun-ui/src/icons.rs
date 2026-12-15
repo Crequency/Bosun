@@ -17,7 +17,8 @@ use bosun_win::shell_icons::{
     LruCache, WORKER_THREADS,
 };
 use gpui::{
-    img, px, AnyElement, ImageSource, IntoElement, ObjectFit, RenderImage, Styled, StyledImage,
+    div, img, px, AnyElement, ImageSource, IntoElement, ObjectFit, ParentElement, RenderImage, Styled,
+    StyledImage,
 };
 
 /// 已解码图标的额度：每项 ≤ 96×96×4 ≈ 36 KB，512 项约 18 MB 显存。
@@ -220,9 +221,16 @@ pub(crate) fn render_image(bitmap: &IconBitmap) -> Arc<RenderImage> {
 
 /// 画成元素。`size` 是逻辑像素，GPUI 按 dpiScale 自己缩放到物理像素。
 pub fn icon_element(image: Arc<RenderImage>, size: f32) -> AnyElement {
-    img(ImageSource::Render(image))
-        .w(px(size))
-        .h(px(size))
-        .object_fit(ObjectFit::Contain)
+    let dimensions = image.size(0).map(|dimension| u32::from(dimension).max(1) as f32);
+    let scale = size / dimensions.width.max(dimensions.height);
+    // 用真实长宽比约束图片元素本身，避免高 DPI 下竖图的绘制范围超出正方形槽位。
+    div().size(px(size)).flex().items_center().justify_center().flex_shrink_0()
+        .child(
+            img(ImageSource::Render(image))
+                .w(px(dimensions.width * scale))
+                .h(px(dimensions.height * scale))
+                .flex_shrink_0()
+                .object_fit(ObjectFit::Fill),
+        )
         .into_any_element()
 }

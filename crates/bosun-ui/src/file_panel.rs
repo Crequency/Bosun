@@ -2540,7 +2540,9 @@ impl FilePanel {
     fn hit_test(&self, local: Point<f32>) -> Option<usize> {
         let scroll = self.scroll_offset();
         let count = self.model.row_count();
-        if count == 0 {
+        if count == 0 || self.list_bounds.get().is_some_and(|bounds| {
+            local.x >= f32::from(bounds.size.width) - FILE_SCROLL_GUTTER
+        }) {
             return None;
         }
         if self.view_mode == "icons" {
@@ -2549,7 +2551,7 @@ impl FilePanel {
             }
             let row = ((local.y + scroll) / self.icon_cell_height.max(1.0)).floor();
             let col = (local.x / self.icon_cell_width.max(1.0)).floor();
-            if row < 0.0 || col < 0.0 {
+            if row < 0.0 || col < 0.0 || col as usize >= self.icon_cols.max(1) {
                 return None;
             }
             let index = row as usize * self.icon_cols.max(1) + col as usize;
@@ -5087,7 +5089,7 @@ pub fn render_pane(
                     }
                 }))
                 )
-                .child(list)
+                .child(div().size_full().pr(px(if recursive { 0. } else { FILE_SCROLL_GUTTER })).child(list))
                 .children((!recursive).then_some(scrollbar))
                 .children(band_overlay)
                 .children(drop_overlay)
@@ -5100,6 +5102,9 @@ pub fn render_pane(
         .children(filter)
         .into_any_element()
 }
+
+// 固定留出轨道和间距，避免文件行随滚动条显隐改变布局。
+const FILE_SCROLL_GUTTER: f32 = theme::SCROLL_TRACK_WIDTH + 2.0;
 
 /// 滚动条覆盖层：8 DIP 透明轨道 + 6 DIP 圆角滑块。
 ///
@@ -6096,7 +6101,7 @@ fn render_header(
         .items_center()
         .flex_shrink_0()
         .pl(px(theme::GUTTER_WIDTH + DETAIL_ICON_SLOT))
-        .pr(px(DETAIL_RIGHT))
+        .pr(px(DETAIL_RIGHT + FILE_SCROLL_GUTTER))
         .border_b_1()
         .border_color(theme::divider())
         .child(column("名称", SortKey::Name, None, false, cx))
@@ -6282,6 +6287,7 @@ fn render_icon_cell(
     } else {
         theme::text_primary()
     };
+    let icon_size = root.panel_for(pid).icon_size;
     let icon = root.thumb_icon(pid, &data.spec, &data.name, data.is_dir, cx);
     let pid_key = SharedString::from(pid);
     let active_pane = root.is_active_pane(pid);
@@ -6319,11 +6325,18 @@ fn render_icon_cell(
                 }
             }
         }))
-        .child(icon)
+        .child(
+            div().size(px(icon_size)).flex_shrink_0()
+                .flex().items_center().justify_center().overflow_hidden().rounded(px(4.0))
+                .child(icon),
+        )
         .child(
             div()
                 .mt(px(6.0))
                 .w(px(width - 12.0))
+                .h(px(18.0))
+                .line_height(px(18.0))
+                .flex_shrink_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
