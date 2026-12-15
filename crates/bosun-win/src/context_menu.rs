@@ -54,11 +54,61 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, GetCursorPos,
     GetMenuItemCount,
     GetMenuItemInfoW, PostMessageW, RegisterClassExW, SetForegroundWindow, TrackPopupMenuEx,
-    HBMMENU_CALLBACK, HMENU, MENUITEMINFOW, MFS_CHECKED, MFS_DEFAULT, MFS_DISABLED, MFT_SEPARATOR,
+    HMENU, MENUITEMINFOW, MFS_CHECKED, MFS_DEFAULT, MFS_DISABLED, MFT_SEPARATOR,
     MIIM_BITMAP, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, SW_SHOWNORMAL,
     TPM_LEFTBUTTON, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM,
     WM_MENUCHAR, WM_MENUSELECT, WM_NULL, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
+
+#[path = "menu_owners.rs"]
+mod menu_owners;
+pub use menu_owners::MenuOwner;
+
+pub fn shell_text(raw: &str) -> (String, String) {
+    let (name, shortcut) = raw.split_once('\t').unwrap_or((raw, ""));
+    let name = name.trim();
+    let (name, ellipsis) =
+        if let Some(stem) = name.strip_suffix("...").or_else(|| name.strip_suffix('…')) {
+            (stem.trim_end(), true)
+        } else {
+            (name, false)
+        };
+    let mut label = String::with_capacity(name.len());
+    let mut chars = name.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let close = match ch {
+            '(' => Some(')'),
+            '（' => Some('）'),
+            _ => None,
+        };
+        if let Some(close) = close {
+            let mut tail = chars.clone();
+            if tail.next() == Some('&')
+                && tail
+                    .next()
+                    .is_some_and(|letter| letter.is_ascii_alphabetic())
+                && tail.next() == Some(close)
+            {
+                chars = tail;
+                continue;
+            }
+        }
+        if ch != '&' {
+            label.push(ch);
+        } else if chars.peek() == Some(&'&') {
+            chars.next();
+            label.push('&');
+        }
+    }
+    let mut label = label.split_whitespace().collect::<Vec<_>>().join(" ");
+    if ellipsis {
+        label.push('…');
+    }
+    (
+        label,
+        shortcut.split_whitespace().collect::<Vec<_>>().join(" "),
+    )
+}
 
 /// Shell 命令 id 段的起点。Shell 约定 1..=0x6FFF，自绘项要从 0x7000 起；
 /// 本次没有自绘项（复制路径一类的自绘条目属于 M2b 之后的事）。
@@ -75,7 +125,7 @@ const HOST_CLASS: &str = "BosunShellMenuHost";
 
 /// 一个菜单项（GetMenuItemInfoW 的 MIIM_* 集合）。
 ///
-/// 分隔线不进这个列表：它们没有 id、也不能执行，混进来只会让"项数"失真。
+/// 分隔线记录在下一条命令上，位置与命令 ID 始终使用原始菜单索引。
 #[derive(Debug, Clone)]
 pub struct MenuItem {
     pub position: u32,
@@ -89,6 +139,9 @@ pub struct MenuItem {
     pub submenu: bool,
     /// 是否带真图标位图。HBMMENU_CALLBACK 这类哨兵不算：那需要宿主自己画。
     pub image: bool,
+    pub separator_before: bool,
+    pub bitmap: Option<crate::shell_icons::IconBitmap>,
+    pub owner: Option<MenuOwner>,
 }
 
 /// Shell 给我们的是哪一级 IContextMenu。
@@ -316,7 +369,7 @@ fn build_menu(menu: &IContextMenu, shift: bool) -> Result<(HMENU, Handler, Vec<M
         }
         return Err(format!("QueryContextMenu failed: 0x{:08x}", hr.0 as u32));
     }
-    let items = match read_items(hmenu) {
+    let items = match read_items(hmenu, false) {
         Ok(items) => items,
         Err(err) => {
             unsafe {
@@ -339,12 +392,13 @@ fn handler_for(menu: &IContextMenu) -> Handler {
 }
 
 /// 读整个 HMENU：文本、id、禁用/默认/勾选、子菜单、图标位图。
-fn read_items(hmenu: HMENU) -> Result<Vec<MenuItem>, String> {
+fn read_items(hmenu: HMENU, copy_bitmaps: bool) -> Result<Vec<MenuItem>, String> {
     let count = unsafe { GetMenuItemCount(Some(hmenu)) };
     if count < 0 {
         return Err("GetMenuItemCount failed".to_string());
     }
     let mut items = Vec::with_capacity(count as usize);
+    let mut separator_before = false;
     for index in 0..count as u32 {
         let mut info = MENUITEMINFOW {
             cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
@@ -358,10 +412,14 @@ fn read_items(hmenu: HMENU) -> Result<Vec<MenuItem>, String> {
             )
         })?;
         if info.fType.0 & MFT_SEPARATOR.0 != 0 {
+            separator_before = !items.is_empty();
             continue;
         }
         let text = item_text(hmenu, index, &mut MENUITEMINFOW { cbSize: info.cbSize, ..Default::default() })?;
-        let bitmap = info.hbmpItem.0 as isize;
+        // Small constants refer to predefined or owner-drawn images;
+        // only HBITMAPs are safe to pass to GDI for pixel extraction.
+        let image = !(-1..=11).contains(&(info.hbmpItem.0 as isize));
+        let bitmap = if image && copy_bitmaps { crate::shell_icons::menu_bitmap(info.hbmpItem) } else { None };
         items.push(MenuItem {
             position: index,
             id: info.wID,
@@ -370,9 +428,10 @@ fn read_items(hmenu: HMENU) -> Result<Vec<MenuItem>, String> {
             default: info.fState.0 & MFS_DEFAULT.0 != 0,
             checked: info.fState.0 & MFS_CHECKED.0 != 0,
             submenu: !info.hSubMenu.0.is_null(),
-            // HBMMENU_CALLBACK(-1) / HBMMENU_SYSTEM 之类哨兵不是真位图：
-            // 只把真 HBITMAP 算作有图标，自绘图标由扩展负责，探针不去猜。
-            image: bitmap != 0 && bitmap != (HBMMENU_CALLBACK.0 as isize),
+            image,
+            separator_before: std::mem::take(&mut separator_before),
+            bitmap,
+            owner: None,
         });
     }
     Ok(items)
@@ -733,7 +792,7 @@ pub fn invoke_queried(id: u32) -> Result<(), String> {
 // 自绘菜单的会话与探针分开，每次弹出用自己的 STA。线程只传纯菜单数据，
 // IContextMenu 和 HMENU 从创建、懒加载子菜单到执行都留在原线程。
 pub enum MenuSource {
-    Selection(Vec<String>),
+    Selection { paths: Vec<String>, directories: Option<bool> },
     Background(String),
 }
 
@@ -759,10 +818,13 @@ impl MenuWorker {
             let initial = if !initialized {
                 Err("无法初始化 Windows Shell 菜单".into())
             } else {
-                match source {
-                    MenuSource::Selection(paths) => query_selection(&paths, false),
-                    MenuSource::Background(path) => query_background(&path, false),
-                }.and_then(|_| worker_list(&[], true))
+                match &source {
+                    MenuSource::Selection { paths, .. } => query_selection(paths, false),
+                    MenuSource::Background(path) => query_background(path, false),
+                }.and_then(|_| worker_list(&[], true)).map(|mut items| {
+                    menu_owners::attribute(&source, &mut items);
+                    items
+                })
             };
             let ready_to_read = initial.is_ok();
             if ready.send(initial).is_ok() && ready_to_read {
@@ -775,7 +837,11 @@ impl MenuWorker {
                     }
                     match receive.recv_timeout(Duration::from_millis(25)) {
                         Ok(WorkerCommand::List(path, reply)) => {
-                            let _ = reply.send(worker_list(&path, true));
+                            let result = worker_list(&path, true).map(|mut items| {
+                                if path.is_empty() { menu_owners::attribute(&source, &mut items); }
+                                items
+                            });
+                            let _ = reply.send(result);
                         }
                         Ok(WorkerCommand::Invoke(path, id, owner, reply)) => {
                             let result = worker_list(&path, false).and_then(|items| {
@@ -838,7 +904,7 @@ fn worker_list(path: &[u32], initialize: bool) -> Result<Vec<MenuItem>, String> 
             ACTIVE.with(|slot| slot.borrow_mut().take());
         }
     }
-    read_items(menu)
+    read_items(menu, initialize)
 }
 
 /// 释放 query 留下的菜单对象与宿主窗口。

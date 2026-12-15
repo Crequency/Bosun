@@ -531,6 +531,36 @@ fn thumbnail(path: &str, pixels: u32) -> Option<IconBitmap> {
 /// `HBITMAP` → RGBA。Shell 的缩略图是 32bpp **预乘** alpha，这里反预乘成直通 alpha，
 /// 因为 GPUI 的渲染器要直通。
 fn hbitmap_bitmap(handle: HBITMAP, target_pixels: u32) -> Option<IconBitmap> {
+    let (mut pixels, width, height, _) = read_hbitmap(handle, None)?;
+    bgra_to_rgba_in_place(&mut pixels);
+    // 反预乘要在 normalize_alpha 之前：后者只在"整张图 alpha 全 0"时补不透明度。
+    unpremultiply(&mut pixels);
+    normalize_alpha(&mut pixels);
+    let (rgba, width, height) = resize_to_fit(&pixels, width, height, target_pixels);
+    Some(IconBitmap {
+        width,
+        height,
+        rgba,
+        kind: IconKind::Thumbnail,
+    })
+}
+
+/// Copy the Shell-owned bitmap while its menu is still alive. Legacy
+/// bitmaps have no alpha channel and should keep their original colors.
+pub(crate) fn menu_bitmap(handle: HBITMAP) -> Option<IconBitmap> {
+    let (mut rgba, width, height, bits) = read_hbitmap(handle, Some(128))?;
+    bgra_to_rgba_in_place(&mut rgba);
+    if bits == 32 && rgba.chunks_exact(4).any(|pixel| pixel[3] != 0) {
+        unpremultiply(&mut rgba);
+    } else {
+        for pixel in rgba.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
+    }
+    Some(IconBitmap { width, height, rgba, kind: IconKind::Icon })
+}
+
+fn read_hbitmap(handle: HBITMAP, max_size: Option<u32>) -> Option<(Vec<u8>, u32, u32, u16)> {
     let mut bitmap = BITMAP::default();
     let got = unsafe {
         GetObjectW(
@@ -545,12 +575,16 @@ fn hbitmap_bitmap(handle: HBITMAP, target_pixels: u32) -> Option<IconBitmap> {
     let width = bitmap.bmWidth as u32;
     let height = bitmap.bmHeight as u32;
 
+    if max_size.is_some_and(|limit| width > limit || height > limit) {
+        return None;
+    }
+    let bytes = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
     let mem = unsafe { CreateCompatibleDC(None) };
     if mem.0.is_null() {
         return None;
     }
     let mut info = BitmapInfo::rgb(width as i32, height as i32);
-    let mut pixels = vec![0u8; width as usize * height as usize * 4];
+    let mut pixels = vec![0u8; bytes];
     // 位图没有选进这块 DC —— GetDIBits 明确要求 hbm 不能是"选进 hdc 的那张"。
     let lines = unsafe {
         GetDIBits(
@@ -566,21 +600,11 @@ fn hbitmap_bitmap(handle: HBITMAP, target_pixels: u32) -> Option<IconBitmap> {
     unsafe {
         let _ = DeleteDC(mem);
     }
-    if lines == 0 {
+    if lines != height as i32 {
         return None;
     }
 
-    bgra_to_rgba_in_place(&mut pixels);
-    // 反预乘要在 normalize_alpha 之前：后者只在"整张图 alpha 全 0"时补不透明度。
-    unpremultiply(&mut pixels);
-    normalize_alpha(&mut pixels);
-    let (rgba, width, height) = resize_to_fit(&pixels, width, height, target_pixels);
-    Some(IconBitmap {
-        width,
-        height,
-        rgba,
-        kind: IconKind::Thumbnail,
-    })
+    Some((pixels, width, height, bitmap.bmBitsPixel))
 }
 
 /// 32bpp DIB 是 BGRA，GPUI 要 RGBA。

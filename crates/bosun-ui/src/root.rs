@@ -2395,6 +2395,7 @@ impl RootView {
             Some(part) => json!(part.as_str()),
         };
         json!({
+            "fileMenu": self.file_menu.as_ref().map(file_panel::file_menu::FileMenu::probe),
             "contentSearch": self.active_panel().everything.probe(),
             "searchSuggestions": self.active_panel().search_suggestions(),
             "viewerStartup": self.viewers.get(&(self.active_pane.clone(), self.active_panel().location().to_owned())).map(|host| json!({

@@ -5082,7 +5082,7 @@ fn render_scrollbar(root: &mut RootView, pid: &str, cx: &mut Context<RootView>) 
         .into_any_element()
 }
 
-struct ToolbarTip(&'static str);
+struct ToolbarTip(SharedString);
 
 impl gpui::Render for ToolbarTip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -5096,13 +5096,14 @@ impl gpui::Render for ToolbarTip {
             .text_color(theme::text_primary())
             .text_size(px(12.0))
             .shadow_lg()
-            .child(self.0)
+            .child(self.0.clone())
     }
 }
 
-pub(crate) fn toolbar_tip(label: &'static str) -> impl Fn(&mut Window, &mut gpui::App) -> gpui::AnyView {
+pub(crate) fn toolbar_tip(label: impl Into<SharedString>) -> impl Fn(&mut Window, &mut gpui::App) -> gpui::AnyView {
     use gpui::AppContext;
-    move |_, cx| cx.new(|_| ToolbarTip(label)).into()
+    let label = label.into();
+    move |_, cx| cx.new(|_| ToolbarTip(label.clone())).into()
 }
 
 struct TabDrag { pane: String, index: usize, title: String }

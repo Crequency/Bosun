@@ -193,7 +193,7 @@ fn thumbs_enabled_from_env() -> bool {
 ///
 /// GPUI 的 RenderImage 存的是 **BGRA**（它的 PNG 解码器也是先 swap 再存），所以这里换序；
 /// 用 image::Frame 包装只是容器类型要求，字节序由我们负责。
-fn render_image(bitmap: &IconBitmap) -> Arc<RenderImage> {
+pub(crate) fn render_image(bitmap: &IconBitmap) -> Arc<RenderImage> {
     let mut bytes = bitmap.rgba.clone();
     for pixel in bytes.chunks_exact_mut(4) {
         pixel.swap(0, 2);

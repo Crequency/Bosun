@@ -2365,6 +2365,7 @@ fn context_menu_command(
                         "id": item.id,
                         "text": item.text,
                         "image": item.image,
+                        "separatorBefore": item.separator_before,
                         "default": item.default,
                         "enabled": item.enabled,
                         "submenu": item.submenu,
