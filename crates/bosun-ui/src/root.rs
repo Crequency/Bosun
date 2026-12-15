@@ -1725,7 +1725,9 @@ impl RootView {
         if self.width_writable() {
             self.shell.clone()
         } else {
-            self.shell_saved.clone()
+            let mut saved = self.shell_saved.clone();
+            saved.tab_order = self.shell.tab_order.clone();
+            saved
         }
     }
 
@@ -4062,6 +4064,22 @@ impl RootView {
         summary.into()
     }
 
+    fn status_view(&self) -> Option<SharedString> {
+        if self.workspace_empty {
+            return None;
+        }
+        let panel = self.active_panel();
+        match location_kind(panel.location()) {
+            "thispc" => Some(crate::this_pc_view::view_label(self).into()),
+            "fs" if !panel.everything.active() => Some(match panel.zoom_level() {
+                -2 => "双栏".into(),
+                -1 => "详细信息".into(),
+                level => format!("图标 · {:.0} px", theme::zoom_geometry(level).1).into(),
+            }),
+            _ => None,
+        }
+    }
+
     /// `state.layoutSummary`：左右宽度/可见性、下栏高度/可见/活动页签、窗格与页签数。
     ///
     /// **对外只有三个视图名**：tree / quickaccess / thispc。
@@ -4193,6 +4211,7 @@ impl RootView {
             "drives": drives,
             "drivesQueried": self.left.drives_queried(),
             "selectedDrive": (panel.location() == "thispc:").then_some(panel.selected_drive).flatten(),
+            "shellTabOrder": self.shell.tab_order,
             "leftScroll": Value::Object(scroll),
             "recycle": {
                 "count": self.recycle.items.len(),
@@ -4902,6 +4921,7 @@ impl Render for RootView {
         let shell_status = status_bar::ShellStatus {
             path: self.status_path(),
             summary: self.status_summary(),
+            view: self.status_view(),
             path_chars: ((total_width * 0.55) / 7.0).max(8.0) as usize,
         };
 
@@ -5010,7 +5030,7 @@ impl Render for RootView {
             ))
             .child(titlebar::render(self, self.title.clone(), self.caption_hover, total_width, cx))
             .child(content)
-            .child(status_bar::render(mica, &shell_status))
+            .child(status_bar::render(mica, &shell_status, self.shell.tab_order.status, cx))
             .child(Self::scroll_drag_layer(cx));
         // toast 浮在状态栏上方：绝对定位，不占布局高度（状态栏 therefore 不会被顶上去）。
         let toast_layer = self.toast_layer();

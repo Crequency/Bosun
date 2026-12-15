@@ -40,6 +40,70 @@ pub const RIGHT_TOOLS: [(&str, &str, &str); 2] = [
     ("git", "Git 工作区", "git-branch"),
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TabStrip {
+    Left,
+    Right,
+    Bottom,
+    Status,
+}
+
+struct ShellTabDrag {
+    strip: TabStrip,
+    key: usize,
+    label: SharedString,
+}
+
+pub(crate) fn move_item<T>(items: &mut [T], from: usize, to: usize) -> bool {
+    if from == to || from >= items.len() || to >= items.len() {
+        return false;
+    }
+    if from < to {
+        items[from..=to].rotate_left(1);
+    } else {
+        items[to..=from].rotate_right(1);
+    }
+    true
+}
+
+pub(crate) fn draggable_tab(
+    tab: gpui::Stateful<gpui::Div>,
+    strip: TabStrip,
+    key: usize,
+    label: impl Into<SharedString>,
+    cx: &mut Context<RootView>,
+) -> gpui::Stateful<gpui::Div> {
+    tab.on_drag(ShellTabDrag { strip, key, label: label.into() }, |drag, _, _, cx| {
+        use gpui::AppContext;
+        cx.new(|_| crate::file_panel::ToolbarTip(drag.label.clone()))
+    })
+    .drag_over::<ShellTabDrag>(move |style, drag, _, _| {
+        if drag.strip == strip && drag.key != key {
+            style.bg(theme::palette_selected())
+        } else {
+            style
+        }
+    })
+    .on_drop(cx.listener(move |root, drag: &ShellTabDrag, _, cx| {
+        if drag.strip != strip { return; }
+        let order = &mut root.shell.tab_order;
+        let slots: &mut [usize] = match strip {
+            TabStrip::Left => &mut order.left,
+            TabStrip::Right => &mut order.right,
+            TabStrip::Bottom => &mut order.bottom,
+            TabStrip::Status => &mut order.status,
+        };
+        let from = slots.iter().position(|&slot| slot == drag.key);
+        let to = slots.iter().position(|&slot| slot == key);
+        if let (Some(from), Some(to)) = (from, to) {
+            if move_item(slots, from, to) {
+                root.save_session();
+                cx.notify();
+            }
+        }
+    }))
+}
+
 /// 侧栏两侧：左栏只有内容，右栏多一条常驻图标栏。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarSide {
@@ -215,7 +279,8 @@ pub fn left_sidebar(root: &mut RootView, width: f32, scale: f32, cx: &mut Contex
         .items_center()
         .gap_1()
         .px(px(6.0));
-    for (key, label) in LEFT_VIEWS {
+    for index in root.shell.tab_order.left {
+        let (key, label) = LEFT_VIEWS[index];
         let active = current == key;
         // 窄栏仅为当前视图保留文字，避免挤掉最后一个入口。
         let icon_name = match key {
@@ -228,7 +293,7 @@ pub fn left_sidebar(root: &mut RootView, width: f32, scale: f32, cx: &mut Contex
         } else {
             theme::icon_color()
         };
-        header = header.child(
+        header = header.child(draggable_tab(
             div()
                 .id(SharedString::from(format!("left-view-{key}")))
                 .h(px(26.0))
@@ -261,8 +326,9 @@ pub fn left_sidebar(root: &mut RootView, width: f32, scale: f32, cx: &mut Contex
                     icon_font::SIZE_NAV,
                     icon_color,
                 ))
-                .children((width >= 248.0 || active).then(|| SharedString::from(label))),
-        );
+            .children((width >= 248.0 || active).then(|| SharedString::from(label))),
+            TabStrip::Left, index, label, cx,
+        ));
     }
     header = header.child(div().flex_1());
 
@@ -285,6 +351,7 @@ pub fn left_sidebar(root: &mut RootView, width: f32, scale: f32, cx: &mut Contex
 
 /// 一个图标栏按钮：30×30 的命中区，选中态画在按钮底板上。
 fn rail_button(
+    index: usize,
     tool: &'static str,
     title: &'static str,
     icon: &'static str,
@@ -294,7 +361,7 @@ fn rail_button(
 ) -> AnyElement {
     // 选中态只在内容区展开时亮：收起后图标是"我还能点回来"的入口，亮着会让人以为内容还在。
     let highlighted = active && expanded;
-    div()
+    draggable_tab(div()
         .id(SharedString::from(format!("rail-tool-{tool}")))
         .w(px(30.0))
         .h(px(30.0))
@@ -322,7 +389,7 @@ fn rail_button(
             } else {
                 theme::icon_color()
             },
-        ))
+        )), TabStrip::Right, index, title, cx)
         .into_any_element()
 }
 
@@ -352,8 +419,9 @@ pub fn right_sidebar(
         .pt(px(8.0))
         .gap(px(2.0))
         .bg(theme::sidebar_background(mica));
-    for (key, title, icon) in RIGHT_TOOLS {
-        rail = rail.child(rail_button(key, title, icon, active_tool == key, expanded, cx));
+    for index in root.shell.tab_order.right {
+        let (key, title, icon) = RIGHT_TOOLS[index];
+        rail = rail.child(rail_button(index, key, title, icon, active_tool == key, expanded, cx));
     }
 
     let content = if expanded {
@@ -417,9 +485,10 @@ pub fn bottom_panel(root: &mut RootView, height: f32, cx: &mut Context<RootView>
         .items_center()
         .gap_1()
         .px(px(6.0));
-    for (index, (_key, label)) in BOTTOM_TABS.iter().enumerate() {
+    for index in root.shell.tab_order.bottom {
+        let (_, label) = BOTTOM_TABS[index];
         let is_active = index == active;
-        tabs = tabs.child(
+        tabs = tabs.child(draggable_tab(
             div()
                 .id(SharedString::from(format!("bottom-tab-{index}")))
                 .h(px(26.0))
@@ -449,8 +518,9 @@ pub fn bottom_panel(root: &mut RootView, height: f32, cx: &mut Context<RootView>
                     14.0,
                     if is_active { theme::accent() } else { theme::icon_color() },
                 ))
-                .child(SharedString::from(*label)),
-        );
+                .child(SharedString::from(label)),
+            TabStrip::Bottom, index, label, cx,
+        ));
     }
     tabs = tabs.child(div().flex_1()).child(
         div()

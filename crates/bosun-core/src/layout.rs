@@ -514,11 +514,40 @@ impl Default for BottomPanelLayout {
 
 /// 工作区外壳：左右侧栏 + 下栏。中央内容区的分栏树在 LayoutNode。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShellTabOrder {
+    pub left: [usize; 3],
+    pub right: [usize; 2],
+    pub bottom: [usize; 2],
+    pub status: [usize; 3],
+}
+
+impl Default for ShellTabOrder {
+    fn default() -> Self {
+        Self { left: [0, 1, 2], right: [0, 1], bottom: [0, 1], status: [0, 1, 2] }
+    }
+}
+
+impl ShellTabOrder {
+    fn sanitize(&mut self) {
+        for order in [self.left.as_mut_slice(), self.right.as_mut_slice(),
+            self.bottom.as_mut_slice(), self.status.as_mut_slice()] {
+            if !(0..order.len()).all(|index| order.contains(&index)) {
+                for (index, slot) in order.iter_mut().enumerate() {
+                    *slot = index;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ShellLayout {
     pub left: SidebarLayout,
     pub right: SidebarLayout,
     pub panel: BottomPanelLayout,
+    pub tab_order: ShellTabOrder,
 }
 
 impl Default for ShellLayout {
@@ -532,6 +561,7 @@ impl Default for ShellLayout {
                 view: "preview".to_string(),
             },
             panel: BottomPanelLayout::default(),
+            tab_order: ShellTabOrder::default(),
         }
     }
 }
@@ -577,6 +607,7 @@ impl ShellLayout {
 
     pub fn sanitized(&self) -> Self {
         let mut shell = self.clone();
+        shell.tab_order.sanitize();
         shell.left.width = clamp_left(shell.left.width);
         shell.right.width = clamp_right(shell.right.width);
         shell.panel.height = clamp_panel(shell.panel.height);

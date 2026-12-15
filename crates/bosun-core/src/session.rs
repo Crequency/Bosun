@@ -813,6 +813,9 @@ fn shell_from_value(value: &Value) -> ShellLayout {
                 shell.panel.active_tab = tab as usize;
             }
         }
+        if let Some(order) = object.get("tabOrder").and_then(|order| serde_json::from_value(order.clone()).ok()) {
+            shell.tab_order = order;
+        }
         return shell.sanitized();
     }
     // Qt 的 sidebars：nav / tool 是像素宽度，0 表示收起。
@@ -1009,6 +1012,10 @@ mod tests {
         session.shell.panel.visible = true;
         session.shell.panel.height = 260.0;
         session.shell.panel.active_tab = 1;
+        session.shell.tab_order.left = [2, 0, 1];
+        session.shell.tab_order.right = [1, 0];
+        session.shell.tab_order.bottom = [1, 0];
+        session.shell.tab_order.status = [2, 1, 0];
         let mut tree = LayoutNode::single("p1");
         tree.split("p1", crate::layout::SplitDirection::Horizontal, "p2")
             .unwrap();

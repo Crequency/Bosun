@@ -3,10 +3,12 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    div, px, AnyElement, InteractiveElement, IntoElement, ParentElement, Rgba, SharedString, Styled,
+    div, px, AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Rgba, SharedString, Styled,
+    StatefulInteractiveElement,
 };
 
 use crate::theme;
+use crate::{root::RootView, shell::{draggable_tab, TabStrip}};
 
 // ---- footer toast ----
 //
@@ -157,11 +159,12 @@ pub fn render_toast(toast: &Toast, max_chars: usize) -> AnyElement {
 pub struct ShellStatus {
     pub path: SharedString,
     pub summary: SharedString,
+    pub view: Option<SharedString>,
     pub path_chars: usize,
 }
 
-pub fn render(mica: bool, shell: &ShellStatus) -> AnyElement {
-    div()
+pub fn render(mica: bool, shell: &ShellStatus, order: [usize; 3], cx: &mut Context<RootView>) -> AnyElement {
+    let mut bar = div()
         .id("status-bar")
         .h(theme::status_bar_height())
         .flex_shrink_0()
@@ -173,28 +176,29 @@ pub fn render(mica: bool, shell: &ShellStatus) -> AnyElement {
         .border_color(theme::divider())
         .bg(theme::status_bar_background(mica))
         .text_size(px(12.))
-        .text_color(theme::text_secondary())
-        .child(crate::icon_font::icon(
-            "folder-open",
-            15.,
-            theme::icon_color(),
-        ))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .child(SharedString::from(elide_middle(
-                    &shell.path,
-                    shell.path_chars.max(8),
-                ))),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .whitespace_nowrap()
-                .child(shell.summary.clone()),
-        )
-        .into_any_element()
+        .text_color(theme::text_secondary());
+    for index in order {
+        let item = div().id(("status-item", index)).h_full().flex().items_center().whitespace_nowrap();
+        let (item, label) = match index {
+            0 => (
+                item.flex_1().min_w(px(0.)).gap(px(8.)).overflow_hidden()
+                    .child(crate::icon_font::icon("folder-open", 15., theme::icon_color()))
+                    .child(SharedString::from(elide_middle(&shell.path, shell.path_chars.max(8)))),
+                "路径",
+            ),
+            1 if !shell.summary.is_empty() => (
+                item.flex_shrink_0().child(shell.summary.clone()), "摘要",
+            ),
+            2 if shell.view.is_some() => (
+                item.flex_shrink_0().px(px(6.))
+                    .hover(|style| style.bg(theme::row_hover_background()))
+                    .tooltip(crate::file_panel::toolbar_tip("Ctrl + 滚轮切换视图"))
+                    .children(shell.view.clone()),
+                "视图",
+            ),
+            _ => continue,
+        };
+        bar = bar.child(draggable_tab(item, TabStrip::Status, index, label, cx));
+    }
+    bar.into_any_element()
 }

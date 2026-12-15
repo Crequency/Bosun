@@ -1527,6 +1527,23 @@ impl FilePanel {
         self.apply_active_tab(cx);
     }
 
+    pub(crate) fn reorder_tab(&mut self, from: usize, to: usize) -> bool {
+        if !crate::shell::move_item(&mut self.tabs, from, to) {
+            return false;
+        }
+        let active = self.active_tab;
+        self.active_tab = if active == from {
+            to
+        } else if from < active && active <= to {
+            active - 1
+        } else if to <= active && active < from {
+            active + 1
+        } else {
+            active
+        };
+        true
+    }
+
     fn sync_active_tab(&mut self) {
         self.remember_folder_view();
         let spec = self.model.sort_spec();
@@ -4522,6 +4539,7 @@ fn render_virtual_pane(
     cx: &mut Context<RootView>,
 ) -> AnyElement {
     let pid_key = SharedString::from(pid);
+    let destination = pid_key.clone();
     let rename_pane = pid_key.clone();
     let tab_bar = render_tab_bar(root, pid, scale, cx);
     let address = root.panel_for(pid).address.as_ref()
@@ -4578,6 +4596,9 @@ fn render_virtual_pane(
                 root.activate_pane(pid_key.as_ref(), cx);
             }),
         )
+        .on_drop(cx.listener(move |root, tab: &TabDrag, window, cx| {
+            root.move_tab(&tab.pane, tab.index, destination.as_ref(), window, cx);
+        }))
         .on_key_down(cx.listener(move |root, event: &KeyDownEvent, _, cx| {
             let panel = root.panel_mut_for(rename_pane.as_ref());
             if panel.rename_box.is_some() {
@@ -5147,7 +5168,7 @@ fn render_scrollbar(root: &mut RootView, pid: &str, cx: &mut Context<RootView>) 
         .into_any_element()
 }
 
-struct ToolbarTip(SharedString);
+pub(crate) struct ToolbarTip(pub(crate) SharedString);
 
 impl gpui::Render for ToolbarTip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -5249,6 +5270,29 @@ fn render_tab_bar(root: &mut RootView, pid: &str, scale: f32, cx: &mut Context<R
                     use gpui::AppContext;
                     cx.new(|_| TabDragPreview(tab.title.clone()))
                 })
+                .drag_over::<TabDrag>({
+                    let pid = pid_key.clone();
+                    move |style, tab, _, _| {
+                        if tab.pane != pid.as_ref() || tab.index != index {
+                            style.bg(theme::palette_selected())
+                        } else {
+                            style
+                        }
+                    }
+                })
+                .on_drop(cx.listener({
+                    let pid = pid_key.clone();
+                    move |root, tab: &TabDrag, window, cx| {
+                        if tab.pane == pid.as_ref() {
+                            if root.panel_mut_for(pid.as_ref()).reorder_tab(tab.index, index) {
+                                root.save_session();
+                                cx.notify();
+                            }
+                        } else {
+                            root.move_tab(&tab.pane, tab.index, pid.as_ref(), window, cx);
+                        }
+                    }
+                }))
                 .on_click(cx.listener({
                     let pid = pid_key.clone();
                     move |root, _event: &ClickEvent, window, cx| {
