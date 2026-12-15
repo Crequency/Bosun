@@ -855,6 +855,7 @@ struct RenameBox {
     original: String,
     /// 目标条目的完整路径（回车时按它提交 rename）。
     path: String,
+    drive: Option<bosun_win::drives::DriveInfo>,
 }
 
 /// 删除确认浮层（Delete 与 Shift+Delete 共用）。
@@ -926,6 +927,7 @@ pub struct WheelReport {
 
 /// 文件面板状态。
 pub struct FilePanel {
+    pub(crate) selected_drive: Option<char>,
     pub model: DirModel,
     pub scroll: UniformListScrollHandle,
     pub list_focus: FocusHandle,
@@ -1066,6 +1068,7 @@ impl FilePanel {
             search_open: false,
             search_choice: 0,
             everything: Default::default(),
+            selected_drive: None,
             search_limit: init.search_limit,
             address: None,
             filter_text: String::new(),
@@ -3886,8 +3889,20 @@ impl FilePanel {
             text: name.clone(),
             original: name,
             path,
+            drive: None,
         });
         self.dirty = true;
+        cx.notify();
+    }
+
+    fn rename_drive(&mut self, drive: bosun_win::drives::DriveInfo, cx: &mut Context<RootView>) {
+        let label = drive.label.clone();
+        self.rename_box = Some(RenameBox {
+            text: label.clone(),
+            original: label,
+            path: drive.root.clone(),
+            drive: Some(drive),
+        });
         cx.notify();
     }
 
@@ -3907,7 +3922,7 @@ impl FilePanel {
                 self.status_message = Some("已取消重命名".to_string());
             }
             "enter" => {
-                let message = self.commit_rename(&rename);
+                let message = self.commit_rename(&rename, cx);
                 self.status_message = Some(message);
             }
             "backspace" => {
@@ -3937,9 +3952,9 @@ impl FilePanel {
     }
 
     /// 回车提交：先做本地校验，能被 Shell 直接拒绝的形状不要变成一条失败记录。
-    fn commit_rename(&mut self, rename: &RenameBox) -> String {
+    fn commit_rename(&mut self, rename: &RenameBox, cx: &mut Context<RootView>) -> String {
         let name = rename.text.trim().to_string();
-        if name.is_empty() {
+        if name.is_empty() && rename.drive.is_none() {
             return "重命名失败：名字不能为空".to_string();
         }
         if name == rename.original {
@@ -3947,6 +3962,27 @@ impl FilePanel {
         }
         if name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
             return format!("重命名失败：名字里有非法字符（{name}）");
+        }
+        if let Some(drive) = rename.drive.clone() {
+            use gpui::AppContext;
+            cx.spawn(async move |root, cx| {
+                if !root.update(cx, |root, _| root.current_drive(&drive)).unwrap_or(false) {
+                    let _ = root.update(cx, |root, cx| root.show_toast(
+                        "驱动器已变化，请重新打开菜单",
+                        crate::status_bar::ToastKind::Error, cx,
+                    ));
+                    return;
+                }
+                let result = cx.background_spawn(async move {
+                    bosun_win::context_menu::rename_drive(&drive.root, &name)
+                }).await;
+                bosun_win::drives::spawn_refresh();
+                let _ = root.update(cx, |root, cx| match result {
+                    Ok(()) => root.show_toast("驱动器已重命名", crate::status_bar::ToastKind::Success, cx),
+                    Err(err) => root.show_toast(err, crate::status_bar::ToastKind::Error, cx),
+                });
+            }).detach();
+            return "正在重命名驱动器…".into();
         }
         match file_ops::submit(file_ops::Op::rename(rename.path.clone(), name.clone())) {
             Ok(_) => format!("重命名已加入队列：{name}"),
@@ -3958,7 +3994,7 @@ impl FilePanel {
         let Some(rename) = self.rename_box.take() else {
             return;
         };
-        let message = self.commit_rename(&rename);
+        let message = self.commit_rename(&rename, cx);
         self.status_message = Some(message);
         self.dirty = true;
         cx.notify();
@@ -4018,6 +4054,10 @@ impl FilePanel {
         let Some(target) = self.path_text() else {
             return Err("粘贴：当前不是文件系统目录".to_string());
         };
+        self.paste_into(target, cx)
+    }
+
+    fn paste_into(&mut self, target: String, cx: &mut Context<RootView>) -> Result<PasteReport, String> {
         let payload = clipboard::read_files()?;
         if payload.paths.is_empty() {
             return Err("剪贴板里没有文件".to_string());
@@ -4482,11 +4522,12 @@ fn render_virtual_pane(
     cx: &mut Context<RootView>,
 ) -> AnyElement {
     let pid_key = SharedString::from(pid);
+    let rename_pane = pid_key.clone();
     let tab_bar = render_tab_bar(root, pid, scale, cx);
     let address = root.panel_for(pid).address.as_ref()
         .map(|_| address_bar::standalone(root, pid, cx));
     let body = if location.starts_with("thispc:") {
-        crate::this_pc_view::render(root, pid, cx)
+        crate::this_pc_view::render(root, pid, rect.width, scale, cx)
     } else if location.starts_with("preview:") || location.starts_with("git-diff:") {
         if let Some(text) = root.viewer_initial_text(pid, location) {
             let title = tab_title(location);
@@ -4519,6 +4560,7 @@ fn render_virtual_pane(
     } else {
         crate::recycle_view::render(root, cx)
     };
+    let rename = root.panel_for(pid).rename_box.as_ref().map(|rename| rename_overlay(rename, pid, cx));
     div()
         .id(SharedString::from(format!("file-pane-{pid}")))
         .absolute()
@@ -4536,9 +4578,18 @@ fn render_virtual_pane(
                 root.activate_pane(pid_key.as_ref(), cx);
             }),
         )
+        .on_key_down(cx.listener(move |root, event: &KeyDownEvent, _, cx| {
+            let panel = root.panel_mut_for(rename_pane.as_ref());
+            if panel.rename_box.is_some() {
+                let key = &event.keystroke;
+                panel.rename_key(&key.key, key.modifiers, key.key_char.as_deref(), cx);
+                cx.stop_propagation();
+            }
+        }))
         .child(tab_bar)
         .children(address)
         .child(body)
+        .children(rename)
         .into_any_element()
 }
 

@@ -102,6 +102,21 @@ impl IconState {
         self.request_icon(key, pixels, true, false, true)
     }
 
+    pub(crate) fn drive_icon(&mut self, root: &str, pixels: u32, volume_serial: u64) -> Option<Arc<RenderImage>> {
+        let key = IconKey::File {
+            variant: IconVariant::Thumb,
+            path: root.to_owned(),
+            modified: volume_serial,
+            size: 0,
+            pixels,
+        };
+        // 真实盘根交给 Shell，才能拿到系统盘标识和用户自定义的卷图标。
+        if self.missing.get(&key).is_some() {
+            return None;
+        }
+        self.request_icon(key, pixels, true, false, false)
+    }
+
     fn request_icon(&mut self, key: IconKey, pixels: u32, is_dir: bool, thumbnails: bool, custom_folder_only: bool) -> Option<Arc<RenderImage>> {
         if let Some(image) = self.images.get(&key).cloned() {
             // 已是可绘制对象：这是最快路径，但要计入命中，否则统计只跟到位图缓存这一层。

@@ -1575,8 +1575,17 @@ impl RootView {
         if let Some((text, kind)) = toast {
             self.show_toast(text, kind, cx);
         }
-        // 左栏：导航树的后台枚举与驱动器快照在这里落地。
-        self.left.poll(cx);
+        let drives_visible = self.shell.left.visible
+            || self.panes.values().any(|panel| panel.location() == "thispc:");
+        bosun_win::drives::refresh_if_needed(drives_visible);
+        // 左栏与中央页都从这里消费同一份快照。
+        if self.left.poll(cx) {
+            for panel in self.panes.values_mut() {
+                if panel.selected_drive.is_some_and(|letter| !self.left.drives.iter().any(|drive| drive.letter == letter)) {
+                    panel.selected_drive = None;
+                }
+            }
+        }
         let git_source = self.git_candidate();
         let git_visible = self.git_tool_visible();
         if self.git_workspace.poll(git_source, git_visible, cx) {
@@ -1610,13 +1619,9 @@ impl RootView {
             self.preview_ready = preview_ready;
             cx.notify();
         }
-        // 打开 thispc: / recycle: 页签才去预热各自的数据源：没开就不该有磁盘查询。
+        // 回收站只有在打开时才枚举。
         for panel in self.panes.values() {
-            let location = panel.location();
-            if location.starts_with("thispc:") && bosun_win::drives::stale() {
-                bosun_win::drives::spawn_refresh();
-            }
-            if location.starts_with("recycle:") && !self.recycle.loaded && !self.recycle.is_loading() {
+            if panel.location().starts_with("recycle:") && !self.recycle.loaded && !self.recycle.is_loading() {
                 self.recycle.refresh();
             }
         }
@@ -2717,6 +2722,7 @@ impl RootView {
                 self.set_tree_option(true, self.settings.bool_value(key), cx);
             }
             "search.resultLimit" => self.apply_search_limit(),
+            "view.thisPcMode" => {} // 中央此电脑页直接读此值，与文件列表缩放无关。
             // 其余项要么对所有窗格生效，要么只是存值（占位项）。
             _ => self.apply_panel_settings(cx),
         }
@@ -4186,6 +4192,7 @@ impl RootView {
             },
             "drives": drives,
             "drivesQueried": self.left.drives_queried(),
+            "selectedDrive": (panel.location() == "thispc:").then_some(panel.selected_drive).flatten(),
             "leftScroll": Value::Object(scroll),
             "recycle": {
                 "count": self.recycle.items.len(),

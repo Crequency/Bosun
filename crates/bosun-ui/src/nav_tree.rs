@@ -179,6 +179,22 @@ impl NavTree {
     }
 
     pub fn set_drives(&mut self, drives: Vec<DriveInfo>) {
+        for previous in &self.drives {
+            let same_volume = drives.iter().any(|drive| {
+                drive.letter == previous.letter && drive.kind == previous.kind
+                    && !drive.volume_serial.zip(previous.volume_serial).is_some_and(|(new, old)| new != old)
+                    && !drive.network_path.as_ref().zip(previous.network_path.as_ref())
+                        .is_some_and(|(new, old)| new != old)
+            });
+            if !same_volume {
+                let root = key_of(&previous.root);
+                // 已拔出的卷仍可能有目录查询在路上，别让结果落到复用同一盘符的新卷上。
+                self.expanded.retain(|key| !key.starts_with(&root));
+                self.children.retain(|key, _| !key.starts_with(&root));
+                self.loading.retain(|key| !key.starts_with(&root));
+                self.pending.retain(|(key, _)| !key.starts_with(&root));
+            }
+        }
         self.drives = drives;
         self.set_pin_drives(self.pin_drives);
     }
@@ -897,6 +913,7 @@ mod tests {
             network_path: None,
             label: String::new(),
             file_system: String::new(),
+            volume_serial: None,
             total: 0,
             free: 0,
             state: DriveState::Ready,
@@ -929,5 +946,29 @@ mod tests {
         tree.set_pin_drives(false);
         tree.expand("D:\\");
         assert!(tree.is_expanded("C:\\") && tree.is_expanded("D:\\"));
+    }
+
+    #[test]
+    fn replacing_a_volume_discards_expanded_directories_from_the_previous_volume() {
+        let mut tree = NavTree::default();
+        let mut removable = drive('F');
+        removable.kind = DriveKind::Removable;
+        tree.set_drives(vec![drive('C'), removable.clone()]);
+        for path in ["C:\\", "F:\\", "F:\\old"] {
+            let key = key_of(path);
+            tree.children.insert(key.clone(), Ok(Vec::new()));
+            tree.expanded.insert(key);
+        }
+
+        removable.volume_serial = Some(1);
+        removable.free = 10;
+        tree.set_drives(vec![drive('C'), removable.clone()]);
+        assert!(tree.is_expanded("F:\\old"));
+
+        removable.volume_serial = Some(2);
+        tree.set_drives(vec![drive('C'), removable]);
+        assert!(tree.is_expanded("C:\\"));
+        assert!(!tree.is_expanded("F:\\"));
+        assert!(!tree.children.contains_key(&key_of("F:\\old")));
     }
 }

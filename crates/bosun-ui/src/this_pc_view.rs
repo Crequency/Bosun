@@ -1,29 +1,19 @@
-//! 左侧栏"此电脑"（M3b 视图 2）：每个驱动器一行。
-//!
-//! 这一页是 Qt 线卡死事故的正面教材（归档缺陷第 0 条）：旧线的 ThisPcView 把
-//! **当前目录的整个文件模型**塞进三个 Repeater（文件夹/设备/网络各一个，靠 visible
-//! 过滤），进入 10 万项目录就建了 30 万个 QML 委托，界面直接冻住。
-//!
-//! 这里的数据源根本不含目录内容：
-//! 1. 行数 = 盘符数量（一般 2–10，最多 26）；
-//! 2. 每行的字段全部来自 GetLogicalDrives / GetDriveTypeW / GetVolumeInformationW /
-//!    GetDiskFreeSpaceExW 四类"问一句就回来"的调用，不递归、不遍历；
-//! 3. 卷信息由 bosun-win::drives 在后台线程补齐，本视图只读快照，渲染期零系统调用。
-//!
-//! 所以从 1000 项的盘根进到 10 万项目录，这一页的渲染成本**不变**。
+//! 中央驱动器网格与侧栏紧凑列表共用后台卷信息快照，不枚举当前目录。
 
 use bosun_win::drives::{DriveInfo, DriveKind, DriveState};
 use gpui::{
     div, px, relative, uniform_list, AnyElement, ClickEvent, Context, InteractiveElement,
-    IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled,
-    UniformListScrollHandle,
+    IntoElement, MouseButton, MouseUpEvent, ParentElement, ScrollDelta, ScrollEvent, SharedString,
+    StatefulInteractiveElement, Styled, UniformListScrollHandle,
 };
+use serde_json::json;
 
 use crate::root::RootView;
 use crate::{icon_font, theme};
 
-/// 一行的高度：标题行 + 占用条 + 说明行。
-pub const DRIVE_ROW_HEIGHT: f32 = 64.0;
+const GRID_PADDING: f32 = 16.0;
+const GRID_GAP: f32 = 10.0;
+const VIEW_SETTING: &str = "view.thisPcMode";
 /// 占用到 85% 换琥珀色，95% 换红色 —— 与资源管理器的"红色进度条"直觉对齐。
 const WARN_RATIO: f32 = 0.85;
 const DANGER_RATIO: f32 = 0.95;
@@ -44,51 +34,158 @@ pub fn usage_level(ratio: f32) -> &'static str {
     }
 }
 
-/// 此电脑视图。
-pub fn render(root: &mut RootView, pid: &str, cx: &mut Context<RootView>) -> AnyElement {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DriveView {
+    Details,
+    Tiles,
+    Icons,
+}
+
+impl DriveView {
+    fn current(root: &RootView) -> Self {
+        match root.settings().get(VIEW_SETTING).and_then(serde_json::Value::as_str) {
+            Some("details") => Self::Details,
+            Some("icons") => Self::Icons,
+            _ => Self::Tiles,
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Details => "details",
+            Self::Tiles => "tiles",
+            Self::Icons => "icons",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Details => "详细信息",
+            Self::Tiles => "平铺网格",
+            Self::Icons => "大图标",
+        }
+    }
+
+    fn step(self, larger: bool) -> Self {
+        match (self, larger) {
+            (Self::Details, true) | (Self::Icons, false) => Self::Tiles,
+            (Self::Tiles, true) => Self::Icons,
+            (Self::Tiles, false) => Self::Details,
+            _ => self,
+        }
+    }
+
+    fn geometry(self, available: f32) -> (usize, f32, f32, f32) {
+        let (min_width, max_width, height, icon) = match self {
+            Self::Details => return (1, available, 54.0, 22.0),
+            Self::Tiles => (236.0, 300.0, 84.0, 36.0),
+            Self::Icons => (156.0, 204.0, 124.0, 56.0),
+        };
+        let columns = ((available + GRID_GAP) / (min_width + GRID_GAP)).floor().max(1.0) as usize;
+        let width = (available - (columns - 1) as f32 * GRID_GAP) / columns as f32;
+        (columns, width.min(max_width), height, icon)
+    }
+}
+
+pub(crate) fn view_label(root: &RootView) -> &'static str {
+    DriveView::current(root).label()
+}
+
+pub fn render(
+    root: &mut RootView,
+    pid: &str,
+    width: f32,
+    scale: f32,
+    cx: &mut Context<RootView>,
+) -> AnyElement {
     let drives = root.left.drives.clone();
-    let mut body = div()
+    let view = DriveView::current(root);
+    let available = (width - GRID_PADDING * 2.0).max(1.0);
+    let (columns, tile_width, tile_height, icon_size) = view.geometry(available);
+    let pane = pid.to_owned();
+    let menu_pane = pane.clone();
+    let viewport = div()
         .id(SharedString::from(format!("thispc-{pid}")))
         .flex_1()
         .min_h(px(0.))
         .overflow_y_scroll()
-        .px(px(12.))
-        .pb(px(8.));
-    for (network, title) in [(false, "本地及可移动驱动器"), (true, "网络驱动器")] {
-        body = body.child(
+        .on_mouse_up(MouseButton::Right, cx.listener(move |root, event: &MouseUpEvent, _, cx| {
+            root.show_this_pc_background_menu(&menu_pane, event.position, cx);
+            cx.stop_propagation();
+        }))
+        .on_click(cx.listener(move |root, event: &ClickEvent, _, cx| {
+            if event.standard_click() && root.panel_mut_for(&pane).selected_drive.take().is_some() {
+                cx.notify();
+            }
+        }));
+    // 监听放在滚动容器的子层，Ctrl+滚轮先切换布局，普通滚轮再交给容器。
+    let mut body = div()
+        .min_h(relative(1.0))
+        .p(px(GRID_PADDING))
+        .on_scroll(cx.listener(|root, event: &ScrollEvent, _, cx| {
+            if !event.modifiers.control {
+                return;
+            }
+            let delta = match event.delta {
+                ScrollDelta::Lines(delta) => delta.y,
+                ScrollDelta::Pixels(delta) => -f32::from(delta.y),
+            };
+            cx.stop_propagation();
+            if delta != 0.0 {
+                let current = DriveView::current(root);
+                let next = current.step(delta > 0.0);
+                if next != current {
+                    let _ = root.set_setting(VIEW_SETTING, json!(next.key()), cx);
+                }
+            }
+        }))
+        .child(
+            div().text_size(px(20.0)).font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(theme::text_primary()).child("此电脑"),
+        );
+    if drives.is_empty() {
+        return viewport.child(body.child(
             div()
-                .px(px(8.))
-                .pt(px(12.))
-                .pb(px(3.))
+                .pt(px(14.0))
                 .text_size(px(12.))
                 .text_color(theme::text_secondary())
-                .child(title),
+                .child(if root.left.drives_queried() { "没有可用的驱动器" } else { "正在查询驱动器…" }),
+        )).into_any_element();
+    }
+    for (network, title) in [(false, "设备和驱动器"), (true, "网络位置")] {
+        let group: Vec<_> = drives.iter()
+            .filter(|drive| (drive.kind == DriveKind::Remote) == network)
+            .collect();
+        if group.is_empty() {
+            continue;
+        }
+        body = body.child(
+            div().mt(px(18.0)).mb(px(8.0)).pb(px(5.0))
+                .border_b_1().border_color(theme::divider())
+                .text_size(px(13.0)).text_color(theme::text_secondary()).child(title),
         );
-        let mut rows = drives.iter().enumerate()
-            .filter(|(_, drive)| (drive.kind == DriveKind::Remote) == network)
-            .peekable();
-        if rows.peek().is_none() {
+        for chunk in group.chunks(columns) {
             body = body.child(
-                div().px(px(8.)).py(px(6.)).text_size(px(11.5))
-                    .text_color(theme::text_tertiary())
-                    .child(if root.left.drives_queried() {
-                        if network { "没有映射的网络驱动器" } else { "没有可用的驱动器" }
-                    } else {
-                        "正在查询驱动器…"
+                div().flex().gap(px(GRID_GAP)).mb(px(GRID_GAP)).children(
+                    chunk.iter().map(|drive| {
+                        let icon = (drive.state == DriveState::Ready)
+                            .then(|| root.left.drive_icon(drive, (icon_size * scale).round().max(1.0) as u32))
+                            .flatten()
+                            .map(|image| crate::icons::icon_element(image, icon_size))
+                            .unwrap_or_else(|| icon_font::icon("hard-drive", icon_size, theme::accent()));
+                        let selected = root.panel_for(pid).selected_drive == Some(drive.letter);
+                        render_drive_tile(pid, drive, view, gpui::size(px(tile_width), px(tile_height)), icon, selected, cx)
                     }),
+                ),
             );
         }
-        for (index, drive) in rows {
-            body = body.child(render_drive_row(pid, index, drive, cx));
-        }
     }
-    body.into_any_element()
+    viewport.child(body).into_any_element()
 }
 
 /// 左栏紧凑版：一行装下"盘符 + 占用条 + 剩余"，给 180–480 宽的左栏用。
 ///
-/// 为什么单独一份而不复用中央区那份：中央区一行 64 高，塞进 180 宽左栏只剩两行文字；
-/// 紧凑版把标题与"剩余"并排、占用条缩到 3px，同样的数据在小宽度里仍然可读。
+/// 侧栏保留单列，给窄窗格留出足够的文字空间。
 pub fn render_compact(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
     div().flex_1().min_h(px(0.)).flex().flex_col()
         .child(
@@ -231,7 +328,15 @@ fn render_compact_row(index: usize, drive: &DriveInfo, cx: &mut Context<RootView
     div().pl(px(5.)).pr(px(10.)).child(card).into_any_element()
 }
 
-fn render_drive_row(pid: &str, index: usize, drive: &DriveInfo, cx: &mut Context<RootView>) -> AnyElement {
+fn render_drive_tile(
+    pid: &str,
+    drive: &DriveInfo,
+    view: DriveView,
+    size: gpui::Size<gpui::Pixels>,
+    icon: AnyElement,
+    selected: bool,
+    cx: &mut Context<RootView>,
+) -> AnyElement {
     let ratio = drive.used_ratio();
     let bar_color = match ratio.map(usage_level) {
         Some("danger") => theme::danger(),
@@ -240,84 +345,30 @@ fn render_drive_row(pid: &str, index: usize, drive: &DriveInfo, cx: &mut Context
     };
     let target = format!("fs:{}", drive.root.replace('\\', "/"));
 
-    let used_text = match (drive.state, ratio) {
+    let status = match (drive.state, ratio) {
         (DriveState::Ready, Some(_)) => format!(
-            "{} / {}",
-            crate::recycle_view::format_size(drive.used()),
+            "剩余 {}，共 {}",
+            crate::recycle_view::format_size(drive.free),
             crate::recycle_view::format_size(drive.total)
         ),
-        (DriveState::NoMedia, _) => "—".to_string(),
-        _ => "—".to_string(),
-    };
-    let status = match drive.state {
-        DriveState::Ready => {
-            let system = if drive.file_system.is_empty() {
-                drive.kind.label().to_string()
-            } else {
-                drive.file_system.clone()
-            };
-            format!("剩余 {} · {system}", crate::recycle_view::format_size(drive.free))
-        }
-        DriveState::Loading => "正在查询…".to_string(),
-        DriveState::NoMedia => "无光盘 · 请插入磁盘".to_string(),
-        // 不可用只说"不可用"：Win32 错误码在探针里（drives.note）查，
-        // 左栏里塞一行 0x00000057 对人没有意义。
-        DriveState::Unavailable => "不可用 · 设备未就绪".to_string(),
+        (DriveState::Ready, None) => "容量未知".into(),
+        (DriveState::Loading, _) => "正在查询…".into(),
+        (DriveState::NoMedia, _) => "请插入磁盘".into(),
+        (DriveState::Unavailable, _) => "设备未就绪".into(),
     };
 
-    let detail = drive.network_path.as_ref()
-        .map(|path| format!("{path} · {status}"))
-        .unwrap_or(status);
-    let pid = pid.to_owned();
-    let mut card = div()
-        .id(SharedString::from(format!("thispc-row-{index}")))
-        .h(px(DRIVE_ROW_HEIGHT))
-        .w_full()
-        .flex()
-        .flex_col()
-        .justify_center()
-        .gap_1()
-        .px(px(8.0))
-        .py(px(4.0))
-        .rounded(px(6.0))
-        .cursor_pointer()
-        .hover(|style| style.bg(theme::row_hover_background()))
-        .on_click(cx.listener(move |root, event: &ClickEvent, _window, cx| {
-            root.activate_pane(&pid, cx);
-            root.nav_activate(&target, !(event.modifiers().control || event.modifiers().shift), cx);
-        }))
-        .child(
+    let detail = drive.network_path.as_deref()
+        .or_else(|| (!drive.file_system.is_empty()).then_some(drive.file_system.as_str()));
+    let title = div().overflow_hidden().whitespace_nowrap().text_ellipsis()
+        .text_size(px(13.0)).text_color(theme::text_primary()).child(drive.title());
+    let detail = detail.map(|text| {
+        div().overflow_hidden().whitespace_nowrap().text_ellipsis()
+            .text_size(px(10.5)).text_color(theme::text_tertiary()).child(text.to_owned())
+    });
+    let capacity = div().min_w(px(0.)).flex().flex_col().gap(px(3.0))
+        .children(ratio.map(|value| {
             div()
-                .w_full()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .child(icon_font::icon("hard-drive", 16.0, theme::accent()))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(px(12.0))
-                        .text_color(theme::text_primary())
-                        .child(SharedString::from(drive.title())),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(11.5))
-                        .text_color(theme::text_secondary())
-                        .child(SharedString::from(used_text)),
-                ),
-        );
-
-    if let Some(value) = ratio {
-        card = card.child(
-            div()
-                .h(px(4.0))
+                .h(px(5.0))
                 .w_full()
                 .rounded_sm()
                 .bg(theme::divider())
@@ -325,24 +376,63 @@ fn render_drive_row(pid: &str, index: usize, drive: &DriveInfo, cx: &mut Context
                     div()
                         .h_full()
                         .rounded_sm()
-                        .w(relative(value.max(0.01)))
+                        .w(relative(value))
                         .bg(bar_color),
-                ),
-        );
-    } else {
-        // 容量未知（空光驱/掉线网络盘）不画进度条：满格的红条比一句"不可用"更误导。
-        card = card.child(div().h(px(4.0)).w_full());
-    }
-
-    card.child(
-        div()
-            .w_full()
-            .text_size(px(11.5))
-            .text_color(theme::text_tertiary())
-            .whitespace_nowrap()
-            .overflow_hidden()
-            .text_ellipsis()
-            .child(SharedString::from(detail)),
-    )
-    .into_any_element()
+                )
+        }))
+        .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis()
+            .text_size(px(11.5)).text_color(theme::text_secondary()).child(status));
+    let pid = pid.to_owned();
+    let middle_pane = pid.clone();
+    let middle_target = target.clone();
+    let menu_pane = pid.clone();
+    let letter = drive.letter;
+    let tile = div()
+        .id(SharedString::from(format!("thispc-drive-{}", drive.letter)))
+        .w(size.width)
+        .h(size.height)
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .px(px(10.0))
+        .rounded(px(6.0))
+        .border_1()
+        .border_color(if selected { theme::accent() } else { theme::divider() })
+        .bg(if selected { theme::palette_selected() } else { gpui::rgba(0) })
+        .cursor_pointer()
+        .hover(move |style| style.bg(if selected { theme::palette_selected() } else { theme::row_hover_background() }))
+        .on_click(cx.listener(move |root, event: &ClickEvent, _window, cx| {
+            if !event.standard_click() { return; }
+            cx.stop_propagation();
+            root.activate_pane(&pid, cx);
+            if event.click_count() == 2 {
+                root.nav_activate(&target, true, cx);
+            } else {
+                root.panel_mut_for(&pid).selected_drive = Some(letter);
+                cx.notify();
+            }
+        }))
+        .on_mouse_up(MouseButton::Middle, cx.listener(move |root, _: &MouseUpEvent, _, cx| {
+            root.activate_pane(&middle_pane, cx);
+            root.nav_activate(&middle_target, false, cx);
+            cx.stop_propagation();
+        }))
+        .on_mouse_up(MouseButton::Right, cx.listener(move |root, event: &MouseUpEvent, _, cx| {
+            root.show_drive_menu(&menu_pane, letter, event.position, event.modifiers.shift, cx);
+            cx.stop_propagation();
+        }))
+        .child(div().flex_shrink_0().child(icon));
+    match view {
+        DriveView::Details => tile
+            .child(div().flex_1().min_w(px(0.)).child(title).children(detail))
+            .child(capacity.w(relative(0.42))),
+        DriveView::Tiles => tile.child(
+            div().flex_1().min_w(px(0.)).flex().flex_col().gap(px(3.0))
+                .child(title).child(capacity).children(detail),
+        ),
+        DriveView::Icons => tile.flex_col().justify_center().gap(px(4.0))
+            .child(title.w_full().text_center())
+            .child(capacity.w_full().text_center()),
+    }.into_any_element()
 }

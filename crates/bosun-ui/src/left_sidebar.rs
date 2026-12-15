@@ -184,6 +184,10 @@ impl LeftSidebar {
         self.drives_gen != u64::MAX
     }
 
+    pub(crate) fn drive_icon(&mut self, drive: &DriveInfo, pixels: u32) -> Option<std::sync::Arc<gpui::RenderImage>> {
+        self.shell_nav_icons.drive_icon(&drive.root, pixels, u64::from(drive.volume_serial.unwrap_or_default()))
+    }
+
     pub fn mark_dirty(&mut self, cx: &mut Context<RootView>) {
         self.dirty = true;
         cx.notify();
@@ -195,10 +199,6 @@ impl LeftSidebar {
             return;
         }
         self.view = view.to_string();
-        // 切到"此电脑"时才补一次卷查询（它可能已经过期）。
-        if view == "thispc" && bosun_win::drives::stale() {
-            bosun_win::drives::spawn_refresh();
-        }
         self.dirty = true;
         cx.notify();
     }
@@ -212,10 +212,14 @@ impl LeftSidebar {
         let generation = bosun_win::drives::cache_generation();
         if generation != self.drives_gen {
             if let Some(snapshot) = bosun_win::drives::cached() {
+                let first = !self.drives_queried();
                 self.drives_gen = generation;
-                self.drives = snapshot.drives.clone();
-                self.tree.set_drives(self.drives.clone());
-                changed = true;
+                let visible: Vec<_> = snapshot.drives.into_iter().filter(DriveInfo::is_visible).collect();
+                if first || self.drives != visible {
+                    self.tree.set_drives(visible.clone());
+                    self.drives = visible;
+                    changed = true;
+                }
             }
         }
         // 待恢复的滚动位置要到"第二帧"才落得上（首帧列表还没量出高度），而空闲时
@@ -250,7 +254,7 @@ impl LeftSidebar {
 
     /// 有没有后台活在跑（决定轮询节奏：忙 15ms / 闲 200ms）。
     pub fn busy(&self) -> bool {
-        self.tree.busy()
+        self.tree.busy() || self.shell_nav_icons.is_busy()
     }
 
     /// 会话落盘时一起写侧车（滚动与固定项）。

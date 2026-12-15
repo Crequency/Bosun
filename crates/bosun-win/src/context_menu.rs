@@ -310,6 +310,24 @@ fn parse_pidl(path: &str) -> Result<Pidl, String> {
     Ok(Pidl(pidl))
 }
 
+pub fn rename_drive(path: &str, name: &str) -> Result<(), String> {
+    use windows::Win32::System::Com::CoUninitialize;
+    use windows::Win32::UI::Shell::SHGDN_NORMAL;
+
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok().map_err(|err| err.to_string())?;
+    let result = (|| {
+        let pidl = parse_pidl(path)?;
+        let mut child = std::ptr::null_mut();
+        let folder: IShellFolder = unsafe { SHBindToParent(pidl.0, Some(&mut child)) }
+            .map_err(|err| err.to_string())?;
+        let name = wide(name);
+        unsafe { folder.SetNameOf(None, child, PCWSTR(name.as_ptr()), SHGDN_NORMAL, None) }
+            .map_err(|err| err.to_string())
+    })();
+    unsafe { CoUninitialize() };
+    result
+}
+
 /// 文件行的菜单：父目录的 IShellFolder + 每个选中项的子 PIDL。
 ///
 /// 多选时传多个子 PIDL —— Shell 据此给出合并后的菜单（含第三方扩展的批量命令）。

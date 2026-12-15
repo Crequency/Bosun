@@ -1,4 +1,4 @@
-//! 卷枚举（M3b）：左侧栏"此电脑"视图的数据源。
+//! 卷枚举：中央「此电脑」与侧栏共用的驱动器快照。
 //!
 //! 两条硬约束来自 Qt 线（归档缺陷第 0 条）：**枚举 10 个驱动器必须 < 50 ms，
 //! 且任何一次磁盘查询都不能阻塞 UI**。所以这里刻意拆成两层：
@@ -18,7 +18,10 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{ERROR_CONNECTION_UNAVAIL, ERROR_MORE_DATA, NO_ERROR};
+use windows::Win32::Foundation::{
+    ERROR_CONNECTION_UNAVAIL, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NOT_READY,
+    ERROR_NO_MEDIA_IN_DRIVE, NO_ERROR,
+};
 use windows::Win32::NetworkManagement::WNet::WNetGetConnectionW;
 use windows::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
@@ -35,15 +38,11 @@ const DRIVE_REMOTE: u32 = 4;
 const DRIVE_CDROM: u32 = 5;
 const DRIVE_RAMDISK: u32 = 6;
 
-/// ERROR_NOT_READY，来自 winerror.h：设备在但没有介质（空光驱 / 空读卡器）。
-const ERROR_NOT_READY: u32 = 21;
-/// ERROR_INVALID_PARAMETER（87）：部分读卡器/光驱在无介质时返回它而不是 21。
-/// 资源管理器把这两种都显示成"设备在、没有介质"，我们也一样。
-const ERROR_INVALID_PARAMETER: u32 = 87;
-
-/// 缓存有效期：插拔 U 盘、右键"弹出"都会改变卷状态。
-/// 4 秒足够让"点开此电脑"看到新数据，又不会每帧去碰设备。
+/// 补查不一定会发设备通知的变化，例如网络映射、盘符别名与容量变化。
 const CACHE_TTL: Duration = Duration::from_secs(4);
+static DEVICE_REVISION: AtomicU64 = AtomicU64::new(0);
+static LOCAL_REFRESHING: AtomicBool = AtomicBool::new(false);
+static REMOTE_REFRESHING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriveKind {
@@ -129,6 +128,8 @@ pub struct DriveInfo {
     pub label: String,
     /// 文件系统名（NTFS / exFAT / …；查询失败为空）。
     pub file_system: String,
+    /// 同一盘符重新插入另一卷时，用来区分旧图标与旧目录树。
+    pub volume_serial: Option<u32>,
     /// 总字节数；0 = 未知。
     pub total: u64,
     /// 剩余可用字节；0 = 未知。
@@ -147,11 +148,17 @@ impl DriveInfo {
             network_path: None,
             label: String::new(),
             file_system: String::new(),
+            volume_serial: None,
             total: 0,
             free: 0,
             state: DriveState::Loading,
             note: String::new(),
         }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.state != DriveState::NoMedia
+            && !(self.state == DriveState::Loading && matches!(self.kind, DriveKind::Removable | DriveKind::CdRom))
     }
 
     pub fn used(&self) -> u64 {
@@ -232,6 +239,8 @@ pub fn enumerate() -> DriveSnapshot {
 struct Cache {
     snapshot: DriveSnapshot,
     at: Instant,
+    device_revision: u64,
+    drive_mask: u32,
 }
 
 fn cache() -> &'static Mutex<Option<Cache>> {
@@ -245,10 +254,9 @@ fn generation() -> &'static AtomicU64 {
     &GENERATION
 }
 
-/// 后台刷新是否在跑。没有它，UI 每次重绘都可能再起一个线程去碰同一批设备。
-fn refreshing() -> &'static AtomicBool {
-    static REFRESHING: AtomicBool = AtomicBool::new(false);
-    &REFRESHING
+/// 窗口消息只标记变化，不在窗口过程内查询盘符或等待设备。
+pub(crate) fn device_changed() {
+    DEVICE_REVISION.fetch_add(1, Ordering::Relaxed);
 }
 
 /// 读缓存（**不看有效期**）。UI 用这个：宁可显示 5 秒前的容量，也不在主线程碰设备。
@@ -270,7 +278,9 @@ pub fn snapshot() -> DriveSnapshot {
     {
         let guard = cache().lock().expect("drives cache poisoned");
         if let Some(entry) = guard.as_ref() {
-            if entry.at.elapsed() < CACHE_TTL {
+            if entry.device_revision == DEVICE_REVISION.load(Ordering::Relaxed)
+                && entry.at.elapsed() < CACHE_TTL
+            {
                 return entry.snapshot.clone();
             }
         }
@@ -280,70 +290,135 @@ pub fn snapshot() -> DriveSnapshot {
 
 /// 强制重算一次并写缓存。
 pub fn refresh() -> DriveSnapshot {
+    let started = Instant::now();
+    let revision = DEVICE_REVISION.load(Ordering::Relaxed);
     let snapshot = enumerate();
-    store(snapshot.clone());
+    store(snapshot.clone(), revision, started);
     snapshot
 }
 
-/// 卷信息过期了没有（UI 据此决定要不要再叫一次后台刷新）。
-pub fn stale() -> bool {
-    match cache().lock().expect("drives cache poisoned").as_ref() {
-        Some(entry) => entry.at.elapsed() >= CACHE_TTL,
+/// 系统通知总是刷新。显示驱动器时也检查盘符位图：GetLogicalDrives 不访问卷，
+/// 能发现 SUBST 等不广播的增删，容量等需要访问卷的数据仍按有效期补查。
+pub fn refresh_if_needed(visible: bool) {
+    let mask = if visible { unsafe { GetLogicalDrives() } } else { 0 };
+    let needs_refresh = match cache().lock().expect("drives cache poisoned").as_ref() {
+        Some(entry) => entry.device_revision != DEVICE_REVISION.load(Ordering::Relaxed)
+            || (mask != 0 && mask != entry.drive_mask)
+            || (visible && entry.at.elapsed() >= CACHE_TTL),
         None => true,
+    };
+    if needs_refresh {
+        spawn_refresh();
     }
 }
 
-fn store(snapshot: DriveSnapshot) {
-    *cache().lock().expect("drives cache poisoned") = Some(Cache {
+fn store(snapshot: DriveSnapshot, revision: u64, started: Instant) {
+    let mut guard = cache().lock().expect("drives cache poisoned");
+    if revision != DEVICE_REVISION.load(Ordering::Relaxed)
+        || guard.as_ref().is_some_and(|entry| entry.at > started)
+    {
+        return;
+    }
+    let drive_mask = snapshot.drives.iter().fold(0, |mask, drive| {
+        mask | (1 << (drive.letter as u32 - 'A' as u32))
+    });
+    *guard = Some(Cache {
         snapshot,
-        at: Instant::now(),
+        at: started,
+        device_revision: revision,
+        drive_mask,
     });
     generation().fetch_add(1, Ordering::Relaxed);
 }
 
-/// 起一个后台线程补卷信息（已有线程在跑就直接返回）。
-///
-/// 线程优先级降到 BelowNormal，与 M2a 的图标线程同一取舍：枚举卷是"顺手干的活"，
-/// 不该和用户正在用的程序抢 CPU。
-pub fn spawn_refresh() {
-    if refreshing().swap(true, Ordering::SeqCst) {
+fn publish_volume(drive: DriveInfo, revision: u64, started: Instant) {
+    let mut guard = cache().lock().expect("drives cache poisoned");
+    let Some(entry) = guard.as_mut().filter(|entry| {
+        entry.device_revision == revision && revision == DEVICE_REVISION.load(Ordering::Relaxed)
+    }) else {
+        return;
+    };
+    let Some(current) = entry.snapshot.drives.iter_mut().find(|current| {
+        current.letter == drive.letter && current.kind == drive.kind
+    }) else {
+        return;
+    };
+    if *current != drive {
+        *current = drive;
+        entry.snapshot.volume_ms = started.elapsed().as_millis() as u64;
+        entry.snapshot.generated_ms = now_ms();
+        generation().fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn spawn_remote_refresh(letters: Vec<char>, revision: u64) {
+    if letters.is_empty() || REMOTE_REFRESHING.swap(true, Ordering::SeqCst) {
         return;
     }
-    let spawned = std::thread::Builder::new()
-        .name("bosun-drives".to_string())
-        .spawn(|| {
-            lower_priority();
-            let started = Instant::now();
-            let previous = cached();
-            let mut snapshot = DriveSnapshot {
-                drives: list_fast().into_iter().map(|(letter, kind)| {
-                    previous.as_ref()
-                        .and_then(|snapshot| snapshot.drives.iter().find(|d| d.letter == letter && d.kind == kind))
-                        .cloned()
-                        .unwrap_or_else(|| DriveInfo::pending(letter, kind))
-                }).collect(),
-                list_ms: started.elapsed().as_millis() as u64,
-                volume_ms: 0,
-                generated_ms: now_ms(),
-            };
-            store(snapshot.clone());
-
-            // A disconnected mapping can take seconds. Publish local volume results first.
-            let mut order: Vec<_> = (0..snapshot.drives.len()).collect();
-            order.sort_by_key(|&index| snapshot.drives[index].kind == DriveKind::Remote);
-            let started = Instant::now();
-            for index in order {
-                let drive = &snapshot.drives[index];
-                snapshot.drives[index] = query_volume(drive.letter, drive.kind);
-                snapshot.volume_ms = started.elapsed().as_millis() as u64;
-                snapshot.generated_ms = now_ms();
-                store(snapshot.clone());
+    let spawned = std::thread::Builder::new().name("bosun-network-drives".into()).spawn(move || {
+        lower_priority();
+        let started = Instant::now();
+        for letter in letters {
+            if revision != DEVICE_REVISION.load(Ordering::Relaxed) {
+                break;
             }
-            refreshing().store(false, Ordering::SeqCst);
-        });
+            publish_volume(query_volume(letter, DriveKind::Remote), revision, started);
+        }
+        REMOTE_REFRESHING.store(false, Ordering::SeqCst);
+    });
     if spawned.is_err() {
-        refreshing().store(false, Ordering::SeqCst);
+        REMOTE_REFRESHING.store(false, Ordering::SeqCst);
     }
+}
+
+/// 同步发布盘符，再分别查本地卷与网络卷。掉线的映射不能挡住下一次插拔。
+pub fn spawn_refresh() {
+    if LOCAL_REFRESHING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("bosun-drives".into()).spawn(|| {
+        lower_priority();
+        let revision = DEVICE_REVISION.load(Ordering::Relaxed);
+        let started = Instant::now();
+        let previous = cached();
+        let stubs = list_fast();
+        let drives = stubs.iter().map(|&(letter, kind)| {
+            previous.as_ref()
+                .and_then(|snapshot| snapshot.drives.iter().find(|d| d.letter == letter && d.kind == kind))
+                .cloned()
+                .unwrap_or_else(|| DriveInfo::pending(letter, kind))
+        }).collect();
+        store(DriveSnapshot {
+            drives,
+            list_ms: started.elapsed().as_millis() as u64,
+            volume_ms: 0,
+            generated_ms: now_ms(),
+        }, revision, started);
+
+        spawn_remote_refresh(stubs.iter().filter_map(|&(letter, kind)| {
+            (kind == DriveKind::Remote).then_some(letter)
+        }).collect(), revision);
+        let started = Instant::now();
+        for (letter, kind) in stubs {
+            if revision != DEVICE_REVISION.load(Ordering::Relaxed) {
+                break;
+            }
+            if kind != DriveKind::Remote {
+                publish_volume(query_volume(letter, kind), revision, started);
+            }
+        }
+        LOCAL_REFRESHING.store(false, Ordering::SeqCst);
+    });
+    if spawned.is_err() {
+        LOCAL_REFRESHING.store(false, Ordering::SeqCst);
+    }
+}
+
+fn missing_media(kind: DriveKind, code: u32) -> bool {
+    // 部分空读卡槽会返回 INVALID_PARAMETER；同样的错误在固定盘上仍算查询失败。
+    matches!(kind, DriveKind::Removable | DriveKind::CdRom)
+        && [ERROR_NOT_READY, ERROR_NO_MEDIA_IN_DRIVE, ERROR_INVALID_PARAMETER]
+            .iter().any(|error| error.0 == code)
 }
 
 fn query_volume(letter: char, kind: DriveKind) -> DriveInfo {
@@ -376,20 +451,19 @@ fn query_volume(letter: char, kind: DriveKind) -> DriveInfo {
     match volume {
         Ok(()) => {
             drive.label = trim_nul(&label);
+            if kind == DriveKind::Remote {
+                if let Some(label) = network_display_label(&drive.root, letter) {
+                    drive.label = label;
+                }
+            }
             drive.file_system = trim_nul(&file_system);
+            drive.volume_serial = Some(serial);
             drive.state = DriveState::Ready;
         }
         Err(err) => {
             let code = win32_code(err.code().0);
             drive.note = format!("GetVolumeInformationW 0x{code:08X}");
-            // 空光驱/空读卡器在这里失败是正常的，不是故障：单独标出来，
-            // 界面显示"请插入磁盘"。只对可移动设备做这个宽容 —— 固定盘返回 87
-            // 更可能是真的坏了，那种该显示"不可用"。
-            drive.state = if matches!(
-                kind,
-                DriveKind::Removable | DriveKind::CdRom
-            ) && (code == ERROR_NOT_READY || code == ERROR_INVALID_PARAMETER)
-            {
+            drive.state = if missing_media(kind, code) {
                 DriveState::NoMedia
             } else {
                 DriveState::Unavailable
@@ -417,11 +491,34 @@ fn query_volume(letter: char, kind: DriveKind) -> DriveInfo {
         }
         Err(err) => {
             let code = win32_code(err.code().0);
-            drive.state = DriveState::Unavailable;
+            drive.state = if missing_media(kind, code) {
+                drive.volume_serial = None;
+                DriveState::NoMedia
+            } else {
+                DriveState::Unavailable
+            };
             drive.note = format!("GetDiskFreeSpaceExW 0x{code:08X}");
         }
     }
     drive
+}
+
+fn network_display_label(root: &str, letter: char) -> Option<String> {
+    use windows::Win32::UI::Shell::{SHFILEINFOW, SHGFI_DISPLAYNAME, SHGetFileInfoW};
+    let path = wide(root);
+    let mut info = SHFILEINFOW::default();
+    let result = unsafe {
+        SHGetFileInfoW(PCWSTR(path.as_ptr()), Default::default(), Some(&mut info),
+            std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_DISPLAYNAME)
+    };
+    if result == 0 {
+        return None;
+    }
+    let name = trim_nul(&info.szDisplayName);
+    let suffix = format!(" ({letter}:)");
+    let prefix = format!("({letter}:) ");
+    name.strip_suffix(&suffix).or_else(|| name.strip_prefix(&prefix))
+        .filter(|label| !label.is_empty()).map(str::to_owned)
 }
 
 fn mapped_path(letter: char) -> Option<String> {
@@ -441,6 +538,57 @@ fn mapped_path(letter: char) -> Option<String> {
             return (!path.is_empty()).then_some(path);
         }
         return None;
+    }
+}
+
+/// Windows owns the dialog and its data-loss confirmation.
+pub fn show_format_dialog(owner: isize, letter: char) -> Result<(), String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::{SHFMT_ERROR, SHFMT_ID_DEFAULT, SHFMT_NOFORMAT, SHFMT_OPT, SHFormatDrive};
+    let Some(index) = (letter as u32).checked_sub('A' as u32).filter(|index| *index < 26) else {
+        return Err("无效的盘符".into());
+    };
+    let result = unsafe { SHFormatDrive(HWND(owner as *mut _), index, SHFMT_ID_DEFAULT, SHFMT_OPT(0)) };
+    if result == SHFMT_ERROR.0 || result == SHFMT_NOFORMAT.0 {
+        Err(format!("Windows 无法格式化 {letter}:"))
+    } else {
+        Ok(())
+    }
+}
+
+pub fn disconnect_network_drive(owner: isize, letter: char) -> Result<(), String> {
+    use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
+    use windows::Win32::NetworkManagement::WNet::{
+        DISC_NO_FORCE, DISC_UPDATE_PROFILE, DISCDLGSTRUCTW, WNetDisconnectDialog1W,
+    };
+    let mut local = wide(&format!("{letter}:"));
+    let params = DISCDLGSTRUCTW {
+        cbStructure: std::mem::size_of::<DISCDLGSTRUCTW>() as u32,
+        hwndOwner: HWND(owner as *mut _),
+        lpLocalName: PWSTR(local.as_mut_ptr()),
+        dwFlags: DISC_UPDATE_PROFILE | DISC_NO_FORCE,
+        ..Default::default()
+    };
+    let result = unsafe { WNetDisconnectDialog1W(&params) };
+    if result == NO_ERROR || result == ERROR_CANCELLED || result.0 == u32::MAX {
+        Ok(())
+    } else {
+        Err(format!("无法断开 {letter}:（Windows 错误 {}）", result.0))
+    }
+}
+
+pub fn map_network_drive(owner: isize) -> Result<bool, String> {
+    use windows::Win32::Foundation::{ERROR_CANCELLED, HWND};
+    use windows::Win32::NetworkManagement::WNet::{RESOURCETYPE_DISK, WNetConnectionDialog};
+
+    let result = unsafe { WNetConnectionDialog(HWND(owner as *mut _), RESOURCETYPE_DISK.0) };
+    if result == NO_ERROR {
+        device_changed();
+        Ok(true)
+    } else if result == ERROR_CANCELLED || result.0 == u32::MAX {
+        Ok(false)
+    } else {
+        Err(format!("无法映射网络驱动器（Windows 错误 {}）", result.0))
     }
 }
 
@@ -480,5 +628,25 @@ fn lower_priority() {
     };
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_media_slots_stay_hidden_until_their_state_is_known() {
+        let mut drive = DriveInfo::pending('F', DriveKind::Removable);
+        assert!(!drive.is_visible());
+        assert!(missing_media(drive.kind, ERROR_NO_MEDIA_IN_DRIVE.0));
+        assert!(!missing_media(DriveKind::Fixed, ERROR_NOT_READY.0));
+
+        drive.state = DriveState::NoMedia;
+        assert!(!drive.is_visible());
+        drive.state = DriveState::Ready;
+        assert!(drive.is_visible());
+        drive.state = DriveState::Unavailable;
+        assert!(drive.is_visible(), "格式化失败等异常不能当成空槽");
     }
 }

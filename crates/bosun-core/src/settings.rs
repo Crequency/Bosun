@@ -150,7 +150,7 @@ const PREVIEW_OPTIONS: &[&str] = &["web", "native"];
 const PREVIEW_LABELS: &[&str] = &["WebView2（默认）", "原生（回退）"];
 
 /// 设置定义表（顺序即写入顺序，与旧线 `definitions()` 一致）。
-pub const SETTING_DEFS: [SettingDef; 28] = [
+pub const SETTING_DEFS: [SettingDef; 29] = [
     SettingDef {
         key: "appearance.theme",
         page: SettingPage::Appearance,
@@ -211,6 +211,18 @@ pub const SETTING_DEFS: [SettingDef; 28] = [
         label: "缩放档",
         hint: "−1 为列表，0–5 为网格大小，−2 为双栏（Ctrl+滚轮也能改）。",
         kind: num!(-2.0, 5.0, 1.0, 0, ""),
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: "view.thisPcMode",
+        page: SettingPage::View,
+        label: "此电脑布局",
+        hint: "只作用于此电脑的中央内容页，也可以用 Ctrl+滚轮切换。",
+        kind: SettingKind::Choice {
+            options: &["details", "tiles", "icons"],
+            labels: &["详细信息", "平铺网格", "大图标"],
+        },
         applied: true,
         risk_when_off: "",
     },
@@ -520,6 +532,7 @@ impl Settings {
             ("appearance.wallpaperTint", true.into()),
             ("view.mode", "details".into()),
             ("view.zoomLevel", (-1).into()),
+            ("view.thisPcMode", "tiles".into()),
             ("view.rememberZoomPerFolder", true.into()),
             ("view.showHidden", false.into()),
             ("view.foldersFirst", true.into()),

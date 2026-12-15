@@ -38,10 +38,11 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, GetClientRect, GetCursorPos, GetWindowLongPtrW, IsIconic,
     IsWindowVisible, IsZoomed, SendMessageW, SetWindowLongPtrW, SetWindowPos, WindowFromPoint,
+    DBT_CONFIGCHANGED, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, DBT_DEVNODES_CHANGED,
     GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
     HTCLIENT, HTCLOSE, HTLEFT, HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
     SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+    SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, WM_DEVICECHANGE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
     WM_NCLBUTTONUP, WM_SIZE, WM_SYSCOMMAND, WNDPROC, WS_CAPTION, WS_EX_APPWINDOW,
     WS_EX_NOREDIRECTIONBITMAP, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
     WS_THICKFRAME,
@@ -264,6 +265,11 @@ unsafe extern "system" fn chrome_window_proc(
     let ours = hwnd.0 as isize == TARGET_HWND.load(Ordering::Relaxed);
     if ours {
         match message {
+            WM_DEVICECHANGE => {
+                if matches!(wparam.0 as u32, DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE | DBT_DEVNODES_CHANGED | DBT_CONFIGCHANGED) {
+                    crate::drives::device_changed();
+                }
+            }
             WM_NCHITTEST => {
                 if let Some(code) = unsafe { hit_test(hwnd, lparam) } {
                     return LRESULT(code);

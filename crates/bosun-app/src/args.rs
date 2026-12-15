@@ -13,6 +13,7 @@ pub struct AppArgs {
     pub skip_clipboard_test: bool,
     /// `--path <dir>` / 兼容旧名 `--data-dir <dir>`。
     pub data_dir: Option<String>,
+    pub location: Option<String>,
     /// `--debug-pipe <name>`：命名管道服务名（不含 `\\.\pipe\` 前缀）。
     pub debug_pipe: Option<String>,
     /// `--session-dir <dir>`：会话落盘目录。配合 `--path` 时用它把会话写进测试目录，
@@ -40,6 +41,10 @@ impl AppArgs {
                     Some(value) => parsed.data_dir = Some(value),
                     None => parsed.unknown.push(arg),
                 },
+                "--open" => match iter.next() {
+                    Some(value) => parsed.location = Some(value),
+                    None => parsed.unknown.push(arg),
+                },
                 "--debug-pipe" => match iter.next() {
                     Some(value) => parsed.debug_pipe = Some(value),
                     None => parsed.unknown.push(arg),
@@ -53,6 +58,7 @@ impl AppArgs {
                     if let Some((key, value)) = other.split_once('=') {
                         match key {
                             "--path" | "--data-dir" => parsed.data_dir = Some(value.to_string()),
+                            "--open" => parsed.location = Some(value.to_string()),
                             "--debug-pipe" => parsed.debug_pipe = Some(value.to_string()),
                             "--session-dir" => parsed.session_dir = Some(value.to_string()),
                             _ => parsed.unknown.push(other.to_string()),
@@ -119,6 +125,9 @@ impl AppArgs {
 
     /// 默认浏览位置：测试实例打开数据目录本身，真实启动打开用户主目录。
     pub fn default_location(&self) -> String {
+        if let Some(location) = &self.location {
+            return location.clone();
+        }
         if let Some(dir) = &self.data_dir {
             return format!("fs:{dir}");
         }
@@ -130,6 +139,7 @@ impl AppArgs {
         "Bosun (Rust/GPUI M1 file list)\n\
          \n\
          --path <dir>            数据目录（默认 ~/.dev/bosun 或 ~/.bosun；同时关闭会话读写）\n\
+         --open <location>      在新窗口打开指定位置 URI\n\
          --session-dir <dir>     会话目录（配合 --path 做隔离的会话恢复验证）\n\
          --debug-pipe <name>     启动命名管道调试接口（\\\\.\\pipe\\<name>）\n\
          --skip-clipboard-test   自检时跳过系统剪贴板往返\n\

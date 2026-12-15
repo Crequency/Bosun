@@ -52,7 +52,7 @@ impl Section {
     fn for_key(key: &str) -> Option<Self> {
         match key {
             "appearance.mica" | "appearance.backdrop" | "appearance.wallpaperTint" => Some(Self::Backdrop),
-            "view.mode" | "view.zoomLevel" | "view.rememberZoomPerFolder" => Some(Self::Layout),
+            "view.mode" | "view.zoomLevel" | "view.thisPcMode" | "view.rememberZoomPerFolder" => Some(Self::Layout),
             "scroll.wheelStep" | "scroll.adaptive" | "scroll.speedLow" | "scroll.speedHigh"
             | "scroll.durationSlow" | "scroll.durationFast" => Some(Self::Wheel),
             "scroll.idleOpacity" | "scroll.fadeDelay" => Some(Self::Scrollbar),
