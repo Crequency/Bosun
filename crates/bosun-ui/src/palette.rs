@@ -54,6 +54,7 @@ pub struct Palette {
     pub mode: PaletteMode,
     pub text: String,
     pub selected: usize,
+    search_offset: usize,
     pub focus: FocusHandle,
     editor: Option<gpui::Entity<Editor>>,
     _editor_subscription: Option<gpui::Subscription>,
@@ -69,6 +70,7 @@ impl Palette {
             mode,
             text: String::new(),
             selected: 0,
+            search_offset: 0,
             focus: cx.focus_handle(),
             editor: None,
             _editor_subscription: None,
@@ -105,6 +107,7 @@ impl Palette {
 
     fn update_search(&mut self) {
         self.selected = 0;
+        self.search_offset = 0;
         self.search_results = None;
         self.search_revision = self.search_revision.wrapping_add(1);
         let query = self.text.trim();
@@ -149,13 +152,13 @@ impl Palette {
 
 type SearchReply = Result<bosun_win::everything::Results, String>;
 
-struct SearchWorker {
-    request: std::sync::mpsc::Sender<(u64, String)>,
-    results: std::sync::mpsc::Receiver<(u64, SearchReply)>,
+pub(crate) struct SearchWorker {
+    pub(crate) request: std::sync::mpsc::Sender<(u64, String)>,
+    pub(crate) results: std::sync::mpsc::Receiver<(u64, SearchReply)>,
 }
 
 impl SearchWorker {
-    fn spawn() -> std::io::Result<Self> {
+    pub(crate) fn spawn() -> std::io::Result<Self> {
         use std::sync::mpsc::{channel, RecvTimeoutError};
         let (request, inbox) = channel::<(u64, String)>();
         let (outbox, results) = channel();
@@ -379,13 +382,19 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
     let mode = palette.mode;
     let text = palette.text.clone();
     let selected = palette.selected;
+    let active_hit = palette.search_results.as_ref().and_then(|result| result.as_ref().ok())
+        .and_then(|results| results.hits.get(selected));
     let focus = palette.focus.clone();
     let editor = palette.editor.clone();
     let items = entries(root, palette);
     let count = items.len();
     let limit = 10usize;
     // 滚动窗口跟随键盘选择，保留原索引供鼠标与 Enter 执行同一条命令。
-    let start = selected.saturating_sub(limit - 1);
+    let start = if mode == PaletteMode::Everything {
+        palette.search_offset.min(selected).max(selected.saturating_sub(limit - 1))
+    } else {
+        selected.saturating_sub(limit - 1)
+    };
     let window_items: Vec<(usize, Entry)> = items
         .into_iter()
         .enumerate()
@@ -397,7 +406,10 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
         .into_iter()
         .map(|(index, entry)| {
             let active = index == selected;
-            let preview_path = (mode == PaletteMode::Everything).then(|| entry.shortcut.clone());
+            let search_hit = (mode == PaletteMode::Everything).then(|| {
+                root.palette.as_ref()?.search_results.as_ref()?.as_ref().ok()?.hits.get(index)
+                    .map(|hit| (hit.path.clone(), hit.folder))
+            }).flatten();
             let icon = match entry.id.as_str() {
                 "view.details" => "view-details",
                 "view.icons" => "view-grid",
@@ -442,10 +454,17 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
                 .cursor_pointer()
                 .hover(|style| style.bg(theme::row_hover_background()))
                 .on_click(cx.listener(move |root, event: &ClickEvent, window, cx| {
-                    if let Some(path) = preview_path.as_ref().filter(|_| event.modifiers().shift && !event.modifiers().control) {
-                        root.close_palette(cx);
-                        root.view_item(path, cx);
-                        root.focus_active_list(window, cx);
+                    if let Some((path, folder)) = search_hit.as_ref() {
+                        let Some(palette) = root.palette.as_mut() else { return };
+                        let current = palette.search_results.as_ref().and_then(|result| result.as_ref().ok())
+                            .and_then(|results| results.hits.get(index));
+                        if !current.is_some_and(|hit| hit.path == *path) { return; }
+                        palette.selected = index;
+                        if event.click_count() >= 2 || event.modifiers().shift {
+                            root.activate_search_result(path, *folder, event.modifiers().shift, window, cx);
+                        } else {
+                            cx.notify();
+                        }
                         return;
                     }
                     match root.palette_run_at(index, cx) {
@@ -482,7 +501,10 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
 
     let footer = if mode == PaletteMode::Everything {
         match &palette.search_results {
-            Some(Ok(results)) => format!("Everything · 显示 {} / {} 项", results.hits.len(), results.total),
+            Some(Ok(results)) if count > 0 => format!(
+                "Everything · {}–{} / {} 项", start + 1, (start + limit).min(count), results.total
+            ),
+            Some(Ok(_)) => "没有匹配的项目".into(),
             Some(Err(err)) => err.clone(),
             None if text.trim().is_empty() => "Everything · 支持 ext:pdf、通配符和原生查询语法".into(),
             None => "正在查询 Everything…".into(),
@@ -494,6 +516,20 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
     } else {
         format!("{count} 项匹配")
     };
+
+    let actions = active_hit.map(|hit| {
+        let open = hit.path.clone();
+        let locate = hit.path.clone();
+        let folder = hit.folder;
+        let button = |id, label| div().id(id).px(px(8.)).py(px(3.)).rounded(px(4.))
+            .text_size(px(11.)).text_color(theme::accent()).cursor_pointer()
+            .hover(|style| style.bg(theme::row_hover_background())).child(label);
+        div().flex().items_center().gap_1()
+            .child(button("everything-locate", "打开所在目录")
+                .on_click(cx.listener(move |root, _, window, cx| root.locate_search_result(&locate, window, cx))))
+            .child(button("everything-open", "打开")
+                .on_click(cx.listener(move |root, _, window, cx| root.activate_search_result(&open, folder, false, window, cx))))
+    });
 
     div()
         .id("palette-backdrop")
@@ -571,14 +607,35 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
                             })).into_any_element()
                         }),
                 )
-                .children(rows)
+                .child(
+                    div().id("palette-results")
+                        .on_scroll(cx.listener(move |root, event: &gpui::ScrollEvent, _, cx| {
+                            if mode != PaletteMode::Everything || count <= limit { return; }
+                            let delta = match event.delta {
+                                gpui::ScrollDelta::Lines(delta) => delta.y,
+                                gpui::ScrollDelta::Pixels(delta) => f32::from(delta.y),
+                            };
+                            if delta == 0. { return; }
+                            if let Some(palette) = root.palette.as_mut() {
+                                let next = if delta < 0. { (start + 3).min(count - limit) }
+                                    else { start.saturating_sub(3) };
+                                palette.search_offset = next;
+                                palette.selected = palette.selected.clamp(next, next + limit - 1);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }))
+                        .children(rows),
+                )
                 .child(
                     div()
                         .px(px(8.0))
                         .pt(px(2.0))
                         .text_size(px(10.5))
                         .text_color(theme::text_tertiary())
-                        .child(SharedString::from(format!("{footer} · ↑↓ 选择 · Enter 执行 · Esc 关闭"))),
+                        .child(div().flex_1().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_ellipsis()
+                            .child(SharedString::from(format!("{footer} · ↑↓ 选择 · Enter 打开 · Esc 关闭"))))
+                        .children(actions),
                 ),
         )
         .into_any_element()

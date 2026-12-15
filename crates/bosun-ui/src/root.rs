@@ -1522,7 +1522,7 @@ impl RootView {
             || self.palette.as_ref().is_some_and(|palette| palette.search_pending)
             || self.recycle.busy()
             || self.panes.values().any(|panel| {
-                panel.is_loading() || panel.icons_busy() || panel.file_ops_busy()
+                panel.is_loading() || panel.icons_busy() || panel.file_ops_busy() || panel.everything.pending
             })
     }
 
@@ -1537,6 +1537,7 @@ impl RootView {
         for (id, panel) in self.panes.iter_mut() {
             panel.poll_loader(self.workspace_band.is_some(), cx);
             panel.poll_icons(cx);
+            if panel.poll_everything() { cx.notify(); }
             panel.poll_file_ops(version, &progress, &results, cx);
             let status = panel.metrics().status_message;
             if status.is_some() && self.last_status.get(id) != Some(&status) {
@@ -2385,6 +2386,8 @@ impl RootView {
             Some(part) => json!(part.as_str()),
         };
         json!({
+            "contentSearch": self.active_panel().everything.probe(),
+            "searchSuggestions": self.active_panel().search_suggestions(),
             "viewerStartup": self.viewers.get(&(self.active_pane.clone(), self.active_panel().location().to_owned())).map(|host| json!({
                 "nativeText": host.initial_text().is_some(),
                 "monacoReady": host.monaco_ready(),
@@ -3101,7 +3104,7 @@ impl RootView {
             if folder {
                 self.open_location_tab(&path, false, cx)?;
             } else {
-                bosun_win::shell_open::open(&path)?;
+                self.view_item(&path, cx);
             }
             json!({ "command": "everything.open", "path": path, "folder": folder })
         } else {
@@ -3117,6 +3120,30 @@ impl RootView {
         self.persist_after_action();
         cx.notify();
         Ok(result)
+    }
+
+    pub(crate) fn activate_search_result(&mut self, path: &str, folder: bool, preview: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if folder && !preview {
+            if let Err(error) = self.open_location_tab(path, false, cx) {
+                self.show_toast(error, crate::status_bar::ToastKind::Error, cx);
+                return;
+            }
+        } else {
+            self.view_item(path, cx);
+        }
+        self.close_palette(cx);
+        self.focus_active_list(window, cx);
+    }
+
+    pub(crate) fn locate_search_result(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(parent) = std::path::Path::new(path).parent().and_then(std::path::Path::to_str) else { return; };
+        if let Err(error) = self.open_location_tab(parent, false, cx) {
+            self.show_toast(error, crate::status_bar::ToastKind::Error, cx);
+            return;
+        }
+        self.active_panel_mut().select_path_after_load(path.to_owned());
+        self.close_palette(cx);
+        self.focus_active_list(window, cx);
     }
 
     fn run_command(&mut self, id: &str, cx: &mut Context<Self>) -> Result<Value, String> {
@@ -3483,6 +3510,16 @@ impl RootView {
         }
         if self.settings_open() {
             return Ok(json!({"handled":false, "settingsOpen":true}));
+        }
+        if self.palette.is_some() {
+            let key = normalize_probe_key(key);
+            let event = KeyDownEvent {
+                keystroke: gpui::Keystroke { modifiers, key_char: None, key },
+                is_held: false,
+                prefer_character_input: false,
+            };
+            let handled = palette::key_down(self, &event, window, cx);
+            return Ok(json!({ "handled": handled, "palette": self.palette_summary() }));
         }
         let git_source = self.git_source();
         let normalized = normalize_probe_key(key);
@@ -4441,6 +4478,11 @@ impl RootView {
             root.toggle_shell(target, cx);
         };
         match (key.as_str(), modifiers.control, modifiers.shift, modifiers.alt) {
+            ("enter", false, shift, false) if self.active_panel().everything.active() => {
+                if let Some((path, folder)) = self.active_panel().everything.selected() {
+                    self.activate_search_result(&path, folder, shift, window, cx);
+                }
+            }
             // Ctrl+, 打开/关闭设置（Qt 的 StandardKey.Preferences）。键名两种都认：
             // 真实按键是 ","，探针/脚本习惯写 "comma"。
             (",", true, false, _) | ("comma", true, false, _) => {

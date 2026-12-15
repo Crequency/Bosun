@@ -15,6 +15,7 @@
 //! - 空白单击延迟 250ms 只清本窗格，双击清所有窗格；
 //! - 框选锚点钉在**内容坐标**里，自动滚动时起点不漂。
 
+use gpui::prelude::FluentBuilder;
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -928,6 +929,8 @@ pub struct FilePanel {
     pub list_focus: FocusHandle,
     search_editor: Option<(gpui::Entity<address_bar::Editor>, gpui::Subscription)>,
     search_open: bool,
+    search_choice: usize,
+    pub(crate) everything: crate::content_search::Search,
     address: Option<gpui::Entity<address_bar::Editor>>,
     filter_text: String,
     view_mode: &'static str,
@@ -1058,6 +1061,8 @@ impl FilePanel {
             list_focus: cx.focus_handle(),
             search_editor: None,
             search_open: false,
+            search_choice: 0,
+            everything: Default::default(),
             address: None,
             filter_text: String::new(),
             view_mode,
@@ -1165,6 +1170,8 @@ impl FilePanel {
         self.address = None;
         self.search_editor = None;
         self.search_open = false;
+        self.search_choice = 0;
+        self.everything.reset();
         self.filter_text.clear();
         self.filter_focused = false;
         self.unfiltered_scroll = None;
@@ -1985,13 +1992,33 @@ impl FilePanel {
             self.unfiltered_scroll = Some(self.restorable_scroll());
         }
         self.filter_text = text.to_string();
-        self.model.set_filter(text);
+        self.search_choice = 0;
+        let query = text.strip_prefix("everything://");
+        if let Some(path) = self.path.as_deref() {
+            if query.is_some() || self.everything.active() {
+                self.everything.update(path, query);
+            }
+        }
+        if query.is_some() {
+            self.model.clear_selection();
+            self.model.set_filter("");
+        } else {
+            self.model.set_filter(text);
+        }
         let offset = if text.is_empty() { self.unfiltered_scroll.take().unwrap_or(0.0) } else { 0.0 };
         self.pending_scroll_apply = Some(offset);
         cx.notify();
     }
 
     // ---- 选中 ----
+
+    pub(crate) fn select_path_after_load(&mut self, path: String) {
+        if self.is_loading() {
+            self.restore_selection = vec![path];
+        } else {
+            self.model.select_paths(&[path]);
+        }
+    }
 
     pub fn select_row(&mut self, row: usize, cx: &mut Context<RootView>) -> Result<(), String> {
         if row >= self.model.row_count() {
@@ -3293,9 +3320,8 @@ impl FilePanel {
         self.unfiltered_scroll = unfiltered_scroll;
         self.recorded_view = recorded_view;
         // begin_load 会清空过滤并重置模型；批次到达时 append 只认模型自己的 filter。
-        self.filter_text = filter.clone();
         self.search_open = !filter.is_empty();
-        self.model.set_filter(&filter);
+        self.apply_search_text(&filter, cx);
         self.restore_selection = selected;
         self.restore_scroll = (scroll > 0.0).then_some(scroll);
         cx.notify();
@@ -3463,6 +3489,23 @@ impl FilePanel {
         }
     }
 
+    pub(crate) fn poll_everything(&mut self) -> bool {
+        self.path.as_deref().is_some_and(|root| self.everything.poll(root))
+    }
+
+    fn complete_search_protocol(&mut self, protocol: &str, cx: &mut Context<RootView>) {
+        self.set_filter(protocol, cx);
+        self.mark_filter_focused();
+    }
+
+    pub(crate) fn search_suggestions(&self) -> Vec<&'static str> {
+        if self.search_open {
+            crate::content_search::candidates(&self.filter_text).collect()
+        } else {
+            Vec::new()
+        }
+    }
+
     pub(crate) fn list_key_down(&mut self, event: &KeyDownEvent, probe: bool, window: &mut Window, cx: &mut Context<RootView>) -> bool {
         let stroke = &event.keystroke;
         if self.confirm_delete.is_some() || self.rename_box.is_some() || self.path.is_none() {
@@ -3482,6 +3525,25 @@ impl FilePanel {
             if editor.read(cx).has_composition() {
                 cx.stop_propagation();
                 return true;
+            }
+            let suggestions = self.search_suggestions();
+            if !suggestions.is_empty() && !stroke.modifiers.modified() {
+                match stroke.key.as_str() {
+                    "up" | "down" => {
+                        let step = if stroke.key == "up" { suggestions.len() - 1 } else { 1 };
+                        self.search_choice = (self.search_choice + step) % suggestions.len();
+                    }
+                    "tab" => {
+                        self.complete_search_protocol(suggestions[self.search_choice], cx);
+                        window.notify_text_input_changed(&self.list_focus);
+                    }
+                    _ => {}
+                }
+                if matches!(stroke.key.as_str(), "up" | "down" | "tab") {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return true;
+                }
             }
             let typed = stroke.key_char.as_deref().filter(|text| {
                 !stroke.modifiers.control && !stroke.modifiers.alt && !stroke.modifiers.platform
@@ -3516,6 +3578,16 @@ impl FilePanel {
             if typed.is_some() && !probe {
                 return false;
             }
+        }
+        if self.everything.active() {
+            // Directory-row actions must never operate on the hidden directory model.
+            if !stroke.modifiers.modified() && matches!(stroke.key.as_str(), "up" | "down") {
+                self.everything.select_next(stroke.key == "down");
+                cx.stop_propagation();
+                cx.notify();
+                return true;
+            }
+            return false;
         }
         self.key_down(event, cx)
     }
@@ -4558,7 +4630,8 @@ pub fn render_pane(
         kind: (rect.width >= 560.0).then_some(100.0),
         size: (rect.width >= 250.0).then_some(88.0),
     };
-    let header = if view_mode == "details" {
+    let recursive = root.panel_for(pid).everything.active();
+    let header = if view_mode == "details" && !recursive {
         render_header(sort_spec, columns, pid, cx)
     } else {
         div().h(px(0.0)).into_any_element()
@@ -4579,7 +4652,9 @@ pub fn render_pane(
         None => div().h(px(0.0)).into_any_element(),
     };
 
-    let list = if row_count == 0 {
+    let list = if recursive {
+        crate::content_search::render(root, pid, cx)
+    } else if row_count == 0 {
         let (glyph, message) = if error.is_some() {
             ("folder", "无法读取此目录")
         } else if loading {
@@ -4819,6 +4894,7 @@ pub fn render_pane(
                         root.panel_mut_for(pid.as_ref()).list_key_down(event, false, window, cx);
                     }
                 }))
+                .when(!recursive, |list_area| list_area
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener({
@@ -4924,8 +5000,9 @@ pub fn render_pane(
                         root.panel_mut_for(pid.as_ref()).clear_drop_hover(cx);
                     }
                 }))
+                )
                 .child(list)
-                .child(scrollbar)
+                .children((!recursive).then_some(scrollbar))
                 .children(band_overlay)
                 .children(drop_overlay)
                 .children(io_overlay)
@@ -5359,8 +5436,24 @@ fn render_filter(
     cx: &mut Context<RootView>,
 ) -> AnyElement {
     let pane = SharedString::from(pid);
-    let invalid = root.panel_for(pid).model.filter_invalid();
-    div().flex_shrink_0().px(px(8.)).py(px(5.)).child(
+    let panel = root.panel_for(pid);
+    let invalid = panel.model.filter_invalid();
+    let selected = panel.search_choice;
+    let suggestions = if focused { panel.search_suggestions() } else { Vec::new() };
+    let completions = suggestions.into_iter().enumerate().map(|(index, protocol)| {
+        let pane = pane.clone();
+        div().id(protocol).px(px(9.)).py(px(4.)).rounded(px(4.)).cursor_pointer()
+            .text_size(px(12.)).text_color(theme::text_primary())
+            .bg(if selected == index { theme::palette_selected() } else { theme::palette_card() })
+            .hover(|s| s.bg(theme::row_hover_background()))
+            .on_click(cx.listener(move |root, _, window, cx| {
+                root.focus_pane_list(pane.as_ref(), window, cx);
+                root.panel_mut_for(pane.as_ref()).complete_search_protocol(protocol, cx);
+            }))
+            .child(protocol)
+    }).collect::<Vec<_>>();
+    div().flex_shrink_0().px(px(8.)).py(px(5.)).flex().flex_col().gap_1()
+        .children(completions).child(
         div().id(SharedString::from(format!("filter-box-{pid}")))
             .w_full().h(px(30.)).flex().items_center().gap(px(8.)).px(px(9.))
             .rounded(px(5.)).bg(gpui::rgb(0x303030)).border_1()
