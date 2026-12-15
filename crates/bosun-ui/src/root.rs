@@ -94,10 +94,11 @@ pub struct RootView {
     settings_file: Option<PathBuf>,
     /// 上一次写进去的内容：内容没变就不重复写（滚动/选中每 150ms 会走一次落盘）。
     settings_saved: Settings,
-    /// 设置窗口（None = 关闭）。**覆盖层 Dialog**，不是独立窗口。
-    pub(crate) settings_ui: Option<crate::settings_window::SettingsWindow>,
-    /// 还没把焦点交给设置窗口（命令面板入口拿不到 Window，下一帧 render 补）。
-    settings_focus_pending: bool,
+    /// 独立设置窗口。
+    settings_window: Option<gpui::WindowHandle<crate::settings_window::SettingsWindow>>,
+    settings_page: SettingPage,
+    settings_opening: bool,
+    settings_request: u64,
     /// 上一帧看到的各窗格状态栏文案：变了才往 output 追加一行，避免轮询刷屏。
     last_status: BTreeMap<String, Option<String>>,
     /// 完成消息只消费一次，所有窗格共享同一批结果。
@@ -365,8 +366,10 @@ impl RootView {
             settings_saved: settings.clone(),
             settings,
             settings_file,
-            settings_ui: None,
-            settings_focus_pending: false,
+            settings_window: None,
+            settings_page: SettingPage::Appearance,
+            settings_opening: false,
+            settings_request: 0,
             last_status: BTreeMap::new(),
             io_results: bosun_win::file_ops::subscribe_results(),
             pending_undo: Vec::new(),
@@ -473,7 +476,6 @@ impl RootView {
             && !rect.is_empty();
         let covered = self.palette.is_some()
             || self.file_menu.is_some()
-            || self.settings_ui.is_some()
             || self.closing.is_some()
             || self.close_progress > 0.0;
         (rect, scale, active, covered)
@@ -848,7 +850,7 @@ impl RootView {
         let Some(hwnd) = bosun_win::host_window::hwnd_of(window) else { return };
         let minimized = bosun_win::host_window::is_minimized(hwnd);
         let covered = self.workspace_empty || self.palette.is_some() || self.file_menu.is_some()
-            || self.settings_ui.is_some() || self.closing.is_some() || minimized;
+            || self.closing.is_some() || minimized;
         let scale = window.scale_factor();
         let mut forwarded = Vec::new();
         let mut commands = Vec::new();
@@ -2346,6 +2348,7 @@ impl RootView {
         if self.closing.is_some() {
             return Some(true);
         }
+        self.close_settings_window(cx);
         self.closing = Some(Instant::now());
         self.close_progress = 0.0;
         // 拦截关闭的这一刻就落一次会话：淡出期间进程可能被强杀，别只等 quit 回调。
@@ -2563,7 +2566,7 @@ impl RootView {
         cx.notify();
     }
 
-    // ---- M5a：设置（覆盖层 Dialog + 各项实时生效） ----
+    // ---- M5a：独立设置窗口与即时设置 ----
 
     pub fn settings(&self) -> &Settings {
         &self.settings
@@ -2574,7 +2577,7 @@ impl RootView {
     }
 
     pub fn settings_open(&self) -> bool {
-        self.settings_ui.is_some()
+        self.settings_window.is_some() || self.settings_opening
     }
 
     /// 设置快照：`view.mode` / `view.zoomLevel` 用**活动窗格的真值**覆盖。
@@ -2678,60 +2681,81 @@ impl RootView {
         self.settings_saved = snapshot;
     }
 
-    pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.begin_pointer_gesture();
-        self.end_shell_drag(cx);
-        if self.scroll_drag.is_some() { self.finish_scroll_drag(cx); }
-        self.file_menu = None;
-        if self.settings_ui.is_none() {
-            self.settings_ui = Some(crate::settings_window::SettingsWindow::new(cx));
+    pub fn open_settings(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.settings_window {
+            if handle.update(cx, |_, window, _| window.activate_window()).is_ok() { return; }
         }
-        // 焦点必须交给对话框：文件列表会先把 Esc 当"取消"吃掉。
-        if let Some(ui) = self.settings_ui.as_ref() {
-            window.focus(&ui.focus, cx);
-        }
-        self.settings_focus_pending = false;
+        if self.settings_opening { return; }
+        self.settings_opening = true;
+        self.settings_request = self.settings_request.wrapping_add(1);
+        let request = self.settings_request;
+        self.settings_page = SettingPage::Appearance;
+        let main = cx.weak_entity();
+        let options = gpui::WindowOptions {
+            titlebar: Some(gpui::TitlebarOptions {
+                title: Some("Bosun 设置".into()), ..Default::default()
+            }),
+            window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::centered(
+                None, gpui::size(px(820.), px(620.)), cx,
+            ))),
+            window_min_size: Some(gpui::size(px(580.), px(380.))),
+            ..Default::default()
+        };
+        let task = cx.open_window(options, |window, cx| {
+            use gpui::AppContext;
+            let closing = main.clone();
+            window.on_window_should_close(cx, move |_, cx| {
+                let _ = closing.update(cx, |root, cx| root.settings_window_closed(cx));
+                true
+            });
+            cx.new(|cx| crate::settings_window::SettingsWindow::new(main, cx))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |root, cx| {
+                let still_opening = root.settings_request == request && root.settings_opening;
+                if still_opening { root.settings_opening = false; }
+                match result {
+                    Ok(handle) if still_opening => {
+                        root.settings_window = Some(handle);
+                        let page = root.settings_page;
+                        let _ = handle.update(cx, |ui, _, cx| { ui.page = page; cx.notify(); });
+                    }
+                    Ok(handle) => { let _ = handle.update(cx, |_, window, _| window.remove_window()); }
+                    Err(error) if still_opening => root.show_toast(error.to_string(), crate::status_bar::ToastKind::Error, cx),
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        }).detach();
         cx.notify();
     }
 
-    /// 没有 Window 时打开设置（命令面板入口）：焦点由下一次 render 补。
-    pub fn open_settings_without_window(&mut self, cx: &mut Context<Self>) {
-        self.begin_pointer_gesture();
-        self.end_shell_drag(cx);
-        if self.scroll_drag.is_some() { self.finish_scroll_drag(cx); }
-        self.file_menu = None;
-        if self.settings_ui.is_none() {
-            self.settings_ui = Some(crate::settings_window::SettingsWindow::new(cx));
-        }
-        self.settings_focus_pending = true;
-        cx.notify();
-    }
-
-    pub fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_ui.take().is_some() {
-            self.focus_active_list(window, cx);
+    fn close_settings_window(&mut self, cx: &mut Context<Self>) {
+        self.settings_opening = false;
+        if let Some(handle) = self.settings_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
             cx.notify();
         }
     }
 
-    pub fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_ui.is_some() {
-            self.close_settings(window, cx);
-        } else {
-            self.open_settings(window, cx);
-        }
+    pub(crate) fn settings_window_closed(&mut self, cx: &mut Context<Self>) {
+        self.settings_opening = false;
+        self.settings_window = None;
+        cx.notify();
+    }
+
+    pub(crate) fn settings_window_page_changed(&mut self, page: SettingPage, cx: &mut Context<Self>) {
+        self.settings_page = page;
+        cx.notify();
     }
 
     /// `state.settingsOpen` / `settingsPage` / `settings`（各项快照）的唯一数据源。
     pub fn settings_state(&self) -> Value {
         let snapshot = self.settings_snapshot();
         json!({
-            "settingsOpen": self.settings_ui.is_some(),
-            "settingsPage": self
-                .settings_ui
-                .as_ref()
-                .map(|ui| ui.page.key())
-                .unwrap_or("appearance"),
+            "settingsOpen": self.settings_open(),
+            "settingsPage": self.settings_page.key(),
             "settingsPages": SettingPage::ALL
                 .iter()
                 .map(|page| json!({
@@ -2762,25 +2786,27 @@ impl RootView {
         page: Option<&str>,
         key: Option<&str>,
         value: Option<Value>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
         let action = action.trim().to_ascii_lowercase();
         let mut changed: Option<String> = None;
         match action.as_str() {
-            "open" => self.open_settings(window, cx),
-            "close" => self.close_settings(window, cx),
+            "open" => self.open_settings(cx),
+            "close" => self.close_settings_window(cx),
             "page" => {
                 let raw = page.ok_or_else(|| "settings page 需要 page".to_string())?;
                 let parsed = SettingPage::parse(raw)
                     .ok_or_else(|| format!("未知设置分类：{raw}"))?;
                 // 分类只能在打开的窗口里切；没打开就先打开，省掉一步协议往返。
-                if self.settings_ui.is_none() {
-                    self.open_settings(window, cx);
-                }
-                if let Some(ui) = self.settings_ui.as_mut() {
-                    ui.page = parsed;
-                    ui.open_dropdown = None;
+                if !self.settings_open() { self.open_settings(cx); }
+                self.settings_page = parsed;
+                if let Some(handle) = self.settings_window {
+                    let _ = handle.update(cx, |ui, _, cx| {
+                        ui.page = parsed;
+                        ui.open_dropdown = None;
+                        cx.notify();
+                    });
                 }
                 cx.notify();
             }
@@ -3227,8 +3253,7 @@ impl RootView {
             }
             "settings.open" => {
                 // 命令面板的入口与 Ctrl+, 是同一个动作，只是这里拿不到 &mut Window：
-                // 焦点由 render 里的 settings_focus_pending 补一次（见 open_settings）。
-                self.open_settings_without_window(cx);
+                self.open_settings(cx);
                 Ok(json!({ "command": id, "settingsOpen": true }))
             }
             "help.about" => {
@@ -3495,22 +3520,6 @@ impl RootView {
             self.menu_key(&normalize_probe_key(key), window, cx);
             return Ok(json!({"handled":true, "menuOpen":self.file_menu.is_some()}));
         }
-        // 设置窗口打开时键盘先归它（Esc 关闭、←/→ 换分类），与真实按键同一条逻辑。
-        if self.settings_ui.is_some() && crate::settings_window::key_down(self, key, window, cx) {
-            let mut result = self.selection_result();
-            result["key"] = json!(key);
-            result["handled"] = json!(true);
-            result["settingsOpen"] = json!(self.settings_open());
-            result["settingsPage"] = json!(self
-                .settings_ui
-                .as_ref()
-                .map(|ui| ui.page.key())
-                .unwrap_or("appearance"));
-            return Ok(result);
-        }
-        if self.settings_open() {
-            return Ok(json!({"handled":false, "settingsOpen":true}));
-        }
         if self.palette.is_some() {
             let key = normalize_probe_key(key);
             let event = KeyDownEvent {
@@ -3686,7 +3695,7 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
-        if self.settings_open() || self.file_menu.is_some() || self.palette.is_some() {
+        if self.file_menu.is_some() || self.palette.is_some() {
             return Err("浮层已打开，不能直接点击列表".into());
         }
         let pid = self.active_pane.clone();
@@ -4446,16 +4455,6 @@ impl RootView {
             // 面板打开时键盘归它；它内部会 stop_propagation，避免同一键被处理两次。
             return palette::key_down(self, event, window, cx);
         }
-        // 设置窗口是覆盖层 Dialog：Esc/←/→ 先归它，否则 Esc 会被文件列表吃掉。
-        if self.settings_open() {
-            if event.keystroke.modifiers.control && matches!(event.keystroke.key.as_str(), "," | "comma") {
-                self.close_settings(window, cx);
-            } else {
-                crate::settings_window::key_down(self, &event.keystroke.key, window, cx);
-            }
-            cx.stop_propagation();
-            return true;
-        }
         self.handle_shortcut_keys(
             &event.keystroke.key,
             event.keystroke.modifiers,
@@ -4486,7 +4485,7 @@ impl RootView {
             // Ctrl+, 打开/关闭设置（Qt 的 StandardKey.Preferences）。键名两种都认：
             // 真实按键是 ","，探针/脚本习惯写 "comma"。
             (",", true, false, _) | ("comma", true, false, _) => {
-                self.toggle_settings(window, cx);
+                self.open_settings(cx);
             }
             ("h" | "v", false, true, true) => {
                 let pid = self.active_pane.clone();
@@ -4875,20 +4874,6 @@ impl Render for RootView {
             div().into_any_element()
         };
 
-        // 设置窗口：盖在整个工作区之上的覆盖层（主界面仍在下面，实时看效果）。
-        let settings_layer = if self.settings_ui.is_some() {
-            // 从命令面板打开时没有 Window 可用，焦点在这里补一次。
-            if self.settings_focus_pending {
-                self.settings_focus_pending = false;
-                if let Some(ui) = self.settings_ui.as_ref() {
-                    window.focus(&ui.focus, cx);
-                }
-            }
-            crate::settings_window::render(self, total_width, total_height, cx)
-        } else {
-            div().into_any_element()
-        };
-
         let root = div()
             .id("bosun-root")
             .font_family("Consolas")
@@ -4940,11 +4925,6 @@ impl Render for RootView {
         } else { root };
         let root = if palette_open {
             root.child(palette_layer)
-        } else {
-            root
-        };
-        let root = if self.settings_ui.is_some() {
-            root.child(settings_layer)
         } else {
             root
         };

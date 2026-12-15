@@ -102,11 +102,11 @@ fn layout_button(
         } else {
             icon_font::icon(icon, 17., color)
         })
-        .on_click(cx.listener(move |root, _, window, cx| {
+        .on_click(cx.listener(move |root, _, _, cx| {
             if let Some(side) = target {
                 root.toggle_shell(side, cx);
             } else {
-                root.toggle_settings(window, cx);
+                root.open_settings(cx);
             }
         }))
         .into_any_element()

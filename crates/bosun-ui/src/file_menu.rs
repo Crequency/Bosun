@@ -133,7 +133,6 @@ impl RootView {
     ) -> Result<(), String> {
         let panel = self.active_panel();
         if !self.is_active_pane(pid)
-            || self.settings_open()
             || self.palette.is_some()
             || panel.confirm_delete.is_some()
             || panel.rename_box.is_some()
@@ -349,7 +348,7 @@ impl RootView {
             return;
         };
         cx.notify();
-        if !menu.enabled(action) || !self.is_active_pane(&menu.pid) || self.settings_open() {
+        if !menu.enabled(action) || !self.is_active_pane(&menu.pid) {
             return;
         }
         let panel = self.active_panel_mut();

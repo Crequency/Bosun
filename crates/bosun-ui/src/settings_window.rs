@@ -1,40 +1,22 @@
-//! M5a 设置窗口：**覆盖层 Dialog**（不是独立窗口）。
-//!
-//! 为什么是覆盖层：设置项要**实时作用到当前界面**（显示隐藏文件、侧栏宽度、滚动手感），
-//! 独立窗口会多一层焦点/层级关系，主界面还会被挡在后面看不到效果。Qt 版同样是
-//! 覆盖层 Dialog（见 docs/notes-interaction-audit.md §7），这里按同一套语义实现。
-//!
-//! 三条硬约定：
-//! 1. **没有保存按钮**：每个控件改完立刻写 settings.json 并作用到界面（Qt 的 setter 落盘）。
-//! 2. **点遮罩不关闭**：Qt 的 `closePolicy: Popup.CloseOnEscape` 只认 Esc；
-//!    遮罩在这一版刻意不挂点击处理（任务书明确要求按 Qt 来，而不是"点外面就关"）。
-//! 3. **控件与定义表一一对应**：分类、范围、单位、占位标记全部来自
-//!    `bosun_core::settings::SETTING_DEFS`，这里不重复一份数值——否则界面上的
-//!    "0.3–2.0" 会和真正钳制的区间各说各话。
+//! 独立设置窗口，控件即时更新主窗口和持久化设置。
 
 use gpui::{
-    div, px, AnyElement, ClickEvent, Context, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
+    AnyElement, ClickEvent, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window,
+    div, px,
 };
 use serde_json::json;
 
-use bosun_core::settings::{
-    definitions_of, SettingDef, SettingKind, SettingPage, Settings,
-};
+use bosun_core::settings::{SettingDef, SettingKind, SettingPage, Settings, definitions_of};
 
 use crate::root::RootView;
 use crate::{icon_font, theme};
 
-/// 对话框宽度上限（逻辑像素）：任务书要求"宽约 720"；窗口更窄时按 −120 收缩。
-const PANEL_WIDTH: f32 = 720.0;
-/// 左侧分类列宽度（Qt 的 `Layout.preferredWidth: 208`）。
 const COLUMN_WIDTH: f32 = 208.0;
-/// 对话框高度上限（逻辑像素）与"最多占窗口高度的比例"。
-const PANEL_MAX_HEIGHT: f32 = 660.0;
-const PANEL_HEIGHT_RATIO: f32 = 0.8;
 
 /// 设置窗口的打开状态。
 pub struct SettingsWindow {
+    main: WeakEntity<RootView>,
     /// 当前分类。
     pub page: SettingPage,
     /// 键盘落点：打开时把焦点交给它，Esc 才能进来（列表会先把 Esc 吃掉）。
@@ -44,8 +26,9 @@ pub struct SettingsWindow {
 }
 
 impl SettingsWindow {
-    pub fn new(cx: &mut Context<RootView>) -> Self {
+    pub fn new(main: WeakEntity<RootView>, cx: &mut Context<Self>) -> Self {
         Self {
+            main,
             page: SettingPage::Appearance,
             focus: cx.focus_handle(),
             open_dropdown: None,
@@ -55,13 +38,44 @@ impl SettingsWindow {
     /// 左右方向键/PageUp/PageDown 换分类（按 `SettingPage::ALL` 的顺序循环）。
     pub fn step_page(&mut self, delta: i32) {
         let all = SettingPage::ALL;
-        let index = all
-            .iter()
-            .position(|page| *page == self.page)
-            .unwrap_or(0) as i32;
+        let index = all.iter().position(|page| *page == self.page).unwrap_or(0) as i32;
         let next = (index + delta).rem_euclid(all.len() as i32) as usize;
         self.page = all[next];
         self.open_dropdown = None;
+    }
+    fn settings_snapshot(&self, cx: &gpui::App) -> Settings {
+        self.main
+            .upgrade()
+            .map(|root| root.read(cx).settings_snapshot())
+            .unwrap_or_default()
+    }
+
+    fn set_setting(&self, key: &str, value: serde_json::Value, cx: &mut Context<Self>) {
+        let _ = self
+            .main
+            .update(cx, |root, cx| root.set_setting(key, value, cx));
+        cx.notify();
+    }
+
+    fn set_page(&mut self, page: SettingPage, cx: &mut Context<Self>) {
+        self.page = page;
+        self.open_dropdown = None;
+        let _ = self
+            .main
+            .update(cx, |root, cx| root.settings_window_page_changed(page, cx));
+        cx.notify();
+    }
+
+    fn reset_settings(&self, cx: &mut Context<Self>) {
+        let _ = self.main.update(cx, |root, cx| root.reset_settings(cx));
+        cx.notify();
+    }
+
+    fn close(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self
+            .main
+            .update(cx, |root, cx| root.settings_window_closed(cx));
+        window.remove_window();
     }
 }
 
@@ -85,9 +99,7 @@ fn text_of(settings: &Settings, key: &str) -> String {
 /// 步进按钮旁边那一格要保持等宽，否则数字会随单位长短左右跳。
 fn format_number(def: &SettingDef, value: f64) -> String {
     match def.kind {
-        SettingKind::Number {
-            decimals, unit, ..
-        } => {
+        SettingKind::Number { decimals, unit, .. } => {
             let text = if decimals == 0 {
                 format!("{}", value.round() as i64)
             } else {
@@ -107,7 +119,7 @@ fn format_number(def: &SettingDef, value: f64) -> String {
 // ---- 控件 ----
 
 /// 关闭时保留轮廓，打开时让滑块和强调色背景形成明暗反差。
-fn switch(key: &'static str, checked: bool, cx: &mut Context<RootView>) -> AnyElement {
+fn switch(key: &'static str, checked: bool, cx: &mut Context<SettingsWindow>) -> AnyElement {
     let mut pill = div()
         .id(SharedString::from(format!("settings-switch-{key}")))
         .w(px(40.0))
@@ -118,7 +130,11 @@ fn switch(key: &'static str, checked: bool, cx: &mut Context<RootView>) -> AnyEl
         .px(px(3.0))
         .rounded_full()
         .border_1()
-        .border_color(if checked { theme::accent() } else { theme::text_secondary() })
+        .border_color(if checked {
+            theme::accent()
+        } else {
+            theme::text_secondary()
+        })
         .bg(if checked {
             theme::accent()
         } else {
@@ -127,7 +143,7 @@ fn switch(key: &'static str, checked: bool, cx: &mut Context<RootView>) -> AnyEl
         .cursor_pointer()
         .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
             // 以**当前真值**取反：连续点两次不会被过一次状态更新打乱。
-            let current = bool_of(&root.settings_snapshot(), key);
+            let current = bool_of(&root.settings_snapshot(cx), key);
             let _ = root.set_setting(key, json!(!current), cx);
         }));
     pill = if checked {
@@ -135,18 +151,21 @@ fn switch(key: &'static str, checked: bool, cx: &mut Context<RootView>) -> AnyEl
     } else {
         pill.justify_start()
     };
-    pill.child(
-        div()
-            .w(px(12.0))
-            .h(px(12.0))
-            .rounded_full()
-            .bg(if checked { theme::sidebar_background(false) } else { theme::switch_knob() }),
-    )
+    pill.child(div().w(px(12.0)).h(px(12.0)).rounded_full().bg(if checked {
+        theme::sidebar_background(false)
+    } else {
+        theme::switch_knob()
+    }))
     .into_any_element()
 }
 
 /// 步进按钮：−/+ 各一颗，目标值直接交给 `set_clamped`（吸附 + 夹紧都在那边）。
-fn step_button(key: &'static str, label: &'static str, target: f64, cx: &mut Context<RootView>) -> AnyElement {
+fn step_button(
+    key: &'static str,
+    label: &'static str,
+    target: f64,
+    cx: &mut Context<SettingsWindow>,
+) -> AnyElement {
     div()
         .id(SharedString::from(format!("settings-step-{key}-{label}")))
         .w(px(28.0))
@@ -166,12 +185,16 @@ fn step_button(key: &'static str, label: &'static str, target: f64, cx: &mut Con
         .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
             let _ = root.set_setting(key, json!(target), cx);
         }))
-        .child(icon_font::icon(if label == "+" { "add" } else { "min" }, 13.0, theme::text_primary()))
+        .child(icon_font::icon(
+            if label == "+" { "add" } else { "min" },
+            13.0,
+            theme::text_primary(),
+        ))
         .into_any_element()
 }
 
 /// 数值控件：− [当前值] +。
-fn stepper(def: &'static SettingDef, value: f64, cx: &mut Context<RootView>) -> AnyElement {
+fn stepper(def: &'static SettingDef, value: f64, cx: &mut Context<SettingsWindow>) -> AnyElement {
     let SettingKind::Number { step, .. } = def.kind else {
         return div().into_any_element();
     };
@@ -199,12 +222,15 @@ fn combo(
     def: &'static SettingDef,
     current: String,
     open: bool,
-    cx: &mut Context<RootView>,
+    cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
     let SettingKind::Choice { options, labels } = def.kind else {
         return div().into_any_element();
     };
-    let index = options.iter().position(|option| *option == current).unwrap_or(0);
+    let index = options
+        .iter()
+        .position(|option| *option == current)
+        .unwrap_or(0);
     let display = labels.get(index).copied().unwrap_or(current.as_str());
     let key = def.key;
     let trigger = div()
@@ -223,13 +249,7 @@ fn combo(
         .cursor_pointer()
         .hover(|style| style.bg(theme::row_hover_background()))
         .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
-            if let Some(ui) = root.settings_ui.as_mut() {
-                ui.open_dropdown = if ui.open_dropdown == Some(key) {
-                    None
-                } else {
-                    Some(key)
-                };
-            }
+            root.open_dropdown = (root.open_dropdown != Some(key)).then_some(key);
             cx.notify();
         }))
         .child(SharedString::from(display.to_string()))
@@ -280,9 +300,7 @@ fn combo(
                     .hover(|style| style.bg(theme::row_hover_background()))
                     .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
                         let _ = root.set_setting(key, json!(option), cx);
-                        if let Some(ui) = root.settings_ui.as_mut() {
-                            ui.open_dropdown = None;
-                        }
+                        root.open_dropdown = None;
                         cx.notify();
                     }))
                     .child(SharedString::from(label.to_string())),
@@ -298,36 +316,42 @@ fn setting_card(
     def: &'static SettingDef,
     settings: &Settings,
     open_dropdown: Option<&'static str>,
-    cx: &mut Context<RootView>,
+    cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
-    let mut titles = div().flex().flex_col().flex_1().min_w(px(0.0)).gap_1().child(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .text_color(theme::settings_row_title())
-                    .child(SharedString::from(def.label)),
-            )
-            .children(if def.applied {
-                None
-            } else {
-                // 占位项必须**看得见**：能改但不生效，只能靠这个标记说明白。
-                Some(
+    let mut titles = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w(px(0.0))
+        .gap_1()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
                     div()
-                        .px(px(5.0))
-                        .py(px(1.0))
-                        .rounded(px(3.0))
-                        .bg(theme::settings_card_border())
-                        .text_size(px(9.5))
-                        .text_color(theme::text_tertiary())
-                        .child(SharedString::from("仅保存，暂不生效")),
+                        .text_size(px(13.0))
+                        .text_color(theme::settings_row_title())
+                        .child(SharedString::from(def.label)),
                 )
-            }),
-    );
+                .children(if def.applied {
+                    None
+                } else {
+                    // 占位项必须**看得见**：能改但不生效，只能靠这个标记说明白。
+                    Some(
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(3.0))
+                            .bg(theme::settings_card_border())
+                            .text_size(px(9.5))
+                            .text_color(theme::text_tertiary())
+                            .child(SharedString::from("仅保存，暂不生效")),
+                    )
+                }),
+        );
     titles = titles.child(
         div()
             .text_size(px(11.0))
@@ -378,7 +402,7 @@ fn setting_card(
 }
 
 /// 左侧分类列。
-fn page_column(current: SettingPage, cx: &mut Context<RootView>) -> AnyElement {
+fn page_column(current: SettingPage, cx: &mut Context<SettingsWindow>) -> AnyElement {
     let mut column = div()
         .id("settings-pages")
         .w(px(COLUMN_WIDTH))
@@ -417,24 +441,14 @@ fn page_column(current: SettingPage, cx: &mut Context<RootView>) -> AnyElement {
             .cursor_pointer()
             .hover(|style| style.bg(theme::row_hover_background()))
             .on_click(cx.listener(move |root, _event: &ClickEvent, _window, cx| {
-                if let Some(ui) = root.settings_ui.as_mut() {
-                    ui.page = page;
-                    ui.open_dropdown = None;
-                }
-                cx.notify();
+                root.set_page(page, cx);
             }));
         // 选中位置的强调条：Explorer 设置里也是这一条，比整块换色更轻。
-        row = row.child(
-            div()
-                .w(px(3.0))
-                .h(px(16.0))
-                .rounded(px(1.5))
-                .bg(if active {
-                    theme::accent()
-                } else {
-                    gpui::rgba(0x00000000)
-                }),
-        );
+        row = row.child(div().w(px(3.0)).h(px(16.0)).rounded(px(1.5)).bg(if active {
+            theme::accent()
+        } else {
+            gpui::rgba(0x00000000)
+        }));
         let icon = match page {
             SettingPage::Appearance => "desktop",
             SettingPage::View => "view-grid",
@@ -447,18 +461,24 @@ fn page_column(current: SettingPage, cx: &mut Context<RootView>) -> AnyElement {
         row = row.child(icon_font::icon(
             icon,
             16.0,
-            if active { theme::accent() } else { theme::icon_color() },
+            if active {
+                theme::accent()
+            } else {
+                theme::icon_color()
+            },
         ));
-        column = column.child(row.child(
-            div()
-                .text_size(px(12.0))
-                .text_color(if active {
-                    theme::settings_title()
-                } else {
-                    theme::text_secondary()
-                })
-                .child(SharedString::from(page.label())),
-        ));
+        column = column.child(
+            row.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(if active {
+                        theme::settings_title()
+                    } else {
+                        theme::text_secondary()
+                    })
+                    .child(SharedString::from(page.label())),
+            ),
+        );
     }
     column
         .child(div().flex_1())
@@ -485,184 +505,145 @@ fn footer_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::
         .justify_center()
         .rounded(px(4.0))
         .border_1()
-        .border_color(if primary { theme::accent() } else { theme::settings_card_border() })
-        .bg(if primary { theme::accent() } else { theme::settings_card() })
+        .border_color(if primary {
+            theme::accent()
+        } else {
+            theme::settings_card_border()
+        })
+        .bg(if primary {
+            theme::accent()
+        } else {
+            theme::settings_card()
+        })
         .text_size(px(12.0))
-        .text_color(if primary { theme::sidebar_background(false) } else { theme::text_primary() })
+        .text_color(if primary {
+            theme::sidebar_background(false)
+        } else {
+            theme::text_primary()
+        })
         .cursor_pointer()
-        .hover(move |style| style.bg(if primary { gpui::rgb(0x88dbff) } else { theme::row_hover_background() }))
+        .hover(move |style| {
+            style.bg(if primary {
+                gpui::rgb(0x88dbff)
+            } else {
+                theme::row_hover_background()
+            })
+        })
         .child(SharedString::from(label))
 }
 
-/// 画整个对话框。`width`/`height` 是窗口的逻辑尺寸（决定"最多 80% 高"）。
-pub fn render(
-    root: &mut RootView,
-    width: f32,
-    height: f32,
-    cx: &mut Context<RootView>,
-) -> AnyElement {
-    let Some(ui) = root.settings_ui.as_ref() else {
-        return div().into_any_element();
-    };
-    let page = ui.page;
-    let open_dropdown = ui.open_dropdown;
-    let focus = ui.focus.clone();
-    let settings = root.settings_snapshot();
+impl Render for SettingsWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if window.focused(cx).is_none() {
+            window.focus(&self.focus, cx);
+        }
+        let page = self.page;
+        let open_dropdown = self.open_dropdown;
+        let focus = self.focus.clone();
+        let settings = self.settings_snapshot(cx);
 
-    let card_width = (width - 120.0).clamp(420.0, PANEL_WIDTH);
-    let card_height = (height * PANEL_HEIGHT_RATIO)
-        .min(PANEL_MAX_HEIGHT)
-        .min(height - 40.0)
-        .max(280.0);
+        let rows: Vec<AnyElement> = definitions_of(page)
+            .map(|def| setting_card(def, &settings, open_dropdown, cx))
+            .collect();
 
-    let rows: Vec<AnyElement> = definitions_of(page)
-        .map(|def| setting_card(def, &settings, open_dropdown, cx))
-        .collect();
+        let content = div()
+            .id("settings-content")
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .px(px(24.0))
+            .pt(px(22.0))
+            .pb(px(14.0))
+            .child(
+                div()
+                    .text_size(px(20.0))
+                    .text_color(theme::settings_title())
+                    .child(SharedString::from(page.label())),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme::text_secondary())
+                    .child(SharedString::from(page.subtitle())),
+            )
+            .child(
+                // 行多了要能滚：固定高度下这一层是唯一可滚区域（滚轮不会穿透到列表）。
+                div()
+                    .id("settings-rows")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .pt(px(12.0))
+                    .overflow_y_scroll()
+                    .children(rows),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .pt(px(10.0))
+                    .child(
+                        footer_button("settings-reset", "恢复默认").on_click(cx.listener(
+                            |root, _event: &ClickEvent, _window, cx| {
+                                root.reset_settings(cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .justify_center()
+                            .text_size(px(10.5))
+                            .text_color(theme::text_tertiary())
+                            .child(SharedString::from("按 Esc 关闭")),
+                    )
+                    .child(
+                        footer_button("settings-close", "关闭").on_click(cx.listener(
+                            |root, _event: &ClickEvent, window, cx| {
+                                root.close(window, cx);
+                            },
+                        )),
+                    ),
+            );
 
-    let content = div()
-        .id("settings-content")
-        .flex_1()
-        .min_w(px(0.0))
-        .h_full()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .px(px(24.0))
-        .pt(px(22.0))
-        .pb(px(14.0))
-        .child(
-            div()
-                .text_size(px(20.0))
-                .text_color(theme::settings_title())
-                .child(SharedString::from(page.label())),
-        )
-        .child(
-            div()
-                .text_size(px(11.0))
-                .text_color(theme::text_secondary())
-                .child(SharedString::from(page.subtitle())),
-        )
-        .child(
-            // 行多了要能滚：固定高度下这一层是唯一可滚区域（滚轮不会穿透到列表）。
-            div()
-                .id("settings-rows")
-                .flex_1()
-                .min_h(px(0.0))
-                .flex()
-                .flex_col()
-                .gap_2()
-                .pt(px(12.0))
-                .overflow_y_scroll()
-                .children(rows),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .pt(px(10.0))
-                .child(
-                    footer_button("settings-reset", "恢复默认").on_click(cx.listener(
-                        |root, _event: &ClickEvent, _window, cx| {
-                            root.reset_settings(cx);
-                        },
-                    )),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .justify_center()
-                        .text_size(px(10.5))
-                        .text_color(theme::text_tertiary())
-                        .child(SharedString::from("按 Esc 关闭")),
-                )
-                .child(
-                    footer_button("settings-close", "关闭").on_click(cx.listener(
-                        |root, _event: &ClickEvent, window, cx| {
-                            root.close_settings(window, cx);
-                        },
-                    )),
-                ),
-        );
-
-    div()
-        .id("settings-backdrop")
-        .occlude()
-        .absolute()
-        .top(px(0.0))
-        .left(px(0.0))
-        .size_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(theme::settings_backdrop())
-        // 遮罩**不挂点击处理**：Qt 只允许 Esc 关闭（点外面不关）。
-        // 主界面仍能在遮罩下看到（半透明），这才是"实时看效果"的前提。
-        .child(
-            div()
-                .id("settings-card")
-                .w(px(card_width))
-                .h(px(card_height))
-                .flex()
-                .flex_row()
-                .rounded(px(8.0))
-                .bg(theme::settings_panel())
-                .border_1()
-                .border_color(theme::settings_panel_border())
-                .overflow_hidden()
-                .track_focus(&focus)
-                .on_key_down(cx.listener(
-                    |root, event: &KeyDownEvent, window, cx| {
-                        // 对话框有焦点时键盘先归它：否则 Esc 会被文件列表当"取消"吃掉。
-                        if key_down(root, &event.keystroke.key, window, cx) {
-                            cx.stop_propagation();
+        div()
+            .id("settings-window")
+            .size_full()
+            .flex()
+            .font_family("Consolas")
+            .bg(theme::settings_panel())
+            .track_focus(&focus)
+            .on_key_down(cx.listener(|settings, event: &KeyDownEvent, window, cx| {
+                match event.keystroke.key.as_str() {
+                    "escape" => {
+                        if settings.open_dropdown.take().is_some() {
+                            cx.notify();
+                        } else {
+                            settings.close(window, cx);
                         }
-                    },
-                ))
-                .child(page_column(page, cx))
-                .child(content),
-        )
-        .into_any_element()
-}
-
-/// 对话框的键盘处理：Esc 关闭、←/→ 换分类。返回是否消费。
-pub fn key_down(
-    root: &mut RootView,
-    raw_key: &str,
-    window: &mut Window,
-    cx: &mut Context<RootView>,
-) -> bool {
-    let key = raw_key.to_ascii_lowercase();
-    // 下拉展开时 Esc 先收起下拉（与系统菜单同一层语义），再按一次才关窗口。
-    if key == "escape" && root.settings_ui.as_ref().is_some_and(|ui| ui.open_dropdown.is_some()) {
-        if let Some(ui) = root.settings_ui.as_mut() {
-            ui.open_dropdown = None;
-        }
-        cx.notify();
-        return true;
-    }
-    match key.as_str() {
-        "escape" => {
-            root.close_settings(window, cx);
-            true
-        }
-        // 上下键留给未来的行内焦点；现在只接管左右（分类）。
-        "left" | "pageup" => {
-            if let Some(ui) = root.settings_ui.as_mut() {
-                ui.step_page(-1);
-            }
-            cx.notify();
-            true
-        }
-        "right" | "pagedown" => {
-            if let Some(ui) = root.settings_ui.as_mut() {
-                ui.step_page(1);
-            }
-            cx.notify();
-            true
-        }
-        _ => false,
+                    }
+                    "left" | "pageup" | "right" | "pagedown" => {
+                        let step = if matches!(event.keystroke.key.as_str(), "left" | "pageup") {
+                            -1
+                        } else {
+                            1
+                        };
+                        settings.step_page(step);
+                        settings.set_page(settings.page, cx);
+                    }
+                    _ => return,
+                }
+                cx.stop_propagation();
+            }))
+            .child(page_column(page, cx))
+            .child(content)
     }
 }

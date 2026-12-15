@@ -210,7 +210,7 @@ pub(super) fn render(
         let outside = id.clone();
         return bar
             .on_mouse_down_out(cx.listener(move |root, _: &MouseDownEvent, window, cx| {
-                if root.settings_open() || root.file_menu.is_some() { return; }
+                if root.file_menu.is_some() { return; }
                 if let Some(panel) = root.panes.get_mut(outside.as_ref()) {
                     if panel.address.is_some() {
                         panel.close_address(window, cx);
