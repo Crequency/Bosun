@@ -4,58 +4,45 @@
 
 # Bosun
 
-**A fast, native-feeling file manager for Windows 11 — being rewritten in Rust + GPUI.**
+**A Windows 11 file manager and workspace built with Rust + GPUI.**
 
-[![Rust](https://img.shields.io/badge/Rust-1.100-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-stable-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![GPUI](https://img.shields.io/badge/GPUI-0.3.0-4A86E8)](https://gpui.rs/)
 [![Platform](https://img.shields.io/badge/Windows-11-0078D4?logo=windows11&logoColor=white)](#build)
-[![Status](https://img.shields.io/badge/status-v1.0.0--alpha-orange)](#status)
+[![Status](https://img.shields.io/badge/status-v1.0.0--alpha.1-orange)](#status)
 
 </div>
 
 ## Status
 
-This branch is the **v1.0.0-alpha** line: a full rewrite on **Rust + GPUI** (decision record:
-[ADR 0014](docs/adr/0014-rust-gpui-rewrite.md), plan: [plan-rust-rewrite.md](docs/plan-rust-rewrite.md)).
+The Rust rewrite is at **v1.0.0-alpha.1**. File browsing, Windows Shell integration, the split-pane
+workspace, preview, settings, and the Windows build and packaging workflows are implemented.
+The previous Qt 6 / C++20 version is available on [Releases](https://github.com/Crequency/Bosun/releases)
+and in repository history at tag `v0.3.1`.
 
-The previous Qt 6 / C++20 implementation reached **v0.3.1** and is available from
-[Releases](https://github.com/Crequency/Bosun/releases); its source lives in this repository's
-history (tag `v0.3.1`). Product decisions from the Qt line (native shell context menu, Mica /
-frameless chrome, split-pane workspace, Location URI abstraction, a single WebView2 preview
-surface) carry over unchanged — only the implementation is new.
+**Known alpha issue (2026-12-15):** the local debug build succeeded and 65 of 69 self-checks passed.
+The four failures concern undoing copies: in those checks the copy is recorded as non-reversible.
 
-| Milestone | Content | State |
-|---|---|---|
-| M0 | workspace, frameless window, acrylic backdrop, debug pipe | **done** |
-| M1 | directory list, selection, views, session restore | next |
-| M2 | shell integration: icons, context menu, drag & drop, file operations | planned |
-| M3 | panes, tabs, sidebar, This PC / Recycle Bin | planned |
-| M4 | preview subsystem (WebView2 surface, PDF, video) | planned |
-| M5–M6 | settings, polish, packaging, CI | planned |
+## Features
 
-## Features (target)
-
-### Windows-native by design
-- Frameless window with self-drawn caption buttons, Snap Layouts, DWM rounded corners.
-- Window background: platform acrylic (see `docs/notes-rust-m0.md` for why not DWM Mica yet).
-- Native shell context menu (`IContextMenu`), shell drag & drop, icon overlays.
-
-### Workspace
-- Split panes (nestable, draggable dividers), tabs with their own history.
-- Breadcrumb address bar, drive capacity in the sidebar.
-
-### Preview
-- A single WebView2 surface renders the preview tool stack (ADR 0013, inherited).
-- PDF via Chromium, video via ffmpeg-backed decoding, image transforms.
-
-### Search
-- Thin client over the Everything IPC, full Everything query syntax.
+- **Workspace:** a VS Code-style layout with tabs, nested split panes, a folder tree, a preview
+  sidebar, and a command palette (`Ctrl+Shift+P`). Includes detail and icon views, This PC,
+  Recycle Bin, session restore, and per-folder view settings.
+- **Windows integration:** frameless window with Snap Layouts and Mica, acrylic, or solid backdrops;
+  Windows Shell actions in the context menu, file icons and thumbnails, drag and drop, and a
+  file-operation queue.
+- **Preview and editing:** WebView2 powers sidebar previews and central viewer tabs for images,
+  PDFs, audio, and video. PDFs render through Windows PDF APIs; text and diffs use an offline
+  Monaco editor. These views require the WebView2 Runtime.
+- **Search:** global and folder-scoped results via Everything IPC. Search requires Everything
+  1.4.1 or newer with IPC enabled.
+- **Git and settings:** source control sidebar, commit history, and diffs (requires `git.exe` on
+  `PATH`); a standalone settings window (`Ctrl+,`) and system, light, or dark appearance.
 
 ## Build
 
 Prerequisites: **Rust stable (MSVC toolchain)**, **Visual Studio Build Tools** (any edition with the
-C++ workload) and a **Windows 11 SDK**. GPUI renders through Direct3D 11; release builds also need
-`fxc.exe` from the SDK.
+C++ workload), and a **Windows 11 SDK** with `fxc.exe` for GPUI's Direct3D 11 shaders.
 
 ```powershell
 .\scripts\rust-build.ps1              # debug build (imports vcvars64, limits to -j 4)
@@ -63,31 +50,40 @@ C++ workload) and a **Windows 11 SDK**. GPUI renders through Direct3D 11; releas
 .\scripts\rust-build.ps1 -Release     # release build
 ```
 
-Run the development instance:
+Run an isolated development instance against a scratch directory:
 
 ```powershell
 .\target\debug\bosun.exe --path D:\Temp\Bosun-Test --debug-pipe bosun-dev
 ```
 
-`--debug-pipe` exposes a line-delimited JSON protocol over a named pipe
-(`ping / state / resize / shot / quit` today); see `crates/bosun-app/src/bridge.rs`.
+`--path` selects the scratch data directory and disables session persistence by default.
+`--debug-pipe` exposes a line-delimited JSON protocol for state inspection and UI automation.
+See [bridge.rs](crates/bosun-app/src/bridge.rs) for the command list and [AGENTS.md](AGENTS.md)
+for test isolation and automation rules.
+
+## Packaging and CI
+
+Run `.\scripts\package.ps1` to build and self-test the release, then write a portable ZIP and
+an Inno Setup 6 installer to `dist\`. Use `-SkipInstaller` for just the ZIP.
+[Windows CI](.github/workflows/ci.yml) builds and runs workspace tests and the application
+self-test; the [tag workflow](.github/workflows/release.yml) uploads packages to a draft GitHub Release.
 
 ## Project layout
 
 ```
-crates/bosun-core/      Location URI, path normalization, settings, session (no UI, unit-tested)
-crates/bosun-win/       Win32/COM: DPI, DWM backdrop, GDI capture (grows into shell integration)
-crates/bosun-preview/   WebView2 surface, PDF, video (M4)
-crates/bosun-ui/        GPUI views: title bar, file panel, status bar, theme
-crates/bosun-app/       binary: args, window, debug bridge, self-test
-web/preview/            preview front-end served inside WebView2 (carried over from the Qt line)
-docs/                   ADRs, dev notes, rewrite plan; docs/handoff.md is the technical handover
+crates/bosun-core/     Location URIs, directory model, layout, settings, session, undo model
+crates/bosun-win/      Win32/COM, Shell operations, window chrome, Everything and Git adapters
+crates/bosun-preview/ WebView2 hosts, PDF rendering, local asset and media routing
+crates/bosun-ui/      GPUI workspace, file panels, search, Git views, settings
+crates/bosun-app/     CLI, window startup, debug bridge, self-test
+web/preview/          Sidebar preview and central viewer front ends
+docs/                 ADRs, development notes, and historical plans
 ```
 
 ## Docs
 
-- [docs/adr/0015-vscode-shell-layout.md](docs/adr/0015-vscode-shell-layout.md) — workspace layout and navigation in the Rust implementation
-- [docs/handoff.md](docs/handoff.md) — technical handover of the Qt line + rewrite pointers
-- [docs/plan-rust-rewrite.md](docs/plan-rust-rewrite.md) — milestones, crate layout, risks
-- [docs/adr/0014-rust-gpui-rewrite.md](docs/adr/0014-rust-gpui-rewrite.md) — why the rewrite
-- [docs/notes-rust-m0.md](docs/notes-rust-m0.md) — measured GPUI 0.3.0 API facts and traps
+- [ADR 0015](docs/adr/0015-vscode-shell-layout.md) — workspace layout and navigation
+- [ADR 0014](docs/adr/0014-rust-gpui-rewrite.md) — why Bosun moved to Rust and GPUI
+- [Rust rewrite plan](docs/plan-rust-rewrite.md) — original milestones and design
+- [Rust packaging notes](docs/notes-rust-m6.md) — release build and packaging details
+- [Qt handoff](docs/handoff.md) — historical implementation and interaction specs
