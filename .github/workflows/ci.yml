@@ -1,21 +1,45 @@
 name: ci
 
+# CI 只在 main 上跑：push 即执行（单测 -> release 打包 -> 自检）。
+# 发行产物以固定名字的 artifact 上传，tag 触发的 release.yml 会直接复用它们。
 on:
   push:
     branches: [main]
-  pull_request:
-  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-main
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: dtolnay/rust-toolchain@stable
+
       - uses: Swatinem/rust-cache@v2
-      - name: Build
-        run: cargo build -j 4
+
+      - name: Prepare runner env (fxc, Inno Setup)
+        shell: pwsh
+        run: .\scripts\ci-env.ps1
+
       - name: Unit tests
         run: cargo test --workspace --locked -j 4 -- --test-threads=4
-      - name: Self-test
-        run: .\target\debug\bosun.exe --self-test
+
+      - name: Package (release build + self-test + zip + installer)
+        shell: pwsh
+        run: .\scripts\package.ps1
+
+      - name: Upload release artifacts (reused by release.yml)
+        uses: actions/upload-artifact@v4
+        with:
+          name: bosun-release
+          path: |
+            dist/Bosun-*-win64-portable.zip
+            dist/Bosun-*-win64-setup.exe
+          if-no-files-found: error
+          retention-days: 30

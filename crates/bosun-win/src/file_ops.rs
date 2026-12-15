@@ -1265,6 +1265,24 @@ fn copy_stamp(path: &str) -> Option<UndoCopyItem> {
     })
 }
 
+/// 比较两个目录是否同一处。Shell 给的解析名可能是长路径，而进程的 TEMP 可能是 8.3 短路径
+/// （本机 `TEMP=C:\Users\DYNESS~1\...`）——逐字符比较会把刚成功的复制判成"无法确认"。
+/// 直接相等走快路径，否则交给 canonicalize 归一化（仅失败分支有开销）。
+fn same_directory(a: Option<&Path>, b: Option<&Path>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            if a == b {
+                return true;
+            }
+            match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+                (Ok(x), Ok(y)) => x == y,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
 fn copy_action(
     collision: Collision,
     sources: &[String],
@@ -1276,7 +1294,9 @@ fn copy_action(
     let complete = !copies.is_empty() && copies.len() == sources.len()
         && copies.iter().all(|item| {
             let path = Path::new(&item.path);
-            path.is_absolute() && path.parent() == dest && seen.insert((item.volume, item.file_id))
+            path.is_absolute()
+                && same_directory(path.parent(), dest)
+                && seen.insert((item.volume, item.file_id))
         });
     // 覆盖和手动冲突决策无法证明目标之前不存在。目录也可能新增内容。
     if collision != Collision::Rename || !complete {

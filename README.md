@@ -20,9 +20,6 @@ workspace, preview, settings, and the Windows build and packaging workflows are 
 The previous Qt 6 / C++20 version is available on [Releases](https://github.com/Crequency/Bosun/releases)
 and in repository history at tag `v0.3.1`.
 
-**Known alpha issue (2026-12-15):** the local debug build succeeded and 65 of 69 self-checks passed.
-The four failures concern undoing copies: in those checks the copy is recorded as non-reversible.
-
 ## Features
 
 - **Workspace:** a VS Code-style layout with tabs, nested split panes, a folder tree, a preview
@@ -65,8 +62,12 @@ for test isolation and automation rules.
 
 Run `.\scripts\package.ps1` to build and self-test the release, then write a portable ZIP and
 an Inno Setup 6 installer to `dist\`. Use `-SkipInstaller` for just the ZIP.
-[Windows CI](.github/workflows/ci.yml) builds and runs workspace tests and the application
-self-test; the [tag workflow](.github/workflows/release.yml) uploads packages to a draft GitHub Release.
+[CI](.github/workflows/ci.yml) runs on every push to `main`: unit tests, release packaging, and
+uploads the installer and portable ZIP as the `bosun-release` artifact. Pushing a tag matching
+`v<Cargo.toml version>` (for example `v1.0.0-alpha.1`) runs the
+[release workflow](.github/workflows/release.yml), which validates the tag against the workspace
+version, reuses that commit's CI artifact, and publishes the GitHub Release (marked prerelease for
+versions with a suffix).
 
 ## Project layout
 
