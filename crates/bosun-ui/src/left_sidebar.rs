@@ -335,11 +335,18 @@ impl RootView {
     }
 
     pub(crate) fn toggle_tree_option(&mut self, pin: bool, cx: &mut Context<Self>) {
+        let enabled = if pin { self.left.tree.pin_drives() } else { self.left.link_tree };
+        self.set_tree_option(pin, !enabled, cx);
+    }
+
+    pub(crate) fn set_tree_option(&mut self, pin: bool, enabled: bool, cx: &mut Context<Self>) {
         if pin {
-            self.left.tree.set_pin_drives(!self.left.tree.pin_drives());
+            if self.left.tree.pin_drives() == enabled { return; }
+            self.left.tree.set_pin_drives(enabled);
             self.left.cancel_scroll_restore("tree");
         } else {
-            self.left.link_tree = !self.left.link_tree;
+            if self.left.link_tree == enabled { return; }
+            self.left.link_tree = enabled;
             self.left.take_reveal_pending();
             if self.left.link_tree {
                 let location = self.active_panel().location().to_owned();
@@ -352,6 +359,7 @@ impl RootView {
             self.left.mark_reveal();
         }
         self.left.save();
+        self.refresh_settings_window(cx);
         cx.notify();
     }
 

@@ -12,18 +12,66 @@ use bosun_core::settings::{SettingDef, SettingKind, SettingPage, Settings, defin
 use crate::root::RootView;
 use crate::{icon_font, theme};
 
-const COLUMN_WIDTH: f32 = 208.0;
+const COLUMN_WIDTH: f32 = 194.0;
+const PAGES: [SettingPage; 6] = [
+    SettingPage::Appearance,
+    SettingPage::View,
+    SettingPage::Sidebar,
+    SettingPage::Files,
+    SettingPage::Search,
+    SettingPage::Advanced,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Backdrop,
+    Layout,
+    Wheel,
+    Scrollbar,
+}
+
+impl Section {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Backdrop => "背景材质",
+            Self::Layout => "文件列表布局",
+            Self::Wheel => "滚轮速度与动画",
+            Self::Scrollbar => "滚动条外观",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Backdrop => "云母、亚克力与壁纸透明度",
+            Self::Layout => "当前窗格、缩放和按文件夹记忆",
+            Self::Wheel => "单格位移、自适应速度和动画时长",
+            Self::Scrollbar => "静置透明度和淡出延迟",
+        }
+    }
+
+    fn for_key(key: &str) -> Option<Self> {
+        match key {
+            "appearance.mica" | "appearance.backdrop" | "appearance.wallpaperTint" => Some(Self::Backdrop),
+            "view.mode" | "view.zoomLevel" | "view.rememberZoomPerFolder" => Some(Self::Layout),
+            "scroll.wheelStep" | "scroll.adaptive" | "scroll.speedLow" | "scroll.speedHigh"
+            | "scroll.durationSlow" | "scroll.durationFast" => Some(Self::Wheel),
+            "scroll.idleOpacity" | "scroll.fadeDelay" => Some(Self::Scrollbar),
+            _ => None,
+        }
+    }
+}
 
 /// 设置窗口的打开状态。
 pub struct SettingsWindow {
     main: WeakEntity<RootView>,
     caption_dark: Option<bool>,
     /// 当前分类。
-    pub page: SettingPage,
+    page: SettingPage,
+    section: Option<Section>,
     /// 键盘落点：打开时把焦点交给它，Esc 才能进来（列表会先把 Esc 吃掉）。
     pub focus: FocusHandle,
     /// 展开中的下拉（键名）。同一时刻只允许一个，None = 都收起。
-    pub open_dropdown: Option<&'static str>,
+    open_dropdown: Option<&'static str>,
 }
 
 impl SettingsWindow {
@@ -32,17 +80,29 @@ impl SettingsWindow {
             main,
             caption_dark: None,
             page: SettingPage::Appearance,
+            section: None,
             focus: cx.focus_handle(),
             open_dropdown: None,
         }
     }
 
-    /// 左右方向键/PageUp/PageDown 换分类（按 `SettingPage::ALL` 的顺序循环）。
-    pub fn step_page(&mut self, delta: i32) {
-        let all = SettingPage::ALL;
-        let index = all.iter().position(|page| *page == self.page).unwrap_or(0) as i32;
-        let next = (index + delta).rem_euclid(all.len() as i32) as usize;
-        self.page = all[next];
+    fn category(&self) -> SettingPage {
+        if self.page == SettingPage::Scroll { SettingPage::View } else { self.page }
+    }
+
+    fn step_page(&mut self, delta: i32, cx: &mut Context<Self>) {
+        let index = PAGES.iter().position(|page| *page == self.category()).unwrap_or(0) as i32;
+        let next = (index + delta).rem_euclid(PAGES.len() as i32) as usize;
+        self.set_page(PAGES[next], cx);
+    }
+
+    pub(crate) fn show_page(&mut self, page: SettingPage) {
+        self.page = page;
+        self.show_section(None);
+    }
+
+    fn show_section(&mut self, section: Option<Section>) {
+        self.section = section;
         self.open_dropdown = None;
     }
     fn settings_snapshot(&self, cx: &gpui::App) -> Settings {
@@ -60,12 +120,20 @@ impl SettingsWindow {
     }
 
     fn set_page(&mut self, page: SettingPage, cx: &mut Context<Self>) {
-        self.page = page;
-        self.open_dropdown = None;
+        self.show_page(page);
         let _ = self
             .main
             .update(cx, |root, cx| root.settings_window_page_changed(page, cx));
         cx.notify();
+    }
+
+    fn go_back(&mut self, cx: &mut Context<Self>) {
+        if self.section.is_some() {
+            self.show_section(None);
+            cx.notify();
+        } else if self.page == SettingPage::Scroll {
+            self.set_page(SettingPage::View, cx);
+        }
     }
 
     fn reset_settings(&self, cx: &mut Context<Self>) {
@@ -313,7 +381,7 @@ fn combo(
     column.into_any_element()
 }
 
-/// 一项一张卡片：标题 + 副标题（+ 风险红字 + 占位标记）+ 右侧控件。
+/// 一项一张卡片：标题、说明与右侧控件。
 fn setting_card(
     def: &'static SettingDef,
     settings: &Settings,
@@ -327,32 +395,7 @@ fn setting_card(
         .min_w(px(0.0))
         .gap_1()
         .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .text_color(theme::settings_row_title())
-                        .child(SharedString::from(def.label)),
-                )
-                .children(if def.applied {
-                    None
-                } else {
-                    // 占位项必须**看得见**：能改但不生效，只能靠这个标记说明白。
-                    Some(
-                        div()
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(px(3.0))
-                            .bg(theme::settings_card_border())
-                            .text_size(px(9.5))
-                            .text_color(theme::text_tertiary())
-                            .child(SharedString::from("仅保存，暂不生效")),
-                    )
-                }),
+            div().text_size(px(13.0)).text_color(theme::settings_row_title()).child(def.label),
         );
     titles = titles.child(
         div()
@@ -424,7 +467,7 @@ fn page_column(current: SettingPage, cx: &mut Context<SettingsWindow>) -> AnyEle
                 .text_color(theme::settings_title())
                 .child(SharedString::from("设置")),
         );
-    for page in SettingPage::ALL {
+    for page in PAGES {
         let active = page == current;
         let mut row = div()
             .id(SharedString::from(format!("settings-page-{}", page.key())))
@@ -495,6 +538,20 @@ fn page_column(current: SettingPage, cx: &mut Context<SettingsWindow>) -> AnyEle
         .into_any_element()
 }
 
+fn subpage_row(title: &'static str, hint: &'static str) -> gpui::Stateful<gpui::Div> {
+    div().id(title)
+        .w_full().flex_shrink_0().flex().items_center().gap_3()
+        .px(px(14.0)).py(px(10.0)).rounded(px(8.0))
+        .bg(theme::settings_card()).border_1().border_color(theme::settings_card_border())
+        .cursor_pointer().hover(|style| style.bg(theme::row_hover_background()))
+        .child(
+            div().flex_1().min_w(px(0.0)).flex().flex_col().gap_1()
+                .child(div().text_size(px(13.0)).text_color(theme::settings_row_title()).child(title))
+                .child(div().text_size(px(11.0)).text_color(theme::text_secondary()).child(hint)),
+        )
+        .child(icon_font::icon("chevron-right", 16.0, theme::text_secondary()))
+}
+
 /// 关闭为默认主按钮，恢复默认保持低强调度。
 fn footer_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
     let primary = id == "settings-close";
@@ -547,13 +604,59 @@ impl Render for SettingsWindow {
             window.focus(&self.focus, cx);
         }
         let page = self.page;
+        let category = self.category();
+        let section = self.section;
+        let can_go_back = page != category || section.is_some();
         let open_dropdown = self.open_dropdown;
         let focus = self.focus.clone();
         let settings = self.settings_snapshot(cx);
 
-        let rows: Vec<AnyElement> = definitions_of(page)
+        let mut rows: Vec<AnyElement> = definitions_of(page)
+            .filter(|def| def.applied && Section::for_key(def.key) == section)
             .map(|def| setting_card(def, &settings, open_dropdown, cx))
             .collect();
+        if section.is_none() {
+            let sections: &[Section] = match page {
+                SettingPage::Appearance => &[Section::Backdrop],
+                SettingPage::View => &[Section::Layout],
+                SettingPage::Scroll => &[Section::Wheel, Section::Scrollbar],
+                _ => &[],
+            };
+            for &section in sections {
+                rows.push(subpage_row(section.title(), section.hint()).on_click(cx.listener(
+                    move |settings, _, _, cx| {
+                        settings.show_section(Some(section));
+                        cx.notify();
+                    },
+                )).into_any_element());
+            }
+            if page == SettingPage::View {
+                rows.push(subpage_row("滚动", "调整滚轮手感与滚动条外观").on_click(cx.listener(
+                    |settings, _, _, cx| settings.set_page(SettingPage::Scroll, cx),
+                )).into_any_element());
+            }
+            if page == SettingPage::Advanced {
+                rows.push(
+                    div().flex().items_center().gap_3().p(px(14.0))
+                        .rounded(px(8.0)).border_1().border_color(theme::settings_card_border())
+                        .bg(theme::settings_card())
+                        .child(div().flex_1().text_size(px(12.0)).text_color(theme::text_secondary())
+                            .child("将各分类的设置值恢复为默认值。"))
+                        .child(footer_button("settings-reset", "恢复默认").on_click(cx.listener(
+                            |settings, _, _, cx| settings.reset_settings(cx),
+                        )))
+                        .into_any_element(),
+                );
+            }
+        }
+
+        let title = section.map_or(page.label(), Section::title);
+        let subtitle = section.map_or(page.subtitle(), Section::hint);
+        let parent = if section.is_some() && page != category {
+            format!("{} / {}", category.label(), page.label())
+        } else {
+            category.label().to_owned()
+        };
 
         let content = div()
             .id("settings-content")
@@ -566,22 +669,29 @@ impl Render for SettingsWindow {
             .px(px(24.0))
             .pt(px(22.0))
             .pb(px(14.0))
+            .children(can_go_back.then(|| {
+                div().id("settings-back").flex().items_center().gap_1()
+                    .cursor_pointer().text_size(px(12.0)).text_color(theme::accent())
+                    .on_click(cx.listener(|settings, _, _, cx| settings.go_back(cx)))
+                    .child(icon_font::icon("chevron-left", 14.0, theme::accent()))
+                    .child(parent)
+            }))
             .child(
                 div()
                     .text_size(px(20.0))
                     .text_color(theme::settings_title())
-                    .child(SharedString::from(page.label())),
+                    .child(title),
             )
             .child(
                 div()
                     .text_size(px(11.0))
                     .text_color(theme::text_secondary())
-                    .child(SharedString::from(page.subtitle())),
+                    .child(subtitle),
             )
             .child(
                 // 行多了要能滚：固定高度下这一层是唯一可滚区域（滚轮不会穿透到列表）。
                 div()
-                    .id("settings-rows")
+                    .id(SharedString::from(format!("settings-rows-{}-{title}", page.key())))
                     .flex_1()
                     .min_h(px(0.0))
                     .flex()
@@ -599,20 +709,11 @@ impl Render for SettingsWindow {
                     .gap_3()
                     .pt(px(10.0))
                     .child(
-                        footer_button("settings-reset", "恢复默认").on_click(cx.listener(
-                            |root, _event: &ClickEvent, _window, cx| {
-                                root.reset_settings(cx);
-                            },
-                        )),
-                    )
-                    .child(
                         div()
                             .flex_1()
-                            .flex()
-                            .justify_center()
                             .text_size(px(10.5))
                             .text_color(theme::text_tertiary())
-                            .child(SharedString::from("按 Esc 关闭")),
+                            .child(if can_go_back { "按 Esc 返回" } else { "按 Esc 关闭" }),
                     )
                     .child(
                         footer_button("settings-close", "关闭").on_click(cx.listener(
@@ -627,7 +728,7 @@ impl Render for SettingsWindow {
             .id("settings-window")
             .size_full()
             .flex()
-            .font_family("Consolas")
+            .font_family("Segoe UI")
             .bg(theme::settings_panel())
             .track_focus(&focus)
             .on_key_down(cx.listener(|settings, event: &KeyDownEvent, window, cx| {
@@ -635,6 +736,8 @@ impl Render for SettingsWindow {
                     "escape" => {
                         if settings.open_dropdown.take().is_some() {
                             cx.notify();
+                        } else if settings.section.is_some() || settings.page != settings.category() {
+                            settings.go_back(cx);
                         } else {
                             settings.close(window, cx);
                         }
@@ -645,14 +748,13 @@ impl Render for SettingsWindow {
                         } else {
                             1
                         };
-                        settings.step_page(step);
-                        settings.set_page(settings.page, cx);
+                        settings.step_page(step, cx);
                     }
                     _ => return,
                 }
                 cx.stop_propagation();
             }))
-            .child(page_column(page, cx))
+            .child(page_column(category, cx))
             .child(content)
     }
 }

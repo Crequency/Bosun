@@ -61,11 +61,12 @@ pub struct Palette {
     pub search_results: Option<Result<bosun_win::everything::Results, String>>,
     search_worker: Option<SearchWorker>,
     search_revision: u64,
+    search_limit: u32,
     pub(crate) search_pending: bool,
 }
 
 impl Palette {
-    pub fn new(mode: PaletteMode, cx: &mut Context<RootView>) -> Self {
+    pub fn new(mode: PaletteMode, search_limit: u32, cx: &mut Context<RootView>) -> Self {
         Self {
             mode,
             text: String::new(),
@@ -77,6 +78,7 @@ impl Palette {
             search_results: None,
             search_worker: None,
             search_revision: 0,
+            search_limit,
             search_pending: false,
         }
     }
@@ -105,6 +107,15 @@ impl Palette {
         Ok(())
     }
 
+    pub(crate) fn set_search_limit(&mut self, limit: u32) {
+        if self.search_limit != limit {
+            self.search_limit = limit;
+            if self.mode == PaletteMode::Everything {
+                self.update_search();
+            }
+        }
+    }
+
     fn update_search(&mut self) {
         self.selected = 0;
         self.search_offset = 0;
@@ -114,7 +125,7 @@ impl Palette {
         self.search_pending = !query.is_empty();
         if !self.search_pending {
             if let Some(worker) = &self.search_worker {
-                let _ = worker.request.send((self.search_revision, String::new()));
+                let _ = worker.request.send((self.search_revision, String::new(), self.search_limit));
             }
             return;
         }
@@ -129,7 +140,7 @@ impl Palette {
                 }
             }
         }
-        if self.search_worker.as_ref().unwrap().request.send((self.search_revision, query.to_owned())).is_err() {
+        if self.search_worker.as_ref().unwrap().request.send((self.search_revision, query.to_owned(), self.search_limit)).is_err() {
             self.search_worker = None;
             self.search_pending = false;
             self.search_results = Some(Err("Everything 搜索线程已退出，请重试".into()));
@@ -153,14 +164,14 @@ impl Palette {
 type SearchReply = Result<bosun_win::everything::Results, String>;
 
 pub(crate) struct SearchWorker {
-    pub(crate) request: std::sync::mpsc::Sender<(u64, String)>,
+    pub(crate) request: std::sync::mpsc::Sender<(u64, String, u32)>,
     pub(crate) results: std::sync::mpsc::Receiver<(u64, SearchReply)>,
 }
 
 impl SearchWorker {
     pub(crate) fn spawn() -> std::io::Result<Self> {
         use std::sync::mpsc::{channel, RecvTimeoutError};
-        let (request, inbox) = channel::<(u64, String)>();
+        let (request, inbox) = channel::<(u64, String, u32)>();
         let (outbox, results) = channel();
         std::thread::Builder::new().name("bosun-everything".into()).spawn(move || {
             while let Ok(mut latest) = inbox.recv() {
@@ -172,9 +183,9 @@ impl SearchWorker {
                         Err(RecvTimeoutError::Disconnected) => return,
                     }
                 }
-                let (revision, query) = latest;
+                let (revision, query, limit) = latest;
                 if query.is_empty() { continue; }
-                if outbox.send((revision, bosun_win::everything::search(&query))).is_err() {
+                if outbox.send((revision, bosun_win::everything::search(&query, limit))).is_err() {
                     return;
                 }
             }

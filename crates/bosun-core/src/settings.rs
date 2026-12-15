@@ -20,6 +20,9 @@ use serde::{Deserialize, Serialize};
 /// 一个设置值。旧线只有 bool/int/double/string 四种，这里用 JSON 值原样承载。
 pub type SettingsValue = serde_json::Value;
 
+pub const DEFAULT_SEARCH_LIMIT: u32 = 200;
+pub const MAX_SEARCH_LIMIT: u32 = 2000;
+
 /// 7 个分类（Qt `SettingsWindow.qml` 的 pages）。左栏顺序就是这里的顺序。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingPage {
@@ -62,7 +65,7 @@ impl SettingPage {
             Self::Appearance => "外观",
             Self::View => "视图",
             Self::Scroll => "滚动",
-            Self::Sidebar => "侧栏与预览",
+            Self::Sidebar => "侧栏",
             Self::Files => "文件操作",
             Self::Search => "搜索",
             Self::Advanced => "高级",
@@ -72,12 +75,12 @@ impl SettingPage {
     pub fn subtitle(self) -> &'static str {
         match self {
             Self::Appearance => "窗口背景与面板通透度",
-            Self::View => "当前窗格的显示方式与排序",
+            Self::View => "文件列表、布局与滚动",
             Self::Scroll => "滚轮与动画手感",
-            Self::Sidebar => "导航栏宽度与预览行为",
+            Self::Sidebar => "侧栏宽度与目录树行为",
             Self::Files => "删除与确认",
-            Self::Search => "结果规模",
-            Self::Advanced => "日志与诊断",
+            Self::Search => "Everything 全局与目录搜索",
+            Self::Advanced => "管理和重置设置",
         }
     }
 
@@ -147,7 +150,7 @@ const PREVIEW_OPTIONS: &[&str] = &["web", "native"];
 const PREVIEW_LABELS: &[&str] = &["WebView2（默认）", "原生（回退）"];
 
 /// 设置定义表（顺序即写入顺序，与旧线 `definitions()` 一致）。
-pub const SETTING_DEFS: [SettingDef; 26] = [
+pub const SETTING_DEFS: [SettingDef; 28] = [
     SettingDef {
         key: "appearance.theme",
         page: SettingPage::Appearance,
@@ -329,6 +332,24 @@ pub const SETTING_DEFS: [SettingDef; 26] = [
         risk_when_off: "",
     },
     SettingDef {
+        key: "sidebar.followActiveFolder",
+        page: SettingPage::Sidebar,
+        label: "目录树跟随活动文件夹",
+        hint: "切换标签页或进入其他文件夹时，在目录树展开并定位。",
+        kind: SettingKind::Bool,
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: "sidebar.pinDrives",
+        page: SettingPage::Sidebar,
+        label: "在目录树顶部固定驱动器",
+        hint: "滚动目录树时，盘符仍显示在上方。",
+        kind: SettingKind::Bool,
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
         key: "preview.videoFrames",
         page: SettingPage::Sidebar,
         label: "视频帧预览",
@@ -371,9 +392,9 @@ pub const SETTING_DEFS: [SettingDef; 26] = [
         key: "search.resultLimit",
         page: SettingPage::Search,
         label: "搜索结果上限",
-        hint: "最多显示多少条结果。搜索面板尚未接入，本轮只保存取值。",
-        kind: num!(50.0, 2000.0, 50.0, 0, ""),
-        applied: false,
+        hint: "限制全局搜索和目录内 everything:// 搜索返回的条数。",
+        kind: num!(50.0, MAX_SEARCH_LIMIT as f64, 50.0, 0, " 条"),
+        applied: true,
         risk_when_off: "",
     },
     SettingDef {
@@ -512,11 +533,13 @@ impl Settings {
             ("scroll.idleOpacity", 0.35.into()),
             ("scroll.fadeDelay", 1200.into()),
             ("sidebar.width", 280.into()),
+            ("sidebar.followActiveFolder", true.into()),
+            ("sidebar.pinDrives", false.into()),
             ("preview.videoFrames", true.into()),
             ("preview.backend", "web".into()),
             ("files.confirmTrash", false.into()),
             ("files.permanentDeleteConfirm", true.into()),
-            ("search.resultLimit", 300.into()),
+            ("search.resultLimit", DEFAULT_SEARCH_LIMIT.into()),
             ("advanced.logRetentionDays", 7.into()),
             ("advanced.crashHelper", true.into()),
         ];

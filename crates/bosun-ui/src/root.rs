@@ -240,6 +240,7 @@ impl RootView {
             init.show_hidden = show_hidden;
             init.sort.folders_first = folders_first;
             init.tuning = tuning;
+            init.search_limit = settings.int_value("search.resultLimit") as u32;
             panes.insert(pane.id.clone(), FilePanel::new(init, cx));
         }
         if panes.is_empty() {
@@ -251,6 +252,7 @@ impl RootView {
             init.show_hidden = show_hidden;
             init.sort.folders_first = folders_first;
             init.tuning = tuning;
+            init.search_limit = settings.int_value("search.resultLimit") as u32;
             panes.insert("p1".to_string(), FilePanel::new(init, cx));
         }
         // 删除确认策略不来自会话，直接按设置推给所有窗格。
@@ -2040,6 +2042,7 @@ impl RootView {
         init.show_hidden = self.settings.bool_value("view.showHidden");
         init.sort.folders_first = self.settings.bool_value("view.foldersFirst");
         init.tuning = self.scroll_tuning();
+        init.search_limit = self.settings.int_value("search.resultLimit") as u32;
         self.panes.insert(new_id.clone(), FilePanel::new(init, cx));
         if let Some(panel) = self.panes.get_mut(&new_id) {
             panel.set_delete_policy(
@@ -2535,7 +2538,7 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut palette = Palette::new(mode, cx);
+        let mut palette = Palette::new(mode, self.settings.int_value("search.resultLimit") as u32, cx);
         if let Some(text) = text {
             palette.text = text.to_string();
         }
@@ -2634,6 +2637,9 @@ impl RootView {
         let panel = self.active_panel();
         snapshot.set("view.zoomLevel", json!(panel.zoom_level()));
         snapshot.set("view.mode", json!(panel.view_mode()));
+        snapshot.set("sidebar.width", json!(self.shell.left.width));
+        snapshot.set("sidebar.followActiveFolder", json!(self.left.link_tree));
+        snapshot.set("sidebar.pinDrives", json!(self.left.tree.pin_drives()));
         snapshot
     }
 
@@ -2655,6 +2661,25 @@ impl RootView {
             panel.set_show_hidden(show_hidden, cx);
             panel.set_folders_first(folders_first, cx);
             panel.set_delete_policy(confirm_trash, permanent_confirm);
+        }
+    }
+
+    fn apply_search_limit(&mut self) {
+        let limit = self.settings.int_value("search.resultLimit") as u32;
+        for panel in self.panes.values_mut() {
+            panel.set_search_limit(limit);
+        }
+        if let Some(palette) = self.palette.as_mut() {
+            palette.set_search_limit(limit);
+        }
+    }
+
+    pub(crate) fn refresh_settings_window(&self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.settings_window {
+            // 设置窗口自身也可能是本次更新的来源，等它结束当前实体更新再刷新。
+            cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, _, cx| cx.notify());
+            });
         }
     }
 
@@ -2685,10 +2710,18 @@ impl RootView {
                 let width = self.settings.number_value("sidebar.width");
                 self.set_shell_size(ShellTarget::Left, width, cx);
             }
+            "sidebar.followActiveFolder" => {
+                self.set_tree_option(false, self.settings.bool_value(key), cx);
+            }
+            "sidebar.pinDrives" => {
+                self.set_tree_option(true, self.settings.bool_value(key), cx);
+            }
+            "search.resultLimit" => self.apply_search_limit(),
             // 其余项要么对所有窗格生效，要么只是存值（占位项）。
             _ => self.apply_panel_settings(cx),
         }
         self.persist_settings();
+        self.refresh_settings_window(cx);
         self.dirty = true;
         cx.notify();
         Ok(applied)
@@ -2700,6 +2733,9 @@ impl RootView {
         theme::set_dark(theme::resolve_dark(None, cx.window_appearance()));
         cx.refresh_windows();
         self.apply_panel_settings(cx);
+        self.apply_search_limit();
+        self.set_tree_option(false, self.settings.bool_value("sidebar.followActiveFolder"), cx);
+        self.set_tree_option(true, self.settings.bool_value("sidebar.pinDrives"), cx);
         let mode = self.settings.text_value("view.mode");
         if let Err(err) = self.active_panel_mut().set_view_mode(&mode, cx) {
             eprintln!("[bosun] 恢复默认时设置视图失败：{err}");
@@ -2709,6 +2745,7 @@ impl RootView {
         let width = self.settings.number_value("sidebar.width");
         self.set_shell_size(ShellTarget::Left, width, cx);
         self.persist_settings();
+        self.refresh_settings_window(cx);
         self.dirty = true;
         cx.notify();
     }
@@ -2746,9 +2783,9 @@ impl RootView {
                 title: Some("Bosun 设置".into()), ..Default::default()
             }),
             window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::centered(
-                None, gpui::size(px(820.), px(620.)), cx,
+                None, gpui::size(px(980.), px(660.)), cx,
             ))),
-            window_min_size: Some(gpui::size(px(580.), px(380.))),
+            window_min_size: Some(gpui::size(px(640.), px(400.))),
             ..Default::default()
         };
         let task = cx.open_window(options, |window, cx| {
@@ -2769,7 +2806,7 @@ impl RootView {
                     Ok(handle) if still_opening => {
                         root.settings_window = Some(handle);
                         let page = root.settings_page;
-                        let _ = handle.update(cx, |ui, _, cx| { ui.page = page; cx.notify(); });
+                        let _ = handle.update(cx, |ui, _, cx| { ui.show_page(page); cx.notify(); });
                     }
                     Ok(handle) => { let _ = handle.update(cx, |_, window, _| window.remove_window()); }
                     Err(error) if still_opening => root.show_toast(error.to_string(), crate::status_bar::ToastKind::Error, cx),
@@ -2854,8 +2891,7 @@ impl RootView {
                 self.settings_page = parsed;
                 if let Some(handle) = self.settings_window {
                     let _ = handle.update(cx, |ui, _, cx| {
-                        ui.page = parsed;
-                        ui.open_dropdown = None;
+                        ui.show_page(parsed);
                         cx.notify();
                     });
                 }

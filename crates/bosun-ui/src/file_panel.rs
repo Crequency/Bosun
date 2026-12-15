@@ -411,6 +411,7 @@ pub struct PanelInit {
     pub(crate) folder_views: crate::folder_views::SharedFolderViews,
     pub(crate) remember_folder_zoom: bool,
     pub(crate) restore_folder_view: bool,
+    pub(crate) search_limit: u32,
     pub location: String,
     pub view_mode: String,
     /// 缩放档位（0..5 网格 / −1 列表 / −2 双栏）。视图名与它必须一致，
@@ -433,6 +434,7 @@ impl Default for PanelInit {
             folder_views: crate::folder_views::FolderViews::open(None),
             remember_folder_zoom: true,
             restore_folder_view: false,
+            search_limit: bosun_core::settings::DEFAULT_SEARCH_LIMIT,
             location: String::new(),
             view_mode: "details".to_string(),
             zoom_level: -1,
@@ -931,6 +933,7 @@ pub struct FilePanel {
     search_open: bool,
     search_choice: usize,
     pub(crate) everything: crate::content_search::Search,
+    search_limit: u32,
     address: Option<gpui::Entity<address_bar::Editor>>,
     filter_text: String,
     view_mode: &'static str,
@@ -1063,6 +1066,7 @@ impl FilePanel {
             search_open: false,
             search_choice: 0,
             everything: Default::default(),
+            search_limit: init.search_limit,
             address: None,
             filter_text: String::new(),
             view_mode,
@@ -1996,7 +2000,7 @@ impl FilePanel {
         let query = text.strip_prefix("everything://");
         if let Some(path) = self.path.as_deref() {
             if query.is_some() || self.everything.active() {
-                self.everything.update(path, query);
+                self.everything.update(path, query, self.search_limit);
             }
         }
         if query.is_some() {
@@ -3491,6 +3495,16 @@ impl FilePanel {
 
     pub(crate) fn poll_everything(&mut self) -> bool {
         self.path.as_deref().is_some_and(|root| self.everything.poll(root))
+    }
+
+    pub(crate) fn set_search_limit(&mut self, limit: u32) {
+        if self.search_limit == limit {
+            return;
+        }
+        self.search_limit = limit;
+        if let (Some(path), Some(query)) = (self.path.as_deref(), self.filter_text.strip_prefix("everything://")) {
+            self.everything.update(path, Some(query), limit);
+        }
     }
 
     fn complete_search_protocol(&mut self, protocol: &str, cx: &mut Context<RootView>) {

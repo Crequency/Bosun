@@ -58,10 +58,10 @@ impl Search {
     }
 
     pub(crate) fn reset(&mut self) {
-        self.update(Path::new(""), None);
+        self.update(Path::new(""), None, 0);
     }
 
-    pub(crate) fn update(&mut self, root: &Path, query: Option<&str>) {
+    pub(crate) fn update(&mut self, root: &Path, query: Option<&str>, limit: u32) {
         self.revision = self.revision.wrapping_add(1);
         self.active = query.is_some();
         self.pending = false;
@@ -96,7 +96,7 @@ impl Search {
         if self
             .worker
             .as_ref()
-            .is_some_and(|worker| worker.request.send((self.revision, request)).is_err())
+            .is_some_and(|worker| worker.request.send((self.revision, request, limit)).is_err())
         {
             self.worker = None;
             self.pending = false;

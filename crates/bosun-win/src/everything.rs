@@ -22,7 +22,6 @@ use windows::{
 const FULL_PATH: u32 = 4;
 const QUERY2W: usize = 18;
 static NEXT_REPLY: AtomicU32 = AtomicU32::new(1);
-pub const LIMIT: u32 = 200;
 
 #[derive(Debug)]
 pub struct Hit {
@@ -76,12 +75,12 @@ fn u32_at(data: &[u8], offset: usize) -> Option<u32> {
     ))
 }
 
-fn parse(data: &[u8]) -> Option<Results> {
+fn parse(data: &[u8], limit: u32) -> Option<Results> {
     let total = u32_at(data, 0)?;
     let count = u32_at(data, 4)? as usize;
     let flags = u32_at(data, 12)?;
     let first_string = 20 + count.checked_mul(8)?;
-    if flags != FULL_PATH || count > LIMIT as usize || first_string > data.len() {
+    if flags != FULL_PATH || count > limit as usize || first_string > data.len() {
         return None;
     }
     let mut hits = Vec::with_capacity(count);
@@ -158,7 +157,8 @@ fn connect() -> Result<HWND, String> {
     Err("Everything 尚未就绪，请稍后再搜索".into())
 }
 
-pub fn search(query: &str) -> Result<Results, String> {
+pub fn search(query: &str, limit: u32) -> Result<Results, String> {
+    let limit = limit.clamp(1, bosun_core::settings::MAX_SEARCH_LIMIT);
     static QUERY: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _query = QUERY
         .lock()
@@ -208,7 +208,7 @@ pub fn search(query: &str) -> Result<Results, String> {
         reply_id,
         0,
         0,
-        LIMIT,
+        limit,
         FULL_PATH,
         1,
     ] {
@@ -247,7 +247,7 @@ pub fn search(query: &str) -> Result<Results, String> {
             }
         }
         if let Some(data) = REPLY.take() {
-            return parse(&data).ok_or_else(|| "Everything 返回了无法读取的查询结果".into());
+            return parse(&data, limit).ok_or_else(|| "Everything 返回了无法读取的查询结果".into());
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -289,10 +289,10 @@ mod tests {
                 .chain(std::iter::once(0))
                 .flat_map(u16::to_le_bytes),
         );
-        let parsed = parse(&payload).unwrap();
+        let parsed = parse(&payload, 1).unwrap();
         assert_eq!(parsed.hits[0].path, path);
         assert!(parsed.hits[0].folder);
         payload.pop();
-        assert!(parse(&payload).is_none());
+        assert!(parse(&payload, 1).is_none());
     }
 }
