@@ -88,3 +88,15 @@ docs/                 ADRs, development notes, and historical plans
 - [Rust rewrite plan](docs/plan-rust-rewrite.md) — original milestones and design
 - [Rust packaging notes](docs/notes-rust-m6.md) — release build and packaging details
 - [Qt handoff](docs/handoff.md) — historical implementation and interaction specs
+
+## License
+
+Bosun is licensed under the **GNU General Public License v3.0 or later** (GPL-3.0-or-later) —
+see [LICENSE](LICENSE) for the full text.
+
+**Commercial licensing.** An additional **commercial license is available from Crequency** for
+use cases that cannot comply with the GPL. Contact Crequency
+(https://github.com/Crequency) to obtain an additional license.
+
+Third-party components remain under their own licenses — see
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
