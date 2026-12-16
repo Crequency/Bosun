@@ -5,6 +5,7 @@
 //!   跨过来的只有普通 RGBA 位图），这样 view 可以独立于平台细节演进；
 //! - 每个面板一个文件；M1a 的文件面板（详情/大图标、选中、框选）在 `file_panel.rs`。
 
+pub mod backdrop;
 pub mod file_icons;
 pub mod file_panel;
 // 控件图标沿用语义名，统一由 GPUI 绘制内嵌矢量图。

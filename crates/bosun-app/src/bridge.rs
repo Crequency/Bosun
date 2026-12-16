@@ -136,6 +136,7 @@ pub enum UiCommand {
     Shot {
         path: PathBuf,
         alpha: bool,
+        settings_window: bool,
         respond: Responder,
     },
     Navigate {
@@ -184,6 +185,7 @@ pub enum UiCommand {
     Key {
         key: String,
         modifier: String,
+        settings_window: bool,
         respond: Responder,
     },
     Sort {
@@ -299,6 +301,7 @@ pub enum UiCommand {
     /// P1：真实按下/松开路径的点击。
     ClickProbe {
         window_relative: bool,
+        settings_window: bool,
         right: bool,
         middle: bool,
         wheel_y: Option<f32>,
@@ -378,6 +381,8 @@ pub enum Request {
         /// 省略时为 false：输出不透明合成图；true 保留 WGC 原始 alpha。
         #[serde(default)]
         alpha: bool,
+        #[serde(default, rename = "settingsWindow")]
+        settings_window: bool,
     },
     Navigate {
         target: String,
@@ -431,6 +436,8 @@ pub enum Request {
         key: String,
         #[serde(default)]
         modifier: String,
+        #[serde(default, rename = "settingsWindow")]
+        settings_window: bool,
     },
     Sort {
         key: String,
@@ -625,6 +632,8 @@ pub enum Request {
         #[serde(default)]
         #[serde(rename = "windowRelative")]
         window_relative: bool,
+        #[serde(default, rename = "settingsWindow")]
+        settings_window: bool,
         #[serde(default)]
         right: bool,
         #[serde(default)]
@@ -827,7 +836,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 commands,
             )
         }
-        Request::Shot { path, alpha } => {
+        Request::Shot { path, alpha, settings_window } => {
             let path = PathBuf::from(path);
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -836,6 +845,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 |respond| UiCommand::Shot {
                     path,
                     alpha,
+                    settings_window,
                     respond,
                 },
                 commands,
@@ -943,7 +953,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 commands,
             )
         }
-        Request::Key { key, modifier } => {
+        Request::Key { key, modifier, settings_window } => {
             if key.trim().is_empty() {
                 return error_json("key is required");
             }
@@ -951,6 +961,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 |respond| UiCommand::Key {
                     key,
                     modifier,
+                    settings_window,
                     respond,
                 },
                 commands,
@@ -1419,6 +1430,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
         }
         Request::ClickProbe {
             window_relative,
+            settings_window,
             right,
             middle,
             wheel_y,
@@ -1431,6 +1443,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
         } => dispatch(
             |respond| UiCommand::ClickProbe {
                 window_relative,
+                settings_window,
                 right,
             middle,
                 wheel_y,
@@ -1713,9 +1726,13 @@ pub async fn pump(
             UiCommand::Shot {
                 path,
                 alpha,
+                settings_window,
                 respond,
             } => {
-                let reply = capture(cx, window, &path, alpha);
+                let reply = match probe_window(cx, window, settings_window) {
+                    Ok(target) => capture(cx, target, &path, alpha),
+                    Err(err) => error_json(err),
+                };
                 let _ = respond.send(reply);
             }
             UiCommand::Navigate { target, respond } => {
@@ -1821,8 +1838,27 @@ pub async fn pump(
             UiCommand::Key {
                 key,
                 modifier,
+                settings_window,
                 respond,
             } => {
+                if settings_window {
+                    let reply = (|| {
+                        let settings = probe_window(cx, window, true)?;
+                        let target = cx.update_window(settings, |view, _, app| {
+                            view.downcast::<bosun_ui::SettingsWindow>().ok()
+                                .and_then(|ui| ui.read(app).dropdown_window_handle())
+                                .unwrap_or(settings)
+                        }).map_err(|err| err.to_string())?;
+                        let stroke = bosun_ui::root::probe_keystroke(&key, &modifier);
+                        cx.update_window(target, |_, window, app| window.dispatch_keystroke(stroke, app))
+                            .map_err(|err| err.to_string())
+                    })();
+                    let _ = respond.send(match reply {
+                        Ok(handled) => result_json(json!({ "handled": handled })),
+                        Err(err) => error_json(err),
+                    });
+                    continue;
+                }
                 let reply = match run_root(cx, window, |root, window, cx| {
                     root.probe_key(&key, &modifier, window, cx)
                 }) {
@@ -2102,6 +2138,7 @@ pub async fn pump(
             }
             UiCommand::ClickProbe {
                 window_relative,
+                settings_window,
                 right,
             middle,
                 wheel_y,
@@ -2113,9 +2150,16 @@ pub async fn pump(
                 shift,
                 respond,
             } => {
-                if window_relative {
+                if window_relative || settings_window {
+                    let target = match probe_window(cx, window, settings_window) {
+                        Ok(target) => target,
+                        Err(err) => {
+                            let _ = respond.send(error_json(err));
+                            continue;
+                        }
+                    };
                     // 直接交给 GPUI 做命中测试，验证浮层遮挡，不移动系统鼠标。
-                    let reply = cx.update_window(window, |_, window, app| {
+                    let reply = cx.update_window(target, |_, window, app| {
                         use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point, px};
                         let position = point(px(x), px(y));
                         let button = if middle { MouseButton::Middle } else if right { MouseButton::Right } else { MouseButton::Left };
@@ -2276,6 +2320,15 @@ pub async fn pump(
 ///
 /// 三层错误都收敛成 String：窗口没了 / 视图类型不对 / 业务错误，
 /// 调用方只需要把它原样作为 {"ok":false,"error":...} 回给探针。
+fn probe_window(cx: &mut AsyncApp, main: AnyWindowHandle, settings: bool) -> Result<AnyWindowHandle, String> {
+    if settings {
+        run_root(cx, main, |root, _, _| root.settings_window_handle())?
+            .ok_or_else(|| "设置窗口未打开".to_string())
+    } else {
+        Ok(main)
+    }
+}
+
 fn run_root<R>(
     cx: &mut AsyncApp,
     window: AnyWindowHandle,
@@ -2445,31 +2498,6 @@ fn context_menu_command(
     }
 }
 
-/// GPUI 的 Blurred 使用 ACCENT_POLICY，Mica 使用 DWM，两种设置互不清除。
-/// 先关闭旧效果再开启新材质，避免亚克力遮住系统云母。
-fn switch_backdrop(window: &Window, hwnd: isize, requested: Backdrop) -> Backdrop {
-    use gpui::WindowBackgroundAppearance as Background;
-    use bosun_win::mica;
-    window.set_background_appearance(Background::Opaque);
-    mica::reset(hwnd);
-    match requested {
-        Backdrop::Solid => Backdrop::Solid,
-        Backdrop::Acrylic => {
-            window.set_background_appearance(Background::Blurred);
-            Backdrop::Acrylic
-        }
-        Backdrop::Mica if mica::enable_mica(hwnd) => {
-            window.set_background_appearance(Background::MicaBackdrop);
-            Backdrop::Mica
-        }
-        Backdrop::Mica => {
-            // 不回退到亚克力，避免意外显示窗口背后的其他内容。
-            mica::reset(hwnd);
-            Backdrop::Solid
-        }
-    }
-}
-
 fn observe_environment(
     cx: &mut AsyncApp,
     handle: AnyWindowHandle,
@@ -2480,14 +2508,21 @@ fn observe_environment(
         let hwnd = hwnd_of(window)?;
         let mut previous = None;
         let mut apply = move |root: Entity<RootView>, window: &mut Window, app: &mut gpui::App| {
-            let settings = root.read(app).settings();
+            let view = root.read(app);
+            let settings = view.settings();
+            let dark = view.dark_for_window(window);
             let requested = Backdrop::requested(settings);
-            let tint = settings.get("appearance.wallpaperTint").and_then(Value::as_bool) != Some(false);
-            let next = (requested, tint);
+            let profile = settings.backdrop_profile(dark);
+            let tint = settings.bool_value(profile.wallpaper_tint);
+            let opacity_offset = settings.int_value(profile.panel_opacity_offset);
+            let next = (requested, dark, tint, opacity_offset);
             if previous == Some(next) {
                 return;
             }
-            let material_changed = previous.map(|(old, _)| old) != Some(requested);
+            let material_changed = previous.map(|(old, _, _, _)| old) != Some(requested);
+            if previous.map(|(_, old, _, _)| old) != Some(dark) {
+                bosun_win::mica::set_dark(hwnd, dark);
+            }
             previous = Some(next);
             let alpha = if tint {
                 runtime.wallpaper()
@@ -2496,15 +2531,17 @@ fn observe_environment(
             } else {
                 None
             };
-            bosun_ui::theme::set_surface_alpha(alpha.unwrap_or(bosun_win::wallpaper::ALPHA_UNKNOWN));
+            let alpha = alpha.unwrap_or(bosun_win::wallpaper::ALPHA_UNKNOWN);
+            bosun_ui::theme::set_surface_alpha(alpha + opacity_offset as f32 / 100.0);
             runtime.set_wallpaper_tint(tint);
             if material_changed {
-                let actual = switch_backdrop(window, hwnd, requested);
+                let actual = requested.apply(window, hwnd);
                 runtime.set_backdrop(requested, actual);
                 runtime.set_window_style(bosun_win::window_chrome::style_snapshot(hwnd).map(style_json));
-                root.update(app, |root, cx| root.set_material(actual != Backdrop::Solid, cx));
+                root.update(app, |root, cx| root.set_material(actual, cx));
             }
             window.refresh();
+            app.refresh_windows();
         };
         apply(root.clone(), window, app);
         Some(window.observe(&root, app, apply))

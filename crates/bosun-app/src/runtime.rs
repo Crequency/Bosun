@@ -36,32 +36,7 @@ pub struct RectLogical {
     pub maximized: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Backdrop {
-    Solid,
-    Acrylic,
-    Mica,
-}
-
-impl Backdrop {
-    pub fn requested(settings: &bosun_core::Settings) -> Self {
-        if settings.get("appearance.mica").and_then(Value::as_bool) == Some(false) {
-            Self::Solid
-        } else if settings.get("appearance.backdrop").and_then(Value::as_str) == Some("mica") {
-            Self::Mica
-        } else {
-            Self::Acrylic
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Solid => "solid",
-            Self::Acrylic => "acrylic",
-            Self::Mica => "mica",
-        }
-    }
-}
+pub(crate) use bosun_ui::backdrop::Backdrop;
 
 pub struct RuntimeState {
     data_dir: String,

@@ -478,7 +478,7 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
                         }
                         return;
                     }
-                    match root.palette_run_at(index, cx) {
+                    match root.palette_run_at(index, window, cx) {
                         Ok(_) if root.palette.is_none() => root.focus_active_list(window, cx),
                         Err(err) => root.show_toast(err, crate::status_bar::ToastKind::Error, cx),
                         _ => {}
@@ -697,7 +697,7 @@ pub fn key_down(
             }
             let index = palette.selected;
             root.palette = Some(palette);
-            if let Err(err) = root.palette_run_at(index, cx) {
+            if let Err(err) = root.palette_run_at(index, window, cx) {
                 root.show_toast(err, crate::status_bar::ToastKind::Error, cx);
             }
             // 执行完一般会收起面板：焦点要还给列表，否则接下来的按键没有落点。

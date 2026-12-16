@@ -1,5 +1,7 @@
 //! 先显示常用命令，再异步补入 Windows Shell 菜单项。
 use super::{MenuRequest, MenuTarget, RootView};
+use bosun_core::settings::{BACKGROUND_MENU_PINS, DRIVE_MENU_PINS, ITEM_MENU_PINS, THIS_PC_MENU_PINS};
+use bosun_core::Settings;
 use bosun_win::context_menu::{CMD_FIRST, CMD_LAST, MenuItem, MenuSource, MenuWorker, shell_text};
 use bosun_win::drives::{DriveInfo, DriveKind, DriveState};
 use std::{
@@ -12,10 +14,11 @@ use std::{
 };
 
 static MENU_ID: AtomicU64 = AtomicU64::new(0);
-use crate::{icon_font::icon, theme};
+use crate::{backdrop::Backdrop, icon_font::icon, theme};
 use gpui::{
-    AnyElement, ClickEvent, Context, Modifiers, MouseButton, MouseUpEvent, Pixels, Point, Window,
-    div, prelude::*, px,
+    AnyElement, AnyWindowHandle, Bounds, ClickEvent, Context, DisplayId, FocusHandle, KeyDownEvent, Modifiers,
+    Pixels, Point, WeakEntity, Window, WindowBounds, WindowKind, WindowOptions, div, point,
+    prelude::*, px, size,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -45,10 +48,40 @@ enum Action {
 }
 use Action::*;
 
+impl Action {
+    fn key(self) -> &'static str {
+        match self {
+            Cut => "cut",
+            Copy => "copy",
+            Rename => "rename",
+            Share => "share",
+            Delete => "delete",
+            Open => "open",
+            Path => "path",
+            Properties => "properties",
+            More => "more",
+            NewFolder => "newFolder",
+            Refresh => "refresh",
+            Paste => "paste",
+            SelectAll => "selectAll",
+            OpenTab => "openTab",
+            OpenWindow => "openWindow",
+            BitLocker => "bitLocker",
+            Format => "format",
+            Disconnect => "disconnect",
+            Eject => "eject",
+            PinQuick => "pinQuick",
+            PinStart => "pinStart",
+            MapNetworkDrive => "mapNetworkDrive",
+        }
+    }
+}
+
 type Command = (Action, &'static str, &'static str, &'static str);
 const FILE: &[Command] = &[
     (Cut, "cut", "剪切", ""),
     (Copy, "copy", "复制", ""),
+    (Paste, "paste", "粘贴", ""),
     (Rename, "rename", "重命名", ""),
     (Share, "share", "分享", ""),
     (Delete, "delete", "删除", ""),
@@ -97,6 +130,31 @@ fn drive_commands(kind: DriveKind) -> Vec<Command> {
     commands
 }
 
+pub(crate) fn pin_choices(key: &str) -> Vec<(&'static str, &'static str)> {
+    let mut commands = match key {
+        ITEM_MENU_PINS => FILE.to_vec(),
+        BACKGROUND_MENU_PINS => BACKGROUND.to_vec(),
+        THIS_PC_MENU_PINS => THIS_PC_BACKGROUND.to_vec(),
+        DRIVE_MENU_PINS => {
+            let mut drives = drive_commands(DriveKind::Removable);
+            drives.extend(drive_commands(DriveKind::Remote));
+            drives
+        }
+        _ => return Vec::new(),
+    };
+    let mut seen = HashSet::new();
+    commands.retain(|(action, ..)| seen.insert(action.key()));
+    commands.into_iter().map(|(action, _, label, _)| (action.key(), label)).collect()
+}
+
+fn configured_commands(settings: &Settings, key: &str, mut commands: Vec<Command>) -> (Vec<Command>, usize) {
+    let pins = settings.choices_value(key);
+    let pinned = |(action, ..): &Command| pins.iter().any(|key| key == action.key());
+    commands.sort_by_key(|command| !pinned(command));
+    let count = commands.iter().take_while(|command| pinned(command)).count();
+    (commands, count)
+}
+
 type PendingMenu = (
     Vec<u32>,
     Result<Receiver<Result<Vec<MenuItem>, String>>, String>,
@@ -136,10 +194,12 @@ pub(crate) struct FileMenu {
     pid: String,
     request: Option<MenuRequest>,
     at: Point<Pixels>,
-    opens_above: bool,
+    popup_id: u64,
+    popup_started: bool,
     drive: Option<DriveInfo>,
-    drive_commands: Vec<Command>,
-    drive_can_paste: bool,
+    commands: Vec<Command>,
+    pinned: usize,
+    can_paste: bool,
     screen: Option<(i32, i32)>,
     cursor: Option<usize>,
     token: u64,
@@ -152,20 +212,21 @@ pub(crate) struct FileMenu {
 }
 
 impl FileMenu {
+    fn status(&self) -> Option<&str> {
+        self.error.as_deref()
+            .or(self.loading.then_some("正在加载 Windows 菜单…"))
+            .or_else(|| {
+                (!self.at_root() && self.shell.is_empty()).then_some("请在 Windows 原生菜单中查看此子菜单")
+            })
+    }
+
     fn layout(&self) -> (&[Command], usize) {
-        if self.drive.is_some() {
-            return (&self.drive_commands, 3);
-        }
-        match self.request.as_ref().map(|request| &request.target) {
-            Some(MenuTarget::Selection(_)) => (FILE, 5),
-            Some(MenuTarget::Background(_)) => (BACKGROUND, 3),
-            None => (THIS_PC_BACKGROUND, 0),
-        }
+        (&self.commands, self.pinned)
     }
     fn enabled(&self, action: Action) -> bool {
+        if action == Paste { return self.can_paste; }
         if let Some(drive) = &self.drive {
             return match action {
-                Paste => self.drive_can_paste,
                 Rename => drive.state == DriveState::Ready,
                 Format => matches!(drive.kind, DriveKind::Fixed | DriveKind::Removable) && drive.state == DriveState::Ready,
                 Disconnect => drive.kind == DriveKind::Remote,
@@ -223,6 +284,8 @@ impl FileMenu {
             "branch": self.parents.iter().map(|parent| &parent.title).collect::<Vec<_>>(),
             "drive": self.drive.as_ref().map(|drive| drive.kind.as_str()),
             "thisPcBackground": self.request.is_none(),
+            "pinned": self.at_root().then(|| self.commands[..self.pinned].iter().map(|command| command.0.key()).collect::<Vec<_>>()),
+            "builtinRows": self.at_root().then(|| self.commands[self.pinned..].iter().map(|command| command.0.key()).collect::<Vec<_>>()),
             "commands": (self.drive.is_some() || self.request.is_none()).then(|| self.layout().0.iter().map(|&(action, _, label, _)| {
                 serde_json::json!({"label": label, "enabled": self.enabled(action)})
             }).collect::<Vec<_>>()),
@@ -278,6 +341,79 @@ impl FileMenu {
 }
 
 impl RootView {
+    pub(crate) fn sync_file_menu_popup(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.file_menu.as_mut().filter(|menu| !menu.popup_started) else { return };
+        let owner_hwnd = bosun_win::host_window::hwnd_of(window);
+        let main_scale = window.scale_factor();
+        let monitor = owner_hwnd.and_then(|hwnd| bosun_win::host_window::popup_monitor(
+            hwnd, (f32::from(menu.at.x) * main_scale).round() as i32,
+            (f32::from(menu.at.y) * main_scale).round() as i32,
+        ).ok());
+        let display = monitor.and_then(|(id, ..)| cx.find_display(DisplayId::new(id)))
+            .or_else(|| window.display(cx));
+        let Some(display) = display else {
+            self.file_menu = None;
+            return;
+        };
+        menu.popup_started = true;
+        let popup_id = menu.popup_id;
+        let (anchor, scale) = monitor.filter(|(id, ..)| DisplayId::new(*id) == display.id())
+            .map_or((window.bounds().origin + menu.at, main_scale), |(_, x, y, scale)| {
+                (point(px(x as f32 / scale), px(y as f32 / scale)), scale)
+            });
+        let work = display.visible_bounds();
+        let click_y = anchor.y - work.top();
+        let placement = MenuPlacement {
+            anchor,
+            work,
+            scale,
+            // Shell 行到达后只沿同一方向增长，不从指针下方跳到上方。
+            opens_above: click_y > work.size.height / 2. && click_y + px(614.) > work.size.height,
+        };
+        let initial = placement.layout(menu).bounds;
+        let root = cx.entity();
+        let owner = window.window_handle();
+        let task = cx.open_window(WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(initial)),
+            display_id: Some(display.id()),
+            titlebar: None,
+            kind: WindowKind::PopUp,
+            is_resizable: false,
+            is_minimizable: false,
+            ..Default::default()
+        }, move |window, cx| {
+            if let (Some(popup), Some(owner)) = (bosun_win::host_window::hwnd_of(window), owner_hwnd) {
+                bosun_win::host_window::set_popup_owner(popup, owner);
+            }
+            cx.new(|cx| {
+                cx.observe(&root, |_: &mut FileMenuPopup, _, cx| cx.notify()).detach();
+                cx.observe_release_in(&root, window, |_, _, window, _| window.remove_window()).detach();
+                cx.observe_window_activation(window, |popup, window, cx| {
+                    if !window.is_window_active() { popup.dismiss(window, cx); }
+                }).detach();
+                FileMenuPopup {
+                    root: root.downgrade(),
+                    owner,
+                    popup_id,
+                    placement,
+                    placed: initial,
+                    backdrop: None,
+                    focus: cx.focus_handle(),
+                }
+            })
+        });
+        cx.spawn(async move |root, cx| {
+            if let Err(error) = task.await {
+                let _ = root.update(cx, |root, cx| {
+                    if root.file_menu.as_ref().is_some_and(|menu| menu.popup_id == popup_id) {
+                        root.file_menu = None;
+                        root.show_toast(error.to_string(), crate::status_bar::ToastKind::Error, cx);
+                    }
+                });
+            }
+        }).detach();
+    }
+
     pub(crate) fn show_file_menu(
         &mut self,
         pid: &str,
@@ -370,17 +506,21 @@ impl RootView {
         self.begin_pointer_gesture();
         self.activate_pane(pid, cx);
         self.panel_mut_for(pid).selected_drive = None;
+        let token = MENU_ID.fetch_add(1, Ordering::Relaxed);
+        let (commands, pinned) = configured_commands(self.settings(), THIS_PC_MENU_PINS, THIS_PC_BACKGROUND.to_vec());
         self.file_menu = Some(FileMenu {
             pid: pid.into(),
             request: None,
             at,
-            opens_above: f32::from(at.y) > self.geometry.height as f32 / 2.0,
+            popup_id: token,
+            popup_started: false,
             drive: None,
-            drive_commands: Vec::new(),
-            drive_can_paste: false,
+            commands,
+            pinned,
+            can_paste: false,
             screen: None,
             cursor: None,
-            token: MENU_ID.fetch_add(1, Ordering::Relaxed),
+            token,
             worker: None,
             shell: Vec::new(),
             parents: Vec::new(),
@@ -397,14 +537,18 @@ impl RootView {
     ) {
         let token = MENU_ID.fetch_add(1, Ordering::Relaxed);
         let worker = MenuWorker::start(source);
-        let drive_commands = drive.as_ref().map(|drive| drive_commands(drive.kind)).unwrap_or_default();
-        let drive_can_paste = drive.as_ref().is_some_and(|drive| {
-            drive.state == DriveState::Ready && bosun_win::clipboard::has_files()
-        });
+        let (key, commands) = match (&drive, &request.target) {
+            (Some(drive), _) => (DRIVE_MENU_PINS, drive_commands(drive.kind)),
+            (None, MenuTarget::Selection(_)) => (ITEM_MENU_PINS, FILE.to_vec()),
+            (None, MenuTarget::Background(_)) => (BACKGROUND_MENU_PINS, BACKGROUND.to_vec()),
+        };
+        let (commands, pinned) = configured_commands(self.settings(), key, commands);
+        let can_paste = drive.as_ref().is_none_or(|drive| drive.state == DriveState::Ready)
+            && bosun_win::clipboard::has_files();
         self.file_menu = Some(FileMenu {
             pid: pid.into(), request: Some(request), at, screen, cursor: None, token,
-            opens_above: f32::from(at.y) > self.geometry.height as f32 / 2.0,
-            drive, drive_commands, drive_can_paste,
+            popup_id: token, popup_started: false,
+            drive, commands, pinned, can_paste,
             worker: worker.as_ref().ok().map(|(worker, _)| worker.clone()),
             shell: Vec::new(), parents: Vec::new(), loading: worker.is_ok(),
             error: worker.as_ref().err().cloned(), scroll: gpui::ScrollHandle::new(),
@@ -701,13 +845,26 @@ impl RootView {
                 Ok(())
             }
             NewFolder => panel.create_folder_here(cx).map(|_| ()),
+            Paste => {
+                // 单个目录上的粘贴以该目录为目标；文件和多选沿用当前目录。
+                if let MenuTarget::Selection(paths) = &request.target {
+                    if paths.len() == 1 && panel.model.selected_rows(1).first()
+                        .and_then(|&row| panel.model.entry_at(row)).is_some_and(|entry| entry.is_dir())
+                    {
+                        panel.paste_into(paths[0].clone(), cx).map(|_| ())
+                    } else {
+                        panel.paste_here(cx).map(|_| ())
+                    }
+                } else {
+                    panel.paste_here(cx).map(|_| ())
+                }
+            }
             _ => {
                 let (key, control) = match action {
                     Cut => ("x", true),
                     Copy => ("c", true),
                     Rename => ("f2", false),
                     Delete => ("delete", false),
-                    Paste => ("v", true),
                     Refresh => ("f5", false),
                     SelectAll => ("a", true),
                     _ => unreachable!(),
@@ -815,7 +972,7 @@ fn shell_rows(items: Vec<MenuItem>, path: &[u32], target: Option<&MenuTarget>) -
     for mut item in items {
         divider |= item.separator_before;
         let (label, shortcut) = shell_text(&item.text);
-        if label.is_empty() || target.is_some_and(|target| is_pinned_shell_item(&label, target)) {
+        if label.is_empty() || target.is_some_and(|target| is_builtin_shell_item(&label, target)) {
             continue;
         }
         let bitmap = item.bitmap.take().as_ref().map(crate::icons::render_image);
@@ -1106,7 +1263,7 @@ fn shell_icon(label: &str, submenu: bool) -> &'static str {
     }
 }
 
-fn is_pinned_shell_item(label: &str, target: &MenuTarget) -> bool {
+fn is_builtin_shell_item(label: &str, target: &MenuTarget) -> bool {
     let label = label.to_ascii_lowercase();
     match target {
         MenuTarget::Selection(_) => matches!(
@@ -1114,6 +1271,7 @@ fn is_pinned_shell_item(label: &str, target: &MenuTarget) -> bool {
             "open"
                 | "cut"
                 | "copy"
+                | "paste"
                 | "rename"
                 | "copy as path"
                 | "复制文件地址"
@@ -1125,6 +1283,7 @@ fn is_pinned_shell_item(label: &str, target: &MenuTarget) -> bool {
                 | "打开"
                 | "剪切"
                 | "复制"
+                | "粘贴"
                 | "重命名"
                 | "删除"
                 | "分享"
@@ -1132,6 +1291,7 @@ fn is_pinned_shell_item(label: &str, target: &MenuTarget) -> bool {
                 | "開啟"
                 | "剪下"
                 | "複製"
+                | "貼上"
                 | "重新命名"
                 | "刪除"
                 | "內容"
@@ -1176,6 +1336,154 @@ fn vertical_bounds(click: f32, viewport: f32, opens_above: bool, fixed: f32, row
     (if opens_above { edge - fixed - scroll } else { edge }, scroll)
 }
 
+struct MenuPlacement {
+    anchor: Point<Pixels>,
+    work: Bounds<Pixels>,
+    scale: f32,
+    opens_above: bool,
+}
+
+struct MenuLayout {
+    bounds: Bounds<Pixels>,
+    rows_height: f32,
+    scroll_height: f32,
+    columns: usize,
+    header_height: f32,
+    header_separator: bool,
+}
+
+impl MenuPlacement {
+    fn layout(&self, menu: &FileMenu) -> MenuLayout {
+        let available = self.work.size;
+        let click = self.anchor - self.work.origin;
+        let (commands, pinned) = menu.layout();
+        let builtin_rows = if menu.at_root() { commands.len() - pinned } else { 0 };
+        let shell = if menu.drive.is_some() { &menu.shell[..0] } else { &menu.shell[..] };
+        let rows_height = ROW_HEIGHT * (builtin_rows + shell.len() + usize::from(menu.status().is_some())) as f32
+            + GROUP_GAP * shell.iter().filter(|row| row.divider).count() as f32;
+        let width: f32 = if menu.drive.is_some() || menu.request.is_none() { 258. } else { 340. };
+        let width = width.min((f32::from(available.width) - 12.).max(1.));
+        let columns = (((width - 14.) / 54.) as usize).clamp(1, 6);
+        let header_height = if !menu.at_root() {
+            34.
+        } else if pinned == 0 {
+            0.
+        } else {
+            6. + 51. * pinned.div_ceil(columns) as f32
+        };
+        let native = menu.request.is_some();
+        let header_separator = header_height > 0. && (rows_height > 0. || native);
+        let fixed = 14. + header_height
+            + if header_separator { GROUP_GAP } else { 0. }
+            + if native { GROUP_GAP + ROW_HEIGHT } else { 0. };
+        let (top, scroll_height) = vertical_bounds(
+            click.y.into(), available.height.into(), self.opens_above, fixed, rows_height,
+        );
+        let left = anchor(click.x.into(), width, available.width.into());
+        MenuLayout {
+            bounds: Bounds::new(self.work.origin + point(px(left), px(top)), size(px(width), px(fixed + scroll_height))),
+            rows_height,
+            scroll_height,
+            columns,
+            header_height,
+            header_separator,
+        }
+    }
+}
+
+struct FileMenuPopup {
+    root: WeakEntity<RootView>,
+    owner: AnyWindowHandle,
+    popup_id: u64,
+    placement: MenuPlacement,
+    placed: Bounds<Pixels>,
+    backdrop: Option<(Backdrop, Backdrop, bool)>,
+    focus: FocusHandle,
+}
+
+impl FileMenuPopup {
+    fn dismiss(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.root.update(cx, |root, cx| {
+            if root.file_menu.as_ref().is_some_and(|menu| menu.popup_id == self.popup_id) {
+                root.file_menu = None;
+                cx.notify();
+            }
+        });
+        window.remove_window();
+    }
+
+    fn resize(&mut self, bounds: Bounds<Pixels>, window: &Window, cx: &Context<Self>) {
+        if self.placed == bounds { return; }
+        self.placed = bounds;
+        let Some(hwnd) = bosun_win::host_window::hwnd_of(window) else { return };
+        let scale = self.placement.scale;
+        let to_px = |p: Pixels| (f32::from(p) * scale).round() as i32;
+        let (x, y) = (to_px(bounds.origin.x), to_px(bounds.origin.y));
+        let (width, height) = (to_px(bounds.size.width), to_px(bounds.size.height));
+        cx.foreground_executor().spawn(async move {
+            let _ = bosun_win::host_window::place_popup(hwnd, x, y, width, height);
+        }).detach();
+    }
+}
+
+impl Render for FileMenuPopup {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(root) = self.root.upgrade() else {
+            window.remove_window();
+            return div().into_any_element();
+        };
+        let view = root.read(cx);
+        let Some(menu) = view.file_menu.as_ref().filter(|menu| menu.popup_id == self.popup_id) else {
+            window.remove_window();
+            return div().into_any_element();
+        };
+        let layout = self.placement.layout(menu);
+        let source = view.backdrop;
+        let dark = theme::is_dark();
+        if !self.backdrop.is_some_and(|(old, _, old_dark)| old == source && old_dark == dark) {
+            if let Some(hwnd) = bosun_win::host_window::hwnd_of(window) {
+                bosun_win::mica::set_dark(hwnd, dark);
+                self.backdrop = Some((source, source.apply(window, hwnd), dark));
+            }
+        }
+        let actual = self.backdrop.map_or(Backdrop::Solid, |(_, actual, _)| actual);
+        let strength = actual.strength(view.settings());
+        self.resize(layout.bounds, window, cx);
+        if window.focused(cx).is_none() { window.focus(&self.focus, cx); }
+        let owner = self.owner;
+        let popup_id = self.popup_id;
+        let content = root.update(cx, |root, cx| render(root, &layout, owner, actual, strength, cx));
+        div().id("file-menu-popup").size_full().track_focus(&self.focus)
+            .on_key_down(cx.listener(move |popup, event: &KeyDownEvent, _, cx| {
+                let key = event.keystroke.key.clone();
+                let _ = popup.root.update(cx, |_, cx| {
+                    on_menu_owner(owner, popup_id, cx, move |root, window, cx| root.menu_key(&key, window, cx));
+                });
+                cx.stop_propagation();
+            }))
+            .child(content)
+            .into_any_element()
+    }
+}
+
+fn on_menu_owner(
+    owner: AnyWindowHandle,
+    popup_id: u64,
+    cx: &mut Context<RootView>,
+    action: impl FnOnce(&mut RootView, &mut Window, &mut Context<RootView>) + 'static,
+) {
+    let root = cx.weak_entity();
+    cx.defer(move |app| {
+        let _ = app.update_window(owner, |_, window, app| {
+            let _ = root.update(app, |root, cx| {
+                if root.file_menu.as_ref().is_some_and(|menu| menu.popup_id == popup_id) {
+                    action(root, window, cx);
+                }
+            });
+        });
+    });
+}
+
 fn separator() -> impl IntoElement {
     div()
         .h(px(GROUP_GAP))
@@ -1185,8 +1493,12 @@ fn separator() -> impl IntoElement {
         .child(div().h(px(1.)).w_full().bg(theme::divider()))
 }
 
-pub(crate) fn render(root: &RootView, w: f32, h: f32, cx: &mut Context<RootView>) -> AnyElement {
+fn render(
+    root: &RootView, layout: &MenuLayout, owner: AnyWindowHandle, material: Backdrop, strength: f32,
+    cx: &mut Context<RootView>,
+) -> AnyElement {
     let menu = root.file_menu.as_ref().unwrap();
+    let popup_id = menu.popup_id;
     let (builtin, pinned) = menu.layout();
     let at_root = menu.at_root();
     let (commands, top) = if at_root {
@@ -1195,24 +1507,13 @@ pub(crate) fn render(root: &RootView, w: f32, h: f32, cx: &mut Context<RootView>
         (&builtin[..0], 0)
     };
     let has_native = menu.request.is_some();
-    let width = (if menu.drive.is_some() || !has_native { 258_f32 } else { 340_f32 }).min((w - 12.).max(1.));
     let shell_rows = if menu.drive.is_some() { &menu.shell[..0] } else { &menu.shell[..] };
-    let status = menu
-        .error
-        .as_deref()
-        .or(menu.loading.then_some("正在加载 Windows 菜单…"))
-        .or_else(|| {
-            (!at_root && menu.shell.is_empty()).then_some("请在 Windows 原生菜单中查看此子菜单")
-        });
-    let header_height = if at_root { 57. } else { 34. };
-    let fixed_height = if has_native { header_height + 2. * GROUP_GAP + ROW_HEIGHT + 14. } else { 14. };
-    let rows_height = ROW_HEIGHT
-        * (commands.len() - top + shell_rows.len() + usize::from(status.is_some())) as f32
-        + GROUP_GAP * shell_rows.iter().filter(|row| row.divider).count() as f32;
-    let (menu_top, scroll_height) =
-        vertical_bounds(menu.at.y.into(), h, menu.opens_above, fixed_height, rows_height);
+    let status = menu.status();
+    let header_height = layout.header_height;
+    let rows_height = layout.rows_height;
+    let scroll_height = layout.scroll_height;
     let scrollable = rows_height > scroll_height;
-    let mut strip = div().flex().items_center().h(px(header_height)).gap(px(2.));
+    let mut pinned_items = Vec::with_capacity(top);
     let mut rows = Vec::new();
     for (index, &(action, glyph, label, hint)) in commands.iter().enumerate() {
         let label = match action {
@@ -1244,15 +1545,21 @@ pub(crate) fn render(root: &RootView, w: f32, h: f32, cx: &mut Context<RootView>
             item = item
                 .cursor_pointer()
                 .hover(|s| s.bg(theme::hover_background()))
-                .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
-                    root.choose_menu(action, window, cx)
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    on_menu_owner(owner, popup_id, cx, move |root, window, cx| root.choose_menu(action, window, cx));
                 }));
         }
         if index < top {
-            if index > 0 && menu.drive.is_some() {
-                strip = strip.child(div().w(px(1.)).h(px(34.)).bg(theme::divider()));
-            }
-            strip = strip.child(
+            let short_label = match action {
+                OpenTab => "新标签页",
+                OpenWindow => "新窗口",
+                BitLocker => "BitLocker",
+                PinQuick => "快速访问",
+                PinStart => "开始菜单",
+                MapNetworkDrive => "网络驱动器",
+                _ => &label,
+            };
+            pinned_items.push(
                 item.flex_col()
                     .justify_center()
                     .flex_1()
@@ -1261,7 +1568,10 @@ pub(crate) fn render(root: &RootView, w: f32, h: f32, cx: &mut Context<RootView>
                     .gap(px(3.))
                     .text_size(px(12.))
                     .child(icon(glyph, 17., ink))
-                    .child(label),
+                    .child(div().max_w_full().overflow_hidden().whitespace_nowrap().text_ellipsis()
+                        .child(short_label.to_owned()))
+                    .tooltip(crate::file_panel::toolbar_tip(label))
+                    .into_any_element(),
             );
         } else {
             rows.push(
@@ -1362,8 +1672,8 @@ pub(crate) fn render(root: &RootView, w: f32, h: f32, cx: &mut Context<RootView>
             row = row
                 .cursor_pointer()
                 .hover(|s| s.bg(theme::hover_background()))
-                .on_click(cx.listener(move |root, _: &ClickEvent, window, cx| {
-                    root.choose_shell(index, window, cx)
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    on_menu_owner(owner, popup_id, cx, move |root, window, cx| root.choose_shell(index, window, cx));
                 }));
         }
         if shell.label.chars().count() > 25 || shell.shortcut.chars().count() > 14 {
@@ -1397,10 +1707,18 @@ pub(crate) fn render(root: &RootView, w: f32, h: f32, cx: &mut Context<RootView>
             .into_any_element()
     }));
 
-    let header = if at_root {
-        strip.into_any_element()
+    let header = if at_root && top == 0 {
+        None
+    } else if at_root {
+        let columns = layout.columns;
+        let mut items = pinned_items.into_iter();
+        Some(div().h(px(header_height)).flex().flex_col().children(
+            (0..top.div_ceil(columns)).map(|_| {
+                div().flex().items_center().gap(px(2.)).children(items.by_ref().take(columns))
+            })
+        ).into_any_element())
     } else {
-        div()
+        Some(div()
             .h(px(header_height))
             .px(px(4.))
             .flex()
@@ -1435,7 +1753,7 @@ pub(crate) fn render(root: &RootView, w: f32, h: f32, cx: &mut Context<RootView>
                             .unwrap_or_default(),
                     ),
             )
-            .into_any_element()
+            .into_any_element())
     };
     let native = div()
         .id("shell-menu-native")
@@ -1460,9 +1778,9 @@ pub(crate) fn render(root: &RootView, w: f32, h: f32, cx: &mut Context<RootView>
                 .text_color(theme::text_tertiary())
                 .child("Shift + 右键"),
         )
-        .on_click(
-            cx.listener(|root, _: &ClickEvent, window, cx| root.choose_menu(More, window, cx)),
-        );
+        .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+            on_menu_owner(owner, popup_id, cx, |root, window, cx| root.choose_menu(More, window, cx));
+        }));
 
     let mut scroll_area = div()
         .id("file-menu-scroll")
@@ -1496,48 +1814,24 @@ pub(crate) fn render(root: &RootView, w: f32, h: f32, cx: &mut Context<RootView>
     };
     let scroll_view = div().relative().child(scroll_area).children(thumb);
 
-    let mut backdrop = div().id("menu-shield").absolute().size_full().occlude();
-    for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
-        backdrop = backdrop.on_mouse_up(
-            button,
-            cx.listener(|root, _: &MouseUpEvent, _, cx| {
-                root.file_menu = None;
-                cx.stop_propagation();
-                cx.notify();
-            }),
-        );
-    }
     div()
-        .absolute()
-        .top(px(0.))
-        .left(px(0.))
+        .id("file-menu")
         .size_full()
-        .child(backdrop)
-        .child(
-            div()
-                .id("file-menu")
-                .absolute()
-                .occlude()
-                .left(px(anchor(menu.at.x.into(), width, w)))
-                .top(px(menu_top))
-                .w(px(width))
-                .rounded(px(9.))
-                .shadow_lg()
-                .border_1()
-                .border_color(theme::settings_panel_border())
-                .bg(theme::palette_card())
-                .p(px(6.))
-                .flex()
-                .flex_col()
-                .font_family("Segoe UI")
-                .text_size(px(13.))
-                .text_color(theme::text_primary())
-                .children(has_native.then_some(header))
-                .children(has_native.then(separator))
-                .child(scroll_view)
-                .children(has_native.then(separator))
-                .children(has_native.then_some(native)),
-        )
+        .rounded(px(9.))
+        .border_1()
+        .border_color(theme::settings_panel_border())
+        .bg(theme::popup_background(material, strength))
+        .p(px(6.))
+        .flex()
+        .flex_col()
+        .font_family("Segoe UI")
+        .text_size(px(13.))
+        .text_color(theme::text_primary())
+        .children(header)
+        .children(layout.header_separator.then(separator))
+        .child(scroll_view)
+        .children(has_native.then(separator))
+        .children(has_native.then_some(native))
         .into_any_element()
 }
 
@@ -1709,14 +2003,33 @@ mod tests {
     }
 
     #[test]
+    fn paste_is_pinned_by_default_and_remains_available_when_unpinned() {
+        let mut settings = Settings::defaults();
+        let (items, pinned) = configured_commands(&settings, ITEM_MENU_PINS, FILE.to_vec());
+        assert!(items[..pinned].iter().any(|item| item.0 == Paste));
+        let (background, pinned) = configured_commands(&settings, BACKGROUND_MENU_PINS, BACKGROUND.to_vec());
+        assert_eq!(background[..pinned][0].0, Paste);
+
+        settings.set_clamped(ITEM_MENU_PINS, serde_json::json!(["properties"])).unwrap();
+        let (items, pinned) = configured_commands(&settings, ITEM_MENU_PINS, FILE.to_vec());
+        assert_eq!(pinned, 1);
+        assert_eq!(items[0].0, Properties);
+        assert!(items[pinned..].iter().any(|item| item.0 == Paste));
+        assert_eq!(items.len(), FILE.len());
+    }
+
+    #[test]
     fn multi_selection_skips_single_item_commands() {
+        let (commands, pinned) = configured_commands(&Settings::defaults(), ITEM_MENU_PINS, FILE.to_vec());
         let mut menu = FileMenu {
             pid: "left".into(),
             at: Default::default(),
-            opens_above: false,
+            popup_id: 0,
+            popup_started: false,
             drive: None,
-            drive_commands: Vec::new(),
-            drive_can_paste: false,
+            commands,
+            pinned,
+            can_paste: false,
             request: Some(MenuRequest {
                 target: MenuTarget::Selection(vec!["a".into(), "b".into()]),
                 shift: false,
@@ -1732,8 +2045,8 @@ mod tests {
             scroll: gpui::ScrollHandle::new(),
         };
         menu.step(true);
-        assert_eq!(FILE[menu.cursor.unwrap()].0, Share);
+        assert_eq!(menu.commands[menu.cursor.unwrap()].0, Share);
         menu.step(false);
-        assert_eq!(FILE[menu.cursor.unwrap()].0, Copy);
+        assert_eq!(menu.commands[menu.cursor.unwrap()].0, Copy);
     }
 }

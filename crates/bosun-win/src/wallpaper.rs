@@ -31,19 +31,17 @@ pub const SAMPLE_EDGE: u32 = 16;
 /// 宁可回落 Shell 缩略图也不要在启动路径上解一张 100 MP 的图。
 const DIRECT_DECODE_LIMIT_BYTES: u64 = 48 * 1024 * 1024;
 
-/// 全进程一份的 surfaceAlpha。写入方只有 app 启动时那一次采样，
-/// 读取方是每帧的 theme 调用——所以用原子而不是锁。
+/// 全进程一份的 surfaceAlpha，由启动时的壁纸采样和当前设置共同决定。
 static SURFACE_ALPHA_BITS: AtomicU32 = AtomicU32::new(ALPHA_UNKNOWN.to_bits());
 
-/// 当前生效的透明度（0.35–0.65，未知时 0.50）。
+/// 当前生效的基准不透明度（含设置偏移）。
 pub fn surface_alpha() -> f32 {
     f32::from_bits(SURFACE_ALPHA_BITS.load(Ordering::Relaxed))
 }
 
-/// 写入采样结果。夹到 `[ALPHA_MIN, ALPHA_MIN + ALPHA_SPAN]`，
-/// 免得手改状态或公式漂移让面板变成全透明/全不透明。
+/// 偏移加在壁纸基准值上，超出可绘制范围时饱和。
 pub fn set_surface_alpha(value: f32) {
-    let clamped = value.clamp(ALPHA_MIN, ALPHA_MIN + ALPHA_SPAN);
+    let clamped = value.clamp(0.0, 1.0);
     SURFACE_ALPHA_BITS.store(clamped.to_bits(), Ordering::Relaxed);
 }
 

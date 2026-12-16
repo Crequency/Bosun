@@ -213,15 +213,12 @@ pub fn shell_header_height() -> Pixels {
     px(SHELL_HEADER_HEIGHT)
 }
 
-/// 当前生效的 surfaceAlpha（0.35–0.65）。
-///
-/// 真值在 `bosun_win::wallpaper` 的原子变量里：启动时采样一次壁纸亮度就算完，
-/// 界面每帧只读。放那边是因为公式与 SPI 调用都属平台层，bosun-ui 不该再有一份。
+/// 当前生效的面板基准不透明度，包含用户设置的偏移。
 pub fn surface_alpha() -> f32 {
     bosun_win::wallpaper::surface_alpha()
 }
 
-/// 写入启动采样结果（`RootView` 与 state 都读同一个值）。
+/// 写入调整后的不透明度（界面与 state 都读同一个值）。
 pub fn set_surface_alpha(value: f32) {
     bosun_win::wallpaper::set_surface_alpha(value);
 }
@@ -245,8 +242,21 @@ fn surface(mica: bool, color: u32, opacity: f32) -> Rgba {
     }
 }
 
-pub fn titlebar_background(mica: bool) -> Rgba {
-    if mica { translucent(tone(0x202020, 0xf6f8fb), surface_alpha() * 0.45) } else { rgb(tone(0x191919, 0xf1f3f5)) }
+fn backdrop_overlay(color: u32, opacity: f32, strength: f32) -> Rgba {
+    // 只调整透过应用底色的比例，系统仍决定实际的模糊和材质采样。
+    translucent(color, 1.0 - (1.0 - opacity) * strength)
+}
+
+pub fn window_background(material: crate::backdrop::Backdrop, strength: f32) -> Rgba {
+    use crate::backdrop::Backdrop;
+    if material == Backdrop::Solid { return rgb(tone(0x191919, 0xf1f3f5)); }
+    // Desktop Acrylic 可以采到很亮的窗口；深色外壳铺一层深色底，保留轮廓与模糊。
+    let opacity = if material == Backdrop::Acrylic && is_dark() {
+        0.34 + surface_alpha() * 0.42
+    } else {
+        surface_alpha() * 0.45
+    };
+    backdrop_overlay(tone(0x202020, 0xf6f8fb), opacity, strength)
 }
 
 pub fn panel_background(mica: bool) -> Rgba {
@@ -385,16 +395,37 @@ pub fn settings_panel() -> Rgba {
     rgb(tone(0x252525, 0xf7f8f9))
 }
 
+pub fn settings_background(material: crate::backdrop::Backdrop, strength: f32) -> Rgba {
+    use crate::backdrop::Backdrop;
+    if material == Backdrop::Solid { return settings_panel(); }
+    let opacity = if material == Backdrop::Acrylic && is_dark() {
+        0.32 + surface_alpha() * 0.52
+    } else {
+        surface_alpha() + 0.10
+    };
+    backdrop_overlay(tone(0x252525, 0xf7f8f9), opacity, strength)
+}
+
 pub fn settings_panel_border() -> Rgba {
     rgba(tone(0xffffff26, 0x172b4030))
 }
 
-pub fn settings_column() -> Rgba {
-    rgb(tone(0x202020, 0xffffff))
+pub fn settings_column(material: bool) -> Rgba {
+    let color = tone(0x202020, 0xffffff);
+    if material { translucent(color, 0.24) } else { rgb(color) }
 }
 
 pub fn settings_card() -> Rgba {
     rgb(tone(0x303030, 0xfcfcfd))
+}
+
+pub fn settings_item(strength: f32) -> Rgba {
+    backdrop_overlay(tone(0x303030, 0xfcfcfd), surface_alpha() + 0.05, strength)
+}
+
+pub fn popup_background(material: crate::backdrop::Backdrop, strength: f32) -> Rgba {
+    let min_opacity = if material == crate::backdrop::Backdrop::Acrylic && is_dark() { 0.58 } else { 0.45 };
+    backdrop_overlay(tone(0x303030, 0xfcfcfd), (surface_alpha() + 0.15).clamp(min_opacity, 0.90), strength)
 }
 
 pub fn settings_card_border() -> Rgba {

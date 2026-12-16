@@ -99,7 +99,7 @@ impl SettingPage {
     }
 }
 
-/// 控件类型。三种：开关 / 数值步进 / 枚举下拉（任务书 B 节）。
+/// 控件类型与对应的落盘值。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SettingKind {
     Bool,
@@ -116,6 +116,7 @@ pub enum SettingKind {
         options: &'static [&'static str],
         labels: &'static [&'static str],
     },
+    MultiChoice { options: &'static [&'static str] },
 }
 
 /// 一项设置的定义。
@@ -149,8 +150,102 @@ const VIEW_MODE_LABELS: &[&str] = &["详细信息", "图标"];
 const PREVIEW_OPTIONS: &[&str] = &["web", "native"];
 const PREVIEW_LABELS: &[&str] = &["WebView2（默认）", "原生（回退）"];
 
+pub const ITEM_MENU_PINS: &str = "files.itemMenuPins";
+pub const BACKGROUND_MENU_PINS: &str = "files.backgroundMenuPins";
+pub const DRIVE_MENU_PINS: &str = "files.driveMenuPins";
+pub const THIS_PC_MENU_PINS: &str = "files.thisPcMenuPins";
+
+const MENU_PIN_HINT: &str = "选中的命令显示在顶部；取消固定后，命令仍在菜单列表里。";
+
+pub struct BackdropProfile {
+    pub strength: &'static str,
+    pub wallpaper_tint: &'static str,
+    pub panel_opacity_offset: &'static str,
+}
+
+impl BackdropProfile {
+    pub fn contains(&self, key: &str) -> bool {
+        [self.strength, self.wallpaper_tint, self.panel_opacity_offset].contains(&key)
+    }
+}
+
+pub const MICA_PROFILE: BackdropProfile = BackdropProfile {
+    strength: "appearance.micaStrength",
+    wallpaper_tint: "appearance.micaWallpaperTint",
+    panel_opacity_offset: "appearance.micaPanelOpacityOffset",
+};
+
+pub const ACRYLIC_PROFILE: BackdropProfile = BackdropProfile {
+    strength: "appearance.acrylicStrength",
+    wallpaper_tint: "appearance.acrylicWallpaperTint",
+    panel_opacity_offset: "appearance.acrylicPanelOpacityOffset",
+};
+
+const MICA_LIGHT_PROFILE: BackdropProfile = BackdropProfile {
+    strength: "appearance.micaLightStrength",
+    wallpaper_tint: "appearance.micaLightWallpaperTint",
+    panel_opacity_offset: "appearance.micaLightPanelOpacityOffset",
+};
+
+const ACRYLIC_LIGHT_PROFILE: BackdropProfile = BackdropProfile {
+    strength: "appearance.acrylicLightStrength",
+    wallpaper_tint: "appearance.acrylicLightWallpaperTint",
+    panel_opacity_offset: "appearance.acrylicLightPanelOpacityOffset",
+};
+
+pub fn backdrop_profile(mica: bool, dark: bool) -> &'static BackdropProfile {
+    match (mica, dark) {
+        (true, true) => &MICA_PROFILE,
+        (true, false) => &MICA_LIGHT_PROFILE,
+        (false, true) => &ACRYLIC_PROFILE,
+        (false, false) => &ACRYLIC_LIGHT_PROFILE,
+    }
+}
+
+pub fn is_backdrop_parameter(key: &str) -> bool {
+    [MICA_PROFILE, ACRYLIC_PROFILE, MICA_LIGHT_PROFILE, ACRYLIC_LIGHT_PROFILE]
+        .iter().any(|profile| profile.contains(key))
+}
+
+const MICA_STRENGTH: SettingDef = SettingDef {
+    key: MICA_PROFILE.strength,
+    page: SettingPage::Appearance,
+    label: "云母强度",
+    hint: "数值越高，透出的系统云母越明显。",
+    kind: num!(0.0, 100.0, 1.0, 0, "%"),
+    applied: true,
+    risk_when_off: "",
+};
+
+const ACRYLIC_STRENGTH: SettingDef = SettingDef {
+    key: ACRYLIC_PROFILE.strength,
+    label: "亚克力强度",
+    hint: "数值越高，越容易看见亚克力模糊后的背景。",
+    ..MICA_STRENGTH
+};
+
+const SETTING_MICA_WALLPAPER_TINT: SettingDef = SettingDef {
+    key: MICA_PROFILE.wallpaper_tint,
+    page: SettingPage::Appearance,
+    label: "面板透明度跟随壁纸",
+    hint: "按壁纸亮度调整面板的基准不透明度；关闭后以 50% 为基准。",
+    kind: SettingKind::Bool,
+    applied: true,
+    risk_when_off: "",
+};
+
+const SETTING_MICA_PANEL_OPACITY_OFFSET: SettingDef = SettingDef {
+    key: MICA_PROFILE.panel_opacity_offset,
+    page: SettingPage::Appearance,
+    label: "面板不透明度偏移",
+    hint: "在基准值上增减百分点；正值加深面板底色，负值让面板更通透。",
+    kind: num!(-50.0, 50.0, 1.0, 0, " 个百分点"),
+    applied: true,
+    risk_when_off: "",
+};
+
 /// 设置定义表（顺序即写入顺序，与旧线 `definitions()` 一致）。
-pub const SETTING_DEFS: [SettingDef; 29] = [
+pub const SETTING_DEFS: [SettingDef; 44] = [
     SettingDef {
         key: "appearance.theme",
         page: SettingPage::Appearance,
@@ -184,15 +279,24 @@ pub const SETTING_DEFS: [SettingDef; 29] = [
         applied: true,
         risk_when_off: "",
     },
+    MICA_STRENGTH,
+    ACRYLIC_STRENGTH,
+    SettingDef { key: MICA_LIGHT_PROFILE.strength, ..MICA_STRENGTH },
+    SettingDef { key: ACRYLIC_LIGHT_PROFILE.strength, ..ACRYLIC_STRENGTH },
+    SETTING_MICA_WALLPAPER_TINT,
+    SETTING_MICA_PANEL_OPACITY_OFFSET,
     SettingDef {
-        key: "appearance.wallpaperTint",
-        page: SettingPage::Appearance,
-        label: "面板透明度跟随壁纸",
-        hint: "按壁纸亮度自动调整面板不透明度；关闭后固定 0.50。",
-        kind: SettingKind::Bool,
-        applied: true,
-        risk_when_off: "",
+        key: ACRYLIC_PROFILE.wallpaper_tint,
+        ..SETTING_MICA_WALLPAPER_TINT
     },
+    SettingDef {
+        key: ACRYLIC_PROFILE.panel_opacity_offset,
+        ..SETTING_MICA_PANEL_OPACITY_OFFSET
+    },
+    SettingDef { key: MICA_LIGHT_PROFILE.wallpaper_tint, ..SETTING_MICA_WALLPAPER_TINT },
+    SettingDef { key: MICA_LIGHT_PROFILE.panel_opacity_offset, ..SETTING_MICA_PANEL_OPACITY_OFFSET },
+    SettingDef { key: ACRYLIC_LIGHT_PROFILE.wallpaper_tint, ..SETTING_MICA_WALLPAPER_TINT },
+    SettingDef { key: ACRYLIC_LIGHT_PROFILE.panel_opacity_offset, ..SETTING_MICA_PANEL_OPACITY_OFFSET },
     SettingDef {
         key: "view.mode",
         page: SettingPage::View,
@@ -401,6 +505,51 @@ pub const SETTING_DEFS: [SettingDef; 29] = [
         risk_when_off: "永久删除不可撤销：关闭确认后，文件会被直接删除，无法从回收站恢复。",
     },
     SettingDef {
+        key: ITEM_MENU_PINS,
+        page: SettingPage::Files,
+        label: "文件和文件夹",
+        hint: MENU_PIN_HINT,
+        kind: SettingKind::MultiChoice {
+            options: &["cut", "copy", "paste", "rename", "share", "delete", "open", "path", "properties"],
+        },
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: BACKGROUND_MENU_PINS,
+        page: SettingPage::Files,
+        label: "文件夹空白处",
+        hint: MENU_PIN_HINT,
+        kind: SettingKind::MultiChoice {
+            options: &["paste", "newFolder", "refresh", "selectAll", "path"],
+        },
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: DRIVE_MENU_PINS,
+        page: SettingPage::Files,
+        label: "驱动器",
+        hint: "只显示当前驱动器适用的命令；未固定的命令仍在菜单列表里。",
+        kind: SettingKind::MultiChoice {
+            options: &[
+                "copy", "paste", "rename", "open", "openTab", "openWindow",
+                "bitLocker", "format", "eject", "disconnect", "pinQuick", "pinStart", "properties",
+            ],
+        },
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: THIS_PC_MENU_PINS,
+        page: SettingPage::Files,
+        label: "「此电脑」空白处",
+        hint: MENU_PIN_HINT,
+        kind: SettingKind::MultiChoice { options: &["refresh", "mapNetworkDrive"] },
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
         key: "search.resultLimit",
         page: SettingPage::Search,
         label: "搜索结果上限",
@@ -506,6 +655,15 @@ fn coerce(def: &SettingDef, value: &SettingsValue) -> Result<SettingsValue, Stri
                     )
                 })
         }
+        SettingKind::MultiChoice { options } => {
+            let items = value.as_array().ok_or_else(|| format!("{} 需要选项数组", def.key))?;
+            if items.iter().any(|item| !item.as_str().is_some_and(|key| options.contains(&key))) {
+                return Err(format!("{} 包含未知选项", def.key));
+            }
+            Ok(SettingsValue::Array(options.iter().filter_map(|&key| {
+                items.iter().any(|item| item.as_str() == Some(key)).then(|| key.into())
+            }).collect()))
+        }
     }
 }
 
@@ -528,8 +686,19 @@ impl Settings {
             ("appearance.mica", true.into()),
             // 旧版的开关虽叫 mica，实际使用 GPUI Blurred。升级不应改变既有外观。
             ("appearance.backdrop", "acrylic".into()),
+            (MICA_PROFILE.strength, 100.into()),
+            (ACRYLIC_PROFILE.strength, 100.into()),
+            (MICA_LIGHT_PROFILE.strength, 100.into()),
+            (ACRYLIC_LIGHT_PROFILE.strength, 100.into()),
             ("appearance.theme", "system".into()),
-            ("appearance.wallpaperTint", true.into()),
+            (MICA_PROFILE.wallpaper_tint, true.into()),
+            (ACRYLIC_PROFILE.wallpaper_tint, true.into()),
+            (MICA_PROFILE.panel_opacity_offset, 0.into()),
+            (ACRYLIC_PROFILE.panel_opacity_offset, 0.into()),
+            (MICA_LIGHT_PROFILE.wallpaper_tint, true.into()),
+            (ACRYLIC_LIGHT_PROFILE.wallpaper_tint, true.into()),
+            (MICA_LIGHT_PROFILE.panel_opacity_offset, 0.into()),
+            (ACRYLIC_LIGHT_PROFILE.panel_opacity_offset, 0.into()),
             ("view.mode", "details".into()),
             ("view.zoomLevel", (-1).into()),
             ("view.thisPcMode", "tiles".into()),
@@ -552,6 +721,10 @@ impl Settings {
             ("preview.backend", "web".into()),
             ("files.confirmTrash", false.into()),
             ("files.permanentDeleteConfirm", true.into()),
+            (ITEM_MENU_PINS, serde_json::json!(["cut", "copy", "paste", "rename", "share", "delete"])),
+            (BACKGROUND_MENU_PINS, serde_json::json!(["paste", "newFolder", "refresh"])),
+            (DRIVE_MENU_PINS, serde_json::json!(["copy", "paste", "rename"])),
+            (THIS_PC_MENU_PINS, serde_json::json!([])),
             ("search.resultLimit", DEFAULT_SEARCH_LIMIT.into()),
             ("advanced.logRetentionDays", 7.into()),
             ("advanced.crashHelper", true.into()),
@@ -597,7 +770,21 @@ impl Settings {
     /// 只改内存，不回写文件：读盘时悄悄重写用户文件会让人以为"自己改的值没了"。
     pub fn normalized(&self) -> Self {
         let mut out = Self::defaults();
+        // 旧版的共用值给两套参数各作一次初值；已有的独立值优先。
+        for profile in [MICA_PROFILE, ACRYLIC_PROFILE] {
+            for (old, new) in [
+                ("appearance.wallpaperTint", profile.wallpaper_tint),
+                ("appearance.panelOpacityOffset", profile.panel_opacity_offset),
+            ] {
+                if let Some(value) = self.get(old) {
+                    let _ = out.set_clamped(new, value.clone());
+                }
+            }
+        }
         for (key, value) in &self.values {
+            if matches!(key.as_str(), "appearance.wallpaperTint" | "appearance.panelOpacityOffset") {
+                continue;
+            }
             match definition(key) {
                 Some(def) => {
                     if let Ok(fixed) = coerce(def, value) {
@@ -610,7 +797,24 @@ impl Settings {
                 }
             }
         }
+        // 未拆分主题的文件沿用既有外观；已保存的浅色值不被覆盖。
+        for (dark, light) in [(MICA_PROFILE, MICA_LIGHT_PROFILE), (ACRYLIC_PROFILE, ACRYLIC_LIGHT_PROFILE)] {
+            for (old, new) in [
+                (dark.strength, light.strength),
+                (dark.wallpaper_tint, light.wallpaper_tint),
+                (dark.panel_opacity_offset, light.panel_opacity_offset),
+            ] {
+                if self.get(new).is_none() {
+                    let value = out.values[old].clone();
+                    out.values.insert(new.to_string(), value);
+                }
+            }
+        }
         out
+    }
+
+    pub fn backdrop_profile(&self, dark: bool) -> &'static BackdropProfile {
+        backdrop_profile(self.get("appearance.backdrop").and_then(SettingsValue::as_str) == Some("mica"), dark)
     }
 
     /// 键数量，self-test 用它断言默认值完整。
@@ -658,6 +862,14 @@ impl Settings {
         self.raw(key)
             .and_then(|value| value.as_str().map(str::to_string))
             .unwrap_or_default()
+    }
+
+    pub fn choices_value(&self, key: &str) -> Vec<String> {
+        self.raw(key).and_then(|value| match value {
+            SettingsValue::Array(items) => Some(items.into_iter()
+                .filter_map(|item| item.as_str().map(str::to_owned)).collect()),
+            _ => None,
+        }).unwrap_or_default()
     }
 
     // ---- M0 起就在用的三个兼容 getter ----

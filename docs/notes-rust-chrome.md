@@ -240,6 +240,18 @@ DWM 拿不到窗口位图快照，而最小化/最大化过渡正是靠这张快
 4. **最大化过渡**：点最大化按钮，观察是否"从窗口态平滑铺满"而不是瞬间跳变；
 5. `shell window` 对账：最大化期间三个 `maximized` 口径必须 `agree=true`。
 
+### 5.4 亚克力后端诊断
+
+主窗口和设置窗口优先使用 DWM Desktop Acrylic（`TRANSIENTWINDOW = 3`）。
+先关掉 GPUI 写入的 Accent Policy，保留 DirectComposition 的透明绘制；DWM 不可用时尝试旧 Accent Acrylic。
+没有透明交换链、或两条路径都不成功时，使用纯色。日志中的 `acrylic=dwm` / `acrylic=accent`
+记录通过 API 检查的路径；`dwm=Some(3)` 不代表系统一定绘制了模糊。
+
+复测黑底时，使用同一版本，在 Bosun 后面移动一块纯白／深色分区的测试窗口，前台观察亚克力是否跟随。
+设置下拉列表和内容区右键菜单各用独立的弹出 HWND，继承当前生效的材质。内容区菜单按落点所在显示器的工作区摆放，
+异步补入 Shell 项时沿同一方向展开。深色主题给 Desktop Acrylic 加深了应用底色，保留亮区轮廓的同时压住亮度。
+`shot`（含 `settingsWindow: true`）只捕获目标窗口的应用内容，不包含 DWM 合成材质。
+
 ## 6. 自检
 
 `target\debug\bosun.exe --self-test` → **64 passed / 0 skipped / 0 failed of 64**，

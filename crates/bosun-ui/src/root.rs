@@ -66,7 +66,7 @@ pub struct RootView {
     /// `--path` 生效后的数据目录，状态栏与探针 state 共用同一份。
     data_dir: SharedString,
     /// Mica 是否真的被 DWM 接受（不是"设置里开着"）。
-    mica: bool,
+    pub(crate) backdrop: crate::backdrop::Backdrop,
     /// 每个窗格一份文件列表状态。按 pane id 索引，布局树里只存 id。
     pub(crate) panes: BTreeMap<String, FilePanel>,
     pub(crate) workspace_band: Option<file_panel::split_band::WorkspaceBand>,
@@ -352,7 +352,7 @@ impl RootView {
         Self {
             title,
             data_dir,
-            mica: false,
+            backdrop: Default::default(),
             scroll_drag: None,
             panes,
             layout: session.layout,
@@ -429,13 +429,14 @@ impl RootView {
         }
     }
 
-    pub fn set_material(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.mica = enabled;
+    pub fn set_material(&mut self, backdrop: crate::backdrop::Backdrop, cx: &mut Context<Self>) {
+        self.backdrop = backdrop;
+        self.refresh_settings_window(cx);
         cx.notify();
     }
 
     pub fn mica(&self) -> bool {
-        self.mica
+        self.backdrop != crate::backdrop::Backdrop::Solid
     }
 
     pub fn data_dir(&self) -> SharedString {
@@ -479,7 +480,6 @@ impl RootView {
             && height > 1.0
             && !rect.is_empty();
         let covered = self.palette.is_some()
-            || self.file_menu.is_some()
             || self.closing.is_some()
             || self.close_progress > 0.0;
         (rect, scale, active, covered)
@@ -854,7 +854,7 @@ impl RootView {
     ) {
         let Some(hwnd) = bosun_win::host_window::hwnd_of(window) else { return };
         let minimized = bosun_win::host_window::is_minimized(hwnd);
-        let covered = self.workspace_empty || self.palette.is_some() || self.file_menu.is_some()
+        let covered = self.workspace_empty || self.palette.is_some()
             || self.closing.is_some() || minimized;
         let scale = window.scale_factor();
         let mut forwarded = Vec::new();
@@ -2607,7 +2607,11 @@ impl RootView {
         let dark = theme::resolve_dark(choice, window.appearance());
         if self.applied_theme == Some((choice, dark)) { return; }
         if self.applied_theme.is_none() {
-            window.observe_window_appearance(|_, cx| cx.refresh_windows()).detach();
+            let root = cx.weak_entity();
+            window.observe_window_appearance(move |_, cx| {
+                let _ = root.update(cx, |_, cx| cx.notify());
+                cx.refresh_windows();
+            }).detach();
         }
         theme::set_dark(dark);
         if let Some(hwnd) = bosun_win::host_window::hwnd_of(window) {
@@ -2622,6 +2626,10 @@ impl RootView {
         cx.refresh_windows();
     }
 
+    pub fn dark_for_window(&self, window: &Window) -> bool {
+        theme::resolve_dark(self.theme_override(), window.appearance())
+    }
+
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
@@ -2632,6 +2640,10 @@ impl RootView {
 
     pub fn settings_open(&self) -> bool {
         self.settings_window.is_some() || self.settings_opening
+    }
+
+    pub fn settings_window_handle(&self) -> Option<gpui::AnyWindowHandle> {
+        self.settings_window.map(Into::into)
     }
 
     /// 设置快照：`view.mode` / `view.zoomLevel` 用**活动窗格的真值**覆盖。
@@ -2724,6 +2736,9 @@ impl RootView {
                 self.set_tree_option(true, self.settings.bool_value(key), cx);
             }
             "search.resultLimit" => self.apply_search_limit(),
+            key if key.starts_with("appearance.") || matches!(key,
+                bosun_core::settings::ITEM_MENU_PINS | bosun_core::settings::BACKGROUND_MENU_PINS
+                | bosun_core::settings::DRIVE_MENU_PINS | bosun_core::settings::THIS_PC_MENU_PINS) => {}
             "view.thisPcMode" => {} // 中央此电脑页直接读此值，与文件列表缩放无关。
             // 其余项要么对所有窗格生效，要么只是存值（占位项）。
             _ => self.apply_panel_settings(cx),
@@ -2776,7 +2791,7 @@ impl RootView {
         self.settings_saved = snapshot;
     }
 
-    pub fn open_settings(&mut self, cx: &mut Context<Self>) {
+    pub fn open_settings(&mut self, window: &Window, cx: &mut Context<Self>) {
         if let Some(handle) = self.settings_window {
             if handle.update(cx, |_, window, _| window.activate_window()).is_ok() { return; }
         }
@@ -2786,13 +2801,25 @@ impl RootView {
         let request = self.settings_request;
         self.settings_page = SettingPage::Appearance;
         let main = cx.weak_entity();
+        let size = gpui::size(px(980.), px(660.));
+        let display = window.display(cx);
+        let center = window.bounds().center();
+        let mut bounds = gpui::Bounds::centered_at(center, size);
+        if let Some(display) = &display {
+            // 保持设置窗口在主窗口所在屏的工作区内，跨屏或贴边时尽量居中。
+            let work = display.visible_bounds();
+            bounds.size.width = size.width.min(work.size.width);
+            bounds.size.height = size.height.min(work.size.height);
+            bounds = gpui::Bounds::centered_at(center, bounds.size);
+            bounds.origin.x = bounds.origin.x.clamp(work.left(), work.right() - bounds.size.width);
+            bounds.origin.y = bounds.origin.y.clamp(work.top(), work.bottom() - bounds.size.height);
+        }
         let options = gpui::WindowOptions {
             titlebar: Some(gpui::TitlebarOptions {
                 title: Some("Bosun 设置".into()), ..Default::default()
             }),
-            window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::centered(
-                None, gpui::size(px(980.), px(660.)), cx,
-            ))),
+            display_id: display.map(|display| display.id()),
+            window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
             window_min_size: Some(gpui::size(px(640.), px(400.))),
             ..Default::default()
         };
@@ -2803,7 +2830,7 @@ impl RootView {
                 let _ = closing.update(cx, |root, cx| root.settings_window_closed(cx));
                 true
             });
-            cx.new(|cx| crate::settings_window::SettingsWindow::new(main, cx))
+            cx.new(|cx| crate::settings_window::SettingsWindow::new(main, window, cx))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -2814,7 +2841,7 @@ impl RootView {
                     Ok(handle) if still_opening => {
                         root.settings_window = Some(handle);
                         let page = root.settings_page;
-                        let _ = handle.update(cx, |ui, _, cx| { ui.show_page(page); cx.notify(); });
+                        let _ = handle.update(cx, |ui, _, cx| ui.show_page(page, cx));
                     }
                     Ok(handle) => { let _ = handle.update(cx, |_, window, _| window.remove_window()); }
                     Err(error) if still_opening => root.show_toast(error.to_string(), crate::status_bar::ToastKind::Error, cx),
@@ -2882,25 +2909,24 @@ impl RootView {
         page: Option<&str>,
         key: Option<&str>,
         value: Option<Value>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
         let action = action.trim().to_ascii_lowercase();
         let mut changed: Option<String> = None;
         match action.as_str() {
-            "open" => self.open_settings(cx),
+            "open" => self.open_settings(window, cx),
             "close" => self.close_settings_window(cx),
             "page" => {
                 let raw = page.ok_or_else(|| "settings page 需要 page".to_string())?;
                 let parsed = SettingPage::parse(raw)
                     .ok_or_else(|| format!("未知设置分类：{raw}"))?;
                 // 分类只能在打开的窗口里切；没打开就先打开，省掉一步协议往返。
-                if !self.settings_open() { self.open_settings(cx); }
+                if !self.settings_open() { self.open_settings(window, cx); }
                 self.settings_page = parsed;
                 if let Some(handle) = self.settings_window {
                     let _ = handle.update(cx, |ui, _, cx| {
-                        ui.show_page(parsed);
-                        cx.notify();
+                        ui.show_page(parsed, cx);
                     });
                 }
                 cx.notify();
@@ -3202,6 +3228,7 @@ impl RootView {
     pub fn palette_run_at(
         &mut self,
         index: usize,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
         let entries = self.palette_entries();
@@ -3229,7 +3256,7 @@ impl RootView {
             }
             json!({ "command": "everything.open", "path": path, "folder": folder })
         } else {
-            self.run_command(&entry.id, cx)?
+            self.run_command(&entry.id, window, cx)?
         };
         result["label"] = json!(entry.label);
         result["index"] = json!(index);
@@ -3267,7 +3294,7 @@ impl RootView {
         self.focus_active_list(window, cx);
     }
 
-    fn run_command(&mut self, id: &str, cx: &mut Context<Self>) -> Result<Value, String> {
+    fn run_command(&mut self, id: &str, window: &Window, cx: &mut Context<Self>) -> Result<Value, String> {
         let active = self.active_pane.clone();
         match id {
             "view.details" => {
@@ -3347,8 +3374,7 @@ impl RootView {
                 Ok(json!({ "command": id, "handled": handled }))
             }
             "settings.open" => {
-                // 命令面板的入口与 Ctrl+, 是同一个动作，只是这里拿不到 &mut Window：
-                self.open_settings(cx);
+                self.open_settings(window, cx);
                 Ok(json!({ "command": id, "settingsOpen": true }))
             }
             "help.about" => {
@@ -3997,7 +4023,7 @@ impl RootView {
                 if let Some(palette) = self.palette.as_mut() {
                     palette.selected = index;
                 }
-                let result = self.palette_run_at(index, cx);
+                let result = self.palette_run_at(index, window, cx);
                 if self.palette.is_none() {
                     self.focus_active_list(window, cx);
                 }
@@ -4598,7 +4624,7 @@ impl RootView {
             // Ctrl+, 打开/关闭设置（Qt 的 StandardKey.Preferences）。键名两种都认：
             // 真实按键是 ","，探针/脚本习惯写 "comma"。
             (",", true, false, _) | ("comma", true, false, _) => {
-                self.open_settings(cx);
+                self.open_settings(window, cx);
             }
             ("h" | "v", false, true, true) => {
                 let pid = self.active_pane.clone();
@@ -4819,6 +4845,14 @@ fn parse_modifiers(text: &str) -> gpui::Modifiers {
     modifiers
 }
 
+pub fn probe_keystroke(key: &str, modifier: &str) -> gpui::Keystroke {
+    gpui::Keystroke {
+        key: normalize_probe_key(key),
+        modifiers: parse_modifiers(modifier),
+        key_char: None,
+    }
+}
+
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_theme(window, cx);
@@ -4831,7 +4865,7 @@ impl Render for RootView {
             maximized: window.is_maximized(),
         };
 
-        let mica = self.mica;
+        let mica = self.mica();
 
         // 首帧给列表焦点：否则全局快捷键没有派发起点（见 RootView::focus_initialized）。
         if !self.focus_initialized {
@@ -4997,8 +5031,7 @@ impl Render for RootView {
             .size_full()
             .flex()
             .flex_col()
-            // 根不设底色：Mica 下必须让系统材质从透明像素透出来。
-            .bg(theme::titlebar_background(mica))
+            .bg(theme::window_background(self.backdrop, self.backdrop.strength(&self.settings)))
             .on_modifiers_changed(cx.listener(|root, event: &gpui::ModifiersChangedEvent, _, cx| {
                 root.update_band_alt(event.modifiers.alt, cx);
             }))
@@ -5035,9 +5068,7 @@ impl Render for RootView {
         // toast 浮在状态栏上方：绝对定位，不占布局高度（状态栏 therefore 不会被顶上去）。
         let toast_layer = self.toast_layer();
         let root = root.child(toast_layer);
-        let root = if self.file_menu.is_some() {
-            root.child(file_panel::file_menu::render(self, total_width, total_height, cx))
-        } else { root };
+        self.sync_file_menu_popup(window, cx);
         let root = if palette_open {
             root.child(palette_layer)
         } else {

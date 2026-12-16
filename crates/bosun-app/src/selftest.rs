@@ -203,7 +203,7 @@ fn collect(data_dir: &str, skip_clipboard_test: bool) -> Vec<Check> {
     let resize = decode_request(r#"{"cmd":"resize","width":1400,"height":900}"#);
     let shot = decode_request(r#"{"cmd":"shot","path":"D:/Temp/Bosun-Test/x.png"}"#);
     let shot_alpha = decode_request(
-        r#"{"cmd":"shot","path":"D:/Temp/Bosun-Test/x.png","alpha":true}"#,
+        r#"{"cmd":"shot","path":"D:/Temp/Bosun-Test/x.png","alpha":true,"settingsWindow":true}"#,
     );
     let navigate = decode_request(r#"{"cmd":"navigate","target":"fs:D:/Temp/Bosun-Test/big10w"}"#);
     let select = decode_request(r#"{"cmd":"select","index":0}"#);
@@ -217,15 +217,15 @@ fn collect(data_dir: &str, skip_clipboard_test: bool) -> Vec<Check> {
         "protocol: M0/M1 命令解析",
         matches!(ping, Ok(Request::Ping))
             && matches!(&resize, Ok(Request::Resize { width, height }) if *width == 1400.0 && *height == 900.0)
-            && matches!(&shot, Ok(Request::Shot { path, alpha }) if path.ends_with("Bosun-Test/x.png") && !alpha)
-            && matches!(&shot_alpha, Ok(Request::Shot { path, alpha }) if path.ends_with("Bosun-Test/x.png") && *alpha)
+            && matches!(&shot, Ok(Request::Shot { path, alpha: false, settings_window: false }) if path.ends_with("Bosun-Test/x.png"))
+            && matches!(&shot_alpha, Ok(Request::Shot { path, alpha: true, settings_window: true }) if path.ends_with("Bosun-Test/x.png"))
             && matches!(&navigate, Ok(Request::Navigate { target }) if target == "fs:D:/Temp/Bosun-Test/big10w")
             && matches!(&select, Ok(Request::Select { index }) if *index == 0)
             && matches!(&ext, Ok(Request::SelectByExt { ext }) if ext == "png,txt")
             && matches!(&view, Ok(Request::ViewMode { mode }) if mode == "icons")
             && matches!(&band, Ok(Request::Band { region }) if region == "top")
             && matches!(&scroll, Ok(Request::Scroll { angle, rows }) if *angle == -120 && rows.is_none())
-            && matches!(&key, Ok(Request::Key { key, modifier }) if key == "Key_Return" && modifier.is_empty())
+            && matches!(&key, Ok(Request::Key { key, modifier, settings_window: false }) if key == "Key_Return" && modifier.is_empty())
             && matches!(&icon_probe, Ok(Request::IconProbe { path, size }) if path.ends_with("a.pdf") && *size == Some(96)),
         format!(
             "navigate={} select={} ext={} view={} band={} scroll={} key={}",
@@ -1637,6 +1637,15 @@ fn collect(data_dir: &str, skip_clipboard_test: bool) -> Vec<Check> {
     });
     let mut roundtrip = Settings::defaults();
     let mut roundtrip_ok = roundtrip.set_clamped("appearance.backdrop", json!("mica")).is_ok()
+        && roundtrip.set_clamped("files.itemMenuPins", json!(["properties", "paste", "paste"])).is_ok()
+        && roundtrip.set_clamped("files.backgroundMenuPins", json!(["unknown"])).is_err()
+        && roundtrip.set_clamped("appearance.micaStrength", json!(64)).is_ok()
+        && roundtrip.set_clamped("appearance.acrylicStrength", json!(45)).is_ok()
+        && roundtrip.set_clamped("appearance.micaPanelOpacityOffset", json!(-27)).is_ok()
+        && roundtrip.set_clamped("appearance.acrylicPanelOpacityOffset", json!(59)).is_ok()
+        && roundtrip.set_clamped("appearance.micaWallpaperTint", json!(false)).is_ok()
+        && roundtrip.set_clamped("appearance.micaLightStrength", json!(81)).is_ok()
+        && roundtrip.set_clamped("appearance.micaLightPanelOpacityOffset", json!(24)).is_ok()
         && roundtrip
             .set_clamped("scroll.wheelStep", json!(1.35))
             .is_ok()
@@ -1655,8 +1664,29 @@ fn collect(data_dir: &str, skip_clipboard_test: bool) -> Vec<Check> {
         && reloaded.bool_value("view.showHidden")
         && reloaded.text_value("preview.backend") == "native"
         && reloaded.text_value("appearance.backdrop") == "mica"
-        // 其余 21 项没有被动过，必须仍是默认值（写文件不能顺手改别的键）。
+        && reloaded.int_value("appearance.micaStrength") == 64
+        && reloaded.int_value("appearance.acrylicStrength") == 45
+        && reloaded.int_value("appearance.micaPanelOpacityOffset") == -27
+        && reloaded.int_value("appearance.acrylicPanelOpacityOffset") == 50
+        && reloaded.int_value(reloaded.backdrop_profile(false).strength) == 81
+        && reloaded.int_value(reloaded.backdrop_profile(true).strength) == 64
+        && reloaded.int_value("appearance.micaLightPanelOpacityOffset") == 24
+        && reloaded.choices_value("files.itemMenuPins") == ["paste", "properties"]
+        && reloaded.choices_value("files.backgroundMenuPins") == ["paste", "newFolder", "refresh"]
+        && !reloaded.bool_value("appearance.micaWallpaperTint")
+        && reloaded.bool_value("appearance.acrylicWallpaperTint")
         && reloaded.get("appearance.mica") == Some(&json!(true));
+    let migrated = serde_json::from_value::<Settings>(json!({
+        "appearance.wallpaperTint": false,
+        "appearance.panelOpacityOffset": -12,
+        "appearance.micaPanelOpacityOffset": 23,
+    })).unwrap().normalized();
+    roundtrip_ok &= !migrated.bool_value("appearance.micaWallpaperTint")
+        && !migrated.bool_value("appearance.acrylicWallpaperTint")
+        && migrated.int_value("appearance.micaPanelOpacityOffset") == 23
+        && migrated.int_value("appearance.micaLightPanelOpacityOffset") == 23
+        && migrated.int_value("appearance.acrylicLightPanelOpacityOffset") == -12
+        && migrated.int_value("appearance.acrylicPanelOpacityOffset") == -12;
     checks.push(check(
         "settings: 定义表与默认表对齐 + JSON 往返",
         defs_complete && roundtrip_ok,
