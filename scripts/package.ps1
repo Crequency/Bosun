@@ -150,7 +150,13 @@ function Invoke-SelfTest {
         $exit = $proc.ExitCode
         $lines = if (Test-Path -LiteralPath $stdout) { Get-Content -LiteralPath $stdout } else { @() }
         $summary = ($lines | Where-Object { $_ -match 'SELF-TEST|checks passed' } | Select-Object -Last 2) -join ' | '
-        Assert-True ($exit -eq 0) "--self-test 退出码 $exit（$Path）"
+        $passed = $exit -eq 0 -and (($lines -join [Environment]::NewLine) -match 'SELF-TEST:\s*ALL PASSED')
+        if (-not $passed) {
+            # 失败时必须把自检自己的输出打进 CI 日志：只抛"退出码 1"看不出是哪条挂的。
+            Write-Host "[package] self-test FAILED（exit $exit）：$summary" -ForegroundColor Red
+            $lines | Select-Object -Last 60 | ForEach-Object { Write-Host "  $_" }
+        }
+        Assert-True ($exit -eq 0) "--self-test 退出码 $exit（$Path）— $summary"
         Assert-True (($lines -join [Environment]::NewLine) -match 'SELF-TEST:\s*ALL PASSED') "--self-test 没有输出 'SELF-TEST: ALL PASSED'（$Path）"
         Write-Host "[package] self-test: $summary" -ForegroundColor Green
     } finally {
