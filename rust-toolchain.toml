@@ -1,4 +1,6 @@
 # 本机 stable 即 1.100.1 MSVC（rustc -vV 实测）。
 # 不写死补丁版本：写 "1.100.1" 会让 rustup 在只有 stable 的机器上去下载一份重复工具链。
+# 最低版本是 1.100：GPUI 0.3.0 的 std::mem::DropGuard 在更旧的 stable（如 1.98）上会 E0658。
+# 这层在 Cargo.toml 的 rust-version 字段也有（低于要求会被 Cargo 明确拒绝）。
 [toolchain]
 channel = "stable"

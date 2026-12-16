@@ -3,6 +3,7 @@ name = "bosun-ui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+rust-version.workspace = true
 description = "Bosun 的 GPUI 视图层：主窗口外壳、自绘标题栏、文件列表、状态栏"
 publish = false
 

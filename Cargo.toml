@@ -16,6 +16,9 @@ version = "1.0.0-alpha.1"
 edition = "2021"
 # 另见根目录 LICENSE 与 README 的 License 段（含商业授权的说明）。
 license = "GPL-3.0-or-later"
+# GPUI 0.3.0 用到 std::mem::DropGuard（Rust 1.100 起稳定；1.98 是 E0658）。
+# 低于它时 Cargo 会在解析阶段报 "requires rustc 1.100 or newer"，比 E0658 好读。
+rust-version = "1.100"
 
 [workspace.dependencies]
 # GPUI 锁定 0.3.0：0.3.0 刚发布，pre-1.0 会有破坏性变更，升级必须单开任务（ADR 0014）。

@@ -507,8 +507,10 @@ fn collect(data_dir: &str, skip_clipboard_test: bool) -> Vec<Check> {
     ));
 
     // 20. 错误分类：不存在 vs 不是目录（两者在 UI 上提示不同）。
+    // 不能写死盘符：D: 可能是未就绪的可移动盘，那会得到 ERROR_NOT_READY (21) 而不是 NotFound。
+    // 用测试自己的临时目录下的不存在路径——父目录确定存在，错误码也确定是 NotFound。
     let missing = FsSource.enumerate(
-        Path::new("D:\\__bosun_selftest_missing__"),
+        &temp.path.join("__bosun_selftest_missing__"),
         &mut |_| {},
         &cancel,
     );

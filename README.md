@@ -38,8 +38,10 @@ and in repository history at tag `v0.3.1`.
 
 ## Build
 
-Prerequisites: **Rust stable (MSVC toolchain)**, **Visual Studio Build Tools** (any edition with the
-C++ workload), and a **Windows 11 SDK** with `fxc.exe` for GPUI's Direct3D 11 shaders.
+Prerequisites: **Rust 1.100 or newer (MSVC toolchain)** — GPUI 0.3.0 uses `std::mem::DropGuard`,
+which is unstable on older compilers (e.g. 1.98 fails with E0658) — **Visual Studio Build Tools**
+(any edition with the C++ workload), and a **Windows 11 SDK** with `fxc.exe` for GPUI's
+Direct3D 11 shaders.
 
 ```powershell
 .\scripts\rust-build.ps1              # debug build (imports vcvars64, limits to -j 4)
