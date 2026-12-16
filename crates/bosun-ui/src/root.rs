@@ -82,6 +82,7 @@ pub struct RootView {
     /// 命令面板（None = 关闭）。
     pub(crate) palette: Option<Palette>,
     pub(crate) file_menu: Option<file_panel::file_menu::FileMenu>,
+    pub(crate) prepared_file_menu: Option<file_panel::file_menu::PreparedFileMenu>,
     /// 左侧栏的快捷导航（目录树 / 快速访问 / 此电脑三个视图 + 滚动与固定项）。
     pub(crate) left: crate::left_sidebar::LeftSidebar,
     pub(crate) git_workspace: crate::git_workspace::Workspace,
@@ -363,6 +364,7 @@ impl RootView {
             output: Vec::new(),
             palette: None,
             file_menu: None,
+            prepared_file_menu: None,
             left,
             git_workspace: crate::git_workspace::Workspace::new(cx),
             recycle: crate::recycle_view::RecycleState::new(),
@@ -3018,6 +3020,7 @@ impl RootView {
     /// - 复位「双击已消费」标记：它只能保护双击之后的那一次 release，
     ///   留到下一次普通单击会把那次单击的延迟清除吞掉（Qt 同样在按下时复位）。
     pub(crate) fn begin_pointer_gesture(&mut self) {
+        self.prepared_file_menu = None;
         self.cancel_workspace_band();
         self.pending_blank_clear = None;
         self.blank_click_consumed = false;

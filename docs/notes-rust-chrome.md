@@ -252,6 +252,16 @@ DWM 拿不到窗口位图快照，而最小化/最大化过渡正是靠这张快
 异步补入 Shell 项时沿同一方向展开。深色主题给 Desktop Acrylic 加深了应用底色，保留亮区轮廓的同时压住亮度。
 `shot`（含 `settingsWindow: true`）只捕获目标窗口的应用内容，不包含 DWM 合成材质。
 
+### 5.5 原生菜单加载诊断
+
+文件列表在右键按下后查询选中项的菜单，松开才显示；只有同窗格、同请求且未超过一秒时复用这次查询。
+菜单关闭后释放 `IContextMenu` 和 `HMENU`；只保留一个空闲 STA 及宿主窗口，不缓存菜单条目或命令 ID。
+
+`state.fileMenu.nativeTimings` 分别记录绑定、`QueryContextMenu`、初始化与读项、归属识别的耗时；
+`prefetchMs` 记录查询提前了多久。可用 `clickProbe` 的 `phase: "down"`、`phase: "up"` 分两次发送，
+和直接 `contextMenu popup` 交替比较可见等待。本机同一选择各跑八次、按住约 230 ms 时，
+松手到条目就绪的中位数约为 149 ms，直接请求约为 451 ms；耗时最大的仍是 Windows 和扩展执行的 `QueryContextMenu`。
+
 ## 6. 自检
 
 `target\debug\bosun.exe --self-test` → **64 passed / 0 skipped / 0 failed of 64**，

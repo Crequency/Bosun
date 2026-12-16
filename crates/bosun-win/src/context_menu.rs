@@ -376,8 +376,8 @@ fn query_flags(shift: bool) -> u32 {
     CMF_NORMAL | CMF_EXPLORE | if shift { CMF_EXTENDEDVERBS } else { 0 }
 }
 
-/// 让 Shell 把条目填进一个新的 HMENU，并读成纯数据。
-fn build_menu(menu: &IContextMenu, shift: bool) -> Result<(HMENU, Handler, Vec<MenuItem>), String> {
+/// 让 Shell 把条目填进一个新的 HMENU；是否需要读出条目由调用方决定。
+fn populate_menu(menu: &IContextMenu, shift: bool) -> Result<HMENU, String> {
     let hmenu = unsafe { CreatePopupMenu() }
         .map_err(|err| format!("CreatePopupMenu failed: 0x{:08x}", err.code().0 as u32))?;
     let hr = unsafe { menu.QueryContextMenu(hmenu, 0, CMD_FIRST, CMD_LAST, query_flags(shift)) };
@@ -387,6 +387,11 @@ fn build_menu(menu: &IContextMenu, shift: bool) -> Result<(HMENU, Handler, Vec<M
         }
         return Err(format!("QueryContextMenu failed: 0x{:08x}", hr.0 as u32));
     }
+    Ok(hmenu)
+}
+
+fn build_menu(menu: &IContextMenu, shift: bool) -> Result<(HMENU, Handler, Vec<MenuItem>), String> {
+    let hmenu = populate_menu(menu, shift)?;
     let items = match read_items(hmenu, false) {
         Ok(items) => items,
         Err(err) => {
@@ -417,23 +422,38 @@ fn read_items(hmenu: HMENU, copy_bitmaps: bool) -> Result<Vec<MenuItem>, String>
     }
     let mut items = Vec::with_capacity(count as usize);
     let mut separator_before = false;
+    let mut text_buffer = vec![0u16; 256];
     for index in 0..count as u32 {
-        let mut info = MENUITEMINFOW {
-            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
-            fMask: MIIM_ID | MIIM_FTYPE | MIIM_STATE | MIIM_SUBMENU | MIIM_BITMAP | MIIM_STRING,
-            ..Default::default()
+        let info = loop {
+            text_buffer[0] = 0;
+            let mut info = MENUITEMINFOW {
+                cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_ID | MIIM_FTYPE | MIIM_STATE | MIIM_SUBMENU | MIIM_BITMAP | MIIM_STRING,
+                dwTypeData: PWSTR(text_buffer.as_mut_ptr()),
+                cch: text_buffer.len() as u32,
+                ..Default::default()
+            };
+            unsafe { GetMenuItemInfoW(hmenu, index, true, &mut info) }.map_err(|err| {
+                format!("GetMenuItemInfoW({index}) failed: 0x{:08x}", err.code().0 as u32)
+            })?;
+            // cch 不含结尾的 NUL；恰好填满时扩容重读，避免截断长标签。
+            if info.fType.0 & MFT_SEPARATOR.0 != 0
+                || text_buffer[0] == 0
+                || (info.cch as usize) < text_buffer.len() - 1
+            {
+                break info;
+            }
+            text_buffer.resize((text_buffer.len() * 2).max(info.cch as usize + 2), 0);
         };
-        unsafe { GetMenuItemInfoW(hmenu, index, true, &mut info) }.map_err(|err| {
-            format!(
-                "GetMenuItemInfoW({index}) failed: 0x{:08x}",
-                err.code().0 as u32
-            )
-        })?;
         if info.fType.0 & MFT_SEPARATOR.0 != 0 {
             separator_before = !items.is_empty();
             continue;
         }
-        let text = item_text(hmenu, index, &mut MENUITEMINFOW { cbSize: info.cbSize, ..Default::default() })?;
+        let text = if text_buffer[0] == 0 {
+            String::new()
+        } else {
+            String::from_utf16_lossy(&text_buffer[..info.cch as usize])
+        };
         // Small constants refer to predefined or owner-drawn images;
         // only HBITMAPs are safe to pass to GDI for pixel extraction.
         let image = !(-1..=11).contains(&(info.hbmpItem.0 as isize));
@@ -455,25 +475,6 @@ fn read_items(hmenu: HMENU, copy_bitmaps: bool) -> Result<Vec<MenuItem>, String>
     Ok(items)
 }
 
-/// 两段式取文本：dwTypeData = NULL 时 Windows 把 cch 填成所需长度（含结尾 0）。
-fn item_text(hmenu: HMENU, index: u32, info: &mut MENUITEMINFOW) -> Result<String, String> {
-    info.fMask = MIIM_STRING;
-    info.dwTypeData = PWSTR(std::ptr::null_mut());
-    info.cch = 0;
-    // 长度查询允许失败（owner-draw 项可能没有文本），失败时按空串继续。
-    let _ = unsafe { GetMenuItemInfoW(hmenu, index, true, info) };
-    let mut buffer = vec![0u16; info.cch as usize + 1];
-    info.dwTypeData = PWSTR(buffer.as_mut_ptr());
-    info.cch = buffer.len() as u32;
-    unsafe { GetMenuItemInfoW(hmenu, index, true, info) }.map_err(|err| {
-        format!(
-            "GetMenuItemInfoW text({index}) failed: 0x{:08x}",
-            err.code().0 as u32
-        )
-    })?;
-    let len = buffer.iter().position(|ch| *ch == 0).unwrap_or(buffer.len());
-    Ok(String::from_utf16_lossy(&buffer[..len]))
-}
 // ---- 菜单宿主窗口 ----
 
 /// 懒创建宿主窗口：一个隐藏的 WS_POPUP，只用来当 TrackPopupMenuEx 的 owner。
@@ -729,7 +730,8 @@ fn show_and_invoke(
     at: Option<(i32, i32)>,
 ) -> Result<Option<u32>, String> {
     // show 用的是一次性菜单：不覆盖 query 留下的会话（两者互不干扰）。
-    let (hmenu, handler, _items) = build_menu(menu, shift)?;
+    let hmenu = populate_menu(menu, shift)?;
+    let handler = handler_for(menu);
     let point = match at {
         Some(point) => Some(point),
         None => cursor_screen_position(),
@@ -807,8 +809,8 @@ pub fn invoke_queried(id: u32) -> Result<(), String> {
     invoke(&menu, hwnd, id, id_first)
 }
 
-// 自绘菜单的会话与探针分开，每次弹出用自己的 STA。线程只传纯菜单数据，
-// IContextMenu 和 HMENU 从创建、懒加载子菜单到执行都留在原线程。
+// 自绘菜单每次都新建会话。IContextMenu 和 HMENU 始终留在创建它们的 STA；
+// 只复用已经释放会话的线程和宿主窗口，避免扩展阻塞时拖住下一次右键。
 pub enum MenuSource {
     Selection { paths: Vec<String>, directories: Option<bool> },
     Background(String),
@@ -819,84 +821,169 @@ enum WorkerCommand {
     Invoke(Vec<u32>, u32, isize, std::sync::mpsc::Sender<Result<(), String>>),
 }
 
+struct MenuJob {
+    source: MenuSource,
+    commands: std::sync::mpsc::Receiver<WorkerCommand>,
+    ready: std::sync::mpsc::Sender<Result<Vec<MenuItem>, String>>,
+    timings: std::sync::Arc<std::sync::OnceLock<MenuTimings>>,
+}
+
+#[derive(Clone, Copy)]
+pub struct MenuTimings {
+    pub bind_ms: u64,
+    pub query_ms: u64,
+    pub read_ms: u64,
+    pub owners_ms: u64,
+}
+
+static IDLE_MENU_THREAD: std::sync::Mutex<Option<std::sync::mpsc::Sender<MenuJob>>> =
+    std::sync::Mutex::new(None);
+
 #[derive(Clone)]
-pub struct MenuWorker(std::sync::mpsc::Sender<WorkerCommand>);
+pub struct MenuWorker {
+    commands: std::sync::mpsc::Sender<WorkerCommand>,
+    timings: std::sync::Arc<std::sync::OnceLock<MenuTimings>>,
+}
 
 impl MenuWorker {
     pub fn start(source: MenuSource) -> Result<(Self, std::sync::mpsc::Receiver<Result<Vec<MenuItem>, String>>), String> {
         use std::sync::mpsc;
-        use std::time::Duration;
-        use windows::Win32::System::Com::CoUninitialize;
-        use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};
-
-        let (send, receive) = mpsc::channel();
+        let (send, commands) = mpsc::channel();
         let (ready, pending) = mpsc::channel();
-        std::thread::Builder::new().name("bosun-shell-menu".into()).spawn(move || {
-            let initialized = apartment() == Apartment::Sta;
-            let initial = if !initialized {
-                Err("无法初始化 Windows Shell 菜单".into())
-            } else {
-                match &source {
-                    MenuSource::Selection { paths, .. } => query_selection(paths, false),
-                    MenuSource::Background(path) => query_background(path, false),
-                }.and_then(|_| worker_list(&[], true)).map(|mut items| {
-                    menu_owners::attribute(&source, &mut items);
-                    items
-                })
-            };
-            let ready_to_read = initial.is_ok();
-            if ready.send(initial).is_ok() && ready_to_read {
-                loop {
-                    let mut msg = MSG::default();
-                    unsafe {
-                        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                            DispatchMessageW(&msg);
-                        }
-                    }
-                    match receive.recv_timeout(Duration::from_millis(25)) {
-                        Ok(WorkerCommand::List(path, reply)) => {
-                            let result = worker_list(&path, true).map(|mut items| {
-                                if path.is_empty() { menu_owners::attribute(&source, &mut items); }
-                                items
-                            });
-                            let _ = reply.send(result);
-                        }
-                        Ok(WorkerCommand::Invoke(path, id, owner, reply)) => {
-                            let result = worker_list(&path, false).and_then(|items| {
-                                if !(CMD_FIRST..=CMD_LAST).contains(&id)
-                                    || !items.iter().any(|item| item.id == id && item.enabled && !item.submenu)
-                                {
-                                    return Err("Windows 菜单项目已改变".into());
-                                }
-                                let menu = QUERY.with(|slot| slot.borrow().as_ref().map(|session| session.menu.clone()))
-                                    .ok_or_else(|| "Windows 菜单已关闭".to_string())?;
-                                invoke(&menu, HWND(owner as *mut c_void), id, CMD_FIRST)
-                            });
-                            let _ = reply.send(result);
-                            break;
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
+        let worker = Self { commands: send, timings: Default::default() };
+        let mut job = MenuJob { source, commands, ready, timings: worker.timings.clone() };
+        let idle = IDLE_MENU_THREAD.lock().unwrap().take();
+        if let Some(idle) = idle {
+            match idle.send(job) {
+                Ok(()) => return Ok((worker, pending)),
+                Err(error) => job = error.0,
             }
-            close();
-            if initialized { unsafe { CoUninitialize(); } }
-        }).map_err(|err| err.to_string())?;
-        Ok((Self(send), pending))
+        }
+        std::thread::Builder::new().name("bosun-shell-menu".into())
+            .spawn(move || menu_thread(job)).map_err(|err| err.to_string())?;
+        Ok((worker, pending))
+    }
+
+    pub fn timings(&self) -> Option<MenuTimings> {
+        self.timings.get().copied()
     }
 
     pub fn list(&self, path: Vec<u32>) -> Result<std::sync::mpsc::Receiver<Result<Vec<MenuItem>, String>>, String> {
         let (send, receive) = std::sync::mpsc::channel();
-        self.0.send(WorkerCommand::List(path, send)).map_err(|_| "Windows 菜单已关闭".to_string())?;
+        self.commands.send(WorkerCommand::List(path, send)).map_err(|_| "Windows 菜单已关闭".to_string())?;
         Ok(receive)
     }
 
     pub fn invoke(&self, path: Vec<u32>, id: u32, owner: isize) -> Result<std::sync::mpsc::Receiver<Result<(), String>>, String> {
         let (send, receive) = std::sync::mpsc::channel();
-        self.0.send(WorkerCommand::Invoke(path, id, owner, send)).map_err(|_| "Windows 菜单已关闭".to_string())?;
+        self.commands.send(WorkerCommand::Invoke(path, id, owner, send)).map_err(|_| "Windows 菜单已关闭".to_string())?;
         Ok(receive)
     }
+}
+
+fn menu_thread(mut job: MenuJob) {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::time::Duration;
+    use windows::Win32::System::Com::CoUninitialize;
+
+    if apartment() != Apartment::Sta {
+        let _ = job.ready.send(Err("无法初始化 Windows Shell 菜单".into()));
+        return;
+    }
+    loop {
+        run_menu_job(job);
+        let (send, receive) = mpsc::channel();
+        {
+            let mut idle = IDLE_MENU_THREAD.lock().unwrap();
+            if idle.is_some() { break; }
+            *idle = Some(send);
+        }
+        let next = loop {
+            pump_menu_messages();
+            match receive.recv_timeout(Duration::from_secs(1)) {
+                Ok(next) => break Some(next),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break None,
+            }
+        };
+        let Some(next) = next else { break };
+        job = next;
+    }
+    close();
+    unsafe { CoUninitialize(); }
+}
+
+fn pump_menu_messages() {
+    use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW};
+    let mut msg = MSG::default();
+    unsafe {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+fn run_menu_job(job: MenuJob) {
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Duration;
+    let MenuJob { source, commands, ready, timings } = job;
+    let initial = (|| {
+        let started = Instant::now();
+        let hwnd = host_window().unwrap_or_default();
+        let menu = match &source {
+            MenuSource::Selection { paths, .. } if !paths.is_empty() => selection_menu(paths, hwnd)?,
+            MenuSource::Selection { .. } => return Err("contextMenu: selection is empty".into()),
+            MenuSource::Background(path) => background_menu(path, hwnd)?,
+        };
+        let bound = Instant::now();
+        let hmenu = populate_menu(&menu, false)?;
+        QUERY.with(|slot| *slot.borrow_mut() = Some(Session {
+            menu, hmenu, id_first: CMD_FIRST, items: Vec::new(),
+        }));
+        let queried = Instant::now();
+        let mut items = worker_list(&[], true)?;
+        let read = Instant::now();
+        menu_owners::attribute(&source, &mut items);
+        let _ = timings.set(MenuTimings {
+            bind_ms: (bound - started).as_millis() as u64,
+            query_ms: (queried - bound).as_millis() as u64,
+            read_ms: (read - queried).as_millis() as u64,
+            owners_ms: read.elapsed().as_millis() as u64,
+        });
+        Ok(items)
+    })();
+    let ready_to_read = initial.is_ok();
+    if ready.send(initial).is_ok() && ready_to_read {
+        loop {
+            pump_menu_messages();
+            match commands.recv_timeout(Duration::from_millis(25)) {
+                Ok(WorkerCommand::List(path, reply)) => {
+                    let result = worker_list(&path, true).map(|mut items| {
+                        if path.is_empty() { menu_owners::attribute(&source, &mut items); }
+                        items
+                    });
+                    let _ = reply.send(result);
+                }
+                Ok(WorkerCommand::Invoke(path, id, owner, reply)) => {
+                    let result = worker_list(&path, false).and_then(|items| {
+                        if !(CMD_FIRST..=CMD_LAST).contains(&id)
+                            || !items.iter().any(|item| item.id == id && item.enabled && !item.submenu)
+                        {
+                            return Err("Windows 菜单项目已改变".into());
+                        }
+                        let menu = QUERY.with(|slot| slot.borrow().as_ref().map(|session| session.menu.clone()))
+                            .ok_or_else(|| "Windows 菜单已关闭".to_string())?;
+                        invoke(&menu, HWND(owner as *mut c_void), id, CMD_FIRST)
+                    });
+                    let _ = reply.send(result);
+                    break;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    }
+    drop(QUERY.with(|slot| slot.borrow_mut().take()));
 }
 
 fn worker_list(path: &[u32], initialize: bool) -> Result<Vec<MenuItem>, String> {
@@ -944,4 +1031,28 @@ pub fn close() {
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{AppendMenuW, MF_SEPARATOR, MF_STRING};
+
+    #[test]
+    fn reads_long_and_short_labels_without_truncating_or_carrying_text_over() {
+        let hmenu = unsafe { CreatePopupMenu() }.unwrap();
+        let long = format!("{}\tCtrl+K", "长标签".repeat(100));
+        unsafe {
+            AppendMenuW(hmenu, MF_STRING, 1, PCWSTR(wide(&long).as_ptr())).unwrap();
+            AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null()).unwrap();
+            AppendMenuW(hmenu, MF_STRING, 2, PCWSTR(wide("短").as_ptr())).unwrap();
+        }
+        let items = read_items(hmenu, false);
+        let _ = unsafe { DestroyMenu(hmenu) };
+        let items = items.unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].text, long);
+        assert_eq!(items[1].text, "短");
+        assert!(items[1].separator_before);
+    }
 }

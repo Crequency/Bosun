@@ -5029,7 +5029,7 @@ pub fn render_pane(
                         }
                     }),
                 )
-                // 右键分两段：按下只改选中集，松开才弹菜单。
+                // 右键按下更新选中集并提前查询；松开才弹菜单。
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener({
@@ -5037,9 +5037,16 @@ pub fn render_pane(
                         move |root, event: &MouseDownEvent, window, cx| {
                             root.activate_pane(pid.as_ref(), cx);
                             root.panel_mut_for(pid.as_ref()).list_right_mouse_down(event, window, cx);
+                            root.prepare_file_menu(pid.as_ref(), event.modifiers.shift);
                         }
                     }),
                 )
+                .on_mouse_up_out(MouseButton::Right, cx.listener({
+                    let pid = pid_key.clone();
+                    move |root, _, _, _| {
+                        if root.is_active_pane(pid.as_ref()) { root.prepared_file_menu = None; }
+                    }
+                }))
                 .on_mouse_up(
                     MouseButton::Right,
                     cx.listener({

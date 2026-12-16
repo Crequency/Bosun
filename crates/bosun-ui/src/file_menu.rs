@@ -155,10 +155,16 @@ fn configured_commands(settings: &Settings, key: &str, mut commands: Vec<Command
     (commands, count)
 }
 
-type PendingMenu = (
-    Vec<u32>,
-    Result<Receiver<Result<Vec<MenuItem>, String>>, String>,
-);
+type MenuReply = Receiver<Result<Vec<MenuItem>, String>>;
+type StartedMenu = Result<(MenuWorker, MenuReply), String>;
+type PendingMenu = (Vec<u32>, Result<MenuReply, String>);
+
+pub(crate) struct PreparedFileMenu {
+    pid: String,
+    request: MenuRequest,
+    started: Instant,
+    worker: (MenuWorker, MenuReply),
+}
 
 #[derive(Clone)]
 struct ShellRow {
@@ -204,6 +210,7 @@ pub(crate) struct FileMenu {
     cursor: Option<usize>,
     token: u64,
     worker: Option<MenuWorker>,
+    prefetch_ms: Option<u64>,
     shell: Vec<ShellRow>,
     parents: Vec<MenuParent>,
     loading: bool,
@@ -280,6 +287,13 @@ impl FileMenu {
     pub(crate) fn probe(&self) -> serde_json::Value {
         serde_json::json!({
             "loading": self.loading,
+            "prefetchMs": self.prefetch_ms,
+            "nativeTimings": self.worker.as_ref().and_then(MenuWorker::timings).map(|times| serde_json::json!({
+                "bindMs": times.bind_ms,
+                "queryMs": times.query_ms,
+                "readMs": times.read_ms,
+                "ownersMs": times.owners_ms,
+            })),
             "error": self.error,
             "branch": self.parents.iter().map(|parent| &parent.title).collect::<Vec<_>>(),
             "drive": self.drive.as_ref().map(|drive| drive.kind.as_str()),
@@ -341,6 +355,36 @@ impl FileMenu {
 }
 
 impl RootView {
+    pub(crate) fn prepare_file_menu(&mut self, pid: &str, shift: bool) {
+        self.prepared_file_menu = None;
+        let panel = self.active_panel();
+        if shift || !self.is_active_pane(pid) || self.palette.is_some()
+            || panel.confirm_delete.is_some() || panel.rename_box.is_some()
+        {
+            return;
+        }
+        let target = if panel.model.visible_selected_count() > 0 { "selection" } else { "background" };
+        let Ok(request) = panel.menu_request(target, false) else { return };
+        let started = Instant::now();
+        if let Ok(worker) = MenuWorker::start(self.file_menu_source(&request)) {
+            self.prepared_file_menu = Some(PreparedFileMenu { pid: pid.into(), request, started, worker });
+        }
+    }
+
+    fn file_menu_source(&self, request: &MenuRequest) -> MenuSource {
+        match &request.target {
+            MenuTarget::Selection(paths) => {
+                let panel = self.active_panel();
+                let mut kinds = panel.model.selected_rows(paths.len()).into_iter()
+                    .filter_map(|row| panel.model.entry_at(row))
+                    .map(|entry| entry.is_dir());
+                let directories = kinds.next().filter(|first| kinds.all(|kind| kind == *first));
+                MenuSource::Selection { paths: paths.clone(), directories }
+            }
+            MenuTarget::Background(dir) => MenuSource::Background(dir.clone()),
+        }
+    }
+
     pub(crate) fn sync_file_menu_popup(&mut self, window: &Window, cx: &mut Context<Self>) {
         let Some(menu) = self.file_menu.as_mut().filter(|menu| !menu.popup_started) else { return };
         let owner_hwnd = bosun_win::host_window::hwnd_of(window);
@@ -422,6 +466,7 @@ impl RootView {
         shift: bool,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        let prepared = self.prepared_file_menu.take();
         let panel = self.active_panel();
         if !self.is_active_pane(pid)
             || self.palette.is_some()
@@ -436,26 +481,17 @@ impl RootView {
         if shift {
             self.active_panel_mut().request_menu(request, screen, cx);
         } else {
-            let source = match &request.target {
-                MenuTarget::Selection(paths) => {
-                    let mut kinds = self
-                        .active_panel()
-                        .model
-                        .selected_rows(paths.len())
-                        .into_iter()
-                        .filter_map(|row| self.active_panel().model.entry_at(row))
-                        .map(|entry| entry.is_dir());
-                    let directories = kinds
-                        .next()
-                        .filter(|first| kinds.all(|kind| kind == *first));
-                    MenuSource::Selection {
-                        paths: paths.clone(),
-                        directories,
-                    }
-                }
-                MenuTarget::Background(dir) => MenuSource::Background(dir.clone()),
-            };
-            self.start_file_menu(pid, request, source, None, at, screen, cx);
+            // 按下到松开之间选中项、目录或 Shift 状态可能已变，旧请求不能拿来执行命令。
+            let prepared = prepared.filter(|work| {
+                work.pid == pid && work.request == request && work.started.elapsed() < Duration::from_secs(1)
+            });
+            let prefetch_ms = prepared.as_ref().map(|work| work.started.elapsed().as_millis() as u64);
+            let worker = prepared
+                .map_or_else(|| MenuWorker::start(self.file_menu_source(&request)), |work| Ok(work.worker));
+            self.start_file_menu(pid, request, worker, None, at, screen, cx);
+            if let Some(menu) = self.file_menu.as_mut() {
+                menu.prefetch_ms = prefetch_ms;
+            }
         }
         cx.notify();
         Ok(())
@@ -490,7 +526,7 @@ impl RootView {
             self.panel_mut_for(pid).request_menu(request, screen, cx);
         } else {
             let source = MenuSource::Selection { paths, directories: Some(true) };
-            self.start_file_menu(pid, request, source, Some(drive), at, screen, cx);
+            self.start_file_menu(pid, request, MenuWorker::start(source), Some(drive), at, screen, cx);
         }
         cx.notify();
     }
@@ -522,6 +558,7 @@ impl RootView {
             cursor: None,
             token,
             worker: None,
+            prefetch_ms: None,
             shell: Vec::new(),
             parents: Vec::new(),
             loading: false,
@@ -532,11 +569,10 @@ impl RootView {
     }
 
     fn start_file_menu(
-        &mut self, pid: &str, request: MenuRequest, source: MenuSource, drive: Option<DriveInfo>,
+        &mut self, pid: &str, request: MenuRequest, worker: StartedMenu, drive: Option<DriveInfo>,
         at: Point<Pixels>, screen: Option<(i32, i32)>, cx: &mut Context<Self>,
     ) {
         let token = MENU_ID.fetch_add(1, Ordering::Relaxed);
-        let worker = MenuWorker::start(source);
         let (key, commands) = match (&drive, &request.target) {
             (Some(drive), _) => (DRIVE_MENU_PINS, drive_commands(drive.kind)),
             (None, MenuTarget::Selection(_)) => (ITEM_MENU_PINS, FILE.to_vec()),
@@ -550,6 +586,7 @@ impl RootView {
             popup_id: token, popup_started: false,
             drive, commands, pinned, can_paste,
             worker: worker.as_ref().ok().map(|(worker, _)| worker.clone()),
+            prefetch_ms: None,
             shell: Vec::new(), parents: Vec::new(), loading: worker.is_ok(),
             error: worker.as_ref().err().cloned(), scroll: gpui::ScrollHandle::new(),
         });
@@ -2038,6 +2075,7 @@ mod tests {
             cursor: Some(1),
             token: 0,
             worker: None,
+            prefetch_ms: None,
             shell: Vec::new(),
             parents: Vec::new(),
             loading: false,

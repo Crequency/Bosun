@@ -123,6 +123,16 @@ use crate::runtime::{Backdrop, RectLogical, RectPx, RuntimeState};
 /// 主线程回写的通道类型。sync_channel(1) 足够：一个命令一个响应。
 pub type Responder = SyncSender<String>;
 
+/// 调试点击默认完整发出，也可拆开按下和松开验证跨帧交互。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClickPhase {
+    #[default]
+    Click,
+    Down,
+    Up,
+}
+
 /// 需要主线程执行的命令。
 pub enum UiCommand {
     State {
@@ -302,6 +312,7 @@ pub enum UiCommand {
     ClickProbe {
         window_relative: bool,
         settings_window: bool,
+        phase: ClickPhase,
         right: bool,
         middle: bool,
         wheel_y: Option<f32>,
@@ -634,6 +645,8 @@ pub enum Request {
         window_relative: bool,
         #[serde(default, rename = "settingsWindow")]
         settings_window: bool,
+        #[serde(default)]
+        phase: ClickPhase,
         #[serde(default)]
         right: bool,
         #[serde(default)]
@@ -1431,6 +1444,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
         Request::ClickProbe {
             window_relative,
             settings_window,
+            phase,
             right,
             middle,
             wheel_y,
@@ -1444,6 +1458,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
             |respond| UiCommand::ClickProbe {
                 window_relative,
                 settings_window,
+                phase,
                 right,
             middle,
                 wheel_y,
@@ -2139,6 +2154,7 @@ pub async fn pump(
             UiCommand::ClickProbe {
                 window_relative,
                 settings_window,
+                phase,
                 right,
             middle,
                 wheel_y,
@@ -2150,7 +2166,7 @@ pub async fn pump(
                 shift,
                 respond,
             } => {
-                if window_relative || settings_window {
+                if window_relative || settings_window || phase != ClickPhase::Click {
                     let target = match probe_window(cx, window, settings_window) {
                         Ok(target) => target,
                         Err(err) => {
@@ -2173,9 +2189,11 @@ pub async fn pump(
                             return;
                         }
                         for click_count in 1..=if double {2} else {1} {
-                            window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
-                                button, position, modifiers, click_count, first_mouse:false,
-                            }), app);
+                            if phase != ClickPhase::Up {
+                                window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent {
+                                    button, position, modifiers, click_count, first_mouse:false,
+                                }), app);
+                            }
                             let mut release = position;
                             for &[x, y] in drag.as_deref().unwrap_or_default() {
                                 release = point(px(x), px(y));
@@ -2183,9 +2201,11 @@ pub async fn pump(
                                     position: release, modifiers, pressed_button: Some(button),
                                 }), app);
                             }
-                            window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
-                                button, position: release, modifiers, click_count,
-                            }), app);
+                            if phase != ClickPhase::Down {
+                                window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent {
+                                    button, position: release, modifiers, click_count,
+                                }), app);
+                            }
                         }
                     });
                     let _ = respond.send(match reply {
