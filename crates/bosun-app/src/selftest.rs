@@ -806,11 +806,28 @@ fn collect(data_dir: &str, skip_clipboard_test: bool) -> Vec<Check> {
         .with_collision(bosun_win::file_ops::Collision::Rename);
     let _ = bosun_win::file_ops::submit(rename_request);
     let _ = bosun_win::file_ops::wait_idle(Duration::from_secs(30));
-    let copy_name = ops_dst.join("conflict - 副本.txt");
+    // 冲突改名后的名字由 Shell 按系统语言给（中文 " - 副本.txt"、英文 " - Copy.txt"），
+    // 不能硬编码——CI 的 windows-latest 是英文系统。找"除了 conflict.txt 之外的那个新文件"。
+    let copy_name = std::fs::read_dir(&ops_dst)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .find(|path| {
+            path != &conflict_dst
+                && path
+                    .file_name()
+                    .map(|name| {
+                        let name = name.to_string_lossy();
+                        name.starts_with("conflict") && name.ends_with(".txt")
+                    })
+                    .unwrap_or(false)
+        });
     let rename_kept = std::fs::read(&conflict_dst)
         .map(|bytes| bytes == b"old")
         .unwrap_or(false)
-        && copy_name.is_file();
+        && copy_name.as_ref().is_some_and(|path| path.is_file());
     let overwrite_request = bosun_win::file_ops::Op::copy(conflict_item, &ops_target)
         .with_collision(bosun_win::file_ops::Collision::Overwrite);
     let _ = bosun_win::file_ops::submit(overwrite_request);
@@ -823,8 +840,8 @@ fn collect(data_dir: &str, skip_clipboard_test: bool) -> Vec<Check> {
         "fileOp: 冲突策略 rename/overwrite",
         rename_kept && overwritten,
         format!(
-            "rename 未覆盖={rename_kept}（副本 {}）overwrite 覆盖={overwritten}",
-            copy_name.display()
+            "rename 未覆盖={rename_kept}（副本 {:?}）overwrite 覆盖={overwritten}",
+            copy_name
         ),
     ));
 
