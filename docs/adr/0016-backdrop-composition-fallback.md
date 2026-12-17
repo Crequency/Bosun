@@ -121,6 +121,9 @@ accent 只会在 26H2 上留下黑底，把"API 返回 TRUE"误当成"材质可�
 - 代价：多屏各自设置壁纸（Win11 22H2+）时只用 `SPI_GETDESKWALLPAPER` 给的那一张。
 - 代价：启动时多一次 JPEG 解码 + 缩放 + 模糊（本机 4K 壁纸约 100ms），内存 +3.7 MB；
   之后每帧只多画一张被裁切的图片（GPU 一个 quad）。
+- 代价：底图只在启动时建一次，**运行中换壁纸/幻灯片轮换不会跟着更新**，重启才生效。
+  要跟随的话得注册 `WM_SETTINGCHANGE` + 监视 `TranscodedWallpaper`，但换壁纸时重算一次
+  （解码 + 模糊）会让那一帧卡一下，收益也不大——记在这里当已知限制。
 - 限制：系统「透明效果」开关关闭、高对比度模式下仍按原判断走纯色
   （`popup_materials_enabled()` / 设置里的 `appearance.mica`）。
 - 限制：材质**现在能截到了**——它就在窗口内容里，`shot` 命令（WGC/PrintWindow）就能
