@@ -53,8 +53,9 @@ impl DirectoryWatch {
             .name("bosun-file-watch".into())
             .spawn(move || {
                 let callback_changes = worker_changes.clone();
-                let invalidated = Arc::new(Mutex::new(BTreeSet::<PathBuf>::new()));
+                let invalidated = Arc::new(Mutex::new(Changes::default()));
                 let callback_invalidated = invalidated.clone();
+                let mut callback_signal = signal.clone();
                 let mut watcher = match notify::recommended_watcher(
                     move |result: notify::Result<notify::Event>| {
                         let mut changes = callback_changes.lock().unwrap();
@@ -66,7 +67,7 @@ impl DirectoryWatch {
                                     EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
                                 ) {
                                     let mut paths = callback_invalidated.lock().unwrap();
-                                    paths.extend(event.paths.iter().map(|path| key(path)));
+                                    paths.paths.extend(event.paths.iter().map(|path| key(path)));
                                 }
                                 changes.all |= event.paths.is_empty();
                                 changes
@@ -74,18 +75,26 @@ impl DirectoryWatch {
                                     .extend(event.paths.iter().map(|path| key(path)));
                                 changes.all |= changes.paths.len() > 512;
                             }
-                            Err(error) if !error.paths.is_empty() => {
+                            Err(error) => {
+                                // ReadDirectoryChangesW can give up on a disconnected
+                                // volume. A pathname that exists again is not proof the
+                                // old notification handle is still valid.
+                                let mut invalidated = callback_invalidated.lock().unwrap();
+                                invalidated.all |= error.paths.is_empty();
+                                invalidated
+                                    .paths
+                                    .extend(error.paths.iter().map(|path| key(path)));
+                                changes.all |= error.paths.is_empty();
                                 changes
                                     .paths
                                     .extend(error.paths.iter().map(|path| key(path)));
                             }
-                            Err(_) => changes.all = true,
                             _ => return,
                         }
                         if changes.all {
                             changes.paths.clear();
                         }
-                        let _ = signal.try_send(());
+                        let _ = callback_signal.try_send(());
                     },
                 ) {
                     Ok(watcher) => watcher,
@@ -95,6 +104,7 @@ impl DirectoryWatch {
                     }
                 };
                 let mut registered = BTreeSet::<PathBuf>::new();
+                let mut unavailable = BTreeSet::<PathBuf>::new();
                 loop {
                     match commands.recv_timeout(Duration::from_secs(2)) {
                         Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -102,29 +112,45 @@ impl DirectoryWatch {
                     }
                     let requested = worker_desired.lock().unwrap().clone();
                     let invalidated = std::mem::take(&mut *invalidated.lock().unwrap());
-                    // Windows can drop a watch on deletion. Reopen it if the
-                    // pathname reappears after an atomic directory replacement.
                     registered.retain(|path| {
-                        if requested.contains(path)
-                            && !invalidated.contains(&key(path))
-                            && path.is_dir()
-                        {
-                            true
-                        } else {
-                            let _ = watcher.unwatch(path);
-                            false
+                        if requested.contains(path) {
+                            return true;
                         }
+                        let _ = watcher.unwatch(path);
+                        false
                     });
-                    for path in requested
-                        .difference(&registered)
-                        .cloned()
-                        .collect::<Vec<_>>()
-                    {
-                        if path.is_dir()
+                    unavailable.retain(|path| requested.contains(path));
+
+                    let mut changed = BTreeSet::new();
+                    for path in requested {
+                        let path_key = key(&path);
+                        let exists = path.is_dir();
+                        let reopen = invalidated.all || invalidated.paths.contains(&path_key);
+                        let watched = registered.contains(&path);
+                        if watched && (!exists || reopen) {
+                            registered.remove(&path);
+                            let _ = watcher.unwatch(&path);
+                        }
+                        if !exists {
+                            if unavailable.insert(path) && watched {
+                                changed.insert(path_key);
+                            }
+                            continue;
+                        }
+                        let recovered = unavailable.remove(&path);
+                        if !registered.contains(&path)
                             && watcher.watch(&path, RecursiveMode::NonRecursive).is_ok()
                         {
                             registered.insert(path);
                         }
+                        if recovered || (reopen && watched) {
+                            changed.insert(path_key);
+                        }
+                    }
+                    if !changed.is_empty() {
+                        let mut changes = worker_changes.lock().unwrap();
+                        changes.paths.extend(changed);
+                        let _ = signal.try_send(());
                     }
                 }
             });
