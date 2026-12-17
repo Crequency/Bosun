@@ -3,6 +3,7 @@
 //! 模糊匹配放在这一层而不是 core：它只服务于 UI 的候选列表，纯函数仍然可以
 //! 被 --self-test 直接断言（fuzzy_score / command_entries 都是 pub）。
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     div, px, AnyElement, ClickEvent, Context, FocusHandle, InteractiveElement, IntoElement,
     KeyDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window,
@@ -19,15 +20,29 @@ pub enum PaletteMode {
     Commands,
     Goto,
     Everything,
+    Workspaces,
+    WorkspaceCreate,
+    WorkspaceRename,
 }
 
 impl PaletteMode {
+    fn uses_editor(self) -> bool {
+        !matches!(self, Self::Commands | Self::Goto)
+    }
+
+    fn scrolls_results(self) -> bool {
+        matches!(self, Self::Everything | Self::Workspaces)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             // 探针协议（docs/notes-rust-m3.md §5）用单数 command；parse 两种都收。
             Self::Commands => "command",
             Self::Goto => "goto",
             Self::Everything => "everything",
+            Self::Workspaces => "workspaces",
+            Self::WorkspaceCreate => "workspace-create",
+            Self::WorkspaceRename => "workspace-rename",
         }
     }
 
@@ -36,6 +51,9 @@ impl PaletteMode {
             "commands" | "command" | "cmd" | "" => Some(Self::Commands),
             "goto" | "paths" | "path" => Some(Self::Goto),
             "everything" | "search" => Some(Self::Everything),
+            "workspaces" => Some(Self::Workspaces),
+            "workspace-create" => Some(Self::WorkspaceCreate),
+            "workspace-rename" => Some(Self::WorkspaceRename),
             _ => None,
         }
     }
@@ -45,15 +63,26 @@ impl PaletteMode {
             Self::Commands => "输入命令（例如 视图 / 页签 / 分栏）",
             Self::Goto => "输入路径或位置（fs:D:/Temp）",
             Self::Everything => "搜索文件和文件夹 · Everything",
+            Self::Workspaces => "搜索工作区",
+            Self::WorkspaceCreate => "输入新工作区名称",
+            Self::WorkspaceRename => "输入工作区名称",
         }
     }
 }
+
+pub(crate) struct WorkspaceOverflow {
+    pub visible_tabs: Vec<usize>,
+    pub right_edge: f32,
+}
+
+const OVERFLOW_WIDTH: f32 = 330.;
 
 /// 命令面板的状态。不参与会话持久化（打开状态跨启动没有意义）。
 pub struct Palette {
     pub mode: PaletteMode,
     pub text: String,
     pub selected: usize,
+    pub(crate) workspace_overflow: Option<WorkspaceOverflow>,
     search_offset: usize,
     pub focus: FocusHandle,
     editor: Option<gpui::Entity<Editor>>,
@@ -71,6 +100,7 @@ impl Palette {
             mode,
             text: String::new(),
             selected: 0,
+            workspace_overflow: None,
             search_offset: 0,
             focus: cx.focus_handle(),
             editor: None,
@@ -82,8 +112,21 @@ impl Palette {
             search_pending: false,
         }
     }
-    pub(crate) fn init_search(&mut self, cx: &mut Context<RootView>) {
-        if self.mode != PaletteMode::Everything { return; }
+    pub(crate) fn change_input_mode(&mut self, mode: PaletteMode, text: String, cx: &mut Context<RootView>) {
+        self.mode = mode;
+        self.text = text;
+        self.selected = 0;
+        self.search_offset = 0;
+        if let Some(editor) = &self.editor {
+            editor.update(cx, |editor, cx| {
+                editor.set_search_text(&self.text);
+                cx.notify();
+            });
+        }
+    }
+
+    pub(crate) fn init_input(&mut self, cx: &mut Context<RootView>) {
+        if !self.mode.uses_editor() { return; }
         let editor = cx.new(|_| Editor::search(self.focus.clone(), &self.text));
         self._editor_subscription = Some(cx.observe(&editor, |root, editor, cx| {
             let Some(palette) = &mut root.palette else { return; };
@@ -91,18 +134,25 @@ impl Palette {
             if let Some(query) = editor.read(cx).committed_search_text() {
                 if palette.text != query {
                     palette.text = query.to_string();
-                    palette.update_search();
+                    if palette.mode == PaletteMode::Everything {
+                        palette.update_search();
+                    } else {
+                        palette.selected = 0;
+                        palette.search_offset = 0;
+                    }
                 }
             }
             cx.notify();
         }));
         self.editor = Some(editor);
-        self.update_search();
+        if self.mode == PaletteMode::Everything {
+            self.update_search();
+        }
     }
 
     pub(crate) fn probe_insert_text(&self, text: &str, window: &mut Window, cx: &mut Context<RootView>) -> Result<(), String> {
         use gpui::EntityInputHandler;
-        let editor = self.editor.as_ref().ok_or_else(|| "请先打开 Everything 搜索".to_string())?;
+        let editor = self.editor.as_ref().ok_or_else(|| "当前面板不支持文本输入探针".to_string())?;
         editor.update(cx, |editor, cx| editor.replace_text_in_range(None, text, window, cx));
         Ok(())
     }
@@ -374,6 +424,12 @@ pub fn entries(root: &RootView, palette: &Palette) -> Vec<Entry> {
     match palette.mode {
         PaletteMode::Commands => command_entries(&palette.text),
         PaletteMode::Goto => root.goto_entries(&palette.text),
+        PaletteMode::Workspaces | PaletteMode::WorkspaceCreate | PaletteMode::WorkspaceRename => {
+            let visible = palette.workspace_overflow.as_ref()
+                .map(|overflow| overflow.visible_tabs.as_slice()).unwrap_or_default();
+            root.workspace_entries(palette.mode, &palette.text, visible)
+        }
+
         PaletteMode::Everything => match &palette.search_results {
             Some(Ok(results)) => results.hits.iter().enumerate().map(|(index, hit)| Entry {
                 id: format!("everything:{index}"),
@@ -386,22 +442,34 @@ pub fn entries(root: &RootView, palette: &Palette) -> Vec<Entry> {
     }
 }
 
-pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
+pub fn render(root: &mut RootView, window_width: f32, cx: &mut Context<RootView>) -> AnyElement {
     let Some(palette) = root.palette.as_ref() else {
         return div().into_any_element();
     };
     let mode = palette.mode;
+    let overflow_left = palette.workspace_overflow.as_ref().map(|overflow| {
+        (overflow.right_edge.min(window_width - 8.) - OVERFLOW_WIDTH).max(8.)
+    });
+    let placeholder = match (mode, palette.workspace_overflow.as_ref()) {
+        (PaletteMode::Workspaces, Some(overflow)) if overflow.visible_tabs.len() == root.workspace_count() => {
+            "输入名称以新建工作区"
+        }
+        (PaletteMode::Workspaces, Some(_)) => "搜索其余工作区",
+        _ => mode.placeholder(),
+    };
     let text = palette.text.clone();
     let selected = palette.selected;
     let active_hit = palette.search_results.as_ref().and_then(|result| result.as_ref().ok())
         .and_then(|results| results.hits.get(selected));
     let focus = palette.focus.clone();
     let editor = palette.editor.clone();
+    let show_placeholder = text.is_empty() && mode != PaletteMode::Everything
+        && editor.as_ref().is_some_and(|editor| !editor.read(cx).has_composition());
     let items = entries(root, palette);
     let count = items.len();
     let limit = 10usize;
     // 滚动窗口跟随键盘选择，保留原索引供鼠标与 Enter 执行同一条命令。
-    let start = if mode == PaletteMode::Everything {
+    let start = if mode.scrolls_results() {
         palette.search_offset.min(selected).max(selected.saturating_sub(limit - 1))
     } else {
         selected.saturating_sub(limit - 1)
@@ -421,6 +489,8 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
                 root.palette.as_ref()?.search_results.as_ref()?.as_ref().ok()?.hits.get(index)
                     .map(|hit| (hit.path.clone(), hit.folder))
             }).flatten();
+            let workspace = entry.id.strip_prefix("workspace:").and_then(|index| index.parse::<usize>().ok());
+            let appearance = workspace.map(|index| root.workspace_appearance(index));
             let icon = match entry.id.as_str() {
                 "view.details" => "view-details",
                 "view.icons" => "view-grid",
@@ -437,6 +507,11 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
                 "settings.open" => "settings",
                 "edit.undo" => "back",
                 "nav.goto" => "search",
+                "workspace.create.open" | "workspace.create" => "add",
+                "workspace.rename.open" | "workspace.rename" => "rename",
+                "workspace.appearance" => "edit",
+                "workspace.close" => "close",
+                _ if mode == PaletteMode::Workspaces => appearance.map_or("split-side-by-side", |item| item.icon.glyph()),
                 _ if mode == PaletteMode::Goto => "folder",
                 _ if mode == PaletteMode::Everything => "document",
                 _ => "chevron-right",
@@ -464,6 +539,11 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
                 })
                 .cursor_pointer()
                 .hover(|style| style.bg(theme::row_hover_background()))
+                .when_some(workspace, |row, index| {
+                    row.on_mouse_up(gpui::MouseButton::Right, cx.listener(move |root, event: &gpui::MouseUpEvent, window, cx| {
+                        root.show_workspace_menu(index, event.position, window, cx);
+                    }))
+                })
                 .on_click(cx.listener(move |root, event: &ClickEvent, window, cx| {
                     if let Some((path, folder)) = search_hit.as_ref() {
                         let Some(palette) = root.palette.as_mut() else { return };
@@ -487,7 +567,10 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
                 .child(icon_font::icon(
                     icon,
                     15.0,
-                    if active { theme::accent() } else { theme::icon_color() },
+                    {
+                        let fallback = if active { theme::accent() } else { theme::icon_color() };
+                        appearance.map_or(fallback, |item| item.icon_color(fallback))
+                    },
                 ))
                 .child(
                     div()
@@ -528,6 +611,14 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
         format!("{count} 项匹配")
     };
 
+    let help = match mode {
+        PaletteMode::Workspaces => "↑↓ 选择 · Enter 切换 · Esc 关闭".to_string(),
+        PaletteMode::WorkspaceCreate | PaletteMode::WorkspaceRename => {
+            "Enter 确认 · Esc 取消".to_string()
+        }
+        _ => format!("{footer} · ↑↓ 选择 · Enter 打开 · Esc 关闭"),
+    };
+
     let actions = active_hit.map(|hit| {
         let open = hit.path.clone();
         let locate = hit.path.clone();
@@ -542,7 +633,7 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
                 .on_click(cx.listener(move |root, _, window, cx| root.activate_search_result(&open, folder, false, window, cx))))
     });
 
-    div()
+    let layer = div()
         .id("palette-backdrop")
         .occlude()
         .absolute()
@@ -553,6 +644,9 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
         .flex_col()
         .items_center()
         .pt(px(72.0))
+        .when_some(overflow_left, |element, left| {
+            element.items_start().pt(theme::titlebar_height() + px(4.)).pl(px(left))
+        })
         .bg(theme::palette_backdrop())
         // 点遮罩关闭；卡片自己的点击不会冒到这里的原因是 on_click 只在卡片上，
         // 而这里只处理"没点到卡片"的情况——GPUI 会从命中元素往上冒泡，所以卡片
@@ -563,93 +657,99 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
                 root.close_palette(cx);
                 root.focus_active_list(window, cx);
             }),
+        );
+    let card = div()
+        .id("palette-card")
+        .w(px(if overflow_left.is_some() { OVERFLOW_WIDTH } else { 560. }))
+        .max_w(gpui::relative(0.94))
+        .max_h(px(440.0))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p(px(8.0))
+        .rounded(px(8.0))
+        .bg(theme::palette_card())
+        .border_1()
+        .border_color(theme::settings_panel_border())
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(|_root, _event: &gpui::MouseDownEvent, _window, cx| {
+                // 卡片内的点击不关闭面板（遮罩那一条在父层，靠这里掐断冒泡）。
+                cx.stop_propagation();
+            }),
         )
         .child(
             div()
-                .id("palette-card")
-                .w(px(560.0))
-                .max_w(gpui::relative(0.94))
-                .max_h(px(440.0))
+                .id("palette-input")
+                .h(px(36.0))
                 .flex()
-                .flex_col()
-                .gap_1()
-                .p(px(8.0))
-                .rounded(px(8.0))
-                .bg(theme::palette_card())
+                .items_center()
+                .px(px(8.0))
+                .rounded(px(5.0))
+                .gap_2()
+                .bg(theme::settings_card())
                 .border_1()
-                .border_color(theme::settings_panel_border())
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(|_root, _event: &gpui::MouseDownEvent, _window, cx| {
-                        // 卡片内的点击不关闭面板（遮罩那一条在父层，靠这里掐断冒泡）。
-                        cx.stop_propagation();
-                    }),
-                )
-                .child(
-                    div()
-                        .id("palette-input")
-                        .h(px(36.0))
-                        .flex()
-                        .items_center()
-                        .px(px(8.0))
-                        .rounded(px(5.0))
-                        .gap_2()
-                        .bg(theme::settings_card())
-                        .border_1()
-                        .border_color(theme::accent())
-                        .child(icon_font::icon("search", 16.0, theme::accent()))
-                        .text_size(px(13.0))
-                        .text_color(if text.is_empty() {
-                            theme::text_tertiary()
-                        } else {
-                            theme::text_primary()
-                        })
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .track_focus(&focus)
+                .border_color(theme::accent())
+                .child(icon_font::icon("search", 16.0, theme::accent()))
+                .text_size(px(13.0))
+                .text_color(if text.is_empty() {
+                    theme::text_tertiary()
+                } else {
+                    theme::text_primary()
+                })
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .track_focus(&focus)
 
-                        .child(if let Some(editor) = editor {
-                            editor.into_any_element()
-                        } else {
-                            div().child(SharedString::from(if text.is_empty() {
-                                mode.placeholder().to_string()
-                            } else {
-                                text
-                            })).into_any_element()
-                        }),
-                )
-                .child(
-                    div().id("palette-results")
-                        .on_scroll(cx.listener(move |root, event: &gpui::ScrollEvent, _, cx| {
-                            if mode != PaletteMode::Everything || count <= limit { return; }
-                            let delta = match event.delta {
-                                gpui::ScrollDelta::Lines(delta) => delta.y,
-                                gpui::ScrollDelta::Pixels(delta) => f32::from(delta.y),
-                            };
-                            if delta == 0. { return; }
-                            if let Some(palette) = root.palette.as_mut() {
-                                let next = if delta < 0. { (start + 3).min(count - limit) }
-                                    else { start.saturating_sub(3) };
-                                palette.search_offset = next;
-                                palette.selected = palette.selected.clamp(next, next + limit - 1);
-                                cx.stop_propagation();
-                                cx.notify();
-                            }
-                        }))
-                        .children(rows),
-                )
-                .child(
-                    div()
-                        .px(px(8.0))
-                        .pt(px(2.0))
-                        .text_size(px(10.5))
-                        .text_color(theme::text_tertiary())
-                        .child(div().flex_1().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_ellipsis()
-                            .child(SharedString::from(format!("{footer} · ↑↓ 选择 · Enter 打开 · Esc 关闭"))))
-                        .children(actions),
-                ),
+                .child(if let Some(editor) = editor {
+                    if show_placeholder {
+                        div().relative().flex().flex_1().min_w(px(0.))
+                            .child(div().absolute().inset_0().text_color(theme::text_tertiary())
+                                .child(placeholder))
+                            .child(editor).into_any_element()
+                    } else {
+                        editor.into_any_element()
+                    }
+                } else {
+                    div().child(SharedString::from(if text.is_empty() {
+                        mode.placeholder().to_string()
+                    } else {
+                        text
+                    })).into_any_element()
+                }),
         )
-        .into_any_element()
+        .child(
+            div().id("palette-results")
+                .on_scroll(cx.listener(move |root, event: &gpui::ScrollEvent, _, cx| {
+                    if !mode.scrolls_results() || count <= limit { return; }
+                    let delta = match event.delta {
+                        gpui::ScrollDelta::Lines(delta) => delta.y,
+                        gpui::ScrollDelta::Pixels(delta) => f32::from(delta.y),
+                    };
+                    if delta == 0. { return; }
+                    if let Some(palette) = root.palette.as_mut() {
+                        let next = if delta < 0. { (start + 3).min(count - limit) }
+                            else { start.saturating_sub(3) };
+                        palette.search_offset = next;
+                        palette.selected = palette.selected.clamp(next, next + limit - 1);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+                .children(rows),
+        )
+        .child(
+            div()
+                .px(px(8.0))
+                .pt(px(2.0))
+                .text_size(px(10.5))
+                .text_color(theme::text_tertiary())
+                .child(div().flex_1().min_w(px(0.)).whitespace_nowrap().overflow_hidden().text_ellipsis()
+                    .child(SharedString::from(help)))
+                .children(actions),
+        );
+    let layer = layer.child(crate::motion::rise(card, "palette-card-rise", root.motion_pace(), 146.));
+    crate::motion::enter(layer, "palette-reveal", root.motion_pace(), 145., 0.62)
 }
 
 /// 面板的键盘处理：打开时它独占键盘（文本输入 + 上下选择）。

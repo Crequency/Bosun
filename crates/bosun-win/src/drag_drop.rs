@@ -5,8 +5,8 @@
 //!   把 CF_HDROP 解析成 FileDropEvent::{Entered,Pending,Submit,Exited}，再翻译成内部
 //!   拖放事件，.on_drop(|paths: &ExternalPaths|) 就能拿到外部路径。这部分**不重写**。
 //!   但它的 DragEnter/DragOver/Drop 固定把 pdweffect 写成 DROPEFFECT_COPY，
-//!   也**不把 Shift/Ctrl 带进事件**，所以"Shift=移动 / Ctrl=复制 / 同盘默认移动"只能
-//!   在 drop 回调里自己用 GetKeyState 现读（见 current_modifiers / resolve_effect）。
+//!   也不把 Shift/Ctrl 带进事件，因此 Bosun 通过键盘状态计算自己的操作提示，
+//!   并在实际放下时使用同一套规则。
 //! - **拖出**：GPUI 0.3.0 的类型里有 ExternalDragPayload / start_external_drag，但
 //!   gpui_platform_windows-0.3.0 **没有实现** can_start_external_drag（默认 false）与
 //!   start_external_drag，external_drag_payload 在这条平台上是个空操作。所以
@@ -50,7 +50,7 @@ use windows::Win32::System::Ole::{
     DROPEFFECT_COPY, DROPEFFECT_MOVE,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::Shell::{
     DragQueryFileW, IDragSourceHelper, SHCreateStdEnumFmtEtc, SHGetFileInfoW, CLSID_DragDropHelper,
     DROPFILES, HDROP, SHDRAGIMAGE, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
@@ -100,7 +100,7 @@ impl DropEffect {
 
 /// drop 那一瞬间的修饰键。
 ///
-/// 必须现读 GetKeyState：GPUI 把 FileDropEvent::Submit 翻译成 MouseUp 时把
+/// 必须现读 GetAsyncKeyState：GPUI 把 FileDropEvent::Submit 翻译成 MouseUp 时把
 /// modifiers 写死成 Modifiers::default()，事件里拿不到 Shift/Ctrl。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DropModifiers {
@@ -110,9 +110,8 @@ pub struct DropModifiers {
 
 pub fn current_modifiers() -> DropModifiers {
     let down = |key: u16| unsafe {
-        // 高位置位 = 按下。GetKeyState 读的是调用线程消息队列的同步状态，
-        // drop 回调正好在按键松开之前，拿得到真实值。
-        (GetKeyState(key as i32) as u16) & 0x8000 != 0
+        // 高位表示当前按下。OLE 拖放回调并不保证键盘消息发给同一个窗口。
+        (GetAsyncKeyState(key as i32) as u16) & 0x8000 != 0
     };
     DropModifiers {
         control: down(VK_CONTROL.0),
@@ -120,25 +119,85 @@ pub fn current_modifiers() -> DropModifiers {
     }
 }
 
-/// 解析用户意图：Ctrl 强制复制、Shift 强制移动，都不按则同盘移动、跨盘复制。
-///
-/// 与 Explorer 的约定一致：Ctrl/Shift 是"强制"，盘符相同是默认移动。
-pub fn resolve_effect(sources: &[String], target_dir: &str, modifiers: DropModifiers) -> DropEffect {
-    if modifiers.control {
-        return DropEffect::Copy;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DropPreference {
+    pub same_volume: DropEffect,
+    pub cross_volume: DropEffect,
+}
+
+impl Default for DropPreference {
+    fn default() -> Self {
+        Self { same_volume: DropEffect::Move, cross_volume: DropEffect::Copy }
     }
-    if modifiers.shift {
-        return DropEffect::Move;
+}
+
+#[derive(Debug)]
+pub struct DropSources {
+    paths: Vec<String>,
+    keys: Vec<String>,
+    source_set: std::collections::HashSet<String>,
+    common_parent: Option<String>,
+    common_volume: Option<String>,
+}
+
+impl DropSources {
+    pub fn new(paths: Vec<String>) -> Self {
+        let keys: Vec<_> = paths.iter().map(|path| normalized_path(path)).collect();
+        let source_set = keys.iter().cloned().collect();
+        let common_parent = keys.first().map(|key| parent_key(key)).filter(|parent| {
+            keys.iter().skip(1).all(|key| parent_key(key) == *parent)
+        }).map(str::to_owned);
+        let common_volume = paths.first().map(|path| volume_key(path)).filter(|key| {
+            !key.is_empty() && paths.iter().skip(1).all(|path| volume_key(path) == *key)
+        });
+        Self { paths, keys, source_set, common_parent, common_volume }
     }
-    let same_volume = sources
-        .first()
-        .map(|source| volume_key(source) == volume_key(target_dir))
-        .unwrap_or(false);
-    if same_volume {
-        DropEffect::Move
-    } else {
-        DropEffect::Copy
+
+    pub fn effect(&self, target: &str, preference: DropPreference, modifiers: DropModifiers) -> DropEffect {
+        if modifiers.control {
+            return DropEffect::Copy;
+        }
+        let default = if self.common_volume.as_ref().is_some_and(|source| *source == volume_key(target)) {
+            preference.same_volume
+        } else {
+            preference.cross_volume
+        };
+        match (default, modifiers.shift) {
+            (DropEffect::Copy, false) | (DropEffect::Move, true) => DropEffect::Copy,
+            _ => DropEffect::Move,
+        }
     }
+
+    pub fn blocked(&self, target: &str, effect: DropEffect) -> Option<&'static str> {
+        if self.paths.is_empty() { return Some("没有可拖放的文件"); }
+        let target = normalized_path(target);
+        // Check only ancestors of the destination. A large selection should cost
+        // no more than a single item as the cursor crosses folder rows.
+        let mut ancestor = target.as_str();
+        while !ancestor.is_empty() {
+            if self.source_set.contains(ancestor) {
+                return Some("不能放入源文件夹或它的子目录");
+            }
+            ancestor = parent_key(ancestor);
+        }
+        if effect == DropEffect::Move && self.common_parent.as_deref() == Some(target.as_str()) {
+            return Some("这些项目已在目标文件夹");
+        }
+        None
+    }
+
+    pub fn paths_for(&self, target: &str, effect: DropEffect) -> Vec<String> {
+        if effect == DropEffect::Copy { return self.paths.clone(); }
+        let target = normalized_path(target);
+        self.paths.iter().zip(&self.keys)
+            .filter(|(_, key)| parent_key(key) != target)
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+}
+
+fn parent_key(path: &str) -> &str {
+    path.rsplit_once('\\').map_or("", |(parent, _)| parent)
 }
 
 /// 同一次 drop 里被改了名的条目。
@@ -391,29 +450,27 @@ fn extended_path(path: &str) -> PathBuf {
 
 /// 盘符/UNC 共享名，用来判断"同盘默认移动"。
 fn volume_key(path: &str) -> String {
-    let text = path.trim_start_matches("\\\\?\\").replace('/', "\\");
+    let text = normalized_path(path);
     if let Some(rest) = text.strip_prefix("\\\\") {
         let mut parts = rest.splitn(3, '\\');
-        let server = parts.next().unwrap_or_default();
-        let share = parts.next().unwrap_or_default();
-        return format!(
-            "\\\\{}\\{}",
-            server.to_ascii_lowercase(),
-            share.to_ascii_lowercase()
-        );
+        let Some(server) = parts.next().filter(|part| !part.is_empty()) else { return String::new(); };
+        let Some(share) = parts.next().filter(|part| !part.is_empty()) else { return String::new(); };
+        return format!("\\\\{server}\\{share}");
     }
-    if text.len() >= 2 && text.as_bytes()[1] == b':' {
-        return text[..2].to_ascii_lowercase();
+    if text.as_bytes().get(1) == Some(&b':') && text.as_bytes()[0].is_ascii_alphabetic() {
+        return text[..2].to_owned();
     }
     String::new()
 }
 
 fn normalized_path(value: &str) -> String {
-    value
-        .trim_start_matches("\\\\?\\")
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase()
+    let text = value.replace('/', "\\").to_ascii_lowercase();
+    let path = if let Some(unc) = text.strip_prefix("\\\\?\\unc\\") {
+        format!("\\\\{unc}")
+    } else {
+        text.strip_prefix("\\\\?\\").unwrap_or(&text).to_owned()
+    };
+    path.trim_end_matches('\\').to_owned()
 }
 
 fn same_path(left: &str, right: &str) -> bool {
@@ -1057,5 +1114,58 @@ fn draw_icon_bitmap(icon: HICON) -> Option<HBITMAP> {
             let _ = DeleteObject(HGDIOBJ(bitmap.0));
         }
         None
+    }
+}
+
+
+#[cfg(test)]
+mod intent_tests {
+    use super::*;
+
+    fn make(paths: &[&str]) -> DropSources {
+        DropSources::new(paths.iter().map(|path| (*path).to_owned()).collect())
+    }
+
+    #[test]
+    fn shift_inverts_each_default_and_the_configured_preference() {
+        let sources = make(&["D:/source/a.txt", "d:/other/b.txt"]);
+        let normal = DropModifiers::default();
+        let shift = DropModifiers { shift: true, control: false };
+        let defaults = DropPreference::default();
+
+        assert_eq!(sources.effect("d:/target", defaults, normal), DropEffect::Move);
+        assert_eq!(sources.effect("D:/target", defaults, shift), DropEffect::Copy);
+        assert_eq!(sources.effect("C:/target", defaults, normal), DropEffect::Copy);
+        assert_eq!(sources.effect("C:/target", defaults, shift), DropEffect::Move);
+
+        let custom = DropPreference { same_volume: DropEffect::Copy, cross_volume: DropEffect::Move };
+        assert_eq!(sources.effect("D:/target", custom, shift), DropEffect::Move);
+        assert_eq!(sources.effect("C:/target", custom, shift), DropEffect::Copy);
+        assert_eq!(sources.effect("D:/target", defaults, DropModifiers { control: true, ..normal }), DropEffect::Copy);
+    }
+
+    #[test]
+    fn every_source_participates_in_volume_resolution() {
+        let defaults = DropPreference::default();
+        let normal = DropModifiers::default();
+        assert_eq!(make(&["D:/a", "C:/b"]).effect("D:/target", defaults, normal), DropEffect::Copy);
+        assert_eq!(make(&["//?/UNC/Server/Share/a"]).effect("//server/share/b", defaults, normal), DropEffect::Move);
+        assert_eq!(make(&["//server/share/a"]).effect("//server/other/b", defaults, normal), DropEffect::Copy);
+        assert_eq!(make(&["unknown"]).effect("relative", defaults, normal), DropEffect::Copy);
+    }
+
+    #[test]
+    fn rejects_recursive_drops_and_skips_same_folder_moves() {
+        let folders = make(&["D:/project"]);
+        assert!(folders.blocked("D:/project/subdir", DropEffect::Copy).is_some());
+        assert!(folders.blocked("d:/PROJECT", DropEffect::Move).is_some());
+        assert!(folders.blocked("D:/project-other", DropEffect::Move).is_none());
+
+        let file = make(&["D:/target/current.txt"]);
+        assert!(file.blocked("D:/target", DropEffect::Move).is_some());
+        assert!(file.blocked("D:/target", DropEffect::Copy).is_none());
+        let batch = make(&["D:/target/current.txt", "D:/source/incoming.txt"]);
+        assert!(batch.blocked("D:/target", DropEffect::Move).is_none());
+        assert_eq!(batch.paths_for("D:/target", DropEffect::Move), ["D:/source/incoming.txt"]);
     }
 }

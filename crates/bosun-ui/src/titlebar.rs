@@ -12,13 +12,15 @@
 //! RootView 以 60ms 节奏轮询）。这里只管"亮哪一颗、什么颜色"，不猜光标在哪。
 //!
 use bosun_win::window_chrome::CaptionPart;
+use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, WindowControlArea,
+    div, px, AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, WindowControlArea,
 };
 
 use crate::icon_font;
-use crate::{palette::PaletteMode, theme, RootView};
+use crate::workspaces::WorkspaceTheme;
+use crate::{palette::{PaletteMode, WorkspaceOverflow}, theme, RootView};
 use bosun_core::ShellTarget;
 use std::sync::{Arc, LazyLock};
 
@@ -112,12 +114,137 @@ fn layout_button(
         .into_any_element()
 }
 
-/// 只在留白和应用标识处声明 HTCAPTION，避免系统截获命令入口和布局按钮的点击。
+const BRAND_WIDTH: f32 = 100.;
+const WORKSPACE_TAB_WIDTH: f32 = 112.;
+const WORKSPACE_GAP: f32 = 4.;
+const WORKSPACE_MORE_WIDTH: f32 = 30.;
+
+fn drag_space() -> impl IntoElement {
+    div().h_full().flex_1().window_control_area(WindowControlArea::Drag)
+}
+
+fn search_launcher(width: f32, cx: &mut Context<RootView>) -> AnyElement {
+    div()
+        .id("command-launcher")
+        .w(px(width))
+        .h(px(30.))
+        .px(px(10.))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(9.))
+        .rounded(px(6.))
+        .bg(gpui::rgba(0xffffff0c))
+        .border_1()
+        .border_color(theme::divider())
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::hover_background()))
+        .tooltip(crate::file_panel::toolbar_tip("搜索文件 · Everything  Ctrl + E"))
+        .text_color(theme::text_secondary())
+        .text_size(px(12.))
+        .child(div().flex_shrink_0().child(icon_font::icon("search", 15., theme::icon_color())))
+        .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis()
+            .child("搜索文件 · Everything"))
+        .children((width >= 230.).then(|| div().flex_shrink_0().text_size(px(11.)).child("Ctrl + E")))
+        .on_click(cx.listener(|root, _, window, cx| {
+            root.open_palette(PaletteMode::Everything, None, window, cx);
+        }))
+        .into_any_element()
+}
+
+fn workspace_tab_strip(root: &mut RootView, capacity: usize, window: &Window, cx: &mut Context<RootView>) -> AnyElement {
+    let pace = if cx.reduce_motion() { crate::motion::Pace::Off } else { root.motion_pace() };
+    let tabs: Vec<_> = root.workspace_tabs(capacity).into_iter()
+        .map(|(index, name, appearance, active)| (index, name.to_owned(), appearance, active)).collect();
+    let labels: Vec<_> = tabs.iter().map(|(index, name, ..)| (*index, name.clone())).collect();
+    let painted = root.workspace_strip.update(&labels, pace, window);
+    let visible_tabs: Vec<_> = tabs.iter().map(|(index, ..)| *index).collect();
+    let hidden = root.workspace_count() - visible_tabs.len();
+    let painted_width: f32 = painted.iter().filter(|tab| tab.fraction > 0.)
+        .map(|tab| tab.fraction * WORKSPACE_TAB_WIDTH + WORKSPACE_GAP).sum();
+    let right_edge = BRAND_WIDTH
+        + painted_width.min(capacity as f32 * (WORKSPACE_TAB_WIDTH + WORKSPACE_GAP))
+        + WORKSPACE_MORE_WIDTH;
+    let more_tip = if hidden == 0 {
+        "管理工作区".to_string()
+    } else {
+        format!("另外 {hidden} 个工作区")
+    };
+    div()
+        .id("titlebar-workspaces")
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(WORKSPACE_GAP))
+        .child(div().flex().items_center().gap(px(WORKSPACE_GAP)).overflow_hidden()
+            .max_w(px(capacity as f32 * (WORKSPACE_TAB_WIDTH + WORKSPACE_GAP)))
+            .children(painted.into_iter().filter_map(|slot| {
+            if slot.fraction <= 0. { return None; }
+            if !slot.live { return Some(crate::motion::tab_ghost(&slot, WORKSPACE_TAB_WIDTH, 29.)); }
+            let (index, name, appearance, active) = tabs.iter().find(|tab| tab.0 == slot.key)?.clone();
+            let name = SharedString::from(name);
+            Some(
+            div()
+                .id(("workspace-tab", index))
+                .w(px(WORKSPACE_TAB_WIDTH * slot.fraction))
+                .min_w(px(0.))
+                .opacity(0.65 + 0.35 * slot.fraction)
+                .overflow_hidden()
+                .h(px(29.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .px(px(8.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .text_size(px(12.))
+                .text_color(if active { theme::text_primary() } else { theme::text_secondary() })
+                .when(active, |tab| {
+                    tab.bg(theme::view_mode_active_background())
+                        .border_b_2().border_color(theme::accent()).pt(px(2.))
+                })
+                .hover(|tab| tab.bg(theme::hover_background()))
+                .tooltip(crate::file_panel::toolbar_tip(format!("{name} · 右键菜单")))
+                .child(div().flex_shrink_0().child(icon_font::icon(
+                    appearance.icon.glyph(), 14., appearance.icon_color(theme::icon_color()),
+                )))
+                .child(div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(name))
+                .on_mouse_up(MouseButton::Right, cx.listener(move |root, event: &gpui::MouseUpEvent, window, cx| {
+                    root.show_workspace_menu(index, event.position, window, cx);
+                }))
+                .on_mouse_down(MouseButton::Middle, cx.listener(move |root, _, window, cx| {
+                    root.close_workspace_tab(index, window, cx);
+                }))
+                .on_click(cx.listener(move |root, _, window, cx| {
+                    root.activate_workspace_tab(index, window, cx);
+                })).into_any_element())
+        })))
+        .child(
+            div().id("workspace-overflow")
+                .w(px(WORKSPACE_MORE_WIDTH)).h(px(28.))
+                .flex().items_center().justify_center()
+                .rounded(px(5.)).cursor_pointer()
+                .hover(|style| style.bg(theme::hover_background()))
+                .tooltip(crate::file_panel::toolbar_tip(more_tip))
+                .child(icon_font::icon("more", 16., theme::icon_color()))
+                .on_click(cx.listener(move |root, _, window, cx| {
+                    root.open_workspace_overflow(WorkspaceOverflow {
+                        visible_tabs: visible_tabs.clone(),
+                        right_edge,
+                    }, window, cx);
+                })),
+        )
+        .into_any_element()
+}
+
+/// 只在留白处声明 HTCAPTION，按钮使用客户区点击。
 pub fn render(
-    root: &RootView,
+    root: &mut RootView,
     title: SharedString,
     hover: CaptionPart,
     width: f32,
+    window: &Window,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
     let maximized = bosun_win::window_chrome::is_maximized();
@@ -150,6 +277,11 @@ pub fn render(
         Some(false) => (icon_font::icon("sun", 17., color), "主题：浅色"),
         Some(true) => (icon_font::icon("moon", 17., color), "主题：深色"),
     };
+    let description = if root.active_workspace_appearance().theme == WorkspaceTheme::Inherit {
+        description.to_owned()
+    } else {
+        format!("工作区{description}")
+    };
     actions = actions.child(
         div().id("cycle-theme").size(px(32.)).flex().items_center().justify_center()
             .rounded(px(5.)).cursor_pointer().hover(|style| style.bg(theme::hover_background()))
@@ -157,67 +289,94 @@ pub fn render(
             .child(glyph)
             .on_click(cx.listener(|root, _, _, cx| root.cycle_theme(cx)))
     ).child(layout_button("settings", None, root.settings_open(), cx));
-    let command_width = (width * 0.34).min(450.);
-    // 预留右侧布局开关与窗口按钮的最小宽度，宽窗口中命令入口对齐窗口中心。
     let action_width = if width >= 780. { 332. } else { 218. };
-    let brand_width = ((width - command_width) * 0.5)
-        .min(width - command_width - action_width)
-        .max(100.);
-    let mut bar = div()
+    let brand_button = div()
+        .id("titlebar-brand")
+        .h(px(34.))
+        .w_full()
+        .rounded(px(6.))
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::hover_background()))
+        .active(|style| style.bg(theme::view_mode_active_background()))
+        .tooltip(crate::file_panel::toolbar_tip("关于 Bosun"))
+        .on_click(cx.listener(|root, _, window, cx| root.open_about(window, cx)))
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .pl(px(10.))
+        .child(gpui::img(LOGO.clone()).size(px(22.)))
+        .text_color(theme::text_primary())
+        .text_size(px(14.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(title);
+    let brand = div().w(px(BRAND_WIDTH)).flex_shrink_0().px(px(6.)).child(brand_button);
+    let bar = div()
         .id("bosun-titlebar")
         .h(theme::titlebar_height())
         .flex_shrink_0()
         .flex()
-        .items_center()
-        .child(
+        .items_center();
+    let bar = if root.uses_workspace_tabs() {
+        let search_width = (width * 0.24).clamp(184., 320.);
+        // 保留省略按钮与一段拖动留白；整个标签放不下时由菜单接管。
+        let tabs_width = width - BRAND_WIDTH - action_width - search_width - WORKSPACE_MORE_WIDTH - 22.;
+        let capacity = (tabs_width / (WORKSPACE_TAB_WIDTH + WORKSPACE_GAP)).floor().max(0.) as usize;
+        bar.child(brand)
+            .child(workspace_tab_strip(root, capacity, window, cx))
+            .child(drag_space())
+            .child(div().mr(px(8.)).child(search_launcher(search_width, cx)))
+    } else {
+        let command_width = (width * 0.34).min(450.);
+        // 预留右侧布局开关与窗口按钮的最小宽度，宽窗口中命令入口对齐窗口中心。
+        let brand_width = ((width - command_width) * 0.5)
+            .min(width - command_width - action_width)
+            .max(BRAND_WIDTH);
+        let full_selector = brand_width >= 180.;
+        let selector_width = if full_selector { (brand_width - 108.).min(190.) } else { 38. };
+        let workspace_name = SharedString::from(root.workspace_name().to_owned());
+        let appearance = root.active_workspace_appearance();
+        let selector = div()
+            .id("workspace-selector")
+            .max_w(px(selector_width))
+            .h(px(28.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(5.))
+            .px(px(6.))
+            .rounded(px(5.))
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::hover_background()))
+            .tooltip(crate::file_panel::toolbar_tip(format!("切换工作区 · {workspace_name}")))
+            .child(div().flex_shrink_0().child(icon_font::icon(
+                appearance.icon.glyph(), 14., appearance.icon_color(theme::icon_color()),
+            )))
+            .children(full_selector.then(|| {
+                div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis()
+                    .text_size(px(12.)).text_color(theme::text_secondary()).child(workspace_name)
+            }))
+            .child(div().flex_shrink_0().child(icon_font::icon("chevron-down", 12., theme::icon_color())))
+            .on_mouse_up(MouseButton::Right, cx.listener(|root, event: &gpui::MouseUpEvent, window, cx| {
+                root.show_active_workspace_menu(event.position, window, cx);
+            }))
+            .on_click(cx.listener(|root, _, window, cx| {
+                root.open_palette(PaletteMode::Workspaces, None, window, cx);
+            }));
+        bar.child(
             div()
-                .id("titlebar-brand")
-                .window_control_area(WindowControlArea::Drag)
+                .w(px(brand_width.max(BRAND_WIDTH + selector_width)))
                 .h_full()
-                .w(px(brand_width))
                 .flex()
                 .items_center()
-                .gap(px(10.))
-                .pl(px(16.))
-                .child(gpui::img(LOGO.clone()).size(px(22.)))
-                .text_color(theme::text_primary())
-                .text_size(px(14.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title),
-        );
-    if width >= 590. {
-        bar = bar.child(
-            div()
-                .id("command-launcher")
-                .w(px(command_width))
-                .h(px(30.))
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .gap(px(9.))
-                .rounded(px(6.))
-                .bg(gpui::rgba(0xffffff0c))
-                .border_1()
-                .border_color(theme::divider())
-                .cursor_pointer()
-                .hover(|s| s.bg(theme::hover_background()))
-                .text_color(theme::text_secondary())
-                .text_size(px(12.))
-                .child(icon_font::icon("search", 15., theme::icon_color()))
-                .child(div().flex_1().child("搜索文件 · Everything"))
-                .child(div().text_size(px(11.)).child("Ctrl + E"))
-                .on_click(cx.listener(|root, _, window, cx| {
-                    root.open_palette(PaletteMode::Everything, None, window, cx);
-                })),
-        );
-    }
-    bar.child(
-        div()
-            .id("titlebar-drag")
-            .h_full()
-            .flex_1()
-            .window_control_area(WindowControlArea::Drag),
-    )
+                .child(brand)
+                .child(selector)
+                .child(drag_space()),
+        )
+        .children((width >= 590.).then(|| search_launcher(command_width, cx)))
+        .child(drag_space())
+    };
+    bar
     .child(actions)
     .child(
         div()

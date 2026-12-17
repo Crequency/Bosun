@@ -271,6 +271,7 @@ struct Resources {
     forward_keys: Vec<ForwardKey>,
     /// 最近一次下发的选择集消息（重建后原样重放）。
     selection_json: Option<String>,
+    motion_duration: Option<u32>,
     /// 页面报过 pageReady / 导航完成：下一轮消息泵里重放选择集。
     replay_pending: bool,
     local_escape: bool,
@@ -330,6 +331,7 @@ enum Cmd {
     SetRoots(Vec<String>),
     /// 选择集：整条 `{"type":"selection",…}` 消息（JSON 文本原样 Post）。
     Selection(String),
+    MotionDuration(u32),
     Destroy {
         reply: mpsc::Sender<()>,
     },
@@ -536,6 +538,15 @@ impl WebViewHost {
             .lock()
             .map(|resources| resources.roots.clone())
             .unwrap_or_default()
+    }
+
+    pub fn set_motion_duration(&self, milliseconds: u32) {
+        if let Ok(mut resources) = self.resources.lock() {
+            if resources.motion_duration != Some(milliseconds) {
+                resources.motion_duration = Some(milliseconds);
+                let _ = self.cmd.send(Cmd::MotionDuration(milliseconds));
+            }
+        }
     }
 
     /// 下发选择集。
@@ -848,13 +859,16 @@ fn run_loop(
             .map(|mut resources| {
                 if resources.replay_pending {
                     resources.replay_pending = false;
-                    resources.selection_json.clone()
+                    (resources.selection_json.clone(), resources.motion_duration)
                 } else {
-                    None
+                    (None, None)
                 }
             })
-            .unwrap_or(None);
-        if let Some(message) = replay {
+            .unwrap_or_default();
+        if let Some(ms) = replay.1 {
+            inner.post_json(&json!({ "type": "motion", "durationMs": ms }).to_string());
+        }
+        if let Some(message) = replay.0 {
             if inner.post_json(&message) {
                 if let Ok(mut s) = stats.lock() {
                     s.host_post_count += 1;
@@ -910,6 +924,9 @@ fn run_loop(
                     if let Ok(mut resources) = resources.lock() {
                         resources.roots = roots;
                     }
+                }
+                Ok(Cmd::MotionDuration(ms)) => {
+                    inner.post_json(&json!({ "type": "motion", "durationMs": ms }).to_string());
                 }
                 Ok(Cmd::Selection(message)) => {
                     if let Ok(mut resources) = resources.lock() {

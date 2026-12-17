@@ -264,7 +264,7 @@ fn preview_surface(mica: bool, ready: bool) -> AnyElement {
 ///
 /// 与 Qt 一致的点击语义：点**已激活**的页签收起整条左栏，点别的页签切换并展开。
 /// 所以这里没有独立的折叠按钮——那个按钮会让"图标/页签就是开关"这条设计出现两个入口。
-pub fn left_sidebar(root: &mut RootView, width: f32, scale: f32, cx: &mut Context<RootView>) -> AnyElement {
+pub fn left_sidebar(root: &mut RootView, width: f32, window: &gpui::Window, cx: &mut Context<RootView>) -> AnyElement {
     let mica = root.mica();
 
     // 当前视图的高亮来自 shell.left.view（会话里的槽位值），
@@ -333,7 +333,7 @@ pub fn left_sidebar(root: &mut RootView, width: f32, scale: f32, cx: &mut Contex
     header = header.child(div().flex_1());
 
     // 正文交给左栏模块按当前视图渲染；三个视图各自的滚动位置由它持有。
-    let body = crate::left_sidebar::render(root, scale, cx);
+    let body = crate::left_sidebar::render(root, window, cx);
 
     div()
         .id("left-sidebar")
@@ -345,7 +345,10 @@ pub fn left_sidebar(root: &mut RootView, width: f32, scale: f32, cx: &mut Contex
         .overflow_hidden()
         .bg(theme::sidebar_background(mica))
         .child(header)
-        .child(body)
+        .child(crate::motion::rise(
+            div().flex_1().min_h(px(0.)).flex().flex_col().child(body),
+            SharedString::from(format!("left-tool-{current}")), root.motion_pace(), 135.,
+        ))
         .into_any_element()
 }
 
@@ -421,7 +424,7 @@ pub fn right_sidebar(
         .bg(theme::sidebar_background(mica));
     for index in root.shell.tab_order.right {
         let (key, title, icon) = RIGHT_TOOLS[index];
-        rail = rail.child(rail_button(index, key, title, icon, active_tool == key, expanded, cx));
+        rail = rail.child(rail_button(index, key, title, icon, active_tool == key, root.shell.right.visible, cx));
     }
 
     let content = if expanded {
@@ -440,7 +443,9 @@ pub fn right_sidebar(
                     .child(SharedString::from(active_title)),
             );
         let body = if active_tool == "git" {
-            crate::git_workspace::render(root, cx)
+            let body = crate::git_workspace::render(root, cx);
+            crate::motion::enter(div().flex_1().min_h(px(0.)).flex().flex_col().child(body),
+                "right-git-reveal", root.motion_pace(), 120., 0.78)
         } else {
             preview_surface(mica, root.preview.as_ref().is_some_and(|preview| preview.is_ready()))
         };
@@ -559,7 +564,10 @@ pub fn bottom_panel(root: &mut RootView, height: f32, cx: &mut Context<RootView>
         .overflow_hidden()
         .bg(theme::sidebar_background(mica))
         .child(tabs)
-        .child(body)
+        .child(crate::motion::enter(
+            div().flex_1().min_h(px(0.)).flex().flex_col().child(body),
+            ("bottom-tool-reveal", active), root.motion_pace(), 120., 0.78,
+        ))
         .into_any_element()
 }
 

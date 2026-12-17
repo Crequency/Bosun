@@ -171,6 +171,10 @@ impl BackdropProfile {
     }
 }
 
+pub const DROP_SAME_VOLUME: &str = "files.dropSameVolume";
+pub const DROP_CROSS_VOLUME: &str = "files.dropCrossVolume";
+pub const MOTION_PACE: &str = "appearance.motionPace";
+pub const WORKSPACE_LAYOUT: &str = "appearance.workspaceLayout";
 pub const MICA_MENU_FOCUS: &str = "appearance.micaMenuFocus";
 pub const MICA_MENU_SHADOW: &str = "appearance.micaMenuShadow";
 
@@ -264,7 +268,7 @@ const SETTING_MICA_PANEL_OPACITY_OFFSET: SettingDef = SettingDef {
 };
 
 /// 设置定义表（顺序即写入顺序，与旧线 `definitions()` 一致）。
-pub const SETTING_DEFS: [SettingDef; 48] = [
+pub const SETTING_DEFS: [SettingDef; 52] = [
     SettingDef {
         key: "appearance.theme",
         page: SettingPage::Appearance,
@@ -273,6 +277,30 @@ pub const SETTING_DEFS: [SettingDef; 48] = [
         kind: SettingKind::Choice {
             options: &["system", "light", "dark"],
             labels: &["跟随系统", "浅色", "深色"],
+        },
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: MOTION_PACE,
+        page: SettingPage::Appearance,
+        label: "动画节奏",
+        hint: "调整窗口、窗格和浮层过渡的速度，也可以关闭动画。",
+        kind: SettingKind::Choice {
+            options: &["off", "fast", "balanced", "relaxed"],
+            labels: &["关闭", "迅捷", "轻快", "舒缓"],
+        },
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: WORKSPACE_LAYOUT,
+        page: SettingPage::Appearance,
+        label: "标题栏工作区布局",
+        hint: "选择工作区下拉选择器，或在标题栏显示最近使用的工作区标签。",
+        kind: SettingKind::Choice {
+            options: &["picker", "tabs"],
+            labels: &["下拉选择器", "最近工作区标签"],
         },
         applied: true,
         risk_when_off: "",
@@ -529,6 +557,24 @@ pub const SETTING_DEFS: [SettingDef; 48] = [
         risk_when_off: "",
     },
     SettingDef {
+        key: DROP_SAME_VOLUME,
+        page: SettingPage::Files,
+        label: "同盘拖放",
+        hint: "选择同一磁盘上的默认操作。拖拽时按住 Shift 切换为另一项操作。",
+        kind: SettingKind::Choice { options: &["copy", "move"], labels: &["复制", "移动"] },
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: DROP_CROSS_VOLUME,
+        page: SettingPage::Files,
+        label: "跨盘拖放",
+        hint: "选择跨磁盘或网络共享时的默认操作。拖拽时按住 Shift 切换为另一项操作。",
+        kind: SettingKind::Choice { options: &["copy", "move"], labels: &["复制", "移动"] },
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
         key: "files.confirmTrash",
         page: SettingPage::Files,
         label: "删除到回收站时二次确认",
@@ -737,6 +783,8 @@ impl Settings {
             (ACRYLIC_BRIGHTNESS, 35.into()),
             (ACRYLIC_LIGHT_BRIGHTNESS, 50.into()),
             ("appearance.theme", "system".into()),
+            (WORKSPACE_LAYOUT, "picker".into()),
+            (MOTION_PACE, "balanced".into()),
             (MICA_PROFILE.wallpaper_tint, true.into()),
             (ACRYLIC_PROFILE.wallpaper_tint, true.into()),
             (MICA_PROFILE.panel_opacity_offset, 0.into()),
@@ -765,6 +813,8 @@ impl Settings {
             ("sidebar.pinDrives", false.into()),
             ("preview.videoFrames", true.into()),
             ("preview.backend", "web".into()),
+            (DROP_SAME_VOLUME, "move".into()),
+            (DROP_CROSS_VOLUME, "copy".into()),
             ("files.confirmTrash", false.into()),
             ("files.permanentDeleteConfirm", true.into()),
             (ITEM_MENU_PINS, serde_json::json!(["cut", "copy", "paste", "rename", "share", "delete"])),

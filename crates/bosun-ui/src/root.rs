@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use bosun_core::settings::{SettingPage, SETTING_DEFS};
+use bosun_core::settings::{SettingPage, SETTING_DEFS, WORKSPACE_LAYOUT};
 use bosun_core::{
     LayoutNode, Location, PaneState, Rect, Session, Settings, ShellLayout, ShellTarget,
     SplitDirection, WindowState, MAX_PANES, SPLITTER_SIZE,
@@ -30,6 +30,8 @@ use bosun_preview::webview::{RectPx, WebViewConfig, WebViewHost};
 use crate::file_panel::{self, FilePanel, PanelInit, PanelMetrics};
 use crate::palette::{self, Entry as PaletteEntry, Palette, PaletteMode};
 use crate::shell::{self, SidebarSide};
+use crate::window_page::{self, WindowPage};
+use crate::workspaces::{self, Workspace, WorkspaceAppearance, WorkspaceTheme, Workspaces};
 use crate::{status_bar, theme, titlebar};
 
 /// 面板可见时"无活动"的销毁阈值（需求：5 分钟）。
@@ -59,8 +61,16 @@ pub(crate) enum ScrollDrag {
     Navigation { handle: gpui::ScrollHandle, grab: f32 },
 }
 
+struct FileDragSources {
+    token: (usize, usize),
+    payload: std::sync::Arc<bosun_win::drag_drop::DropSources>,
+}
+
 pub struct RootView {
     pub(crate) scroll_drag: Option<ScrollDrag>,
+    hovered_file_pane: Option<String>,
+    file_drag_sources: Option<FileDragSources>,
+    file_drag_keys_running: bool,
     /// 窗口标题（M0 固定 "Bosun"）。
     title: SharedString,
     /// `--path` 生效后的数据目录，状态栏与探针 state 共用同一份。
@@ -75,12 +85,15 @@ pub struct RootView {
     center_area: Option<Rect>,
     active_pane: String,
     workspace_empty: bool,
+    workspaces: Workspaces,
     /// 左右侧栏 + 下栏的宽度/可见性/页签。
     pub(crate) shell: ShellLayout,
     /// 下栏"输出"页签的数据源：最近的状态消息，最新在末尾，最多保留 200 行。
     pub(crate) output: Vec<String>,
     /// 命令面板（None = 关闭）。
     pub(crate) palette: Option<Palette>,
+    window_page: Option<WindowPage>,
+    window_page_focus: gpui::FocusHandle,
     pub(crate) file_menu: Option<file_panel::file_menu::FileMenu>,
     pub(crate) prepared_file_menu: Option<file_panel::file_menu::PreparedFileMenu>,
     /// 左侧栏的快捷导航（目录树 / 快速访问 / 此电脑三个视图 + 滚动与固定项）。
@@ -138,9 +151,15 @@ pub struct RootView {
     /// 为什么需要它：首帧时的宽度是「布局引擎给的最小值」，那时候写盘会把最窄宽度
     /// 当成用户拖动结果，从此锁死（Qt 踩过，见 audit 踩坑表）。
     first_frame_at: Option<Instant>,
-    /// **已经落盘**的外壳。门未开或正在拖分隔条时，会话里写的是这一份，
-    /// 不是内存里那份 —— 否则「不落盘」就只是句空话。
+    /// 已确认的外壳尺寸。宽度门未开或正在拖分隔条时，落盘沿用这些尺寸。
     shell_saved: ShellLayout,
+    left_reveal: crate::motion::Reveal,
+    right_reveal: crate::motion::Reveal,
+    bottom_reveal: crate::motion::Reveal,
+    pane_motion: crate::motion::PaneMotion,
+    departing_last_tab: Option<(String, Instant)>,
+    departing_pane_titles: BTreeMap<String, String>,
+    pub(crate) workspace_strip: crate::motion::TabStrip,
     /// 当前宽度是否已经写进会话（探针 state.widthWritten）。
     width_written: bool,
     /// 拖动停手 400ms 后落盘的约期。拖动中每帧只改内存，停手才写一次。
@@ -210,59 +229,19 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut session = session.normalized();
-        // M5a：设置先校正再建窗格——showHidden / foldersFirst / 滚动参数在构造时就生效，
-        // 否则首帧会先按默认设置画一遍再跳变（400ms 内能看出来）。
-        let settings = settings.normalized();
-        let show_hidden = settings.show_hidden();
-        let folders_first = settings.bool_value("view.foldersFirst");
-        let tuning = crate::file_panel::ScrollTuning::from_settings(&settings);
-        // 右栏内容宽的精确值在侧车里：core 的 sanitized() 会把 right.width 夹到
-        // 240..600（旧 schema 的区间），150..720 这条路只能在 UI 侧持久化。
+        // 旧会话的精确右栏宽度保存在 shell.json，迁移时一并读入。
         if let Some(width) = session_file.as_deref().and_then(read_shell_sidecar) {
             session.shell.right.width = width;
         }
+        let (workspaces, has_workspaces) = Workspaces::load(session_file.as_deref(), &session);
+        if has_workspaces {
+            session = workspaces::restored_session(&workspaces.current().session);
+        }
+        let settings = settings.normalized();
         let folder_views = crate::folder_views::FolderViews::open(session_file.as_deref());
-        let remember_folder_zoom = settings.bool_value("view.rememberZoomPerFolder");
-        let initial_zoom = if settings.view_mode() == "icons" {
-            let zoom = settings.int_value("view.zoomLevel") as i32;
-            if zoom < 0 { theme::ZOOM_DEFAULT } else { zoom }
-        } else {
-            -1
-        };
-        let mut panes = BTreeMap::new();
-        for pane in &session.panes {
-            let mut init = PanelInit::from_pane(pane);
-            init.folder_views = folder_views.clone();
-            init.remember_folder_zoom = remember_folder_zoom;
-            init.restore_folder_view = !session_restored;
-            if !session_restored {
-                init.zoom_level = initial_zoom;
-                init.view_mode = settings.view_mode().to_owned();
-            }
-            init.show_hidden = show_hidden;
-            init.sort.folders_first = folders_first;
-            init.tuning = tuning;
-            init.search_limit = settings.int_value("search.resultLimit") as u32;
-            panes.insert(pane.id.clone(), FilePanel::new(init, cx));
-        }
-        if panes.is_empty() {
-            let mut init = PanelInit::default();
-            init.folder_views = folder_views.clone();
-            init.remember_folder_zoom = remember_folder_zoom;
-            init.zoom_level = initial_zoom;
-            init.view_mode = settings.view_mode().to_owned();
-            init.show_hidden = show_hidden;
-            init.sort.folders_first = folders_first;
-            init.tuning = tuning;
-            init.search_limit = settings.int_value("search.resultLimit") as u32;
-            panes.insert("p1".to_string(), FilePanel::new(init, cx));
-        }
-        // 删除确认策略不来自会话，直接按设置推给所有窗格。
-        let confirm_trash = settings.bool_value("files.confirmTrash");
-        let permanent_confirm = settings.bool_value("files.permanentDeleteConfirm");
-        for panel in panes.values_mut() {
-            panel.set_delete_policy(confirm_trash, permanent_confirm);
-        }
+        let panes = Self::panels_from_session(
+            &session, &settings, &folder_views, session_restored || has_workspaces, cx,
+        );
         let active_pane = if panes.contains_key(&session.active_pane) {
             session.active_pane.clone()
         } else {
@@ -356,14 +335,20 @@ impl RootView {
             data_dir,
             backdrop: Default::default(),
             scroll_drag: None,
+            hovered_file_pane: None,
+            file_drag_sources: None,
+            file_drag_keys_running: false,
             panes,
             layout: session.layout,
             center_area: None,
             active_pane,
             workspace_empty: session.workspace_empty,
+            workspaces,
             shell: session.shell,
             output: Vec::new(),
             palette: None,
+            window_page: None,
+            window_page_focus: cx.focus_handle(),
             file_menu: None,
             prepared_file_menu: None,
             left,
@@ -399,6 +384,13 @@ impl RootView {
             toast_generation: 0,
             first_frame_at: None,
             shell_saved: session_shell_saved,
+            left_reveal: Default::default(),
+            right_reveal: Default::default(),
+            bottom_reveal: Default::default(),
+            pane_motion: Default::default(),
+            departing_last_tab: None,
+            departing_pane_titles: BTreeMap::new(),
+            workspace_strip: Default::default(),
             width_written: false,
             shell_commit_at: None,
             shell_commit_generation: 0,
@@ -468,22 +460,23 @@ impl RootView {
         let scale = window.scale_factor();
         let widths = shell::sidebar_widths(
             SidebarSide::Right,
-            self.shell.right.visible,
+            true,
             self.shell.right.width as f32,
             total_width,
         );
         let header = f32::from(theme::shell_header_height());
-        let width = widths.preferred;
+        let width = widths.preferred * self.right_reveal.value;
         let height = (content_height - header).max(0.0);
         let x = total_width - theme::SHELL_RAIL_WIDTH - width;
         let y = theme::TITLEBAR_HEIGHT + header;
         let rect = RectPx::new(x, y, width, height, scale);
-        let active = self.shell.right.visible
+        let active = self.right_reveal.value > 0.
             && self.shell.right.view.as_str() == "preview"
             && width > 1.0
             && height > 1.0
             && !rect.is_empty();
         let covered = self.palette.is_some()
+            || self.window_page.is_some()
             || self.closing.is_some()
             || self.close_progress > 0.0;
         (rect, scale, active, covered)
@@ -501,6 +494,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         let now = Instant::now();
+        let modal = self.window_page.is_some();
         let (rect, scale, active, covered) =
             self.preview_geometry(window, total_width, content_height);
         // 最小化必须单独判：GPUI 的 is_visible 在最小化时仍可能为 true（WS_VISIBLE 还在），
@@ -592,7 +586,7 @@ impl RootView {
             .as_ref()
             .map(|host| host.take_forwarded_keys())
             .unwrap_or_default();
-        for forward in forwarded {
+        for forward in forwarded.into_iter().filter(|_| !modal) {
             if let Some(host) = self.preview.as_ref() {
                 bosun_win::host_window::focus_window(host.host_hwnd());
             }
@@ -671,9 +665,11 @@ impl RootView {
             self.preview_pushed_revision = 0;
         }
         let roots = self.preview_allowed_roots();
+        let motion_ms = if cx.reduce_motion() { 0 } else { self.motion_pace().duration(120.).as_millis() as u32 };
         let escape = match self.preview.as_mut() {
             Some(host) => {
                 host.sync(rect, scale, visible);
+                host.set_motion_duration(motion_ms);
                 host.set_allowed_roots(roots);
                 if self.preview_pushed_revision != self.preview_revision {
                     host.set_selection(
@@ -688,7 +684,7 @@ impl RootView {
             }
             None => false,
         };
-        if escape {
+        if escape && !modal {
             // Esc 离开页面：先把系统焦点还给 GPUI 的顶层窗口，再把 GPUI 内部焦点
             // 交给活动窗格的列表。只做后者的话键盘仍然落在 WebView2 的子窗口上。
             if let Some(host) = self.preview.as_ref() {
@@ -859,7 +855,8 @@ impl RootView {
     ) {
         let Some(hwnd) = bosun_win::host_window::hwnd_of(window) else { return };
         let minimized = bosun_win::host_window::is_minimized(hwnd);
-        let covered = self.workspace_empty || self.palette.is_some()
+        let modal = self.window_page.is_some();
+        let covered = self.workspace_empty || self.palette.is_some() || modal
             || self.closing.is_some() || minimized;
         let scale = window.scale_factor();
         let mut forwarded = Vec::new();
@@ -874,7 +871,10 @@ impl RootView {
                     host.sync(RectPx::new(0., 0., 0., 0., scale), scale, false);
                 }
                 if host.take_activity() {
-                    forwarded.extend(host.take_forwarded_keys().into_iter().map(|key| (pid.clone(), key)));
+                    let keys = host.take_forwarded_keys();
+                    if !modal {
+                        forwarded.extend(keys.into_iter().map(|key| (pid.clone(), key)));
+                    }
                     commands.extend(host.take_page_commands().into_iter().map(|command| (pid.clone(), uri.clone(), command)));
                 }
             }
@@ -976,13 +976,15 @@ impl RootView {
         for (pid, uri, command) in commands {
             if !self.panes.contains_key(&pid) { continue; }
             if command["command"].as_str() == Some("viewerFocus") {
-                self.activate_pane(&pid, cx);
+                if !modal {
+                    self.activate_pane(&pid, cx);
+                }
                 continue;
             }
             let Ok(Location::Preview(path)) = Location::parse(&uri) else { continue };
             let path = path.to_string_lossy().into_owned();
             match command["command"].as_str() {
-                Some("browse") => {
+                Some("browse") if !modal => {
                     self.activate_pane(&pid, cx);
                     self.nav_activate(&path, false, cx);
                     bosun_win::host_window::focus_window(hwnd);
@@ -1680,46 +1682,28 @@ impl RootView {
     /// 宽度**不是**无条件写：首帧 700ms 内与拖动分隔条中途都只改内存，
     /// 落盘用的是 `shell_saved`（上一次真正确认过的宽度）。见 `shell_for_disk`。
     pub fn save_session(&mut self) {
-        if !self.workspace_empty {
-            for (id, panel) in &mut self.panes {
-                if id != &self.active_pane {
-                    panel.remember_folder_view();
-                }
-            }
-            self.active_panel_mut().remember_folder_view();
-        }
+        self.remember_workspace_folder_views();
         if let Err(error) = self.folder_views.borrow_mut().save() {
             eprintln!("[bosun] folder views save failed: {error}");
         }
         let Some(path) = self.session_file.clone() else {
             return;
         };
-        // 按布局树的叶子顺序写窗格：reconcile 按"集合相等"校验，顺序不是硬性的，
-        // 但保持与树一致能让手读 session.json 更容易对照界面。
-        let leaves = self.layout.leaves();
-        let mut panes = Vec::with_capacity(leaves.len());
-        for id in &leaves {
-            if let Some(panel) = self.panes.get(id) {
-                panes.push(panel.to_pane_state(id));
-            }
-        }
-        if panes.is_empty() {
-            panes.push(self.pane_state());
-        }
         let shell = self.shell_for_disk();
         // 宽度解冻的那一次才算「写进去了」：state.widthWritten 与磁盘内容同源。
         if self.width_writable() {
             self.shell_saved = shell.clone();
             self.width_written = true;
         }
-        let session = Session {
-            window: self.geometry.clone(),
-            layout: self.layout.clone(),
-            panes,
-            active_pane: self.active_pane.clone(),
-            workspace_empty: self.workspace_empty,
-            shell,
-        };
+        let session = self.workspace_snapshot(shell);
+        if self.workspaces.current().session != session {
+            let active = self.workspaces.active;
+            let previous = std::mem::replace(&mut self.workspaces.entries[active].session, session.clone());
+            if let Err(error) = self.workspaces.save(Some(&path)) {
+                self.workspaces.entries[active].session = previous;
+                eprintln!("[bosun] workspaces save failed: {error}");
+            }
+        }
         if let Err(err) = session.save(&path) {
             eprintln!("[bosun] session save failed ({}): {err}", path.display());
         }
@@ -1732,6 +1716,82 @@ impl RootView {
         self.persist_settings();
     }
 
+    fn remember_workspace_folder_views(&mut self) {
+        if !self.workspace_empty {
+            for (id, panel) in &mut self.panes {
+                if id != &self.active_pane {
+                    panel.remember_folder_view();
+                }
+            }
+            self.active_panel_mut().remember_folder_view();
+        }
+    }
+
+    fn workspace_snapshot(&self, shell: ShellLayout) -> Session {
+        // 按布局树的叶子顺序写窗格：reconcile 按"集合相等"校验，顺序不是硬性的，
+        // 但保持与树一致能让手读 session.json 更容易对照界面。
+        let leaves = self.layout.leaves();
+        let mut panes = Vec::with_capacity(leaves.len());
+        for id in &leaves {
+            if let Some(panel) = self.panes.get(id) {
+                panes.push(panel.to_pane_state(id));
+            }
+        }
+        if panes.is_empty() {
+            panes.push(self.pane_state());
+        }
+        Session {
+            window: self.geometry.clone(),
+            layout: self.layout.clone(),
+            panes,
+            active_pane: self.active_pane.clone(),
+            workspace_empty: self.workspace_empty,
+            shell,
+        }
+    }
+
+    fn panels_from_session(
+        session: &Session,
+        settings: &Settings,
+        folder_views: &crate::folder_views::SharedFolderViews,
+        session_restored: bool,
+        cx: &mut Context<Self>,
+    ) -> BTreeMap<String, FilePanel> {
+        let show_hidden = settings.show_hidden();
+        let folders_first = settings.bool_value("view.foldersFirst");
+        let tuning = crate::file_panel::ScrollTuning::from_settings(settings);
+        let remember_folder_zoom = settings.bool_value("view.rememberZoomPerFolder");
+        let initial_zoom = if settings.view_mode() == "icons" {
+            let zoom = settings.int_value("view.zoomLevel") as i32;
+            if zoom < 0 { theme::ZOOM_DEFAULT } else { zoom }
+        } else {
+            -1
+        };
+        let mut panes = BTreeMap::new();
+        for pane in &session.panes {
+            let mut init = PanelInit::from_pane(pane);
+            init.folder_views = folder_views.clone();
+            init.remember_folder_zoom = remember_folder_zoom;
+            init.restore_folder_view = !session_restored;
+            if !session_restored {
+                init.zoom_level = initial_zoom;
+                init.view_mode = settings.view_mode().to_owned();
+            }
+            init.show_hidden = show_hidden;
+            init.sort.folders_first = folders_first;
+            init.tuning = tuning;
+            init.search_limit = settings.int_value("search.resultLimit") as u32;
+            panes.insert(pane.id.clone(), FilePanel::new(init, cx));
+        }
+        // 删除确认策略不来自会话，直接按设置推给所有窗格。
+        let confirm_trash = settings.bool_value("files.confirmTrash");
+        let permanent_confirm = settings.bool_value("files.permanentDeleteConfirm");
+        for panel in panes.values_mut() {
+            panel.set_delete_policy(confirm_trash, permanent_confirm);
+        }
+        panes
+    }
+
     /// 落盘用的外壳快照。
     ///
     /// 两个窗口期内宽度不许写：
@@ -1742,9 +1802,11 @@ impl RootView {
         if self.width_writable() {
             self.shell.clone()
         } else {
-            let mut saved = self.shell_saved.clone();
-            saved.tab_order = self.shell.tab_order.clone();
-            saved
+            let mut shell = self.shell.clone();
+            shell.left.width = self.shell_saved.left.width;
+            shell.right.width = self.shell_saved.right.width;
+            shell.panel.height = self.shell_saved.panel.height;
+            shell
         }
     }
 
@@ -1921,6 +1983,71 @@ impl RootView {
         }).absolute().size_full().into_any_element()
     }
 
+    pub(crate) fn file_drag_sources(&mut self, paths: &gpui::ExternalPaths) -> std::sync::Arc<bosun_win::drag_drop::DropSources> {
+        let paths_buffer = paths.paths();
+        let token = (paths_buffer.as_ptr() as usize, paths_buffer.len());
+        if let Some(cached) = &self.file_drag_sources {
+            if cached.token == token {
+                return cached.payload.clone();
+            }
+        }
+        let payload = std::sync::Arc::new(file_panel::collect_drop_paths(paths));
+        self.file_drag_sources = Some(FileDragSources { token, payload: payload.clone() });
+        payload
+    }
+
+    pub(crate) fn end_file_drag(&mut self) {
+        self.file_drag_sources = None;
+    }
+
+    fn move_file_drag(&mut self, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, cx: &mut Context<Self>) {
+        let position = event.event.position;
+        let next = if self.file_menu.is_none() && self.palette.is_none() {
+            self.panes.iter().find(|(_, panel)| panel.accepts_file_drop(position)).map(|(id, _)| id.clone())
+        } else {
+            None
+        };
+        if self.hovered_file_pane != next {
+            self.clear_file_drag_hover(cx);
+            self.hovered_file_pane = next;
+        }
+        let Some(id) = self.hovered_file_pane.clone() else { return; };
+        let Some(paths) = event.dragged_item().downcast_ref::<gpui::ExternalPaths>() else { return; };
+        let preference = file_panel::drop_preference(&self.settings);
+        let sources = self.file_drag_sources(paths);
+        if let Some(panel) = self.panes.get_mut(&id) {
+            panel.update_drop_hover(&sources, position, preference, cx);
+        }
+        if self.file_drag_keys_running { return; }
+        self.file_drag_keys_running = true;
+        // OLE reports position changes separately from keyboard changes. A
+        // stationary drag only needs to update when its modifiers actually change.
+        cx.spawn(async |this, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(25)).await;
+            let keep = this.update(cx, |root, cx| {
+                let keep = root.hovered_file_pane.as_ref().and_then(|id| root.panes.get_mut(id))
+                    .is_some_and(|panel| panel.refresh_drop_modifiers(cx));
+                if !keep {
+                    root.file_drag_keys_running = false;
+                    if !cx.has_active_drag() {
+                        root.clear_file_drag_hover(cx);
+                        root.end_file_drag();
+                    }
+                }
+                keep
+            }).unwrap_or(false);
+            if !keep { break; }
+        }).detach();
+    }
+
+    pub(crate) fn clear_file_drag_hover(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.hovered_file_pane.take() {
+            if let Some(panel) = self.panes.get_mut(&id) {
+                panel.clear_drop_hover(cx);
+            }
+        }
+    }
+
     pub(crate) fn activate_tab(&mut self, pid: &str, index: usize, cx: &mut Context<Self>) {
         self.activate_pane(pid, cx);
         if self.panel_mut_for(pid).switch_tab(index, cx) {
@@ -1945,7 +2072,9 @@ impl RootView {
             if self.pane_count() > 1 {
                 return self.close_pane(pid, cx).is_ok();
             }
+            let title = panel.tab_entries().into_iter().next().map(|(_, title, _)| title);
             self.begin_pointer_gesture();
+            self.departing_last_tab = title.map(|title| (title, Instant::now()));
             self.active_panel_mut().reset_for_empty_workspace(cx);
             self.workspace_empty = true;
             self.left.cancel_scroll_restore("tree");
@@ -2101,6 +2230,9 @@ impl RootView {
         }
         if let Some(mut panel) = self.panes.remove(pid) {
             panel.remember_folder_view();
+            if let Some((_, title, _)) = panel.tab_entries().into_iter().find(|(_, _, active)| *active) {
+                self.departing_pane_titles.insert(pid.to_owned(), title);
+            }
         }
         if self.active_pane == pid {
             self.active_pane = neighbor;
@@ -2376,7 +2508,7 @@ impl RootView {
     /// 关闭过渡的第一步。
     ///
     /// 返回 true = 已经在淡出（这次 close 放行，让窗口真的关掉）；
-    /// false = 第一次（调用方拦下这次 close 并起 130ms 淡出）。
+    /// false = 第一次（调用方拦下这次 close 并启动淡出）。
     pub fn begin_close(&mut self, cx: &mut Context<Self>) -> Option<bool> {
         if self.viewers.values().any(WebViewHost::editor_dirty) {
             self.warn_unsaved_preview(cx);
@@ -2394,8 +2526,16 @@ impl RootView {
         Some(false)
     }
 
+    pub fn close_animation_duration(&self) -> Duration {
+        self.motion_pace().duration(theme::CLOSE_FADE_MS)
+    }
+
+    pub(crate) fn motion_pace(&self) -> crate::motion::Pace {
+        crate::motion::Pace::from_settings(&self.settings)
+    }
+
     pub fn set_close_progress(&mut self, progress: f32, cx: &mut Context<Self>) {
-        self.close_progress = progress.clamp(0.0, 1.0);
+        self.close_progress = crate::motion::ease_in_out(progress);
         cx.notify();
     }
 
@@ -2426,6 +2566,21 @@ impl RootView {
             Some(part) => json!(part.as_str()),
         };
         json!({
+            "windowPage": self.window_page.map(|page| match page {
+                WindowPage::About => json!({ "kind": "about" }),
+                WindowPage::WorkspaceAppearance { index, draft } => {
+                    json!({ "kind": "workspaceAppearance", "index": index, "draft": draft })
+                }
+            }),
+            "workspaces": {
+                "active": self.workspaces.active,
+                "appearance": self.workspaces.current().appearance,
+                "effectiveDark": self.applied_theme.map(|(_, dark)| dark),
+                "recent": self.workspaces.recent,
+                "closed": self.workspaces.closed,
+                "titlebarLayout": self.settings.text_value(WORKSPACE_LAYOUT),
+                "names": self.workspaces.entries.iter().map(|workspace| &workspace.name).collect::<Vec<_>>(),
+            },
             "fileMenu": self.file_menu.as_ref().map(file_panel::file_menu::FileMenu::probe),
             "contentSearch": self.active_panel().everything.probe(),
             "searchSuggestions": self.active_panel().search_suggestions(),
@@ -2487,7 +2642,18 @@ impl RootView {
             "captionButton": [theme::CAPTION_BUTTON_WIDTH, theme::TITLEBAR_HEIGHT],
             "closing": self.closing.is_some(),
             "closeProgress": self.close_progress,
-            "closeFadeMs": theme::CLOSE_FADE_MS,
+            "closeFadeMs": self.close_animation_duration().as_millis(),
+            "motionPace": self.settings.text_value(bosun_core::settings::MOTION_PACE),
+            "fileDrop": self.panes.iter().filter_map(|(id, panel)| {
+                panel.drop_visual_state().map(|state| (id, state))
+            }).collect::<BTreeMap<_, _>>(),
+            "interactionMotion": {
+                "split": self.pane_motion.animating(),
+                "tabStrip": self.active_panel().motion_state(),
+                "workspaceTabs": self.workspace_strip.fractions(),
+                "tree": self.left.branch_motion.is_some(),
+            },
+            "shellReveal": [self.left_reveal.value, self.right_reveal.value, self.bottom_reveal.value],
         })
     }
 
@@ -2558,6 +2724,295 @@ impl RootView {
         Ok(value)
     }
 
+    pub(crate) fn workspace_name(&self) -> &str {
+        &self.workspaces.current().name
+    }
+
+    pub(crate) fn uses_workspace_tabs(&self) -> bool {
+        self.settings.text_value(WORKSPACE_LAYOUT) == "tabs"
+    }
+
+    pub(crate) fn workspace_count(&self) -> usize {
+        self.workspaces.entries.len()
+    }
+
+    pub(crate) fn workspace_tabs(&self, capacity: usize) -> Vec<(usize, &str, WorkspaceAppearance, bool)> {
+        let mut visible: Vec<_> = self.workspaces.recent.iter().copied().take(capacity).collect();
+        // 最近使用决定哪些标签可见。已经可见的标签保持原有相对顺序。
+        visible.sort_unstable();
+        visible.into_iter().map(|index| {
+            let workspace = &self.workspaces.entries[index];
+            (index, workspace.name.as_str(), workspace.appearance, index == self.workspaces.active)
+        }).collect()
+    }
+
+    pub(crate) fn open_workspace_overflow(
+        &mut self,
+        overflow: palette::WorkspaceOverflow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_palette(PaletteMode::Workspaces, None, window, cx);
+        if let Some(palette) = &mut self.palette {
+            palette.workspace_overflow = Some(overflow);
+            palette.selected = 0;
+        }
+    }
+
+    pub(crate) fn activate_workspace_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index == self.workspaces.active {
+            return;
+        }
+        if let Err(error) = self.switch_workspace(index, window, cx) {
+            self.show_toast(error, crate::status_bar::ToastKind::Error, cx);
+            return;
+        }
+        self.persist_after_action();
+        self.focus_active_list(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_workspace_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let mut next = self.workspaces.clone();
+        if !next.close(index) {
+            return;
+        }
+        if let Err(error) = self.apply_workspace_change(next, false, window, cx) {
+            self.show_toast(error, crate::status_bar::ToastKind::Error, cx);
+            return;
+        }
+        self.persist_after_action();
+        self.focus_active_list(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn workspace_entries(&self, mode: PaletteMode, query: &str, visible_tabs: &[usize]) -> Vec<PaletteEntry> {
+        let entry = |id: &str, label: &str| PaletteEntry {
+            id: id.into(),
+            label: label.into(),
+            shortcut: String::new(),
+        };
+        match mode {
+            PaletteMode::WorkspaceCreate => {
+                vec![entry("workspace.create", "新建并打开工作区")]
+            }
+            PaletteMode::WorkspaceRename => {
+                vec![entry("workspace.rename", "保存工作区名称")]
+            }
+            _ => {
+                let query = query.trim();
+                let mut matches: Vec<_> = self.workspaces.entries.iter().enumerate()
+                    .filter(|(index, _)| !visible_tabs.contains(index))
+                    .filter_map(|(index, workspace)| {
+                        let score = palette::fuzzy_score(query, &workspace.name)?;
+                        Some((score, PaletteEntry {
+                            id: format!("workspace:{index}"),
+                            label: workspace.name.clone(),
+                            shortcut: if index == self.workspaces.active { "当前".into() }
+                                else if self.workspaces.closed.contains(&index) { "已关闭".into() }
+                                else { String::new() },
+                        }))
+                    }).collect();
+                matches.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+                let mut entries: Vec<_> = matches.into_iter().map(|(_, entry)| entry).collect();
+                entries.push(entry("workspace.create.open", "新建工作区…"));
+                if query.is_empty() {
+                    entries.push(entry("workspace.rename.open", "重命名当前工作区…"));
+                    entries.push(entry("workspace.appearance", "自定义当前工作区…"));
+                    if self.workspaces.recent.len() > 1 {
+                        entries.push(entry("workspace.close", "关闭当前工作区"));
+                    }
+                }
+                entries
+            }
+        }
+    }
+
+    fn run_workspace_action(
+        &mut self,
+        action: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Value, String> {
+        if let Some(index) = action.strip_prefix("workspace:").and_then(|index| index.parse().ok()) {
+            self.switch_workspace(index, window, cx)?;
+            return Ok(json!({ "workspace": self.workspace_name() }));
+        }
+        let mut next = self.workspaces.clone();
+        let query = self.palette.as_ref().map_or("", |palette| palette.text.as_str());
+        let creating = action == "workspace.create";
+        match action {
+            "workspace.create" => {
+                let name = next.validate_name(query, None)?;
+                next.entries.push(Workspace {
+                    name,
+                    session: Session { window: self.geometry.clone(), ..Session::default() },
+                    appearance: WorkspaceAppearance::default(),
+                });
+                next.activate(next.entries.len() - 1);
+            }
+            "workspace.rename" => {
+                next.entries[next.active].name = next.validate_name(query, Some(next.active))?;
+            }
+            "workspace.close" => {
+                if !next.close(next.active) {
+                    return Err("至少保留一个打开的工作区".into());
+                }
+            }
+            _ => return Err("找不到该工作区".into()),
+        }
+        self.apply_workspace_change(next, creating, window, cx)?;
+        Ok(json!({ "workspace": self.workspace_name() }))
+    }
+
+    fn switch_workspace(&mut self, index: usize, window: &Window, cx: &mut Context<Self>) -> Result<(), String> {
+        if index >= self.workspace_count() {
+            return Err("找不到该工作区".into());
+        }
+        if index == self.workspaces.active {
+            return Ok(());
+        }
+        let mut next = self.workspaces.clone();
+        next.activate(index);
+        self.apply_workspace_change(next, false, window, cx)
+    }
+
+    fn apply_workspace_change(
+        &mut self,
+        mut next: Workspaces,
+        creating: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let active = self.workspaces.active;
+        let switching = next.active != active;
+        if switching && self.viewers.values().any(WebViewHost::editor_dirty) {
+            return Err("请先保存，或在预览页放弃修改，再切换工作区".into());
+        }
+        next.entries[active].session = self.workspace_snapshot(self.shell_for_disk());
+        next.save(self.session_file.as_deref())
+            .map_err(|error| format!("无法保存工作区：{error}"))?;
+        self.workspaces = next;
+        if switching {
+            self.remember_workspace_folder_views();
+            self.restore_workspace(creating, window.scale_factor(), cx);
+        }
+        Ok(())
+    }
+
+    fn restore_workspace(&mut self, creating: bool, scale: f32, cx: &mut Context<Self>) {
+        let session = workspaces::restored_session(&self.workspaces.current().session);
+        self.begin_pointer_gesture();
+        self.dismiss_file_menu(cx);
+        self.pane_drag = None;
+        self.shell_drag = None;
+        self.scroll_drag = None;
+        self.scroll_ticker_pane = None;
+        self.scroll_ticker_generation = self.scroll_ticker_generation.wrapping_add(1);
+        self.shell_commit_at = None;
+        self.shell_commit_generation = self.shell_commit_generation.wrapping_add(1);
+        self.last_status.clear();
+        let mut viewers = std::mem::take(&mut self.viewers);
+        if !viewers.is_empty() {
+            // 原生 WebView 是子窗口，先隐藏，再在后台等待线程退出。
+            for host in viewers.values_mut() {
+                host.sync(RectPx::new(0., 0., 0., 0., scale), scale, false);
+            }
+            cx.background_executor().spawn(async move { drop(viewers) }).detach();
+        }
+        self.pane_motion = Default::default();
+        self.panes = Self::panels_from_session(
+            &session, &self.settings, &self.folder_views, !creating, cx,
+        );
+        self.layout = session.layout;
+        self.active_pane = session.active_pane;
+        self.workspace_empty = session.workspace_empty;
+        self.shell = session.shell;
+        self.shell_saved = self.shell.clone();
+        self.width_written = false;
+        let view = view_of_session(&self.shell.left.view);
+        self.left.set_view(view, cx);
+        self.sync_directory_watches();
+    }
+
+    pub(crate) fn workspace_label(&self, index: usize) -> &str {
+        &self.workspaces.entries[index].name
+    }
+
+    pub(crate) fn workspace_appearance(&self, index: usize) -> WorkspaceAppearance {
+        self.workspaces.entries[index].appearance
+    }
+
+    pub(crate) fn active_workspace_appearance(&self) -> WorkspaceAppearance {
+        self.workspaces.current().appearance
+    }
+
+    pub(crate) fn show_active_workspace_menu(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_workspace_menu(self.workspaces.active, at, window, cx);
+    }
+
+    pub(crate) fn open_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_window_page(WindowPage::About, window, cx);
+    }
+
+    pub(crate) fn customize_workspace(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspaces.entries.get(index) else { return; };
+        self.open_window_page(WindowPage::WorkspaceAppearance {
+            index, draft: workspace.appearance,
+        }, window, cx);
+    }
+
+    fn open_window_page(&mut self, page: WindowPage, window: &mut Window, cx: &mut Context<Self>) {
+        self.begin_pointer_gesture();
+        self.dismiss_file_menu(cx);
+        self.close_palette(cx);
+        self.window_page = Some(page);
+        window.focus(&self.window_page_focus, cx);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    pub(crate) fn close_window_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.window_page = None;
+        self.focus_active_list(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn handle_window_page_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if key == "escape" {
+            self.close_window_page(window, cx);
+        }
+        cx.stop_propagation();
+    }
+
+    pub(crate) fn edit_workspace_appearance(&mut self, edit: impl FnOnce(&mut WorkspaceAppearance), cx: &mut Context<Self>) {
+        if let Some(WindowPage::WorkspaceAppearance { draft, .. }) = &mut self.window_page {
+            edit(draft);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn commit_workspace_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(WindowPage::WorkspaceAppearance { index, draft }) = self.window_page else { return; };
+        if self.persist_workspace_appearance(index, draft, cx) {
+            self.close_window_page(window, cx);
+        }
+    }
+
+    pub(crate) fn persist_workspace_appearance(&mut self, index: usize, appearance: WorkspaceAppearance, cx: &mut Context<Self>) -> bool {
+        let Some(workspace) = self.workspaces.entries.get_mut(index) else { return false; };
+        let previous = std::mem::replace(&mut workspace.appearance, appearance);
+        if previous != appearance {
+            if let Err(error) = self.workspaces.save(self.session_file.as_deref()) {
+                self.workspaces.entries[index].appearance = previous;
+                self.show_toast(format!("无法保存工作区外观：{error}"), crate::status_bar::ToastKind::Error, cx);
+                return false;
+            }
+            cx.notify();
+        }
+        true
+    }
+
     // ---- 命令面板 ----
 
     pub fn open_palette(
@@ -2571,7 +3026,10 @@ impl RootView {
         if let Some(text) = text {
             palette.text = text.to_string();
         }
-        palette.init_search(cx);
+        if mode == PaletteMode::Workspaces && palette.text.trim().is_empty() {
+            palette.selected = self.workspaces.active;
+        }
+        palette.init_input(cx);
         self.palette = Some(palette);
         // 面板输入必须拿到焦点：列表的 key_down 会把字母当成"首字母跳转"吃掉。
         if let Some(palette) = &self.palette {
@@ -2588,8 +3046,12 @@ impl RootView {
 
     /// 把焦点还给活动窗格的列表：命令面板关闭后键盘必须能继续操作文件列表。
     pub(crate) fn focus_active_list(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let focus = self.active_panel().list_focus.clone();
-        window.focus(&focus, cx);
+        let focus = if self.window_page.is_some() {
+            &self.window_page_focus
+        } else {
+            &self.active_panel().list_focus
+        };
+        window.focus(focus, cx);
     }
 
     /// Ctrl+F：把焦点交给活动窗格的过滤框（Qt 的 StandardKey.Find → searchField.forceActiveFocus）。
@@ -2608,14 +3070,25 @@ impl RootView {
     // ---- M5a：独立设置窗口与即时设置 ----
 
     pub(crate) fn theme_override(&self) -> Option<bool> {
-        match self.settings.get("appearance.theme").and_then(Value::as_str) {
+        let inherited = match self.settings.get("appearance.theme").and_then(Value::as_str) {
             Some("light") => Some(false),
             Some("dark") => Some(true),
             _ => None,
-        }
+        };
+        self.active_workspace_appearance().theme.resolve(inherited)
+    }
+
+    pub fn requested_backdrop(&self) -> crate::backdrop::Backdrop {
+        self.active_workspace_appearance().material.resolve(&self.settings)
     }
 
     pub(crate) fn cycle_theme(&mut self, cx: &mut Context<Self>) {
+        let mut appearance = self.active_workspace_appearance();
+        if appearance.theme != WorkspaceTheme::Inherit {
+            appearance.theme = appearance.theme.cycle();
+            self.persist_workspace_appearance(self.workspaces.active, appearance, cx);
+            return;
+        }
         let next = match self.theme_override() {
             None => "light",
             Some(false) => "dark",
@@ -2758,6 +3231,7 @@ impl RootView {
                 self.set_tree_option(true, self.settings.bool_value(key), cx);
             }
             "search.resultLimit" => self.apply_search_limit(),
+            bosun_core::settings::MOTION_PACE => self.apply_panel_settings(cx),
             key if key.starts_with("appearance.") || matches!(key,
                 bosun_core::settings::ITEM_MENU_PINS | bosun_core::settings::BACKGROUND_MENU_PINS
                 | bosun_core::settings::DRIVE_MENU_PINS | bosun_core::settings::THIS_PC_MENU_PINS) => {}
@@ -2775,7 +3249,7 @@ impl RootView {
     /// 恢复默认：各项回默认值，所有生效点重新套一遍，并立刻落盘。
     pub fn reset_settings(&mut self, cx: &mut Context<Self>) {
         self.settings.reset_to_defaults();
-        theme::set_dark(theme::resolve_dark(None, cx.window_appearance()));
+        theme::set_dark(theme::resolve_dark(self.theme_override(), cx.window_appearance()));
         cx.refresh_windows();
         self.apply_panel_settings(cx);
         self.apply_search_limit();
@@ -3199,9 +3673,11 @@ impl RootView {
         div()
             .absolute()
             .left(px(12.0))
-            // 浮在状态栏上方 8 DIP：压在一起会互相盖住。
             .bottom(px(theme::STATUS_BAR_HEIGHT + 8.0))
-            .child(crate::status_bar::render_toast(toast, max_chars))
+            .child(crate::motion::enter(
+                div().child(crate::status_bar::render_toast(toast, max_chars)),
+                ("toast-reveal", self.toast_generation as usize), self.motion_pace(), 140., 0.65,
+            ))
             .into_any_element()
     }
 
@@ -3251,7 +3727,7 @@ impl RootView {
     pub fn palette_run_at(
         &mut self,
         index: usize,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
         let entries = self.palette_entries();
@@ -3262,7 +3738,26 @@ impl RootView {
                 entries.len()
             ));
         };
-        let mut result = if let Some(location) = entry.id.strip_prefix("goto:") {
+        if entry.id == "workspace.appearance" {
+            self.customize_workspace(self.workspaces.active, window, cx);
+            return Ok(json!({ "command": entry.id }));
+        }
+        let mut result = if matches!(entry.id.as_str(), "workspace.create.open" | "workspace.rename.open") {
+            let (mode, text) = if entry.id == "workspace.create.open" {
+                let query = self.palette.as_ref().map_or("", |palette| palette.text.as_str());
+                (PaletteMode::WorkspaceCreate, query)
+            } else {
+                (PaletteMode::WorkspaceRename, self.workspace_name())
+            };
+            let text = text.to_owned();
+            if let Some(palette) = &mut self.palette {
+                palette.change_input_mode(mode, text, cx);
+            }
+            cx.notify();
+            return Ok(json!({ "mode": mode.as_str() }));
+        } else if entry.id.starts_with("workspace:") || entry.id.starts_with("workspace.") {
+            self.run_workspace_action(&entry.id, window, cx)?
+        } else if let Some(location) = entry.id.strip_prefix("goto:") {
             let location = location.to_string();
             let opened = self.open_location_tab(&location, true, cx)?;
             let location_value = &opened["location"];
@@ -3659,6 +4154,10 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
+        if self.window_page.is_some() {
+            self.handle_window_page_key(&normalize_probe_key(key), window, cx);
+            return Ok(json!({ "handled": true, "windowPageOpen": self.window_page.is_some() }));
+        }
         let modifiers = parse_modifiers(modifier);
         if self.file_menu.is_some() {
             self.menu_key(&normalize_probe_key(key), window, cx);
@@ -3839,7 +4338,7 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
-        if self.file_menu.is_some() || self.palette.is_some() {
+        if self.file_menu.is_some() || self.palette.is_some() || self.window_page.is_some() {
             return Err("浮层已打开，不能直接点击列表".into());
         }
         let pid = self.active_pane.clone();
@@ -4012,7 +4511,7 @@ impl RootView {
                 let mode = mode
                     .map(|mode| {
                         PaletteMode::parse(mode)
-                            .ok_or_else(|| format!("palette mode must be command|goto|everything, got {mode}"))
+                            .ok_or_else(|| format!("unknown palette mode: {mode}"))
                     })
                     .transpose()?
                     .unwrap_or(PaletteMode::Commands);
@@ -4029,7 +4528,7 @@ impl RootView {
                 }
                 if let Some(mode) = mode {
                     let mode = PaletteMode::parse(mode).ok_or_else(|| {
-                        format!("palette mode must be command|goto|everything, got {mode}")
+                        format!("unknown palette mode: {mode}")
                     })?;
                     if let Some(palette) = self.palette.as_mut() {
                         palette.mode = mode;
@@ -4306,7 +4805,9 @@ impl RootView {
             "expand" => {
                 let path = path.ok_or_else(|| "nav expand 需要 path".to_string())?;
                 let normalized = bosun_core::normalize_path(path);
-                self.left.tree.expand(&normalized);
+                if !self.left.tree.is_expanded(&normalized) {
+                    self.nav_toggle(&normalized, cx);
+                }
                 detail = json!({
                     "path": normalized,
                     "expanded": self.left.tree.is_expanded(&normalized),
@@ -4316,7 +4817,7 @@ impl RootView {
                 let path = path.ok_or_else(|| "nav collapse 需要 path".to_string())?;
                 let normalized = bosun_core::normalize_path(path);
                 if self.left.tree.is_expanded(&normalized) {
-                    self.left.tree.toggle(&normalized);
+                    self.nav_toggle(&normalized, cx);
                 }
                 detail = json!({
                     "path": normalized,
@@ -4733,14 +5234,31 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.center_area = Some(area);
-        let geometry = self.layout.geometry(area);
+        let mut geometry = self.layout.geometry(area);
+        let pace = if cx.reduce_motion() { crate::motion::Pace::Off } else { self.motion_pace() };
+        self.pane_motion.update(&mut geometry, pace, window);
         self.sync_viewers(&geometry.panes, left_reserve, window, cx);
         if self.workspace_empty {
-            return div().id("empty-workspace").size_full()
+            let mut empty = div().id("empty-workspace").size_full()
                 .track_focus(&self.active_panel().list_focus)
-                .bg(theme::panel_background(self.mica()))
-                .into_any_element();
+                .bg(theme::panel_background(self.mica()));
+            let duration = pace.duration(175.);
+            if let Some((title, started)) = &self.departing_last_tab {
+                let elapsed = started.elapsed();
+                if elapsed < duration {
+                    let fraction = 1. - crate::motion::ease_in_out(elapsed.as_secs_f32() / duration.as_secs_f32());
+                    empty = empty.child(div().pl(px(7.)).pt(px(4.)).child(crate::motion::tab_ghost(
+                        &crate::motion::PaintedTab { key: 0, title: title.clone(), fraction, live: false },
+                        172., theme::TAB_BAR_HEIGHT - 8.,
+                    )));
+                    window.request_animation_frame();
+                } else {
+                    self.departing_last_tab = None;
+                }
+            }
+            return empty.into_any_element();
         }
+        self.departing_last_tab = None;
         let mut layer = div()
             .id("pane-layer")
             // Mica 只合成一次。各叶子和分隔条重复涂半透明背景会产生深浅接缝。
@@ -4749,11 +5267,35 @@ impl RootView {
             .w_full()
             .h_full()
             .overflow_hidden();
+        self.departing_pane_titles.retain(|id, _| self.pane_motion.leaving.iter().any(|(pane, ..)| pane == id));
+        for (pane, rect, alpha) in &self.pane_motion.leaving {
+            if let Some(title) = self.departing_pane_titles.get(pane) {
+                layer = layer.child(div().absolute().left(px(rect.x)).top(px(rect.y))
+                    .w(px(rect.width)).h(px(rect.height)).overflow_hidden().opacity(*alpha)
+                    .child(div().pt(px(4.)).pl(px(7.)).child(crate::motion::tab_ghost(
+                        &crate::motion::PaintedTab { key: 0, title: title.clone(), fraction: 1., live: false },
+                        172., theme::TAB_BAR_HEIGHT - 8.,
+                    ))));
+            }
+        }
         for pane in &geometry.panes {
+            if pane.rect.width < 1. || pane.rect.height < 1. {
+                continue;
+            }
             let pid = pane.pane.clone();
             let active = pid == self.active_pane;
-            let rect = pane.rect;
-            layer = layer.child(file_panel::render_pane(self, &pid, rect, active, window, cx));
+            let panel = self.panel_for(&pid);
+            let location = panel.location();
+            let native_view = location.starts_with("preview:") || location.starts_with("git-diff:");
+            let reveal = SharedString::from(format!("pane-{pid}-{}-{location}", panel.active_tab_index()));
+            let body = file_panel::render_pane(self, &pid, pane.rect, active, window, cx);
+            layer = if native_view {
+                layer.child(body)
+            } else {
+                layer.child(crate::motion::enter(
+                    div().absolute().inset_0().child(body), reveal, pace, 135., 0.84,
+                ))
+            };
         }
         for split in geometry.splitters {
             layer = layer.child(self.render_pane_splitter(split, window.is_window_hovered(), cx));
@@ -4906,6 +5448,10 @@ impl Render for RootView {
                 if geometry != next {
                     geometry = next;
                     root.dismiss_file_menu(cx);
+                    if root.palette.as_ref().is_some_and(|palette| palette.workspace_overflow.is_some()) {
+                        root.close_palette(cx);
+                        root.focus_active_list(window, cx);
+                    }
                 }
             }).detach();
             self.focus_active_list(window, cx);
@@ -4943,39 +5489,43 @@ impl Render for RootView {
         let total_width = f32::from(bounds.size.width);
         let total_height = f32::from(bounds.size.height);
         let content_height = (total_height - theme::TITLEBAR_HEIGHT - theme::STATUS_BAR_HEIGHT).max(0.0);
-        // 三侧宽度只在 render 里算一次：中央区与外壳必须用同一份数，否则拖分隔条时
-        // 两边的「可用宽度」会互相打架（M3a 的教训）。
+        let pace = if cx.reduce_motion() { crate::motion::Pace::Off } else { self.motion_pace() };
+        let now = Instant::now();
+        self.left_reveal.update(self.shell.left.visible, pace, now, window);
+        self.right_reveal.update(self.shell.right.visible, pace, now, window);
+        self.bottom_reveal.update(self.shell.panel.visible, pace, now, window);
+        if let Some(page) = self.window_page {
+            // WebView 不属于 GPUI 元素树；全窗页面显示时也必须隐藏原生子窗口。
+            self.sync_preview(window, total_width, content_height, cx);
+            self.sync_viewers(&[], 0., window, cx);
+            self.sync_directory_watches();
+            return div().id("window-page-layer").relative().size_full()
+                .opacity(1.0 - self.close_progress)
+                .child(crate::motion::enter(
+                    div().size_full().child(window_page::render(page, &self.window_page_focus, self, cx)),
+                    "window-page-reveal", pace, 165., 0.72,
+                ))
+                .child(self.toast_layer())
+                .into_any_element();
+        }
+
         let left_width = shell::sidebar_widths(
-            SidebarSide::Left,
-            self.shell.left.visible,
-            self.shell.left.width as f32,
-            total_width,
-        );
+            SidebarSide::Left, true, self.shell.left.width as f32, total_width,
+        ).preferred;
         let right_width = shell::sidebar_widths(
-            SidebarSide::Right,
-            self.shell.right.visible,
-            self.shell.right.width as f32,
-            total_width,
-        );
-        let left_reserve = if self.shell.left.visible {
-            left_width.preferred + SPLITTER_SIZE
-        } else {
-            0.0
-        };
-        // 右栏的 rail 常驻：内容区收起时它仍占 36 DIP，分隔条只在内容区展开时出现。
-        let right_reserve = theme::SHELL_RAIL_WIDTH
-            + if self.shell.right.visible {
-                right_width.preferred + SPLITTER_SIZE
-            } else {
-                0.0
-            };
+            SidebarSide::Right, true, self.shell.right.width as f32, total_width,
+        ).preferred;
+        let bottom_height = self.shell.panel.height as f32;
+        let left_gap = SPLITTER_SIZE * self.left_reveal.value;
+        let right_gap = SPLITTER_SIZE * self.right_reveal.value;
+        let bottom_gap = SPLITTER_SIZE * self.bottom_reveal.value;
+        let shown_left = left_width * self.left_reveal.value;
+        let shown_right = right_width * self.right_reveal.value;
+        let shown_bottom = bottom_height * self.bottom_reveal.value;
+        let left_reserve = shown_left + left_gap;
+        let right_reserve = theme::SHELL_RAIL_WIDTH + shown_right + right_gap;
         let center_width = (total_width - left_reserve - right_reserve).max(1.0);
-        let panel_reserve = if self.shell.panel.visible {
-            self.shell.panel.height as f32 + SPLITTER_SIZE
-        } else {
-            0.0
-        };
-        let pane_height = (content_height - panel_reserve).max(1.0);
+        let pane_height = (content_height - shown_bottom - bottom_gap).max(1.0);
 
         // M4 spike：把右侧栏预览面的几何推给 WebView2 子窗口。放在 render 里做，
         // 是因为侧栏宽度/窗口 resize/覆盖层开关都必然走一次 render，天然同帧。
@@ -5008,10 +5558,14 @@ impl Render for RootView {
             .flex_row()
             .overflow_hidden();
 
-        if self.shell.left.visible {
+        if shown_left > 0. {
             content = content
-                .child(shell::left_sidebar(self, left_width.preferred, window.scale_factor(), cx))
-                .child(shell::sidebar_splitter(self, ShellTarget::Left, host_hovered, cx));
+                .child(div().w(px(shown_left)).h_full().flex_shrink_0().overflow_hidden()
+                    .child(shell::left_sidebar(self, left_width, window, cx)))
+                .child(div().w(px(left_gap)).h_full().flex_shrink_0().overflow_hidden()
+                    .children((self.left_reveal.value == 1.).then(|| {
+                        shell::sidebar_splitter(self, ShellTarget::Left, host_hovered, cx)
+                    })));
         }
 
         let mut center_column = div()
@@ -5032,31 +5586,25 @@ impl Render for RootView {
                 .overflow_hidden()
                 .child(center),
         );
-        if self.shell.panel.visible {
+        if shown_bottom > 0. {
             center_column = center_column
-                .child(shell::bottom_splitter(self, host_hovered, cx))
-                .child(shell::bottom_panel(
-                    self,
-                    self.shell.panel.height as f32,
-                    cx,
-                ));
+                .child(div().h(px(bottom_gap)).flex_shrink_0().overflow_hidden()
+                    .children((self.bottom_reveal.value == 1.).then(|| shell::bottom_splitter(self, host_hovered, cx))))
+                .child(div().h(px(shown_bottom)).flex_shrink_0().overflow_hidden()
+                    .child(shell::bottom_panel(self, bottom_height, cx)));
         }
         content = content.child(center_column);
-
-        // 右栏永远渲染（rail 常驻）；内容区是否展开由 right_sidebar 自己决定画不画。
-        if self.shell.right.visible {
-            content = content.child(shell::sidebar_splitter(self, ShellTarget::Right, host_hovered, cx));
+        if shown_right > 0. {
+            content = content.child(div().w(px(right_gap)).h_full().flex_shrink_0().overflow_hidden()
+                .children((self.right_reveal.value == 1.).then(|| {
+                    shell::sidebar_splitter(self, ShellTarget::Right, host_hovered, cx)
+                })));
         }
-        content = content.child(shell::right_sidebar(
-            self,
-            right_width.preferred,
-            self.shell.right.visible,
-            cx,
-        ));
+        content = content.child(shell::right_sidebar(self, shown_right, shown_right > 0., cx));
 
         let palette_open = self.palette.is_some();
         let palette_layer = if palette_open {
-            palette::render(self, cx)
+            palette::render(self, total_width, cx)
         } else {
             div().into_any_element()
         };
@@ -5070,6 +5618,11 @@ impl Render for RootView {
             .flex()
             .flex_col()
             .bg(theme::window_background(self.backdrop, &self.settings))
+            .on_drag_move::<gpui::ExternalPaths>(cx.listener(|root, event, _, cx| root.move_file_drag(event, cx)))
+            .on_file_drop_exit(cx.listener(|root, _, _, cx| {
+                root.clear_file_drag_hover(cx);
+                root.end_file_drag();
+            }))
             .on_modifiers_changed(cx.listener(|root, event: &gpui::ModifiersChangedEvent, _, cx| {
                 root.update_band_alt(event.modifiers.alt, cx);
             }))
@@ -5099,7 +5652,7 @@ impl Render for RootView {
                     root.handle_shortcut(event, window, cx);
                 },
             ))
-            .child(titlebar::render(self, self.title.clone(), self.caption_hover, total_width, cx))
+            .child(titlebar::render(self, self.title.clone(), self.caption_hover, total_width, window, cx))
             .child(content)
             .child(status_bar::render(mica, &shell_status, self.shell.tab_order.status, cx))
             .child(Self::scroll_drag_layer(cx));
@@ -5119,7 +5672,9 @@ impl Render for RootView {
             .id("bosun-fade-layer")
             .size_full()
             .opacity(opacity)
-            .child(root)
+            .child(crate::motion::enter(
+                div().size_full().child(root), ("main-window-reveal", self.workspaces.active), pace, 155., 0.78,
+            ))
             .into_any_element()
     }
 }

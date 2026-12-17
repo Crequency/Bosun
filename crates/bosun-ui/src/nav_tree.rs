@@ -583,8 +583,42 @@ fn last_segment(path: &str) -> Option<String> {
 
 // ---- 渲染 ----
 
+const TREE_MOTION_LIMIT: usize = 5;
+
+pub(crate) struct BranchMotion {
+    path: String,
+    started: std::time::Instant,
+    closing: bool,
+    waiting_for_children: bool,
+    departing: Vec<NavRow>,
+}
+
+impl BranchMotion {
+    pub(crate) fn new(tree: &NavTree, path: &str) -> Self {
+        let path = key_of(path);
+        let closing = tree.is_expanded(&path);
+        let departing = if closing {
+            let rows = tree.rows(RowsMode::Tree);
+            branch_rows(&rows, &path).map_or_else(Vec::new, |(_, range)| {
+                rows[range].iter().take(TREE_MOTION_LIMIT).cloned().collect()
+            })
+        } else {
+            Vec::new()
+        };
+        let waiting_for_children = !closing && !tree.children.contains_key(&path);
+        Self { path, started: std::time::Instant::now(), closing, waiting_for_children, departing }
+    }
+}
+
+fn branch_rows(rows: &[NavRow], path: &str) -> Option<(usize, std::ops::Range<usize>)> {
+    let parent = rows.iter().position(|row| !row.path.is_empty() && key_of(&row.path) == path)?;
+    let start = parent + 1;
+    let end = start + rows[start..].iter().take_while(|row| row.depth > rows[parent].depth).count();
+    Some((parent, start..end))
+}
+
 /// 目录树视图：一条 uniform_list，行数与 rows(Tree) 同源。
-pub fn render_tree(root: &mut RootView, scale: f32, cx: &mut Context<RootView>) -> AnyElement {
+pub fn render_tree(root: &mut RootView, window: &gpui::Window, cx: &mut Context<RootView>) -> AnyElement {
     let mut toolbar = div().h(px(32.)).flex_shrink_0().flex().items_center().gap_1().px(px(6.));
     for (pin, enabled, icon, label) in [
         (false, root.left.link_tree, "link", "跟随活动目录"),
@@ -598,18 +632,45 @@ pub fn render_tree(root: &mut RootView, scale: f32, cx: &mut Context<RootView>) 
             .on_click(cx.listener(move |root, _, _, cx| root.toggle_tree_option(pin, cx)));
         toolbar = toolbar.child(if enabled { button.bg(theme::shell_active_background()) } else { button });
     }
-    let body = render_rows(root, cx, RowsMode::Tree, scale);
+    let body = render_rows(root, cx, RowsMode::Tree, window.scale_factor(), Some(window));
     div().flex().flex_col().flex_1().min_h(px(0.)).overflow_hidden().child(toolbar).child(body).into_any_element()
 }
 
 /// 快速访问视图。
 pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
-    render_rows(root, cx, RowsMode::QuickAccess, 1.)
+    render_rows(root, cx, RowsMode::QuickAccess, 1., None)
 }
 
-fn render_rows(root: &mut RootView, cx: &mut Context<RootView>, mode: RowsMode, scale: f32) -> AnyElement {
+fn render_rows(
+    root: &mut RootView, cx: &mut Context<RootView>, mode: RowsMode, scale: f32, window: Option<&gpui::Window>,
+) -> AnyElement {
     let magnetic = mode == RowsMode::Tree && root.left.tree.pin_drives() && !root.left.tree.drives().is_empty();
     let all_rows = root.left.tree.rows(mode);
+    let mut motion = None;
+    if let Some(window) = window {
+        let duration = root.motion_pace().duration(165.);
+        if let Some(branch) = root.left.branch_motion.as_mut() {
+            if duration.is_zero() || cx.reduce_motion() {
+                root.left.branch_motion = None;
+            } else if let Some((parent, range)) = branch_rows(&all_rows, &branch.path) {
+                let awaiting = branch.waiting_for_children && all_rows[parent].loading;
+                if branch.waiting_for_children && !awaiting {
+                    branch.waiting_for_children = false;
+                    branch.started = std::time::Instant::now();
+                }
+                let elapsed = branch.started.elapsed();
+                if elapsed < duration {
+                    let progress = crate::motion::ease_in_out(elapsed.as_secs_f32() / duration.as_secs_f32());
+                    motion = Some((parent, range, progress, branch.closing, branch.departing.clone()));
+                    window.request_animation_frame();
+                } else if !awaiting {
+                    root.left.branch_motion = None;
+                }
+            } else {
+                root.left.branch_motion = None;
+            }
+        }
+    }
     let mut before = Vec::new();
     let mut after = Vec::new();
     let mut rows = Vec::new();
@@ -628,7 +689,12 @@ fn render_rows(root: &mut RootView, cx: &mut Context<RootView>, mode: RowsMode, 
     } else {
         rows.extend(all_rows.into_iter().enumerate());
     }
-    let count = rows.len();
+    let closing_rows = motion.as_ref().and_then(|(parent, _, progress, closing, departing)| {
+        if !closing || departing.is_empty() { return None; }
+        let insert_at = rows.partition_point(|(index, _)| index <= parent);
+        Some((insert_at, departing.len(), *progress))
+    });
+    let count = rows.len() + closing_rows.map_or(0, |(_, count, _)| count);
     if count == 0 {
         root.left.take_reveal_pending();
         return div().flex().flex_col().flex_1().children(before).children(after).into_any_element();
@@ -642,7 +708,10 @@ fn render_rows(root: &mut RootView, cx: &mut Context<RootView>, mode: RowsMode, 
     // 导航到新目录后把它的行滚进来：只做一次，之后用户自己滚不会被抢。
     if mode == RowsMode::Tree && root.left.take_reveal_pending() && !root.left.tree.current().is_empty() {
         match rows.iter().position(|(_, row)| row.current) {
-            Some(index) => scroll.scroll_to_item(index, gpui::ScrollStrategy::Top),
+            Some(index) => {
+                let ghosts = closing_rows.filter(|(start, _, _)| index >= *start).map_or(0, |(_, count, _)| count);
+                scroll.scroll_to_item(index + ghosts, gpui::ScrollStrategy::Top);
+            }
             // 父链还在枚举/树里没有这个路径（例如无盘符的 UNC）：留着标志等下一帧。
             None if root.left.tree.busy() => root.left.keep_reveal_pending(),
             None => {},
@@ -658,8 +727,40 @@ fn render_rows(root: &mut RootView, cx: &mut Context<RootView>, mode: RowsMode, 
                 let scale = window.scale_factor();
                 let mut items = Vec::with_capacity(range.len());
                 for index in range {
-                    if let Some((row_index, row)) = rows.get(index) {
-                        items.push(render_row(root, *row_index, row, scale, cx));
+                    let mut row_index_in_list = index;
+                    let mut offset = 0.;
+                    if let Some((start, count, progress)) = closing_rows {
+                        if (start..start + count).contains(&index) {
+                            let row = &motion.as_ref().unwrap().4[index - start];
+                            items.push(tree_motion_row(
+                                div().h_full().flex().items_center().gap_1()
+                                    .pl(px(10. + row.depth as f32 * INDENT))
+                                    .text_size(px(13.)).text_color(theme::text_secondary())
+                                    .overflow_hidden().whitespace_nowrap()
+                                    .child(icon_font::icon("folder", NAV_ICON, theme::icon_color()))
+                                    .child(SharedString::from(row.label.clone())).into_any_element(),
+                                -((index - start) as f32) * NAV_ROW_HEIGHT * progress,
+                                1. - progress,
+                            ));
+                            continue;
+                        }
+                        if index >= start + count {
+                            row_index_in_list -= count;
+                            offset = -(count as f32) * NAV_ROW_HEIGHT * progress;
+                        }
+                    }
+                    if let Some((row_index, row)) = rows.get(row_index_in_list) {
+                        let mut alpha = 1.;
+                        if let Some((_, entering, progress, false, _)) = &motion {
+                            if entering.contains(row_index) {
+                                alpha = *progress;
+                                offset = -6. * (1. - progress);
+                            } else if *row_index >= entering.end {
+                                offset = -(entering.len().min(TREE_MOTION_LIMIT) as f32) * NAV_ROW_HEIGHT * (1. - progress);
+                            }
+                        }
+                        let item = render_row(root, *row_index, row, scale, cx);
+                        items.push(if alpha < 1. || offset != 0. { tree_motion_row(item, offset, alpha) } else { item });
                     }
                 }
                 items
@@ -710,6 +811,10 @@ fn render_rows(root: &mut RootView, cx: &mut Context<RootView>, mode: RowsMode, 
     );
     div().flex().flex_col().flex_1().min_h(px(0.)).children(before)
         .child(viewport).children(after).into_any_element()
+}
+
+fn tree_motion_row(row: AnyElement, offset: f32, alpha: f32) -> AnyElement {
+    div().h(px(NAV_ROW_HEIGHT)).w_full().relative().top(px(offset)).opacity(alpha).child(row).into_any_element()
 }
 
 fn render_row(

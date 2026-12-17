@@ -52,6 +52,7 @@ pub struct LeftSidebar {
     /// 当前视图：tree / quickaccess / thispc（规范名，映射见 root.rs）。
     pub view: String,
     pub tree: NavTree,
+    pub(crate) branch_motion: Option<crate::nav_tree::BranchMotion>,
     pub link_tree: bool,
     pub drives: Vec<DriveInfo>,
     /// 左栏的 Material 图标缓存（目录树的 folder/folder-open）。
@@ -102,6 +103,7 @@ impl LeftSidebar {
         Self {
             view: crate::root::view_of_session(session_view).to_string(),
             tree,
+            branch_motion: None,
             link_tree: sidecar.link_tree,
             drives: Vec::new(),
             shell_nav_icons: crate::icons::IconState::new(),
@@ -311,13 +313,13 @@ fn read_sidecar(path: &Path) -> Option<Sidecar> {
 // ---- 渲染 ----
 
 /// 左栏正文（页头由 shell.rs 画，三个视图按钮也在那边）。
-pub fn render(root: &mut RootView, scale: f32, cx: &mut Context<RootView>) -> gpui::AnyElement {
+pub fn render(root: &mut RootView, window: &gpui::Window, cx: &mut Context<RootView>) -> gpui::AnyElement {
     let view = root.left.view.clone();
     root.left.apply_pending_scroll(&view);
     match view.as_str() {
         "quickaccess" => crate::nav_tree::render(root, cx),
         "thispc" => crate::this_pc_view::render_compact(root, cx),
-        _ => crate::nav_tree::render_tree(root, scale, cx),
+        _ => crate::nav_tree::render_tree(root, window, cx),
     }
 }
 
@@ -374,6 +376,9 @@ impl RootView {
         }) {
             self.left.cancel_scroll_restore("tree");
             self.left.scroll_for("tree").0.borrow().base_handle.set_offset(point(px(0.), px(0.)));
+        }
+        if self.motion_pace() != crate::motion::Pace::Off && !cx.reduce_motion() {
+            self.left.branch_motion = Some(crate::nav_tree::BranchMotion::new(&self.left.tree, path));
         }
         self.left.tree.toggle(path);
         self.left.mark_dirty(cx);

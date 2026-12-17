@@ -1075,7 +1075,7 @@ impl Render for SettingsWindow {
                     ),
             );
 
-        div()
+        let panel = div()
             .id("settings-window")
             .size_full()
             .relative()
@@ -1139,6 +1139,9 @@ impl Render for SettingsWindow {
                 cx.stop_propagation();
             }))
             .child(page_column(category, material, cx))
-            .child(content)
+            .child(content);
+        crate::motion::enter(
+            panel, "settings-window-reveal", crate::motion::Pace::from_settings(&settings), 160., 0.76,
+        )
     }
 }

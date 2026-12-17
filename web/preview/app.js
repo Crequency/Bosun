@@ -948,6 +948,10 @@
       host.addEventListener("message", function (event) {
         const data = event.data || {};
         if (data.type === "selection") { setSelection(data.items || [], Number(data.index)); }
+        if (data.type === "motion") {
+          document.documentElement.style.setProperty("--bosun-quick-motion",
+            Math.max(0, Number(data.durationMs) || 0) + "ms");
+        }
         if (data.type === "filesChanged") {
           const affected = new Set(data.paths || []);
           for (const item of state.items) {

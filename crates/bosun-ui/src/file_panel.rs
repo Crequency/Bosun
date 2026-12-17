@@ -37,7 +37,7 @@ use bosun_win::shell_icons::{CacheStats, IconVariant};
 use gpui::{
     canvas, div, point, px, relative, uniform_list, AnyElement, Bounds, ClickEvent, Context,
     ExternalPaths,
-    FileDropEvent, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton,
+    FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Rgba, ScrollDelta,
     ScrollEvent, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled,
     UniformListScrollHandle, Window,
@@ -114,6 +114,7 @@ pub struct ScrollTuning {
     pub duration_fast: f32,
     pub idle_opacity: f32,
     pub fade_delay_ms: u64,
+    pub fade_duration_ms: f32,
 }
 
 impl Default for ScrollTuning {
@@ -135,20 +136,24 @@ impl ScrollTuning {
             duration_fast: theme::SCROLL_DURATION_FAST_MS,
             idle_opacity: theme::SCROLL_IDLE_OPACITY,
             fade_delay_ms: theme::SCROLL_FADE_DELAY_MS,
+            fade_duration_ms: theme::SCROLL_FADE_MS,
         }
     }
 
     pub fn from_settings(settings: &bosun_core::Settings) -> Self {
+        let pace = crate::motion::Pace::from_settings(settings);
+        let scaled = |ms| pace.duration(ms).as_secs_f32() * 1000.;
         Self {
-            smooth: settings.bool_value("scroll.smooth"),
+            smooth: pace != crate::motion::Pace::Off && settings.bool_value("scroll.smooth"),
             wheel_step: settings.number_value("scroll.wheelStep") as f32,
             adaptive: settings.bool_value("scroll.adaptive"),
             speed_low: settings.number_value("scroll.speedLow") as f32,
             speed_high: settings.number_value("scroll.speedHigh") as f32,
-            duration_slow: settings.number_value("scroll.durationSlow") as f32,
-            duration_fast: settings.number_value("scroll.durationFast") as f32,
+            duration_slow: scaled(settings.number_value("scroll.durationSlow") as f32),
+            duration_fast: scaled(settings.number_value("scroll.durationFast") as f32),
             idle_opacity: settings.number_value("scroll.idleOpacity") as f32,
             fade_delay_ms: settings.number_value("scroll.fadeDelay").max(0.0) as u64,
+            fade_duration_ms: scaled(theme::SCROLL_FADE_MS),
         }
     }
 
@@ -160,13 +165,12 @@ impl ScrollTuning {
 
 /// 滚动条从"活跃"回到"静置"所需的完整窗口（回落延迟 + 160ms 过渡 + 64ms 余量）。
 pub fn scroll_fade_window_ms(tuning: &ScrollTuning) -> u128 {
-    (tuning.fade_delay_ms + theme::SCROLL_FADE_MS as u64 + 64) as u128
+    (tuning.fade_delay_ms + tuning.fade_duration_ms as u64 + 64) as u128
 }
 
 /// OutCubic 缓动（Qt 的 `Easing.OutCubic`）。平滑滚动与透明度过渡共用。
 pub fn out_cubic(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(3)
+    crate::motion::ease_out(t)
 }
 
 /// smoothstep：`k²(3−2k)`。Qt 用它把归一化速度映射到倍率/时长，阈值附近才不跳变。
@@ -835,12 +839,83 @@ struct RowPress {
     ctrl: bool,
 }
 
-/// 外部文件悬停在列表上：目标行（None = 空白区）与当前修饰键暗示的效果。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct DropHover {
     row: Option<usize>,
-    /// None = 没有按键强制，落盘时再按盘符决定（界面上只写"拖放到此文件夹"）。
+    destination: Option<String>,
     effect: Option<DropEffect>,
+    blocked: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct DropOverlayGeometry {
+    width: f32,
+    height: f32,
+    scroll: f32,
+    grid: Option<(usize, f32, f32)>,
+}
+
+#[derive(Default)]
+struct DropOverlay {
+    hover: Option<DropHover>,
+    geometry: DropOverlayGeometry,
+}
+
+impl gpui::Render for DropOverlay {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let mut layer = div().absolute().inset_0().overflow_hidden();
+        let Some(hover) = self.hover.as_ref() else { return layer };
+        let accent = if hover.blocked.is_some() { theme::danger() } else { theme::accent() };
+        let geometry = self.geometry;
+        if let Some(row) = hover.row {
+            let (left, top, width, height) = if let Some((cols, cell_width, cell_height)) = geometry.grid {
+                ((row % cols) as f32 * cell_width + 4., (row / cols) as f32 * cell_height - geometry.scroll + 2.,
+                    cell_width - 8., cell_height - 4.)
+            } else {
+                (theme::GUTTER_WIDTH, row as f32 * theme::ROW_HEIGHT - geometry.scroll + 1.,
+                    geometry.width - theme::GUTTER_WIDTH - FILE_SCROLL_GUTTER, theme::ROW_HEIGHT - 2.)
+            };
+            if top + height > 0. && top < geometry.height {
+                layer = layer.child(div().absolute().left(px(left)).top(px(top))
+                    .w(px(width.max(0.))).h(px(height.max(0.))).rounded(px(5.))
+                    .border_2().border_color(accent)
+                    .bg(if hover.blocked.is_some() { theme::danger_background() } else { theme::band_fill() }));
+            }
+        } else {
+            layer = layer.rounded(px(6.)).border_1().border_color(accent).bg(theme::band_fill());
+        }
+        let verb = match hover.effect { Some(DropEffect::Copy) => "复制", Some(DropEffect::Move) => "移动", None => "放入" };
+        let destination = hover.destination.as_deref().and_then(|path| std::path::Path::new(path).file_name())
+            .and_then(|name| name.to_str()).unwrap_or("此文件夹");
+        let label = hover.blocked.map_or_else(|| format!("{verb}到 {destination}"), str::to_owned);
+        layer.child(div().absolute().left(px(12.)).right(px(12.)).bottom(px(10.)).flex()
+            .child(div().h(px(28.)).min_w(px(0.)).px(px(10.)).gap(px(8.)).rounded(px(5.))
+                .flex().items_center().bg(theme::palette_card()).border_1().border_color(accent)
+                .text_size(px(12.)).text_color(theme::text_primary())
+                .child(div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(SharedString::from(label)))
+                .children(hover.effect.is_some().then(|| div().flex_shrink_0().text_color(theme::text_secondary()).child("Shift 切换")))))
+    }
+}
+
+struct IncomingDrop {
+    sources: std::sync::Arc<drag_drop::DropSources>,
+    modifiers: drag_drop::DropModifiers,
+    preference: drag_drop::DropPreference,
+}
+
+pub(crate) fn drop_preference(settings: &bosun_core::Settings) -> drag_drop::DropPreference {
+    use bosun_core::settings::{DROP_CROSS_VOLUME, DROP_SAME_VOLUME};
+    let defaults = drag_drop::DropPreference::default();
+    let read = |key, fallback| settings.get(key).and_then(serde_json::Value::as_str)
+        .and_then(|value| DropEffect::parse(value).ok()).unwrap_or(fallback);
+    drag_drop::DropPreference {
+        same_volume: read(DROP_SAME_VOLUME, defaults.same_volume),
+        cross_volume: read(DROP_CROSS_VOLUME, defaults.cross_volume),
+    }
+}
+
+pub(crate) fn collect_drop_paths(paths: &ExternalPaths) -> drag_drop::DropSources {
+    drag_drop::DropSources::new(paths.paths().iter().map(|path| path.to_string_lossy().into_owned()).collect())
 }
 
 /// F2 重命名浮层：一个自绘单行输入框。
@@ -1007,7 +1082,11 @@ pub struct FilePanel {
     /// DoDragDrop 正在跑：期间重入的鼠标事件全部忽略（模态消息循环会重入 GPUI）。
     dragging: bool,
     /// 外部文件拖入时的悬停状态（高亮层与状态栏提示都用它）。
+    drop_overlay: gpui::Entity<DropOverlay>,
     drop_hover: Option<DropHover>,
+    incoming_drop: Option<IncomingDrop>,
+    list_ready_at: Option<Instant>,
+    load_animation: usize,
     /// 拖出吞掉一次 click：OLE 的模态循环不保证 mouse-up 走 GPUI，万一走回来了
     /// 不能让它把"拖动"当成"点开"。
     pub(crate) suppress_click_row: Option<usize>,
@@ -1026,6 +1105,12 @@ pub struct FilePanel {
     pub dirty: bool,
     /// 页签元数据。活动页签的实时状态以本结构为准（location/view/scroll/selection/sort），
     /// 非活动页签只在这里保存快照，切回去时重新载入。
+    tab_keys: Vec<usize>,
+    next_tab_key: usize,
+    tab_strip: crate::motion::TabStrip,
+    filter_reveal: crate::motion::Reveal,
+    filter_height: f32,
+    filter_preview: String,
     pub(crate) tabs: Vec<TabState>,
     active_tab: usize,
 }
@@ -1131,7 +1216,11 @@ impl FilePanel {
             drag_press: None,
             pending_drag_row: None,
             dragging: false,
+            drop_overlay: gpui::AppContext::new(cx, |_| DropOverlay::default()),
             drop_hover: None,
+            incoming_drop: None,
+            load_animation: 0,
+            list_ready_at: None,
             suppress_click_row: None,
             status_message: None,
             drag_item_count: 0,
@@ -1140,6 +1229,12 @@ impl FilePanel {
             rename_box: None,
             confirm_delete: None,
             dirty: false,
+            tab_keys: (0..tabs.len()).collect(),
+            next_tab_key: tabs.len(),
+            tab_strip: Default::default(),
+            filter_reveal: Default::default(),
+            filter_height: 40.,
+            filter_preview: String::new(),
             tabs,
             active_tab,
         };
@@ -1174,6 +1269,10 @@ impl FilePanel {
 
     fn begin_load(&mut self, location: &Location) {
         self.watched_refresh_pending = false;
+        self.drop_hover = None;
+        self.incoming_drop = None;
+        self.load_animation = self.load_animation.wrapping_add(1);
+        self.list_ready_at = None;
         self.address = None;
         self.search_editor = None;
         self.search_open = false;
@@ -1316,6 +1415,7 @@ impl FilePanel {
                     } else {
                         if !batch.is_empty() && !self.first_batch_seen {
                             self.first_batch_seen = true;
+                            self.list_ready_at = Some(Instant::now());
                             self.first_batch_ms = self.load_started.elapsed().as_millis() as u64;
                         }
                         self.model.append(batch);
@@ -1520,9 +1620,15 @@ impl FilePanel {
         Some(tab)
     }
 
+    fn push_tab_key(&mut self) {
+        self.tab_keys.push(self.next_tab_key);
+        self.next_tab_key += 1;
+    }
+
     pub(crate) fn receive_tab(&mut self, tab: TabState, cx: &mut Context<RootView>) {
         self.sync_active_tab();
         self.tabs.push(tab);
+        self.push_tab_key();
         self.active_tab = self.tabs.len() - 1;
         self.apply_active_tab(cx);
     }
@@ -1531,6 +1637,7 @@ impl FilePanel {
         if !crate::shell::move_item(&mut self.tabs, from, to) {
             return false;
         }
+        crate::shell::move_item(&mut self.tab_keys, from, to);
         let active = self.active_tab;
         self.active_tab = if active == from {
             to
@@ -1611,6 +1718,13 @@ impl FilePanel {
     }
 
     /// 页签栏的标题与活动标记。活动页签取实时位置：它才是用户眼前那一个。
+    pub(crate) fn motion_state(&self) -> serde_json::Value {
+        serde_json::json!({
+            "tabs": self.tab_strip.fractions(),
+            "search": self.filter_reveal.value,
+        })
+    }
+
     pub fn tab_entries(&self) -> Vec<(usize, String, bool)> {
         self.tabs
             .iter()
@@ -1679,6 +1793,7 @@ impl FilePanel {
             sort_descending: current.sort_descending,
             ..TabState::default()
         });
+        self.push_tab_key();
         self.active_tab = self.tabs.len() - 1;
         self.apply_active_tab(cx);
         self.restore_folder_view();
@@ -1693,6 +1808,7 @@ impl FilePanel {
         let mut tab = TabState::new(&uri);
         tab.push_history(&uri);
         self.tabs.push(tab);
+        self.push_tab_key();
         self.active_tab = self.tabs.len() - 1;
         self.begin_load(&location);
         self.restore_folder_view();
@@ -1707,6 +1823,7 @@ impl FilePanel {
         }
         self.sync_active_tab();
         self.tabs.remove(index);
+        self.tab_keys.remove(index);
         if index < self.active_tab {
             self.active_tab -= 1;
         } else if index == self.active_tab {
@@ -1721,6 +1838,9 @@ impl FilePanel {
     pub(crate) fn reset_for_empty_workspace(&mut self, cx: &mut Context<RootView>) {
         self.remember_folder_view();
         self.tabs = vec![TabState::default()];
+        self.tab_keys.clear();
+        self.push_tab_key();
+        self.tab_strip.reset_empty();
         self.active_tab = 0;
         self.apply_active_tab(cx);
     }
@@ -1935,6 +2055,11 @@ impl FilePanel {
             return;
         }
         self.tuning = tuning;
+        if !tuning.smooth {
+            if let Some(anim) = self.scroll_anim.take() {
+                self.set_scroll_offset(anim.to);
+            }
+        }
         let idle = !self.scrollbar.hovered && !self.scrollbar.dragging && self.scroll_anim.is_none();
         if idle {
             self.scrollbar.alpha = tuning.idle_opacity;
@@ -2170,7 +2295,7 @@ impl FilePanel {
     fn animate_to(&mut self, target: f32, duration: f32) {
         let destination = target.clamp(0.0, self.max_scroll_offset());
         let current = self.scroll_offset();
-        if (destination - current).abs() < 0.5 {
+        if duration <= 0. || (destination - current).abs() < 0.5 {
             self.scroll_anim = None;
             self.set_scroll_offset(destination);
             return;
@@ -2228,7 +2353,7 @@ impl FilePanel {
             .saturating_duration_since(self.scrollbar.fade_started)
             .as_secs_f32()
             * 1000.0;
-        let t = elapsed / theme::SCROLL_FADE_MS.max(1.0);
+        let t = if tuning.fade_duration_ms > 0. { elapsed / tuning.fade_duration_ms } else { 1. };
         self.scrollbar.alpha = if t >= 1.0 {
             self.scrollbar.fade_to
         } else {
@@ -2770,32 +2895,15 @@ impl FilePanel {
 
     /// 左键移动。返回 true = 这一帧刚把框选推进到「已越过 4 DIP」，
     /// 调用方据此启动 16ms 的自动滚动节拍器（指针移出窗格后不会再收到 move 事件）。
-    fn list_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<RootView>) -> bool {
+    fn list_mouse_move(&mut self, pid: &str, event: &MouseMoveEvent, cx: &mut Context<RootView>) -> bool {
         if self.dragging {
             return false;
         }
 
-        // 外部文件拖入：GPUI 把 FileDropEvent::Entered/Pending 翻译成 MouseMove 才派发，
-        // 真正的 FileDropEvent 不会到达这里，所以"悬停高亮"只能沿着这条线索识别：
-        // 有平台拖拽在途（has_active_drag）+ 左键按着，且不是我们自己发起的拖出。
-        if cx.has_active_drag() && event.pressed_button == Some(MouseButton::Left) {
-            let row = self
-                .local_point(event.position)
-                .and_then(|local| self.hit_test(local));
-            let effect = self.drop_effect_hint();
-            let changed = match self.drop_hover {
-                Some(hover) => hover.row != row || hover.effect != effect,
-                None => true,
-            };
-            self.drop_hover = Some(DropHover { row, effect });
-            if changed {
-                cx.notify();
-            }
+        if cx.has_active_drag() {
             return false;
         }
-        if self.drop_hover.take().is_some() {
-            cx.notify();
-        }
+        self.clear_drop_hover(cx);
 
         // 行上按下 + 位移过阈值 = 拖出。
         if let Some(press) = self.drag_press.as_mut() {
@@ -2811,7 +2919,7 @@ impl FilePanel {
                     // 不清这个闸门就会在拖动过程中又启动一次。
                     self.dragging = true;
                     self.suppress_click_row = Some(row);
-                    self.spawn_drag_out(cx);
+                    self.spawn_drag_out(pid.to_owned(), cx);
                     return false;
                 }
             }
@@ -2948,19 +3056,6 @@ impl FilePanel {
         (rows as f32 * row_height - self.list_height()).max(0.0)
     }
 
-    /// 悬停时能确定的效果：Ctrl 强制复制、Shift 强制移动；都不按则留空，
-    /// 等 drop 时按源/目标盘符判断（此时还没拿到外部路径，不能瞎猜）。
-    fn drop_effect_hint(&self) -> Option<DropEffect> {
-        let modifiers = drag_drop::current_modifiers();
-        if modifiers.control {
-            Some(DropEffect::Copy)
-        } else if modifiers.shift {
-            Some(DropEffect::Move)
-        } else {
-            None
-        }
-    }
-
     /// 左键松开。返回值 BlankClick = 「在空白处单击了」，由 root 排 250ms 的延迟清除。
     ///
     /// 三个分支（Qt onReleased 的两条路径）：
@@ -3029,24 +3124,29 @@ impl FilePanel {
 
     /// 排队开始系统拖拽：等这一轮事件派发与 App 借用结束再进 DoDragDrop 的模态循环。
     /// 与右键菜单同一条规矩——借用期间到达的 GPUI 窗口消息会被 try_borrow_mut 丢掉。
-    fn spawn_drag_out(&mut self, cx: &mut Context<RootView>) {
+    fn spawn_drag_out(&mut self, pid: String, cx: &mut Context<RootView>) {
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(1))
                 .await;
             let paths = this
-                .update(cx, |root, _cx| root.active_panel_mut().take_drag_paths())
+                .update(cx, |root, _cx| root.panes.get_mut(&pid).and_then(FilePanel::take_drag_paths))
                 .ok()
                 .flatten();
             let Some(paths) = paths else {
                 let _ = this.update(cx, |root, cx| {
-                    root.active_panel_mut()
-                        .finish_drag_out(Err("没有可拖出的条目".to_string()), cx)
+                    if let Some(panel) = root.panes.get_mut(&pid) {
+                        panel.finish_drag_out(Err("没有可拖出的条目".to_string()), cx);
+                    }
                 });
                 return;
             };
             let outcome = drag_drop::start_file_drag(&paths);
-            let _ = this.update(cx, |root, cx| root.active_panel_mut().finish_drag_out(outcome, cx));
+            let _ = this.update(cx, |root, cx| {
+                if let Some(panel) = root.panes.get_mut(&pid) {
+                    panel.finish_drag_out(outcome, cx);
+                }
+            });
         })
         .detach();
     }
@@ -3080,7 +3180,7 @@ impl FilePanel {
             // 绝不再执行一次移动/删除 —— 那会把已经搬走的源再删一遍。
             Ok(outcome) if outcome.effect == Some(DropEffect::Move) => {
                 self.status_message = Some(format!(
-                    "已移动 {} 项（由 Explorer 完成）",
+                    "已移动 {} 项",
                     self.drag_item_count
                 ));
                 self.refresh_from_shell(cx);
@@ -3092,40 +3192,114 @@ impl FilePanel {
         cx.notify();
     }
 
-    /// 外部文件落在列表上（GPUI 的 on_drop 入口）。
-    ///
-    /// M2b2b1 起**不再在 UI 线程同步落盘**：交给 bosun_win 的 IFileOperation 队列
-    /// （专用 STA 线程），大文件复制不会冻界面，还能取消。进度与结果由
-    /// `poll_file_ops` 回到浮层/状态栏；同步的 `drag_drop::apply_drop` 只留给探针做兜底。
-    pub(crate) fn external_drop(&mut self, paths: &ExternalPaths, cx: &mut Context<RootView>) {
-        self.drop_hover = None;
-        self.drag_press = None;
-        let Some(target) = self.path_text() else {
-            self.status_message = Some("拖入失败：当前面板不是文件系统目录".to_string());
-            cx.notify();
+    pub(crate) fn accepts_file_drop(&self, position: Point<Pixels>) -> bool {
+        self.path.is_some() && !self.everything.active()
+            && self.list_bounds.get().is_some_and(|bounds| bounds.contains(&position))
+    }
+
+    fn drop_destination(&self, position: Point<Pixels>) -> Option<(Option<usize>, std::borrow::Cow<'_, str>)> {
+        if !self.accepts_file_drop(position) { return None; }
+        if let Some(index) = self.local_point(position).and_then(|local| self.hit_test(local)) {
+            if let Some(entry) = self.model.entry_at(index).filter(|entry| entry.is_dir()) {
+                return Some((Some(index), std::borrow::Cow::Borrowed(entry.path.as_ref())));
+            }
+        }
+        self.path.as_ref().map(|path| (None, path.to_string_lossy()))
+    }
+
+    pub(crate) fn update_drop_hover(
+        &mut self, sources: &std::sync::Arc<drag_drop::DropSources>, position: Point<Pixels>,
+        preference: drag_drop::DropPreference, cx: &mut Context<RootView>,
+    ) {
+        let Some((row, target)) = self.drop_destination(position) else {
+            self.clear_drop_hover(cx);
             return;
         };
-        let sources: Vec<String> = paths
-            .paths()
-            .iter()
-            .map(|path| path.to_string_lossy().into_owned())
-            .collect();
         let modifiers = drag_drop::current_modifiers();
-        let effect = drag_drop::resolve_effect(&sources, &target, modifiers);
-        let count = sources.len();
-        let verb = match effect {
-            DropEffect::Copy => "复制",
-            DropEffect::Move => "移动",
+        let same_drag = self.incoming_drop.as_ref()
+            .is_some_and(|old| std::sync::Arc::ptr_eq(&old.sources, sources));
+        if same_drag && self.incoming_drop.as_ref().is_some_and(|drag| {
+            drag.modifiers == modifiers && drag.preference == preference
+        }) && self.drop_hover.as_ref().is_some_and(|hover| {
+            hover.row == row && hover.destination.as_deref() == Some(target.as_ref())
+        }) {
+            return;
+        }
+        let target = target.into_owned();
+        self.incoming_drop = Some(IncomingDrop { sources: sources.clone(), modifiers, preference });
+        let effect = sources.effect(&target, preference, modifiers);
+        let hover = DropHover {
+            row, blocked: sources.blocked(&target, effect), destination: Some(target), effect: Some(effect),
         };
-        let op = match effect {
-            DropEffect::Copy => file_ops::Op::copy(sources, target),
-            DropEffect::Move => file_ops::Op::move_to(sources, target),
+        if self.drop_hover.as_ref() != Some(&hover) {
+            self.drop_hover = Some(hover);
+            self.publish_drop_overlay(cx);
+        }
+    }
+
+    pub(crate) fn refresh_drop_modifiers(&mut self, cx: &mut Context<RootView>) -> bool {
+        let Some(drag) = self.incoming_drop.as_mut() else { return false; };
+        if !cx.has_active_drag() {
+            self.clear_drop_hover(cx);
+            return false;
+        }
+        let modifiers = drag_drop::current_modifiers();
+        if modifiers != drag.modifiers {
+            drag.modifiers = modifiers;
+            if let Some(hover) = &mut self.drop_hover {
+                if let Some(target) = &hover.destination {
+                    let effect = drag.sources.effect(target, drag.preference, modifiers);
+                    hover.effect = Some(effect);
+                    hover.blocked = drag.sources.blocked(target, effect);
+                }
+            }
+            self.publish_drop_overlay(cx);
+        }
+        true
+    }
+
+    fn publish_drop_overlay(&self, cx: &mut Context<RootView>) {
+        self.drop_overlay.update(cx, |overlay, cx| {
+            overlay.hover.clone_from(&self.drop_hover);
+            cx.notify();
+        });
+    }
+
+    fn external_drop(
+        &mut self,
+        sources: &drag_drop::DropSources,
+        position: Point<Pixels>,
+        preference: drag_drop::DropPreference,
+        cx: &mut Context<RootView>,
+    ) {
+        self.clear_drop_hover(cx);
+        self.drag_press = None;
+        let Some((_, target)) = self.drop_destination(position) else { return; };
+        let target = target.into_owned();
+        let effect = sources.effect(&target, preference, drag_drop::current_modifiers());
+        if let Some(blocked) = sources.blocked(&target, effect) {
+            self.status_message = Some(blocked.into());
+            cx.notify();
+            return;
+        }
+        let sources = sources.paths_for(&target, effect);
+        let count = sources.len();
+        let (verb, op) = match effect {
+            DropEffect::Copy => ("复制", file_ops::Op::copy(sources, target)),
+            DropEffect::Move => ("移动", file_ops::Op::move_to(sources, target)),
         };
         self.status_message = Some(match file_ops::submit(op) {
             Ok(_) => format!("{verb} {count} 项已加入队列"),
             Err(err) => format!("拖入失败：{err}"),
         });
         cx.notify();
+    }
+
+    pub(crate) fn drop_visual_state(&self) -> Option<serde_json::Value> {
+        self.drop_hover.as_ref().map(|hover| serde_json::json!({
+            "row": hover.row, "effect": hover.effect.map(DropEffect::as_str),
+            "destination": hover.destination, "blocked": hover.blocked,
+        }))
     }
 
     /// 同一轮可能有多个操作涉及当前窗格，合并为一次目录枚举。
@@ -3184,14 +3358,15 @@ impl FilePanel {
             Some(text) => Some(DropEffect::parse(text)?),
             None => None,
         };
-        self.drop_hover = Some(DropHover { row, effect });
-        cx.notify();
+        self.drop_hover = Some(DropHover { row, destination: None, effect, blocked: None });
+        self.publish_drop_overlay(cx);
         Ok(())
     }
 
     pub(crate) fn clear_drop_hover(&mut self, cx: &mut Context<RootView>) {
+        self.incoming_drop = None;
         if self.drop_hover.take().is_some() {
-            cx.notify();
+            self.publish_drop_overlay(cx);
         }
     }
 
@@ -4537,13 +4712,14 @@ fn render_virtual_pane(
     pid: &str,
     rect: Rect,
     location: &str,
-    scale: f32,
+    window: &Window,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
+    let scale = window.scale_factor();
     let pid_key = SharedString::from(pid);
     let destination = pid_key.clone();
     let rename_pane = pid_key.clone();
-    let tab_bar = render_tab_bar(root, pid, scale, cx);
+    let tab_bar = render_tab_bar(root, pid, window, cx);
     let address = root.panel_for(pid).address.as_ref()
         .map(|_| address_bar::standalone(root, pid, cx));
     let body = if location.starts_with("thispc:") {
@@ -4635,10 +4811,9 @@ pub fn render_pane(
     if let Ok(Location::ThisPc | Location::RecycleBin | Location::Preview(_) | Location::GitDiff(_)) = Location::parse(&location) {
         let _ = active;
         let _ = window;
-        return render_virtual_pane(root, pid, rect, &location, window.scale_factor(), cx);
+        return render_virtual_pane(root, pid, rect, &location, window, cx);
     }
 
-    let mica = root.mica();
     let scale = window.scale_factor();
     let filter_focused;
     {
@@ -4689,15 +4864,44 @@ pub fn render_pane(
     let error = root.panel_for(pid).error.clone();
     let sort_spec = root.panel_for(pid).model.sort_spec();
     let row_count = root.panel_for(pid).model.row_count();
-    let loading = root.panel_for(pid).loader.as_ref().is_some_and(|loader| loader.replacement.is_none());
-    let tab_bar = render_tab_bar(root, pid, scale, cx);
+    let panel = root.panel_for(pid);
+    let loading = panel.loader.as_ref().is_some_and(|loader| loader.replacement.is_none());
+    let load_age = panel.load_started.elapsed();
+    let list_ready_at = panel.list_ready_at;
+    let load_generation = panel.load_animation;
+    let tab_bar = render_tab_bar(root, pid, window, cx);
     let toolbar = render_toolbar(root, pid, rect, cx);
     let panel = root.panel_mut_for(pid);
     let can_search = panel.path.is_some() && panel.confirm_delete.is_none() && panel.rename_box.is_none();
     let search_visible = panel.search_open || !panel.filter_text.is_empty();
     let editor = can_search.then(|| panel.search_editor(pid, cx));
+    let pace = if cx.reduce_motion() { crate::motion::Pace::Off } else { root.motion_pace() };
+    let panel = root.panel_mut_for(pid);
+    panel.filter_reveal.update(search_visible, pace, Instant::now(), window);
+    if search_visible {
+        let suggestions = if filter_focused { panel.search_suggestions().len() } else { 0 };
+        panel.filter_height = 40. + suggestions as f32 * 31.;
+        panel.filter_preview.clone_from(&panel.filter_text);
+    }
+    let height = panel.filter_height;
+    let reveal = panel.filter_reveal.value;
     let filter = if search_visible {
-        editor.clone().map(|editor| render_filter(root, pid, editor, filter_focused, cx))
+        editor.clone().map(|editor| {
+            let filter = render_filter(root, pid, editor, filter_focused, cx);
+            let strip = div().flex_shrink_0().overflow_hidden().opacity(0.7 + 0.3 * reveal);
+            if reveal < 1. { strip.h(px(height * reveal)).child(filter) } else { strip.child(filter) }
+                .into_any_element()
+        })
+    } else if reveal > 0. {
+        let previous = SharedString::from(root.panel_for(pid).filter_preview.clone());
+        // IME returns to the hidden editor immediately; the old strip is display-only.
+        Some(div().h(px(height * reveal)).flex_shrink_0().overflow_hidden().opacity(reveal)
+            .px(px(8.)).child(div().h(px(30.)).rounded(px(5.)).px(px(9.))
+                .flex().items_center().gap(px(8.)).bg(theme::settings_card()).border_1().border_color(theme::input_border())
+                .child(icon_font::icon("filter", 15., theme::text_secondary()))
+                .child(div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis()
+                    .child(previous)))
+            .into_any_element())
     } else {
         None
     };
@@ -4742,11 +4946,25 @@ pub fn render_pane(
 
     let list = if recursive {
         crate::content_search::render(root, pid, cx)
+    } else if row_count == 0 && loading {
+        if load_age < Duration::from_millis(95) {
+            // Quick folders can show their items directly without flashing a loading label.
+            window.request_animation_frame();
+            div().h_full().into_any_element()
+        } else {
+            let placeholder = div().size_full().flex().flex_col().gap(px(12.)).pt(px(12.))
+                .pl(px(theme::GUTTER_WIDTH + 12.)).text_size(px(12.)).text_color(theme::text_secondary())
+                .child("正在载入…")
+                .children([146., 207., 173., 122.].into_iter().map(|width| {
+                    div().flex().items_center().gap(px(11.))
+                        .child(div().size(px(20.)).rounded(px(5.)).bg(theme::view_mode_active_background()))
+                        .child(div().w(px(width)).h(px(7.)).rounded(px(4.)).bg(theme::view_mode_active_background()))
+                }));
+            crate::motion::breathe(placeholder, SharedString::from(format!("load-wait-{pid}-{load_generation}")), pace)
+        }
     } else if row_count == 0 {
         let (glyph, message) = if error.is_some() {
             ("folder", "无法读取此目录")
-        } else if loading {
-            ("clock", "正在载入…")
         } else if !root.panel_for(pid).filter_text.is_empty() {
             ("filter", "没有匹配的项目")
         } else {
@@ -4804,6 +5022,25 @@ pub fn render_pane(
         .into_any_element()
     };
 
+    let arrival = pace.duration(210.);
+    let arrival_progress = list_ready_at
+        .filter(|_| !recursive && row_count > 0)
+        .map(|start| start.elapsed())
+        .filter(|elapsed| *elapsed < arrival)
+        .map(|elapsed| elapsed.as_secs_f32() / arrival.as_secs_f32());
+    let list = if let Some(progress) = arrival_progress {
+        let alpha = crate::motion::ease_out(progress);
+        window.request_animation_frame();
+        div().relative().size_full()
+            .child(div().size_full().opacity(0.48 + 0.52 * alpha).child(list))
+            .child(div().absolute().left(px(theme::GUTTER_WIDTH)).top(px(0.))
+                .w(gpui::relative(0.14 + 0.37 * alpha)).h(px(2.))
+                .rounded_full().bg(theme::accent()).opacity(1. - crate::motion::ease_in_out(progress)))
+            .into_any_element()
+    } else {
+        list
+    };
+
     // 框选矩形画的是**最近一次已应用到选择集的那个矩形**（BandDrag.rect），不再自己重算：
     // 渲染与命中用同一组数字，"画出来压住了这一行、却没选中"这类分叉从结构上消失。
     // 自动滚动每推一帧都会先 refresh_band_geometry 再重绘，所以矩形仍然跟着内容走。
@@ -4822,74 +5059,27 @@ pub fn render_pane(
             .border_color(theme::accent())
     });
 
-    // 拖入高亮：整块列表加边框 + 半透明覆盖，悬停到某一行/格子时再叠一条更亮的条带。
-    // 只读 drop_hover（真实拖动时由 MouseMove 更新，探针 dropHover 直接写入），不在
-    // 渲染里改任何状态；覆盖层没有 id/hitbox，不会挡鼠标。
-    let drop_hover = root.panel_for(pid).drop_hover;
-    let icon_cols = root.panel_for(pid).icon_cols.max(1);
-    let scroll_offset = root.panel_for(pid).scroll_offset();
-    let list_height = root.panel_for(pid).list_height();
-    let drop_overlay = drop_hover.map(|hover| {
-        let label = match hover.effect {
-            Some(DropEffect::Copy) => "复制到此文件夹",
-            Some(DropEffect::Move) => "移动到此文件夹",
-            None => "释放以放入此文件夹",
-        };
-        let mut overlay = div()
-            .absolute()
-            .top(px(0.0))
-            .left(px(0.0))
-            .size_full()
-            .bg(theme::band_fill())
-            .border_2()
-            .border_color(theme::accent());
-        if let Some(row) = hover.row {
-            let (top, height) = if view_mode == "icons" {
-                let grid_row = row / icon_cols;
-                let cell_height = root.panel_for(pid).icon_cell_height;
-                (
-                    grid_row as f32 * cell_height - scroll_offset,
-                    cell_height,
-                )
-            } else {
-                (row as f32 * theme::ROW_HEIGHT - scroll_offset, theme::ROW_HEIGHT)
-            };
-            if top + height > 0.0 && top < list_height {
-                overlay = overlay.child(
-                    div()
-                        .absolute()
-                        .left(px(0.0))
-                        .top(px(top))
-                        .w_full()
-                        .h(px(height))
-                        .bg(gpui::rgba(0x4c9aff44))
-                        .border_1()
-                        .border_color(theme::accent()),
-                );
-            }
+    let drop_overlay = root.panel_for(pid).drop_overlay.clone();
+    let panel = root.panel_for(pid);
+    let geometry = DropOverlayGeometry {
+        width: rect.width, height: panel.list_height(), scroll: panel.scroll_offset(),
+        grid: (view_mode == "icons").then_some((panel.icon_cols.max(1), panel.icon_cell_width, panel.icon_cell_height)),
+    };
+    drop_overlay.update(cx, |overlay, cx| {
+        if overlay.geometry != geometry || overlay.hover != panel.drop_hover {
+            overlay.geometry = geometry;
+            overlay.hover.clone_from(&panel.drop_hover);
+            if overlay.hover.is_some() { cx.notify(); }
         }
-        overlay.child(
-            div()
-                .absolute()
-                .left(px(12.0))
-                .bottom(px(10.0))
-                .h(px(24.0))
-                .px(px(10.0))
-                .flex()
-                .items_center()
-                .rounded_md()
-                .bg(theme::chrome_background(mica))
-                .border_1()
-                .border_color(theme::accent())
-                .text_size(px(12.0))
-                .text_color(theme::accent())
-                .child(SharedString::from(label)),
-        )
     });
 
     // 进度浮层：只在 IFileOperation 队列有活时出现，绝对定位在列表底部，不占布局高度。
     let io_progress = root.panel_for(pid).io_progress.clone();
     let io_overlay = io_progress.map(|progress| file_op_overlay(&progress, pid, cx));
+    let io_overlay = io_overlay.map(|element| crate::motion::enter(
+        div().absolute().inset_0().child(element), SharedString::from(format!("io_overlay-{pid}")),
+        pace, 125., 0.72,
+    ));
 
     // M2c 浮层：与进度浮层同一种做法 —— 绝对定位、不占布局高度，
     // 按键由 handle_key 的"浮层优先"分支接管（见 handle_key_text）。
@@ -4898,11 +5088,19 @@ pub fn render_pane(
         .rename_box
         .as_ref()
         .map(|rename| rename_overlay(rename, pid, cx));
+    let rename_layer = rename_layer.map(|element| crate::motion::enter(
+        div().absolute().inset_0().child(element), SharedString::from(format!("rename_layer-{pid}")),
+        pace, 125., 0.72,
+    ));
     let confirm_layer = root
         .panel_for(pid)
         .confirm_delete
         .as_ref()
         .map(|confirm| confirm_overlay(confirm, pid, cx));
+    let confirm_layer = confirm_layer.map(|element| crate::motion::enter(
+        div().absolute().inset_0().child(element), SharedString::from(format!("confirm_layer-{pid}")),
+        pace, 125., 0.72,
+    ));
 
     // 滚动条覆盖层：列表之后画，占最右侧 8 DIP（只吃那一窄条的鼠标）。
     let scrollbar = render_scrollbar(root, pid, cx);
@@ -5010,7 +5208,7 @@ pub fn render_pane(
                     move |root, event: &MouseMoveEvent, _window, cx| {
                         // 框选交由工作区捕获。列表本身只处理系统拖入、拖出。
                         if root.workspace_band.is_none() {
-                            root.panel_mut_for(pid.as_ref()).list_mouse_move(event, cx);
+                            root.panel_mut_for(pid.as_ref()).list_mouse_move(pid.as_ref(), event, cx);
                         }
                     }
                 }))
@@ -5079,27 +5277,23 @@ pub fn render_pane(
                         cx.stop_propagation();
                     }
                 }))
-                // 外部文件落下：GPUI 已经注册了 IDropTarget，这里拿到的就是它解析出的路径。
-                // 修饰键要自己读（GPUI 把 drop 转成 MouseUp 时把 modifiers 清空了）。
                 .on_drop(cx.listener({
                     let pid = pid_key.clone();
-                    move |root, paths: &ExternalPaths, _window, cx| {
+                    move |root, paths: &ExternalPaths, window, cx| {
+                        let preference = drop_preference(root.settings());
                         root.activate_pane(pid.as_ref(), cx);
-                        root.panel_mut_for(pid.as_ref()).external_drop(paths, cx);
-                    }
-                }))
-                // 拖到窗口外松手/取消：Entered/Pending 不进这里，只能用 Exited 收尾高亮。
-                .on_file_drop_exit(cx.listener({
-                    let pid = pid_key.clone();
-                    move |root, _event: &FileDropEvent, _window, cx| {
-                        root.panel_mut_for(pid.as_ref()).clear_drop_hover(cx);
+                        let sources = root.file_drag_sources(paths);
+                        root.panel_mut_for(pid.as_ref()).external_drop(&sources, window.mouse_position(), preference, cx);
+                        root.clear_file_drag_hover(cx);
+                        root.end_file_drag();
+                        cx.stop_propagation();
                     }
                 }))
                 )
                 .child(div().size_full().pr(px(if recursive { 0. } else { FILE_SCROLL_GUTTER })).child(list))
                 .children((!recursive).then_some(scrollbar))
                 .children(band_overlay)
-                .children(drop_overlay)
+                .child(drop_overlay)
                 .children(io_overlay)
                 .children(rename_layer)
                 .children(confirm_layer)
@@ -5214,8 +5408,13 @@ impl gpui::Render for TabDragPreview {
     }
 }
 
-fn render_tab_bar(root: &mut RootView, pid: &str, scale: f32, cx: &mut Context<RootView>) -> AnyElement {
-    let entries = root.panel_for(pid).tab_entries();
+fn render_tab_bar(root: &mut RootView, pid: &str, window: &Window, cx: &mut Context<RootView>) -> AnyElement {
+    let pace = if cx.reduce_motion() { crate::motion::Pace::Off } else { root.motion_pace() };
+    let scale = window.scale_factor();
+    let panel = root.panel_mut_for(pid);
+    let entries = panel.tab_entries();
+    let keys: Vec<_> = entries.iter().map(|(index, title, _)| (panel.tab_keys[*index], title.clone())).collect();
+    let painted = panel.tab_strip.update(&keys, pace, window);
     let pid_key = SharedString::from(pid);
 
     let mut bar = div()
@@ -5229,7 +5428,13 @@ fn render_tab_bar(root: &mut RootView, pid: &str, scale: f32, cx: &mut Context<R
         .flex_shrink_0()
         .overflow_hidden();
 
-    for (index, title, active_tab) in entries {
+    for slot in painted {
+        if slot.fraction <= 0. { continue; }
+        if !slot.live {
+            bar = bar.child(crate::motion::tab_ghost(&slot, 172., theme::TAB_BAR_HEIGHT - 8.));
+            continue;
+        }
+        let Some((index, title, active_tab)) = entries.iter().find(|(index, _, _)| keys[*index].0 == slot.key).cloned() else { continue; };
         let panel = root.panel_for(pid);
         let location = if active_tab { &panel.location } else { &panel.tabs[index].location };
         let glyph = if location.starts_with("thispc:") {
@@ -5256,9 +5461,10 @@ fn render_tab_bar(root: &mut RootView, pid: &str, scale: f32, cx: &mut Context<R
         });
         bar = bar.child(
             div()
-                .id(SharedString::from(format!("tab-{pid}-{index}")))
+                .id(SharedString::from(format!("tab-{pid}-{}", slot.key)))
                 .h(px(theme::TAB_BAR_HEIGHT - 8.0))
-                .w(px(172.0))
+                .w(px(172. * slot.fraction))
+                .opacity(0.65 + 0.35 * slot.fraction)
                 .min_w(px(0.0))
                 .flex()
                 .items_center()
@@ -6186,6 +6392,7 @@ fn render_details_row(
                 .on_hover(cx.listener({
                     let pid = pid_key.clone();
                     move |root, hovered: &bool, _window, cx| {
+                        if cx.has_active_drag() { return; }
                         if *hovered {
                             root.panel_mut_for(pid.as_ref()).hover_enter(row, cx);
                         } else {
@@ -6325,6 +6532,7 @@ fn render_icon_cell(
         .on_hover(cx.listener({
             let pid = pid_key.clone();
             move |root, hovered: &bool, _window, cx| {
+                if cx.has_active_drag() { return; }
                 if *hovered {
                     root.panel_mut_for(pid.as_ref()).hover_enter(index, cx);
                 } else {
@@ -6402,6 +6610,7 @@ fn render_two_column_cell(
         .on_hover(cx.listener({
             let pid = pid_key.clone();
             move |root, hovered: &bool, _window, cx| {
+                if cx.has_active_drag() { return; }
                 if *hovered {
                     root.panel_mut_for(pid.as_ref()).hover_enter(index, cx);
                 } else {

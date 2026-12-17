@@ -126,6 +126,15 @@ use crate::runtime::{Backdrop, RectLogical, RectPx, RuntimeState};
 pub type Responder = SyncSender<String>;
 
 /// 调试点击默认完整发出，也可拆开按下和松开验证跨帧交互。
+#[derive(Debug, Deserialize)]
+#[serde(tag = "phase", rename_all = "camelCase")]
+pub enum FileDropProbe {
+    Enter { paths: Vec<PathBuf> },
+    Move,
+    Drop,
+    Exit,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ClickPhase {
@@ -321,6 +330,7 @@ pub enum UiCommand {
         middle: bool,
         wheel_y: Option<f32>,
         drag: Option<Vec<[f32; 2]>>,
+        file_drop: Option<FileDropProbe>,
         x: f32,
         y: f32,
         double: bool,
@@ -661,6 +671,8 @@ pub enum Request {
         middle: bool,
         wheel_y: Option<f32>,
         drag: Option<Vec<[f32; 2]>>,
+        #[serde(rename = "fileDrop")]
+        file_drop: Option<FileDropProbe>,
         x: f32,
         y: f32,
         #[serde(default)]
@@ -1459,6 +1471,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
             middle,
             wheel_y,
             drag,
+            file_drop,
             x,
             y,
             double,
@@ -1473,6 +1486,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
             middle,
                 wheel_y,
                 drag,
+                file_drop,
                 x,
                 y,
                 double,
@@ -2200,6 +2214,7 @@ pub async fn pump(
             middle,
                 wheel_y,
                 drag,
+                file_drop,
                 x,
                 y,
                 double,
@@ -2207,7 +2222,7 @@ pub async fn pump(
                 shift,
                 respond,
             } => {
-                if window_relative || settings_window || phase != ClickPhase::Click {
+                if window_relative || settings_window || file_drop.is_some() || phase != ClickPhase::Click {
                     let target = match probe_window(cx, window, settings_window) {
                         Ok(target) => target,
                         Err(err) => {
@@ -2219,6 +2234,20 @@ pub async fn pump(
                     let reply = cx.update_window(target, |_, window, app| {
                         use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point, px};
                         let position = point(px(x), px(y));
+                        if let Some(file_drop) = file_drop {
+                            use gpui::{ExternalPaths, FileDropEvent};
+                            let event = match file_drop {
+                                FileDropProbe::Enter { paths } => FileDropEvent::Entered {
+                                    position,
+                                    paths: ExternalPaths(paths.into_iter().collect()),
+                                },
+                                FileDropProbe::Move => FileDropEvent::Pending { position },
+                                FileDropProbe::Drop => FileDropEvent::Submit { position },
+                                FileDropProbe::Exit => FileDropEvent::Exited,
+                            };
+                            window.dispatch_event(PlatformInput::FileDrop(event), app);
+                            return;
+                        }
                         let button = if middle { MouseButton::Middle } else if right { MouseButton::Right } else { MouseButton::Left };
                         let modifiers = gpui::Modifiers {control:ctrl, shift, ..Default::default()};
                         if let Some(y) = wheel_y {
@@ -2583,8 +2612,11 @@ fn observe_environment(
             let view = root.read(app);
             let settings = view.settings();
             let dark = view.dark_for_window(window);
-            let requested = Backdrop::requested(settings);
-            let profile = settings.backdrop_profile(dark);
+            let requested = view.requested_backdrop();
+            let profile = match requested {
+                Backdrop::Solid => settings.backdrop_profile(dark),
+                _ => bosun_core::settings::backdrop_profile(requested == Backdrop::Mica, dark),
+            };
             let tint = settings.bool_value(profile.wallpaper_tint);
             let opacity_offset = settings.int_value(profile.panel_opacity_offset);
             let next = (requested, dark, tint, opacity_offset);
@@ -2703,17 +2735,17 @@ fn register_close_fade(cx: &mut AsyncApp, handle: AnyWindowHandle) {
                 Some(false) => {}
                 None => return false,
             }
+            let duration = entity.read(cx).close_animation_duration();
+            if duration.is_zero() || cx.reduce_motion() {
+                return true;
+            }
             let Some(hwnd) = hwnd else {
                 return true;
             };
             cx.spawn(async move |cx: &mut AsyncApp| {
-                // 进度按**真实时间**算，不按拍数：GPUI 的定时器分辨率会随帧率浮动，
-                // 按拍数整数累加实测能拖成 400ms+。按 elapsed 算就永远是 130ms。
                 let started = Instant::now();
                 loop {
-                    let progress = (started.elapsed().as_millis() as f32
-                        / bosun_ui::theme::CLOSE_FADE_MS)
-                        .min(1.0);
+                    let progress = (started.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.0);
                     let _ = entity.update(cx, |root, cx| root.set_close_progress(progress, cx));
                     if progress >= 1.0 {
                         break;
