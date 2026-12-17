@@ -86,7 +86,7 @@ jobs:
         run: .\scripts\package.ps1
 
       - name: 发布 GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           draft: false
           prerelease: ${{ contains(steps.version.outputs.version, '-') }}
