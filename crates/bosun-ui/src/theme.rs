@@ -247,7 +247,39 @@ fn backdrop_overlay(color: u32, opacity: f32, strength: f32) -> Rgba {
     translucent(color, 1.0 - (1.0 - opacity) * strength)
 }
 
-pub fn window_background(material: crate::backdrop::Backdrop, strength: f32) -> Rgba {
+// Combine the brightness tint with the existing overlay before DWM composites it.
+fn acrylic_brightness(base: Rgba, brightness: f32) -> Rgba {
+    let offset = brightness - 0.5;
+    let shade = if offset < 0.0 { 0.0 } else { 1.0 };
+    let opacity = offset.abs() * 0.36;
+    let a = base.a * (1.0 - opacity) + opacity;
+    if a == 0.0 {
+        return base;
+    }
+    let contribution = opacity / a;
+    Rgba {
+        r: base.r + (shade - base.r) * contribution,
+        g: base.g + (shade - base.g) * contribution,
+        b: base.b + (shade - base.b) * contribution,
+        a,
+    }
+}
+
+fn material_overlay(
+    material: crate::backdrop::Backdrop,
+    settings: &bosun_core::Settings,
+    color: u32,
+    opacity: f32,
+) -> Rgba {
+    let base = backdrop_overlay(color, opacity, material.strength(settings));
+    if material == crate::backdrop::Backdrop::Acrylic {
+        acrylic_brightness(base, material.brightness(settings))
+    } else {
+        base
+    }
+}
+
+pub fn window_background(material: crate::backdrop::Backdrop, settings: &bosun_core::Settings) -> Rgba {
     use crate::backdrop::Backdrop;
     if material == Backdrop::Solid { return rgb(tone(0x191919, 0xf1f3f5)); }
     // Desktop Acrylic 可以采到很亮的窗口；深色外壳铺一层深色底，保留轮廓与模糊。
@@ -256,7 +288,7 @@ pub fn window_background(material: crate::backdrop::Backdrop, strength: f32) -> 
     } else {
         surface_alpha() * 0.45
     };
-    backdrop_overlay(tone(0x202020, 0xf6f8fb), opacity, strength)
+    material_overlay(material, settings, tone(0x202020, 0xf6f8fb), opacity)
 }
 
 pub fn panel_background(mica: bool) -> Rgba {
@@ -395,7 +427,7 @@ pub fn settings_panel() -> Rgba {
     rgb(tone(0x252525, 0xf7f8f9))
 }
 
-pub fn settings_background(material: crate::backdrop::Backdrop, strength: f32) -> Rgba {
+pub fn settings_background(material: crate::backdrop::Backdrop, settings: &bosun_core::Settings) -> Rgba {
     use crate::backdrop::Backdrop;
     if material == Backdrop::Solid { return settings_panel(); }
     let opacity = if material == Backdrop::Acrylic && is_dark() {
@@ -403,7 +435,7 @@ pub fn settings_background(material: crate::backdrop::Backdrop, strength: f32) -
     } else {
         surface_alpha() + 0.10
     };
-    backdrop_overlay(tone(0x252525, 0xf7f8f9), opacity, strength)
+    material_overlay(material, settings, tone(0x252525, 0xf7f8f9), opacity)
 }
 
 pub fn settings_panel_border() -> Rgba {
@@ -423,9 +455,14 @@ pub fn settings_item(strength: f32) -> Rgba {
     backdrop_overlay(tone(0x303030, 0xfcfcfd), surface_alpha() + 0.05, strength)
 }
 
-pub fn popup_background(material: crate::backdrop::Backdrop, strength: f32) -> Rgba {
-    let min_opacity = if material == crate::backdrop::Backdrop::Acrylic && is_dark() { 0.58 } else { 0.45 };
-    backdrop_overlay(tone(0x303030, 0xfcfcfd), (surface_alpha() + 0.15).clamp(min_opacity, 0.90), strength)
+pub fn popup_background(material: crate::backdrop::Backdrop, settings: &bosun_core::Settings) -> Rgba {
+    use crate::backdrop::Backdrop;
+    let opacity = match material {
+        Backdrop::Mica => surface_alpha() * 0.55,
+        Backdrop::Acrylic if is_dark() => (surface_alpha() + 0.15).clamp(0.58, 0.90),
+        _ => (surface_alpha() + 0.15).clamp(0.45, 0.90),
+    };
+    material_overlay(material, settings, tone(0x303030, 0xfcfcfd), opacity)
 }
 
 pub fn settings_card_border() -> Rgba {
@@ -458,4 +495,40 @@ pub fn switch_knob() -> Rgba {
 
 pub fn settings_risk() -> Rgba {
     rgb(tone(0xff999e, 0xaa291f))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backdrop::Backdrop;
+
+    #[test]
+    fn acrylic_brightness_changes_the_overlay_without_making_it_opaque() {
+        let base = rgba(0x30303099);
+        assert_eq!(acrylic_brightness(base, 0.5), base);
+        for backdrop in [0.0, 1.0] {
+            let composite = |color: Rgba| color.r * color.a + backdrop * (1.0 - color.a);
+            let dim = acrylic_brightness(base, 0.0);
+            let bright = acrylic_brightness(base, 1.0);
+            assert!(composite(dim) < composite(base));
+            assert!(composite(bright) > composite(base));
+            assert!(dim.a < 1.0 && bright.a < 1.0);
+        }
+    }
+
+    #[test]
+    fn acrylic_brightness_leaves_other_materials_unchanged() {
+        let mut dim = bosun_core::Settings::defaults();
+        let mut bright = dim.clone();
+        for dark in [false, true] {
+            let key = bosun_core::settings::backdrop_profile(false, dark).brightness.unwrap();
+            dim.set_clamped(key, 0.into()).unwrap();
+            bright.set_clamped(key, 100.into()).unwrap();
+        }
+        let popup = |material, settings| material_overlay(material, settings, 0x303030, 0.6);
+        assert_ne!(popup(Backdrop::Acrylic, &dim), popup(Backdrop::Acrylic, &bright));
+        for material in [Backdrop::Mica, Backdrop::Solid] {
+            assert_eq!(popup(material, &dim), popup(material, &bright));
+        }
+    }
 }

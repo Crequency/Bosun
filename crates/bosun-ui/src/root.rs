@@ -1892,7 +1892,11 @@ impl RootView {
                 cx.stop_propagation();
             }
         });
+        let on_down = cx.listener(|root, _: &MouseDownEvent, _, cx| root.dismiss_file_menu(cx));
         gpui::canvas(|_,_,_| (), move |_,_,window,_| {
+            window.on_mouse_event(move |e, phase, w, cx| {
+                if phase == gpui::DispatchPhase::Capture { on_down(e, w, cx); }
+            });
             window.on_mouse_event(move |e,phase,w,cx| {
                 if phase == gpui::DispatchPhase::Capture { on_move(e,w,cx); }
             });
@@ -4873,6 +4877,21 @@ impl Render for RootView {
         // 首帧给列表焦点：否则全局快捷键没有派发起点（见 RootView::focus_initialized）。
         if !self.focus_initialized {
             self.focus_initialized = true;
+            cx.observe_window_activation(window, |root, window, cx| {
+                if !window.is_window_active() && !root.file_menu_is_active() {
+                    root.dismiss_file_menu(cx);
+                }
+            }).detach();
+            // GPUI 激活状态改变也会调用 bounds_changed。焦点交给菜单时，
+            // 只有宿主实际移动、调整大小或切换 DPI 才需要撤掉菜单。
+            let mut geometry = (window.bounds(), window.scale_factor());
+            cx.observe_window_bounds(window, move |root, window, cx| {
+                let next = (window.bounds(), window.scale_factor());
+                if geometry != next {
+                    geometry = next;
+                    root.dismiss_file_menu(cx);
+                }
+            }).detach();
             self.focus_active_list(window, cx);
         }
 
@@ -5034,7 +5053,7 @@ impl Render for RootView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme::window_background(self.backdrop, self.backdrop.strength(&self.settings)))
+            .bg(theme::window_background(self.backdrop, &self.settings))
             .on_modifiers_changed(cx.listener(|root, event: &gpui::ModifiersChangedEvent, _, cx| {
                 root.update_band_alt(event.modifiers.alt, cx);
             }))

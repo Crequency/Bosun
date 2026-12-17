@@ -12,7 +12,7 @@ use serde_json::json;
 
 use bosun_core::settings::{
     BACKGROUND_MENU_PINS, DRIVE_MENU_PINS, ITEM_MENU_PINS, THIS_PC_MENU_PINS,
-    SettingDef, SettingKind, SettingPage, Settings, definitions_of, is_backdrop_parameter,
+    MICA_MENU_FOCUS, MICA_MENU_SHADOW, SettingDef, SettingKind, SettingPage, Settings, definitions_of, is_backdrop_parameter,
 };
 
 use crate::backdrop::Backdrop;
@@ -62,7 +62,7 @@ impl Section {
 
     fn for_key(key: &str) -> Option<Self> {
         match key {
-            "appearance.mica" | "appearance.backdrop" => Some(Self::Backdrop),
+            "appearance.mica" | "appearance.backdrop" | MICA_MENU_FOCUS | MICA_MENU_SHADOW => Some(Self::Backdrop),
             key if is_backdrop_parameter(key) => Some(Self::Backdrop),
             "view.mode" | "view.zoomLevel" | "view.thisPcMode" | "view.rememberZoomPerFolder" => Some(Self::Layout),
             "scroll.wheelStep" | "scroll.adaptive" | "scroll.speedLow" | "scroll.speedHigh"
@@ -541,10 +541,8 @@ impl ChoicePopup {
 
 impl Render for ChoicePopup {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (source, strength) = self.main.upgrade().map(|root| {
-            let root = root.read(cx);
-            (root.backdrop, root.backdrop.strength(root.settings()))
-        }).unwrap_or_default();
+        let root = self.main.upgrade();
+        let source = root.as_ref().map_or(Backdrop::Solid, |root| root.read(cx).backdrop);
         let dark = theme::is_dark();
         if !self.backdrop.is_some_and(|(old, _, old_dark)| old == source && old_dark == dark) {
             if let Some(hwnd) = bosun_win::host_window::hwnd_of(window) {
@@ -553,11 +551,9 @@ impl Render for ChoicePopup {
             }
         }
         let actual = self.backdrop.map_or(Backdrop::Solid, |(_, actual, _)| actual);
-        let strength = if actual != Backdrop::Solid {
-            strength
-        } else {
-            0.0
-        };
+        let background = root.as_ref().map_or_else(theme::settings_card, |root| {
+            theme::popup_background(actual, root.read(cx).settings())
+        });
         if window.focused(cx).is_none() {
             window.focus(&self.focus, cx);
         }
@@ -567,7 +563,7 @@ impl Render for ChoicePopup {
             .rounded(px(7.)).border_1().border_color(theme::settings_panel_border())
             .font_family("Segoe UI")
             .track_focus(&self.focus)
-            .bg(theme::popup_background(actual, strength))
+            .bg(background)
             .on_key_down(cx.listener(move |menu, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
                     "escape" => menu.dismiss(None, window, cx),
@@ -927,6 +923,12 @@ impl Render for SettingsWindow {
         let mut rows: Vec<AnyElement> = definitions_of(page)
             .filter(|def| def.applied && Section::for_key(def.key) == section)
             .filter(|def| profile.contains(def.key) || !is_backdrop_parameter(def.key))
+            .filter(|def| match def.key {
+                MICA_MENU_FOCUS => Backdrop::requested(&settings) == Backdrop::Mica,
+                MICA_MENU_SHADOW => Backdrop::requested(&settings) == Backdrop::Mica
+                    && settings.text_value(MICA_MENU_FOCUS) == "window",
+                _ => true,
+            })
             .map(|def| {
                 let editor = self.number_edit.as_ref()
                     .filter(|(key, _)| *key == def.key)
@@ -1079,7 +1081,7 @@ impl Render for SettingsWindow {
             .relative()
             .flex()
             .font_family("Segoe UI")
-            .bg(theme::settings_background(actual, strength))
+            .bg(theme::settings_background(actual, &settings))
             .track_focus(&focus)
             .on_mouse_move(cx.listener(|root, event: &gpui::MouseMoveEvent, _, cx| {
                 if event.pressed_button == Some(MouseButton::Left) {

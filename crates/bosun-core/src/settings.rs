@@ -161,37 +161,49 @@ pub struct BackdropProfile {
     pub strength: &'static str,
     pub wallpaper_tint: &'static str,
     pub panel_opacity_offset: &'static str,
+    pub brightness: Option<&'static str>,
 }
 
 impl BackdropProfile {
     pub fn contains(&self, key: &str) -> bool {
         [self.strength, self.wallpaper_tint, self.panel_opacity_offset].contains(&key)
+            || self.brightness == Some(key)
     }
 }
+
+pub const MICA_MENU_FOCUS: &str = "appearance.micaMenuFocus";
+pub const MICA_MENU_SHADOW: &str = "appearance.micaMenuShadow";
 
 pub const MICA_PROFILE: BackdropProfile = BackdropProfile {
     strength: "appearance.micaStrength",
     wallpaper_tint: "appearance.micaWallpaperTint",
     panel_opacity_offset: "appearance.micaPanelOpacityOffset",
+    brightness: None,
 };
 
 pub const ACRYLIC_PROFILE: BackdropProfile = BackdropProfile {
     strength: "appearance.acrylicStrength",
     wallpaper_tint: "appearance.acrylicWallpaperTint",
     panel_opacity_offset: "appearance.acrylicPanelOpacityOffset",
+    brightness: Some(ACRYLIC_BRIGHTNESS),
 };
 
 const MICA_LIGHT_PROFILE: BackdropProfile = BackdropProfile {
     strength: "appearance.micaLightStrength",
     wallpaper_tint: "appearance.micaLightWallpaperTint",
     panel_opacity_offset: "appearance.micaLightPanelOpacityOffset",
+    brightness: None,
 };
 
 const ACRYLIC_LIGHT_PROFILE: BackdropProfile = BackdropProfile {
     strength: "appearance.acrylicLightStrength",
     wallpaper_tint: "appearance.acrylicLightWallpaperTint",
     panel_opacity_offset: "appearance.acrylicLightPanelOpacityOffset",
+    brightness: Some(ACRYLIC_LIGHT_BRIGHTNESS),
 };
+
+const ACRYLIC_BRIGHTNESS: &str = "appearance.acrylicBrightness";
+const ACRYLIC_LIGHT_BRIGHTNESS: &str = "appearance.acrylicLightBrightness";
 
 pub fn backdrop_profile(mica: bool, dark: bool) -> &'static BackdropProfile {
     match (mica, dark) {
@@ -224,6 +236,13 @@ const ACRYLIC_STRENGTH: SettingDef = SettingDef {
     ..MICA_STRENGTH
 };
 
+const ACRYLIC_BRIGHTNESS_DEF: SettingDef = SettingDef {
+    key: ACRYLIC_BRIGHTNESS,
+    label: "亚克力亮度",
+    hint: "调节亚克力底色的明暗，50% 使用原来的色调。",
+    ..ACRYLIC_STRENGTH
+};
+
 const SETTING_MICA_WALLPAPER_TINT: SettingDef = SettingDef {
     key: MICA_PROFILE.wallpaper_tint,
     page: SettingPage::Appearance,
@@ -245,7 +264,7 @@ const SETTING_MICA_PANEL_OPACITY_OFFSET: SettingDef = SettingDef {
 };
 
 /// 设置定义表（顺序即写入顺序，与旧线 `definitions()` 一致）。
-pub const SETTING_DEFS: [SettingDef; 44] = [
+pub const SETTING_DEFS: [SettingDef; 48] = [
     SettingDef {
         key: "appearance.theme",
         page: SettingPage::Appearance,
@@ -279,10 +298,33 @@ pub const SETTING_DEFS: [SettingDef; 44] = [
         applied: true,
         risk_when_off: "",
     },
+    SettingDef {
+        key: MICA_MENU_FOCUS,
+        page: SettingPage::Appearance,
+        label: "右键菜单的云母效果",
+        hint: "默认保留主窗口焦点，并在系统支持时让两个窗口同时显示云母。优先菜单时，打开菜单会临时转移焦点。",
+        kind: SettingKind::Choice {
+            options: &["window", "menu"],
+            labels: &["优先主窗口", "优先右键菜单"],
+        },
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: MICA_MENU_SHADOW,
+        page: SettingPage::Appearance,
+        label: "云母右键菜单使用系统阴影",
+        hint: "关闭时使用较柔和的 Bosun 阴影，开启时使用 Windows 系统阴影。",
+        kind: SettingKind::Bool,
+        applied: true,
+        risk_when_off: "",
+    },
     MICA_STRENGTH,
     ACRYLIC_STRENGTH,
     SettingDef { key: MICA_LIGHT_PROFILE.strength, ..MICA_STRENGTH },
     SettingDef { key: ACRYLIC_LIGHT_PROFILE.strength, ..ACRYLIC_STRENGTH },
+    ACRYLIC_BRIGHTNESS_DEF,
+    SettingDef { key: ACRYLIC_LIGHT_BRIGHTNESS, ..ACRYLIC_BRIGHTNESS_DEF },
     SETTING_MICA_WALLPAPER_TINT,
     SETTING_MICA_PANEL_OPACITY_OFFSET,
     SettingDef {
@@ -686,10 +728,14 @@ impl Settings {
             ("appearance.mica", true.into()),
             // 旧版的开关虽叫 mica，实际使用 GPUI Blurred。升级不应改变既有外观。
             ("appearance.backdrop", "acrylic".into()),
+            (MICA_MENU_FOCUS, "window".into()),
+            (MICA_MENU_SHADOW, false.into()),
             (MICA_PROFILE.strength, 100.into()),
             (ACRYLIC_PROFILE.strength, 100.into()),
             (MICA_LIGHT_PROFILE.strength, 100.into()),
             (ACRYLIC_LIGHT_PROFILE.strength, 100.into()),
+            (ACRYLIC_BRIGHTNESS, 35.into()),
+            (ACRYLIC_LIGHT_BRIGHTNESS, 50.into()),
             ("appearance.theme", "system".into()),
             (MICA_PROFILE.wallpaper_tint, true.into()),
             (ACRYLIC_PROFILE.wallpaper_tint, true.into()),

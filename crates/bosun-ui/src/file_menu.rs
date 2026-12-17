@@ -1,9 +1,10 @@
 //! 先显示常用命令，再异步补入 Windows Shell 菜单项。
 use super::{MenuRequest, MenuTarget, RootView};
-use bosun_core::settings::{BACKGROUND_MENU_PINS, DRIVE_MENU_PINS, ITEM_MENU_PINS, THIS_PC_MENU_PINS};
+use bosun_core::settings::{BACKGROUND_MENU_PINS, DRIVE_MENU_PINS, ITEM_MENU_PINS, MICA_MENU_FOCUS, MICA_MENU_SHADOW, THIS_PC_MENU_PINS};
 use bosun_core::Settings;
 use bosun_win::context_menu::{CMD_FIRST, CMD_LAST, MenuItem, MenuSource, MenuWorker, shell_text};
 use bosun_win::drives::{DriveInfo, DriveKind, DriveState};
+use bosun_win::host_window;
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -16,7 +17,7 @@ use std::{
 static MENU_ID: AtomicU64 = AtomicU64::new(0);
 use crate::{backdrop::Backdrop, icon_font::icon, theme};
 use gpui::{
-    AnyElement, AnyWindowHandle, Bounds, ClickEvent, Context, DisplayId, FocusHandle, KeyDownEvent, Modifiers,
+    AnyElement, AnyWindowHandle, Bounds, ClickEvent, Context, DisplayId, FocusHandle, Modifiers,
     Pixels, Point, WeakEntity, Window, WindowBounds, WindowKind, WindowOptions, div, point,
     prelude::*, px, size,
 };
@@ -202,6 +203,9 @@ pub(crate) struct FileMenu {
     at: Point<Pixels>,
     popup_id: u64,
     popup_started: bool,
+    popup_window: Option<AnyWindowHandle>,
+    focus_transfer: Option<(isize, isize)>,
+    opens_above: bool,
     drive: Option<DriveInfo>,
     commands: Vec<Command>,
     pinned: usize,
@@ -287,6 +291,7 @@ impl FileMenu {
     pub(crate) fn probe(&self) -> serde_json::Value {
         serde_json::json!({
             "loading": self.loading,
+            "opensAbove": self.opens_above,
             "prefetchMs": self.prefetch_ms,
             "nativeTimings": self.worker.as_ref().and_then(MenuWorker::timings).map(|times| serde_json::json!({
                 "bindMs": times.bind_ms,
@@ -328,6 +333,8 @@ impl FileMenu {
             top - 1
         } else if forward {
             count - 1
+        } else if self.opens_above && builtins > 0 && top > 0 {
+            top
         } else {
             0
         });
@@ -355,6 +362,43 @@ impl FileMenu {
 }
 
 impl RootView {
+    pub fn file_menu_window_handle(&self) -> Option<AnyWindowHandle> {
+        self.file_menu.as_ref()?.popup_window
+    }
+
+    pub fn file_menu_material_window(&self, cx: &mut Context<Self>) -> Option<isize> {
+        cx.update_window(self.file_menu_window_handle()?, |view, _, app| {
+            let popup = view.downcast::<FileMenuPopup>().ok()?;
+            Some(popup.read(app).native_mica.as_ref()?.raw_window())
+        }).ok().flatten()
+    }
+
+    pub fn file_menu_mica_state(&self, cx: &mut Context<Self>) -> Option<&'static str> {
+        cx.update_window(self.file_menu_window_handle()?, |view, _, app| {
+            let popup = view.downcast::<FileMenuPopup>().ok()?;
+            popup.read(app).native_mica.as_ref()?.state()
+        }).ok().flatten()
+    }
+
+    pub(crate) fn file_menu_is_active(&self) -> bool {
+        self.file_menu.as_ref().and_then(|menu| menu.focus_transfer)
+            .is_some_and(|(_, popup)| host_window::is_active(popup))
+    }
+
+    fn take_file_menu(&mut self) -> Option<FileMenu> {
+        let menu = self.file_menu.take()?;
+        if let Some((owner, popup)) = menu.focus_transfer {
+            host_window::transfer_focus(popup, owner);
+        }
+        Some(menu)
+    }
+
+    pub(crate) fn dismiss_file_menu(&mut self, cx: &mut Context<Self>) {
+        if self.take_file_menu().is_some() {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn prepare_file_menu(&mut self, pid: &str, shift: bool) {
         self.prepared_file_menu = None;
         let panel = self.active_panel();
@@ -386,6 +430,10 @@ impl RootView {
     }
 
     pub(crate) fn sync_file_menu_popup(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let source = self.backdrop;
+        let prefer_menu = source == Backdrop::Mica
+            && self.settings().text_value(MICA_MENU_FOCUS) == "menu";
+        let show_shadow = self.settings().bool_value(MICA_MENU_SHADOW);
         let Some(menu) = self.file_menu.as_mut().filter(|menu| !menu.popup_started) else { return };
         let owner_hwnd = bosun_win::host_window::hwnd_of(window);
         let main_scale = window.scale_factor();
@@ -405,55 +453,140 @@ impl RootView {
             .map_or((window.bounds().origin + menu.at, main_scale), |(_, x, y, scale)| {
                 (point(px(x as f32 / scale), px(y as f32 / scale)), scale)
             });
-        let work = display.visible_bounds();
-        let click_y = anchor.y - work.top();
         let placement = MenuPlacement {
             anchor,
-            work,
+            work: display.visible_bounds(),
             scale,
-            // Shell 行到达后只沿同一方向增长，不从指针下方跳到上方。
-            opens_above: click_y > work.size.height / 2. && click_y + px(614.) > work.size.height,
         };
-        let initial = placement.layout(menu).bounds;
+        let initial = placement.layout(menu, None);
+        menu.opens_above = initial.opens_above;
         let root = cx.entity();
         let owner = window.window_handle();
         let task = cx.open_window(WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(initial)),
+            window_bounds: Some(WindowBounds::Windowed(initial.bounds)),
             display_id: Some(display.id()),
             titlebar: None,
             kind: WindowKind::PopUp,
+            focus: false,
+            show: false,
             is_resizable: false,
             is_minimizable: false,
             ..Default::default()
         }, move |window, cx| {
-            if let (Some(popup), Some(owner)) = (bosun_win::host_window::hwnd_of(window), owner_hwnd) {
-                bosun_win::host_window::set_popup_owner(popup, owner);
-            }
+            let dark = theme::is_dark();
+            let mut backdrop = None;
+            let mut native_mica = None;
+            let mut removed_frame = None;
+            let focus_transfer = host_window::hwnd_of(window).zip(owner_hwnd).and_then(|(popup, owner)| {
+                let bounds = initial.bounds;
+                let physical = |value: Pixels| (f32::from(value) * scale).round() as i32;
+                let _ = host_window::prepare_popup(
+                    popup, physical(bounds.origin.x), physical(bounds.origin.y),
+                    physical(bounds.size.width), physical(bounds.size.height),
+                );
+                bosun_win::mica::set_dark(popup, dark);
+                let actual = FileMenuPopup::apply_backdrop(window, popup, source);
+                backdrop = Some((source, actual, dark));
+                let activate = prefer_menu && actual == Backdrop::Mica;
+                host_window::attach_popup(popup, owner, activate);
+                if !prefer_menu && actual == Backdrop::Mica {
+                    if let Ok(mica) = bosun_win::mica::PopupMica::new(owner, dark) {
+                        // The system material is drawn by the window below the menu.
+                        window.set_background_appearance(gpui::WindowBackgroundAppearance::Transparent);
+                        bosun_win::mica::clear_accent(popup);
+                        bosun_win::mica::reset(popup);
+                        if !show_shadow {
+                            removed_frame = host_window::PopupFrame::remove(popup, scale).ok();
+                        }
+                        native_mica = Some(mica);
+                    }
+                }
+                activate.then_some((owner, popup))
+            });
+            window.bounds_changed(cx);
             cx.new(|cx| {
-                cx.observe(&root, |_: &mut FileMenuPopup, _, cx| cx.notify()).detach();
-                cx.observe_release_in(&root, window, |_, _, window, _| window.remove_window()).detach();
-                cx.observe_window_activation(window, |popup, window, cx| {
-                    if !window.is_window_active() { popup.dismiss(window, cx); }
+                // 要在 GPUI 读取本帧根布局尺寸之前提交新高度。render 里才
+                // 异步改 HWND 会把加载后的内容先挤到旧高度里显示一帧。
+                cx.observe_in(&root, window, |popup: &mut FileMenuPopup, root, window, cx| {
+                    if let Some(menu) = root.read(cx).file_menu.as_ref()
+                        .filter(|m| m.popup_id == popup.popup_id && m.popup_window.is_some())
+                    {
+                        let layout = popup.placement.layout(menu, Some(menu.opens_above));
+                        if popup.height != layout.bounds.size.height {
+                            let growth = layout.bounds.size.height - popup.height;
+                            popup.reveal = (popup.removed_frame.is_some() && menu.at_root()
+                                && !menu.loading
+                                && growth > px(ROW_HEIGHT) && host_window::menu_animation_enabled())
+                                .then(|| MenuReveal {
+                                    start: Instant::now(),
+                                    extra: (f32::from(growth) * popup.placement.scale).round() as i32,
+                                    above: layout.opens_above,
+                                });
+                            popup.position(&layout, window, cx);
+                        }
+                    }
+                    cx.notify();
                 }).detach();
+                cx.observe_release_in(&root, window, |_, _, window, _| window.remove_window()).detach();
+                if focus_transfer.is_some() {
+                    let mut was_active = false;
+                    cx.observe_window_activation(window, move |menu: &mut FileMenuPopup, window, cx| {
+                        let active = window.is_window_active();
+                        if was_active && !active {
+                            menu.dispatch(cx, |root, _, cx| root.dismiss_file_menu(cx));
+                        }
+                        was_active = active;
+                    }).detach();
+                }
                 FileMenuPopup {
                     root: root.downgrade(),
                     owner,
                     popup_id,
                     placement,
-                    placed: initial,
-                    backdrop: None,
-                    focus: cx.focus_handle(),
+                    height: initial.bounds.size.height,
+                    reveal: None,
+                    focus_transfer,
+                    focus: focus_transfer.map(|_| cx.focus_handle()),
+                    native_mica,
+                    removed_frame,
+                    backdrop,
                 }
             })
         });
         cx.spawn(async move |root, cx| {
-            if let Err(error) = task.await {
-                let _ = root.update(cx, |root, cx| {
-                    if root.file_menu.as_ref().is_some_and(|menu| menu.popup_id == popup_id) {
-                        root.file_menu = None;
-                        root.show_toast(error.to_string(), crate::status_bar::ToastKind::Error, cx);
+            match task.await {
+                Ok(handle) => {
+                    let focus_transfer = handle.update(cx, |view, _, _| view.focus_transfer).ok().flatten();
+                    let accepted = root.update(cx, |root, _| {
+                        let Some(menu) = root.file_menu.as_mut().filter(|menu| menu.popup_id == popup_id) else {
+                            return false;
+                        };
+                        menu.popup_window = Some(handle.into());
+                        menu.focus_transfer = focus_transfer;
+                        true
+                    }).unwrap_or(false);
+                    if accepted {
+                        let _ = handle.update(cx, |popup, window, cx| {
+                            if let Some(root) = popup.root.upgrade() {
+                                if let Some(menu) = &root.read(cx).file_menu {
+                                    let layout = popup.placement.layout(menu, Some(menu.opens_above));
+                                    popup.position(&layout, window, cx);
+                                }
+                            }
+                        });
                     }
-                });
+                    if let Some((owner, popup)) = focus_transfer.filter(|_| accepted) {
+                        host_window::transfer_focus(owner, popup);
+                    }
+                }
+                Err(error) => {
+                    let _ = root.update(cx, |root, cx| {
+                        if root.file_menu.as_ref().is_some_and(|menu| menu.popup_id == popup_id) {
+                            root.dismiss_file_menu(cx);
+                            root.show_toast(error.to_string(), crate::status_bar::ToastKind::Error, cx);
+                        }
+                    });
+                }
             }
         }).detach();
     }
@@ -550,6 +683,9 @@ impl RootView {
             at,
             popup_id: token,
             popup_started: false,
+            popup_window: None,
+            focus_transfer: None,
+            opens_above: false,
             drive: None,
             commands,
             pinned,
@@ -583,7 +719,7 @@ impl RootView {
             && bosun_win::clipboard::has_files();
         self.file_menu = Some(FileMenu {
             pid: pid.into(), request: Some(request), at, screen, cursor: None, token,
-            popup_id: token, popup_started: false,
+            popup_id: token, popup_started: false, popup_window: None, focus_transfer: None, opens_above: false,
             drive, commands, pinned, can_paste,
             worker: worker.as_ref().ok().map(|(worker, _)| worker.clone()),
             prefetch_ms: None,
@@ -715,7 +851,7 @@ impl RootView {
         let id = row.item.id;
         let path = row.parent_path.clone();
 
-        let Some(menu) = self.file_menu.take() else {
+        let Some(menu) = self.take_file_menu() else {
             return;
         };
         self.invoke_shell(menu, path, id, window, cx);
@@ -764,7 +900,7 @@ impl RootView {
         };
         match key {
             "escape" | "left" if !menu.at_root() => self.shell_back(cx),
-            "escape" => self.file_menu = None,
+            "escape" => self.dismiss_file_menu(cx),
             "down" | "tab" => menu.step(true),
             "up" | "left" => menu.step(false),
             "enter" | "space" | "right" => {
@@ -795,7 +931,7 @@ impl RootView {
     }
 
     fn choose_menu(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(menu) = self.file_menu.take() else {
+        let Some(menu) = self.take_file_menu() else {
             return;
         };
         cx.notify();
@@ -1363,21 +1499,32 @@ fn anchor(pos: f32, extent: f32, limit: f32) -> f32 {
     start.clamp(6., (limit - extent - 6.).max(6.))
 }
 
+const FILE_MENU_CORNER_RADIUS: f32 = host_window::PopupShape::RADIUS_DIP;
 const ROW_HEIGHT: f32 = 32.;
 const GROUP_GAP: f32 = 9.;
+const WORK_AREA_MARGIN: f32 = 12.;
 
-fn vertical_bounds(click: f32, viewport: f32, opens_above: bool, fixed: f32, rows: f32) -> (f32, f32) {
-    let edge = click.clamp(6., (viewport - 6.).max(6.));
-    let available = if opens_above { edge - 6. } else { viewport - edge - 6. };
-    let scroll = rows.min((available.min(608.) - fixed).max(1.));
-    (if opens_above { edge - fixed - scroll } else { edge }, scroll)
+fn vertical_bounds(
+    click: f32, work_height: f32, fixed: f32, rows: f32, locked: Option<bool>, loading: bool,
+) -> (f32, f32, f32, bool) {
+    let margin = WORK_AREA_MARGIN.min((work_height - 1.).max(0.) / 2.);
+    let bottom = work_height - margin;
+    let click = click.clamp(margin, bottom.max(margin));
+    let above = click - margin;
+    let below = bottom - click;
+    // Shell 仍在加载时按空间较宽的一侧展开；显示后只朝这一侧伸缩。
+    let desired = fixed + rows;
+    let opens_above = locked.unwrap_or(above > below && (loading || desired > below));
+    let available = if opens_above { above } else { below };
+    let height = desired.min(available.max(1.));
+    let top = if opens_above { click - height } else { click };
+    (top, height, (height - fixed).max(0.), opens_above)
 }
 
 struct MenuPlacement {
     anchor: Point<Pixels>,
     work: Bounds<Pixels>,
     scale: f32,
-    opens_above: bool,
 }
 
 struct MenuLayout {
@@ -1387,10 +1534,11 @@ struct MenuLayout {
     columns: usize,
     header_height: f32,
     header_separator: bool,
+    opens_above: bool,
 }
 
 impl MenuPlacement {
-    fn layout(&self, menu: &FileMenu) -> MenuLayout {
+    fn layout(&self, menu: &FileMenu, locked: Option<bool>) -> MenuLayout {
         let available = self.work.size;
         let click = self.anchor - self.work.origin;
         let (commands, pinned) = menu.layout();
@@ -1413,18 +1561,34 @@ impl MenuPlacement {
         let fixed = 14. + header_height
             + if header_separator { GROUP_GAP } else { 0. }
             + if native { GROUP_GAP + ROW_HEIGHT } else { 0. };
-        let (top, scroll_height) = vertical_bounds(
-            click.y.into(), available.height.into(), self.opens_above, fixed, rows_height,
+        let (top, height, scroll_height, opens_above) = vertical_bounds(
+            click.y.into(), available.height.into(), fixed, rows_height, locked, menu.loading,
         );
         let left = anchor(click.x.into(), width, available.width.into());
         MenuLayout {
-            bounds: Bounds::new(self.work.origin + point(px(left), px(top)), size(px(width), px(fixed + scroll_height))),
+            bounds: Bounds::new(self.work.origin + point(px(left), px(top)), size(px(width), px(height))),
             rows_height,
             scroll_height,
             columns,
             header_height,
             header_separator,
+            opens_above,
         }
+    }
+}
+
+struct MenuReveal {
+    start: Instant,
+    extra: i32,
+    above: bool,
+}
+
+impl MenuReveal {
+    // 只展开新内容。窗口一次调整到目标尺寸，裁切边单向减速，不缩放文字。
+    fn hidden(&self, elapsed: Duration) -> i32 {
+        let remaining = (1. - elapsed.as_secs_f32() / 0.13).max(0.);
+        let pixels = (self.extra as f32 * remaining * remaining).round() as i32;
+        if self.above { pixels } else { -pixels }
     }
 }
 
@@ -1433,34 +1597,113 @@ struct FileMenuPopup {
     owner: AnyWindowHandle,
     popup_id: u64,
     placement: MenuPlacement,
-    placed: Bounds<Pixels>,
+    height: Pixels,
+    reveal: Option<MenuReveal>,
+    focus_transfer: Option<(isize, isize)>,
+    focus: Option<FocusHandle>,
+    native_mica: Option<bosun_win::mica::PopupMica>,
+    removed_frame: Option<host_window::PopupFrame>,
     backdrop: Option<(Backdrop, Backdrop, bool)>,
-    focus: FocusHandle,
 }
 
 impl FileMenuPopup {
-    fn dismiss(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let _ = self.root.update(cx, |root, cx| {
-            if root.file_menu.as_ref().is_some_and(|menu| menu.popup_id == self.popup_id) {
-                root.file_menu = None;
-                cx.notify();
-            }
-        });
-        window.remove_window();
+    fn position(&mut self, layout: &MenuLayout, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hwnd) = host_window::hwnd_of(window) else { return };
+        let height = layout.bounds.size.height;
+        let physical = (f32::from(height) * self.placement.scale).round() as i32;
+        let shape = self.removed_frame.as_ref().map(|f| f.shape);
+        let hidden = self.reveal.as_ref().map_or(0, |r| r.hidden(Duration::ZERO));
+        if host_window::position_popup(hwnd, self.native_mica.as_ref(), shape, physical, layout.opens_above, hidden).is_ok() {
+            self.height = height;
+            window.bounds_changed(cx);
+        }
     }
 
-    fn resize(&mut self, bounds: Bounds<Pixels>, window: &Window, cx: &Context<Self>) {
-        if self.placed == bounds { return; }
-        self.placed = bounds;
-        let Some(hwnd) = bosun_win::host_window::hwnd_of(window) else { return };
-        let scale = self.placement.scale;
-        let to_px = |p: Pixels| (f32::from(p) * scale).round() as i32;
-        let (x, y) = (to_px(bounds.origin.x), to_px(bounds.origin.y));
-        let (width, height) = (to_px(bounds.size.width), to_px(bounds.size.height));
-        cx.foreground_executor().spawn(async move {
-            let _ = bosun_win::host_window::place_popup(hwnd, x, y, width, height);
-        }).detach();
+    fn reveal_clip(&mut self, window: &Window) -> i32 {
+        let Some(reveal) = &self.reveal else { return 0 };
+        let hidden = reveal.hidden(reveal.start.elapsed());
+        let height = (f32::from(self.height) * self.placement.scale).round() as i32;
+        if let (Some(frame), Some(mica), Some(hwnd)) = (
+            &self.removed_frame, &self.native_mica, host_window::hwnd_of(window),
+        ) {
+            if frame.shape.reveal(hwnd, mica, hidden, height) && hidden != 0 {
+                window.request_animation_frame();
+                return hidden;
+            }
+        }
+        self.reveal = None;
+        0
     }
+
+    fn shadow_layer(shape: host_window::PopupShape, dark: bool) -> impl IntoElement {
+        gpui::canvas(|_, _, _| (), move |outer, _, window, _| {
+            let scale = window.scale_factor();
+            let inset = shape.shadow_inset();
+            let width = (f32::from(outer.size.width) * scale).round() as i32 - 2 * inset;
+            let height = (f32::from(outer.size.height) * scale).round() as i32 - 2 * inset;
+            if width <= 0 || height <= 0 { return; }
+            let menu = outer.inset(px(inset as f32 / scale));
+            // 深色背景上黑色阴影的亮度差更小，单独提高不透明度。
+            let color = gpui::rgba(if dark { 0x00000066 } else { 0x0000003d });
+            // GPUI 将 mask 向外取整。边界向内退 1/4 物理像素，避免分数缩放下
+            // 浮点误差多覆盖一行，使相邻遮罩重复叠加或染黑 Mica。
+            let mut paint = |left: i32, top: i32, right: i32, bottom: i32, alpha: f32| {
+                let start = |v: i32| px((v as f32 + 0.25) / scale);
+                let end = |v: i32| px((v as f32 - 0.25) / scale);
+                let bounds = Bounds::from_corners(
+                    outer.origin + point(start(left), start(top)),
+                    outer.origin + point(end(right), end(bottom)),
+                );
+                let shadow = gpui::BoxShadow::new(px(0.), px(2.), color.opacity(alpha).into())
+                    .blur_radius(px(5.));
+                window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                    window.paint_drop_shadows(menu, px(FILE_MENU_CORNER_RADIUS).into(), &[shadow]);
+                });
+            };
+            let full_width = width + 2 * inset;
+            paint(0, 0, full_width, inset, 1.);
+            paint(0, inset + height, full_width, height + 2 * inset, 1.);
+            paint(0, inset, inset, inset + height, 1.);
+            paint(inset + width, inset, full_width, inset + height, 1.);
+            // 圆角每个边缘像素只绘制落在弧线外的那部分阴影。
+            let radius = shape.radius(width, height);
+            corner_shadow_spans(radius, |x, end, y, alpha| {
+                for row in [inset + y, inset + height - 1 - y] {
+                    paint(inset + x, row, inset + end, row + 1, alpha);
+                    paint(inset + width - end, row, inset + width - x, row + 1, alpha);
+                }
+            });
+        }).absolute().inset_0()
+    }
+
+    fn dispatch(
+        &self,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&mut RootView, &mut Window, &mut Context<RootView>) + 'static,
+    ) {
+        defer_menu_owner(self.root.clone(), self.owner, self.popup_id, cx, action);
+    }
+
+    fn apply_backdrop(window: &Window, hwnd: isize, source: Backdrop) -> Backdrop {
+        use bosun_win::mica;
+        use gpui::WindowBackgroundAppearance as Background;
+
+        if !mica::popup_materials_enabled() {
+            return Backdrop::Solid.apply(window, hwnd);
+        }
+        if source != Backdrop::Acrylic {
+            return source.apply(window, hwnd);
+        }
+        Backdrop::Solid.apply(window, hwnd);
+        if mica::supports_transparent_content(hwnd) {
+            window.set_background_appearance(Background::Transparent);
+            if mica::enable_popup_blur(hwnd) {
+                return Backdrop::Acrylic;
+            }
+        }
+        Backdrop::Solid.apply(window, hwnd)
+    }
+
 }
 
 impl Render for FileMenuPopup {
@@ -1474,32 +1717,86 @@ impl Render for FileMenuPopup {
             window.remove_window();
             return div().into_any_element();
         };
-        let layout = self.placement.layout(menu);
+        let mut layout = self.placement.layout(menu, Some(menu.opens_above));
         let source = view.backdrop;
         let dark = theme::is_dark();
+        let mut replaced = false;
         if !self.backdrop.is_some_and(|(old, _, old_dark)| old == source && old_dark == dark) {
             if let Some(hwnd) = bosun_win::host_window::hwnd_of(window) {
                 bosun_win::mica::set_dark(hwnd, dark);
-                self.backdrop = Some((source, source.apply(window, hwnd), dark));
+                let next = self.native_mica.as_ref()
+                    .filter(|_| source == Backdrop::Mica && bosun_win::mica::popup_materials_enabled())
+                    .and_then(|mica| mica.for_theme(dark).ok());
+                let actual = if let Some(mica) = next {
+                    self.native_mica = Some(mica);
+                    replaced = true;
+                    Backdrop::Mica
+                } else {
+                    self.native_mica = None;
+                    Self::apply_backdrop(window, hwnd, source)
+                };
+                self.backdrop = Some((source, actual, dark));
+            }
+        }
+        let frameless = self.native_mica.is_some() && !view.settings().bool_value(MICA_MENU_SHADOW);
+        let was_frameless = self.removed_frame.is_some();
+        if frameless != was_frameless {
+            if let Some(hwnd) = host_window::hwnd_of(window) {
+                if frameless {
+                    self.removed_frame = host_window::PopupFrame::remove(hwnd, self.placement.scale).ok();
+                } else if let Some(frame) = self.removed_frame.take() {
+                    let _ = frame.restore(hwnd);
+                }
             }
         }
         let actual = self.backdrop.map_or(Backdrop::Solid, |(_, actual, _)| actual);
-        let strength = actual.strength(view.settings());
-        self.resize(layout.bounds, window, cx);
-        if window.focused(cx).is_none() { window.focus(&self.focus, cx); }
-        let owner = self.owner;
-        let popup_id = self.popup_id;
-        let content = root.update(cx, |root, cx| render(root, &layout, owner, actual, strength, cx));
-        div().id("file-menu-popup").size_full().track_focus(&self.focus)
-            .on_key_down(cx.listener(move |popup, event: &KeyDownEvent, _, cx| {
-                let key = event.keystroke.key.clone();
-                let _ = popup.root.update(cx, |_, cx| {
-                    on_menu_owner(owner, popup_id, cx, move |root, window, cx| root.menu_key(&key, window, cx));
+        let background = theme::popup_background(actual, view.settings());
+        if replaced || was_frameless != self.removed_frame.is_some() {
+            self.reveal = None;
+            self.position(&layout, window, cx);
+            if replaced && frameless {
+                // 新主题的控制器有时在首次显示之后才交付画刷，下一帧重新
+                // 绑定一次，以免一直使用二值的 GDI 回退区域。
+                let popup = cx.weak_entity();
+                window.on_next_frame(move |window, cx| {
+                    let _ = popup.update(cx, |popup, cx| {
+                        let Some(root) = popup.root.upgrade() else { return };
+                        let Some(menu) = root.read(cx).file_menu.as_ref().filter(|m| m.popup_id == popup.popup_id) else { return };
+                        let layout = popup.placement.layout(menu, Some(menu.opens_above));
+                        popup.position(&layout, window, cx);
+                    });
                 });
-                cx.stop_propagation();
-            }))
-            .child(content)
-            .into_any_element()
+            }
+        }
+        let hidden = self.reveal_clip(window);
+        let clipped = px(hidden.unsigned_abs() as f32 / self.placement.scale);
+        layout.scroll_height = (layout.scroll_height - f32::from(clipped)).max(0.);
+        let owner = self.owner;
+        let menu = root.update(cx, |root, cx| render(root, &layout, owner, actual, background, cx));
+        let mut container = div().size_full().relative();
+        if let Some(frame) = &self.removed_frame {
+            let padding = px(frame.shape.shadow_inset() as f32 / self.placement.scale);
+            container = container.p(padding).child(Self::shadow_layer(frame.shape, dark));
+        }
+        if let Some(focus) = &self.focus {
+            if !focus.is_focused(window) {
+                window.focus(focus, cx);
+            }
+            container = container.track_focus(focus)
+                .on_key_down(cx.listener(|popup, event: &gpui::KeyDownEvent, _, cx| {
+                    let key = event.keystroke.key.clone();
+                    popup.dispatch(cx, move |root, window, cx| root.menu_key(&key, window, cx));
+                    cx.stop_propagation();
+                }));
+        }
+        let content = container.child(menu);
+        if hidden != 0 {
+            let top = if hidden > 0 { clipped } else { px(0.) };
+            let height = window.viewport_size().height - clipped;
+            div().size_full().relative().child(content.absolute().top(top).h(height)).into_any_element()
+        } else {
+            content.into_any_element()
+        }
     }
 }
 
@@ -1509,7 +1806,16 @@ fn on_menu_owner(
     cx: &mut Context<RootView>,
     action: impl FnOnce(&mut RootView, &mut Window, &mut Context<RootView>) + 'static,
 ) {
-    let root = cx.weak_entity();
+    defer_menu_owner(cx.weak_entity(), owner, popup_id, cx, action);
+}
+
+fn defer_menu_owner<T: 'static>(
+    root: WeakEntity<RootView>,
+    owner: AnyWindowHandle,
+    popup_id: u64,
+    cx: &mut Context<T>,
+    action: impl FnOnce(&mut RootView, &mut Window, &mut Context<RootView>) + 'static,
+) {
     cx.defer(move |app| {
         let _ = app.update_window(owner, |_, window, app| {
             let _ = root.update(app, |root, cx| {
@@ -1531,7 +1837,8 @@ fn separator() -> impl IntoElement {
 }
 
 fn render(
-    root: &RootView, layout: &MenuLayout, owner: AnyWindowHandle, material: Backdrop, strength: f32,
+    root: &RootView, layout: &MenuLayout, owner: AnyWindowHandle, material: Backdrop,
+    background: gpui::Rgba,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
     let menu = root.file_menu.as_ref().unwrap();
@@ -1850,31 +2157,95 @@ fn render(
         None
     };
     let scroll_view = div().relative().child(scroll_area).children(thumb);
+    let pinned_below = at_root && layout.opens_above;
+    let (top_header, bottom_header) = if pinned_below { (None, header) } else { (header, None) };
 
     div()
         .id("file-menu")
         .size_full()
-        .rounded(px(9.))
-        .border_1()
-        .border_color(theme::settings_panel_border())
-        .bg(theme::popup_background(material, strength))
-        .p(px(6.))
+        .relative()
+        .rounded(px(FILE_MENU_CORNER_RADIUS))
+        .when_else(
+            material == Backdrop::Mica,
+            |menu| menu.p(px(7.)),
+            |menu| menu.p(px(6.)).border_1().border_color(theme::settings_panel_border()),
+        )
+        .bg(background)
         .flex()
         .flex_col()
         .font_family("Segoe UI")
         .text_size(px(13.))
         .text_color(theme::text_primary())
-        .children(header)
-        .children(layout.header_separator.then(separator))
+        .children(top_header)
+        .children((layout.header_separator && !pinned_below).then(separator))
         .child(scroll_view)
         .children(has_native.then(separator))
         .children(has_native.then_some(native))
+        .children((layout.header_separator && pinned_below).then(separator))
+        .children(bottom_header)
         .into_any_element()
+}
+
+/// 以像素中心到圆弧的有符号距离近似覆盖率。全在弧外的像素按行合并。
+fn corner_shadow_spans(radius: f32, mut paint: impl FnMut(i32, i32, i32, f32)) {
+    let extent = radius.ceil() as i32;
+    for y in 0..extent {
+        let dy = (radius - y as f32 - 0.5).max(0.);
+        let mut solid = 0;
+        for x in 0..extent {
+            let dx = (radius - x as f32 - 0.5).max(0.);
+            let alpha = (dx * dx + dy * dy).sqrt() - radius + 0.5;
+            if alpha <= 0. { break; }
+            if alpha >= 1. {
+                solid += 1;
+            } else {
+                paint(x, x + 1, y, alpha);
+            }
+        }
+        if solid > 0 { paint(0, solid, y, 1.); }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_reveal_only_moves_the_far_edge_towards_its_target() {
+        for above in [true, false] {
+            let reveal = MenuReveal { start: Instant::now(), extra: 747, above };
+            let mut previous = reveal.hidden(Duration::ZERO);
+            assert_eq!(previous, if above { 747 } else { -747 });
+            for ms in 1..=160 {
+                let hidden = reveal.hidden(Duration::from_millis(ms));
+                assert!(hidden.abs() <= previous.abs());
+                assert!(hidden == 0 || (hidden > 0) == above);
+                previous = hidden;
+            }
+            assert_eq!(previous, 0);
+        }
+    }
+    #[test]
+    fn shadow_coverage_is_smooth_and_does_not_overlap() {
+        for radius in [9., 11.25, 13.5, 15.75, 18.] {
+            let n = f32::ceil(radius) as usize;
+            let mut corner = vec![vec![0.; n]; n];
+            corner_shadow_spans(radius, |x, end, y, alpha| {
+                for cell in &mut corner[y as usize][x as usize..end as usize] {
+                    assert_eq!(*cell, 0.);
+                    *cell = alpha;
+                }
+            });
+            assert_eq!(corner[0][0], 1.);
+            assert!(corner[0].iter().any(|&a| a > 0. && a < 1.));
+            for (y, row) in corner.iter().enumerate() {
+                assert!(row.windows(2).all(|w| w[0] >= w[1]));
+                for (x, &alpha) in row.iter().enumerate() {
+                    assert_eq!(alpha, corner[x][y]);
+                }
+            }
+        }
+    }
     #[test]
     fn menu_flips_at_edges() {
         assert_eq!(anchor(700., 292., 800.), 408.);
@@ -1883,16 +2254,22 @@ mod tests {
     }
 
     #[test]
-    fn native_rows_grow_away_from_the_original_anchor() {
-        for rows in [40., 160., 720.] {
-            let (top, scroll) = vertical_bounds(400., 520., true, 121., rows);
-            assert_eq!(top + 121. + scroll, 400.);
-            assert!(top >= 6.);
+    fn vertical_placement_uses_the_loaded_content_height() {
+        assert_eq!(vertical_bounds(300., 520., 57., 64., None, false), (300., 121., 64., false));
+        assert_eq!(vertical_bounds(400., 520., 57., 64., None, false), (279., 121., 64., true));
+        assert_eq!(vertical_bounds(300., 520., 57., 64., None, true), (179., 121., 64., true));
+    }
 
-            let (top, scroll) = vertical_bounds(95., 520., false, 121., rows);
-            assert_eq!(top, 95.);
-            assert!(top + 121. + scroll <= 514.);
-        }
+    #[test]
+    fn async_growth_keeps_the_opening_edge_and_work_area_margins() {
+        let down = vertical_bounds(150., 520., 57., 64., None, true);
+        assert_eq!(vertical_bounds(150., 520., 57., 720., Some(down.3), false), (150., 358., 301., false));
+        let up = vertical_bounds(400., 520., 57., 64., None, true);
+        let grown = vertical_bounds(400., 520., 57., 720., Some(up.3), false);
+        assert_eq!(up.0 + up.1, grown.0 + grown.1);
+        assert_eq!(grown, (12., 388., 331., true));
+        // 内容变化后本来能向下放得下，也不翻转已经钉住的菜单。
+        assert_eq!(vertical_bounds(400., 520., 57., 0., Some(up.3), false), (343., 57., 0., true));
     }
 
     #[test]
@@ -2063,6 +2440,9 @@ mod tests {
             at: Default::default(),
             popup_id: 0,
             popup_started: false,
+            popup_window: None,
+            focus_transfer: None,
+            opens_above: false,
             drive: None,
             commands,
             pinned,

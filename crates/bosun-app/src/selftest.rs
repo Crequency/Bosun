@@ -217,8 +217,9 @@ fn collect(data_dir: &str, skip_clipboard_test: bool) -> Vec<Check> {
         "protocol: M0/M1 命令解析",
         matches!(ping, Ok(Request::Ping))
             && matches!(&resize, Ok(Request::Resize { width, height }) if *width == 1400.0 && *height == 900.0)
-            && matches!(&shot, Ok(Request::Shot { path, alpha: false, settings_window: false }) if path.ends_with("Bosun-Test/x.png"))
-            && matches!(&shot_alpha, Ok(Request::Shot { path, alpha: true, settings_window: true }) if path.ends_with("Bosun-Test/x.png"))
+            && matches!(&shot, Ok(Request::Shot { path, alpha: false, settings_window: false, file_menu: false, menu_material: false }) if path.ends_with("Bosun-Test/x.png"))
+            && matches!(&shot_alpha, Ok(Request::Shot { path, alpha: true, settings_window: true, file_menu: false, menu_material: false }) if path.ends_with("Bosun-Test/x.png"))
+            && matches!(decode_request(r#"{"cmd":"shot","path":"D:/Temp/Bosun-Test/mica.png","menuMaterial":true}"#), Ok(Request::Shot { menu_material: true, .. }))
             && matches!(&navigate, Ok(Request::Navigate { target }) if target == "fs:D:/Temp/Bosun-Test/big10w")
             && matches!(&select, Ok(Request::Select { index }) if *index == 0)
             && matches!(&ext, Ok(Request::SelectByExt { ext }) if ext == "png,txt")
@@ -1637,6 +1638,7 @@ fn collect(data_dir: &str, skip_clipboard_test: bool) -> Vec<Check> {
     });
     let mut roundtrip = Settings::defaults();
     let mut roundtrip_ok = roundtrip.set_clamped("appearance.backdrop", json!("mica")).is_ok()
+        && roundtrip.set_clamped(bosun_core::settings::MICA_MENU_FOCUS, json!("menu")).is_ok()
         && roundtrip.set_clamped("files.itemMenuPins", json!(["properties", "paste", "paste"])).is_ok()
         && roundtrip.set_clamped("files.backgroundMenuPins", json!(["unknown"])).is_err()
         && roundtrip.set_clamped("appearance.micaStrength", json!(64)).is_ok()
@@ -1664,6 +1666,7 @@ fn collect(data_dir: &str, skip_clipboard_test: bool) -> Vec<Check> {
         && reloaded.bool_value("view.showHidden")
         && reloaded.text_value("preview.backend") == "native"
         && reloaded.text_value("appearance.backdrop") == "mica"
+        && reloaded.text_value(bosun_core::settings::MICA_MENU_FOCUS) == "menu"
         && reloaded.int_value("appearance.micaStrength") == 64
         && reloaded.int_value("appearance.acrylicStrength") == 45
         && reloaded.int_value("appearance.micaPanelOpacityOffset") == -27

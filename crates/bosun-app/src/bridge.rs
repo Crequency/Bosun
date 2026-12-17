@@ -5,6 +5,7 @@
 //!   {"cmd":"state"}                               -> {"ok":true,"state":{...}}
 //!   {"cmd":"resize","width":1400,"height":900}    -> {"ok":true,...}（逻辑像素）
 //!   {"cmd":"shot","path":"D:/Temp/x.png","alpha":false}
+//!   {"cmd":"shot","path":"D:/Temp/Bosun-Test/mica.png","menuMaterial":true,"alpha":true}
 //!                                                 -> {"ok":true,"source":"wgc"|"printwindow",...}
 //!   {"cmd":"navigate","target":"fs:D:/Temp/x"}    -> {"ok":true,"result":{location,navigateMs,...}}
 //!   {"cmd":"select","index":0}                    -> {"ok":true,"result":{selectedCount,...}}
@@ -46,6 +47,7 @@
 //!   {"cmd":"shell","action":"clickTool","view":"preview"}  -> 图标栏工具（内容区开合）
 //!   {"cmd":"shell","action":"captionHover","target":"close"} // auto|none|min|max|close
 //!   {"cmd":"shell","action":"hittest","x":4,"y":4}        -> 真实 WM_NCHITTEST 返回值
+//!   {"cmd":"shell","action":"window","target":"fileMenu"} -> 菜单客户区、焦点和 DWM 材质，hittest 同样支持此目标
 //!   {"cmd":"shell","action":"captionClick","target":"max"} -> 真实窗口消息点一次 caption 按钮
 //!                                                 （WM_NCLBUTTONDOWN/UP，wParam=命中码；close 不开放）
 //!   {"cmd":"shell","action":"style"}                      -> 当前窗口样式位（WS_CAPTION 等在不在）
@@ -147,6 +149,8 @@ pub enum UiCommand {
         path: PathBuf,
         alpha: bool,
         settings_window: bool,
+        file_menu: bool,
+        menu_material: bool,
         respond: Responder,
     },
     Navigate {
@@ -394,6 +398,10 @@ pub enum Request {
         alpha: bool,
         #[serde(default, rename = "settingsWindow")]
         settings_window: bool,
+        #[serde(default, rename = "fileMenu")]
+        file_menu: bool,
+        #[serde(default, rename = "menuMaterial")]
+        menu_material: bool,
     },
     Navigate {
         target: String,
@@ -849,7 +857,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 commands,
             )
         }
-        Request::Shot { path, alpha, settings_window } => {
+        Request::Shot { path, alpha, settings_window, file_menu, menu_material } => {
             let path = PathBuf::from(path);
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -859,6 +867,8 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                     path,
                     alpha,
                     settings_window,
+                    file_menu,
+                    menu_material,
                     respond,
                 },
                 commands,
@@ -1713,7 +1723,13 @@ pub async fn pump(
                     runtime.set_toast(toast);
                 }
                 // P3 的侧栏/窗口观感快照：state.sidebar / widthReady / captionHover 走这里。
-                if let Ok(shell) = run_root(cx, window, |root, _window, _cx| root.shell_state()) {
+                if let Ok(shell) = run_root(cx, window, |root, _window, cx| {
+                    let mut shell = root.shell_state();
+                    if let Some(menu) = shell["fileMenu"].as_object_mut() {
+                        menu.insert("nativeMicaState".into(), json!(root.file_menu_mica_state(cx)));
+                    }
+                    shell
+                }) {
                     runtime.set_shell_state(shell);
                 }
                 // M5a：设置窗口状态与设置快照同一次落地（state.settingsOpen / settingsPage / settings）。
@@ -1742,9 +1758,24 @@ pub async fn pump(
                 path,
                 alpha,
                 settings_window,
+                file_menu,
+                menu_material,
                 respond,
             } => {
-                let reply = match probe_window(cx, window, settings_window) {
+                if menu_material {
+                    let reply = match run_root(cx, window, |root, _, cx| root.file_menu_material_window(cx)) {
+                        Ok(Some(hwnd)) => capture_result(bosun_win::capture::capture_window_png(hwnd, &path, alpha), &path),
+                        _ => error_json("菜单材质窗口未打开"),
+                    };
+                    let _ = respond.send(reply);
+                    continue;
+                }
+                let target = if file_menu {
+                    probe_file_menu(cx, window)
+                } else {
+                    probe_window(cx, window, settings_window)
+                };
+                let reply = match target {
                     Ok(target) => capture(cx, target, &path, alpha),
                     Err(err) => error_json(err),
                 };
@@ -2019,10 +2050,20 @@ pub async fn pump(
             } => {
                 let reply = match action.as_str() {
                     // 命中测试、探针点击与关闭都必须在窗口线程上做（SendMessage / PostMessage）。
-                    "hittest" => shell_hittest(cx, window, x.unwrap_or(0), y.unwrap_or(0)),
+                    "hittest" | "window" => {
+                        let handle = if target.eq_ignore_ascii_case("fileMenu") {
+                            probe_file_menu(cx, window)
+                        } else {
+                            Ok(window)
+                        };
+                        match handle {
+                            Ok(handle) if action == "window" => shell_window(cx, handle),
+                            Ok(handle) => shell_hittest(cx, handle, x.unwrap_or(0), y.unwrap_or(0)),
+                            Err(err) => error_json(err),
+                        }
+                    }
                     "captionclick" => shell_caption_click(cx, window, &target),
                     "style" => shell_style(cx, window, &runtime),
-                    "window" => shell_window(cx, window),
                     "close" => shell_close(cx, window),
                     _ => match run_root(cx, window, |root, _window, cx| {
                         root.probe_shell(&action, &target, value, view.as_deref(), cx)
@@ -2349,6 +2390,11 @@ fn probe_window(cx: &mut AsyncApp, main: AnyWindowHandle, settings: bool) -> Res
     }
 }
 
+fn probe_file_menu(cx: &mut AsyncApp, main: AnyWindowHandle) -> Result<AnyWindowHandle, String> {
+    run_root(cx, main, |root, _, _| root.file_menu_window_handle())?
+        .ok_or_else(|| "右键菜单未打开".to_string())
+}
+
 fn run_root<R>(
     cx: &mut AsyncApp,
     window: AnyWindowHandle,
@@ -2380,7 +2426,14 @@ fn capture(
     });
 
     match result {
-        Ok(Ok(capture)) => json!({
+        Ok(result) => capture_result(result, path),
+        Err(err) => error_json(format!("window is gone: {err}")),
+    }
+}
+
+fn capture_result(result: Result<bosun_win::capture::Capture, String>, path: &std::path::Path) -> String {
+    match result {
+        Ok(capture) => json!({
             "ok": true,
             "path": path.display().to_string(),
             "width": capture.width,
@@ -2389,8 +2442,7 @@ fn capture(
             "source": capture.source.as_str(),
         })
         .to_string(),
-        Ok(Err(err)) => error_json(format!("capture failed: {err}")),
-        Err(err) => error_json(format!("window is gone: {err}")),
+        Err(err) => error_json(format!("capture failed: {err}")),
     }
 }
 
@@ -2761,15 +2813,19 @@ fn shell_window(cx: &mut AsyncApp, window: AnyWindowHandle) -> String {
     let probed = cx.update_window(window, |_, window, _| {
         let hwnd = hwnd_of(window)?;
         let probe = bosun_win::window_chrome::window_probe(hwnd)?;
-        Some((probe, window.is_maximized()))
+        Some((probe, window.is_maximized(), hwnd))
     });
     match probed {
-        Ok(Some((probe, gpui_maximized))) => result_json(json!({
+        Ok(Some((probe, gpui_maximized, hwnd))) => result_json(json!({
+            "keyboardFocus": bosun_win::host_window::has_keyboard_focus(hwnd),
+            "foreground": bosun_win::host_window::is_foreground(hwnd),
+            "dwmBackdrop": bosun_win::mica::backdrop_type(hwnd),
             "isZoomed": probe.is_zoomed,
             "cachedMaximized": probe.cached_maximized,
             "gpuiMaximized": gpui_maximized,
             "agree": probe.is_zoomed == probe.cached_maximized && probe.is_zoomed == gpui_maximized,
             "client": { "width": probe.client_width, "height": probe.client_height },
+            "clientOrigin": { "x": probe.client_x, "y": probe.client_y },
             "dpi": probe.dpi,
             // caption 按钮几何按 DPI 现算，与命中判定同一个常量（不在这里再抄一次 46/48）。
             "captionButtonWidth": (bosun_win::window_chrome::CAPTION_BUTTON_WIDTH_DIP

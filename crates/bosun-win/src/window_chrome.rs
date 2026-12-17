@@ -40,7 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, IsZoomed, SendMessageW, SetWindowLongPtrW, SetWindowPos, WindowFromPoint,
     DBT_CONFIGCHANGED, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, DBT_DEVNODES_CHANGED,
     GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION,
-    HTCLIENT, HTCLOSE, HTLEFT, HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT,
+    HTCLIENT, HTCLOSE, HTLEFT, HTMAXBUTTON, HTMINBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT,
     SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, WM_DEVICECHANGE, WM_NCHITTEST, WM_NCLBUTTONDOWN,
     WM_NCLBUTTONUP, WM_SIZE, WM_SYSCOMMAND, WNDPROC, WS_CAPTION, WS_EX_APPWINDOW,
@@ -412,6 +412,7 @@ pub fn hittest_probe(hwnd: isize, client_x: i32, client_y: i32) -> Option<isize>
 /// WM_NCHITTEST 返回值 → 名字（探针断言用的机器名）。
 pub fn hittest_name(code: isize) -> &'static str {
     match code as u32 {
+        value if value == HTTRANSPARENT as u32 => "transparent",
         value if value == HTCLOSE => "close",
         value if value == HTMAXBUTTON => "maxbutton",
         value if value == HTMINBUTTON => "minbutton",
@@ -488,6 +489,8 @@ pub struct WindowProbe {
     pub is_zoomed: bool,
     /// 窗口过程缓存的原子量（标题栏/state 读的那个）。
     pub cached_maximized: bool,
+    pub client_x: i32,
+    pub client_y: i32,
     pub client_width: i32,
     pub client_height: i32,
     pub dpi: u32,
@@ -504,9 +507,15 @@ pub fn window_probe(hwnd: isize) -> Option<WindowProbe> {
     }
     let mut client = RECT::default();
     unsafe { GetClientRect(window, &mut client) }.ok()?;
+    let mut origin = POINT::default();
+    if !unsafe { ClientToScreen(window, &mut origin) }.as_bool() {
+        return None;
+    }
     Some(WindowProbe {
         is_zoomed: unsafe { IsZoomed(window).as_bool() },
         cached_maximized: is_maximized(),
+        client_x: origin.x,
+        client_y: origin.y,
         client_width: client.right,
         client_height: client.bottom,
         dpi: unsafe { GetDpiForWindow(window) },

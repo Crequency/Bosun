@@ -249,8 +249,21 @@ DWM 拿不到窗口位图快照，而最小化/最大化过渡正是靠这张快
 
 复测黑底时，使用同一版本，在 Bosun 后面移动一块纯白／深色分区的测试窗口，前台观察亚克力是否跟随。
 设置下拉列表和内容区右键菜单各用独立的弹出 HWND，继承当前生效的材质。内容区菜单按落点所在显示器的工作区摆放，
-异步补入 Shell 项时沿同一方向展开。深色主题给 Desktop Acrylic 加深了应用底色，保留亮区轮廓的同时压住亮度。
-`shot`（含 `settingsWindow: true`）只捕获目标窗口的应用内容，不包含 DWM 合成材质。
+弹出时按内容和落点两侧的可用空间确定方向；异步补入 Shell 项时，朝下固定顶边，朝上固定底边并把固定按钮放到底部。
+超长菜单在可用空间内滚动，距工作区上下边缘至少 12 DIP。
+默认保留主窗口焦点，由主窗口转发菜单键盘操作。已安装兼容的 Windows App Runtime 时，菜单下方的非交互窗口使用系统 MicaController，并单独指定材质的输入活动状态。GPUI 菜单窗口在上层绘制正文。
+双窗口模式默认去掉 GPUI 弹窗的系统窗框，Mica 菜单自身不画描边。背景 HWND 只覆盖菜单主体。上层每侧多留 18 DIP，绘制模糊半径 5 DIP、下移 2 DIP 的黑色外阴影，深色主题提高阴影不透明度。打开「云母右键菜单使用系统阴影」时恢复系统窗框并撤掉这层阴影。
+
+菜单先隐藏建窗，完成定位和窗框调整后调用 `window.bounds_changed(cx)`，让 GPUI 首帧使用正确的客户区。两个 HWND 禁用各自的 DWM 过渡，以 `DeferWindowPos` 同批显示。Shell 项到达时，根视图观察器在布局前一次提交最终高度，按展开方向固定顶边或底边。系统允许动画时，默认云母菜单用 130 ms 逐步露出新增区域，裁切、阴影和命中同步更新，不缩放文字。
+
+圆角半径为 9 DIP。只裁切根视觉对象会漏掉下方的 `SystemBackdrop`。从目标取出 MicaController 的原生画刷交给 `SpriteVisual`，清除底层副本，用 `RectangleClip` 保留圆角的部分覆盖率。GPUI 根据到圆弧的距离衰减阴影，内容遮罩边界向内退 1/4 物理像素，防止向外取整造成重复叠加。二值像素轮廓用于命中测试和缺少合成裁切时的 GDI 回退。
+
+Windows App Runtime 不可用时，菜单使用系统默认的非活动材质。材质设置中选择「优先右键菜单」会在菜单打开时临时转移焦点，由 DWM 为活动菜单显示云母。菜单关闭时，焦点回到主窗口。切到其他应用时，Windows 保持当前前台窗口。
+亚克力菜单使用 Windows 的背景模糊加应用色调。系统关闭透明效果、高对比度开启或相应材质不可用时，菜单使用纯色。
+材质设置里的亚克力亮度按深浅主题分别保存，作用于窗口底色和弹出菜单。
+`shot`（`settingsWindow: true` 或 `fileMenu: true`）只捕获目标窗口的应用内容，不包含 DWM 合成材质。
+双窗口菜单另有 `shot`（`menuMaterial: true, alpha: true`）单独捕获背景 HWND 的合成内容。检查四角 alpha 从 0 到 255 之间存在多个中间值。在 `shell` 的 `window` 探针中，向下展开时 `clientOrigin.y` 应保持不变，向上展开时 `clientOrigin.y + client.height` 应保持不变。
+验证可用 `contextMenu` 的 `popup` 操作打开菜单，分别在 `state.fileMenu.loading` 为真和为假时用 `shot`（`fileMenu: true, alpha: true`）采样。检查四边向外渐隐到透明，四角无矩形缺口，内侧与同一主题的底色一致。对菜单使用 `shell` 的 `window` / `hittest` 操作时传 `target: "fileMenu"`。命中坐标为客户区物理像素，阴影应返回 `transparent`，主体应返回 `client`。分别检查主窗和弹窗的 `keyboardFocus`、`foreground` 和 `dwmBackdrop`。控制器的 `active` 状态和窗口截图都不能代替前台目视确认最终材质与系统阴影。
 
 ### 5.5 原生菜单加载诊断
 

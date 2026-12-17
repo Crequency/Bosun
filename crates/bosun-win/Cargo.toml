@@ -8,7 +8,7 @@ description = "Bosun 的 Win32/COM 层：DPI、DWM/Mica、窗口截屏（M0 最�
 publish = false
 
 [dependencies]
-windows = { workspace = true, features = ["ApplicationModel_DataTransfer", "Storage_Streams", "Storage_Search", "Foundation", "Win32_NetworkManagement_WNet"] }
+windows = { workspace = true, features = ["ApplicationModel_DataTransfer", "Storage_Streams", "Storage_Search", "Foundation", "Win32_NetworkManagement_WNet", "Win32_Storage_Packaging_Appx", "Win32_System_WinRT_Composition", "UI_Composition_Desktop", "System"] }
 windows-collections = "0.3"
 winreg = "0.56"
 # 宿主窗口句柄：WebView2 的父窗口就是 GPUI 的顶层 HWND（见 host_window.rs）。

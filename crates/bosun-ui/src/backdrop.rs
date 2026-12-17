@@ -34,6 +34,15 @@ impl Backdrop {
         settings.number_value(profile.strength) as f32 / 100.0
     }
 
+    pub(crate) fn brightness(self, settings: &Settings) -> f32 {
+        let profile = bosun_core::settings::backdrop_profile(false, crate::theme::is_dark());
+        if self == Self::Acrylic {
+            profile.brightness.map_or(0.5, |key| settings.number_value(key) as f32 / 100.0)
+        } else {
+            0.5
+        }
+    }
+
     pub fn apply(self, window: &Window, hwnd: isize) -> Self {
         use bosun_win::mica;
 

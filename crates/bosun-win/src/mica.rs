@@ -1,9 +1,12 @@
 //! Windows 在 DirectComposition 内容下面合成材质。窗口保留 GPUI 建立的呈现模式。
 
+mod popup;
+pub use popup::PopupMica;
+
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
     DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
     DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -36,6 +39,16 @@ pub fn reset(raw: isize) {
     let _ = attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0);
 }
 
+pub fn set_popup_system_corners(raw: isize, enabled: bool) {
+    let preference = if enabled { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };
+    let _ = attribute(HWND(raw as *mut _), DWMWA_WINDOW_CORNER_PREFERENCE, preference.0);
+}
+
+pub(crate) fn disable_popup_transitions(hwnd: HWND) {
+    // DWM 的窗口动画分别作用于两个 HWND，无法保证两层同时到达落点。
+    let _ = attribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, 1);
+}
+
 pub fn supports_transparent_content(raw: isize) -> bool {
     // GPUI 的 DirectComposition 交换链保留预乘 alpha。关掉 DirectComposition 后，
     // HWND 交换链会忽略 alpha，即使 DWM 接受属性，客户区也会盖住材质。
@@ -66,8 +79,39 @@ pub fn enable_acrylic(raw: isize) -> Option<&'static str> {
     set_accent(raw, ACCENT_ENABLE_ACRYLICBLURBEHIND, 0x0100_0000).then_some("accent")
 }
 
+/// Desktop Acrylic 可以在非激活窗口上收起材质；较早的磨砂模糊不依赖激活状态。
+pub fn enable_popup_blur(raw: isize) -> bool {
+    supports_transparent_content(raw) && set_accent(raw, ACCENT_ENABLE_BLURBEHIND, 0)
+}
+
+pub fn popup_materials_enabled() -> bool {
+    use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+
+    let mut contrast = HIGHCONTRASTW { cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32, ..Default::default() };
+    let queried = unsafe {
+        SystemParametersInfoW(SPI_GETHIGHCONTRAST, contrast.cbSize, Some((&mut contrast as *mut HIGHCONTRASTW).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))
+    };
+    if queried.is_ok() && contrast.dwFlags.contains(HCF_HIGHCONTRASTON) {
+        return false;
+    }
+    let transparency = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        .and_then(|key| key.get_value::<u32, _>("EnableTransparency"));
+    transparency.unwrap_or(1) != 0
+}
+
+pub fn clear_accent(raw: isize) {
+    let _ = set_accent(raw, ACCENT_DISABLED, 0);
+}
+
 const WCA_ACCENT_POLICY: u32 = 19;
 const ACCENT_DISABLED: u32 = 0;
+const ACCENT_ENABLE_BLURBEHIND: u32 = 3;
 const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
 
 #[repr(C)]
