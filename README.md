@@ -10,6 +10,8 @@
 [![GPUI](https://img.shields.io/badge/GPUI-0.3.0-4A86E8)](https://gpui.rs/)
 [![Platform](https://img.shields.io/badge/Windows-11-0078D4?logo=windows11&logoColor=white)](#build)
 [![Status](https://img.shields.io/badge/status-v1.0.0--alpha.1-orange)](#status)
+[![CI](https://github.com/Crequency/Bosun/actions/workflows/ci.yml/badge.svg)](https://github.com/Crequency/Bosun/actions/workflows/ci.yml)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 
 </div>
 
@@ -90,6 +92,9 @@ docs/                 ADRs, development notes, and historical plans
 - [Rust rewrite plan](docs/plan-rust-rewrite.md) — original milestones and design
 - [Rust packaging notes](docs/notes-rust-m6.md) — release build and packaging details
 - [Qt handoff](docs/handoff.md) — historical implementation and interaction specs
+- [Windows workflow validation](docs/notes-windows-workflows.md) — acceptance script and measured baseline
+- [Contributing](CONTRIBUTING.md) — build, test isolation, and pull-request expectations
+- [Security policy](SECURITY.md) — how to report vulnerabilities privately
 
 ## License
 

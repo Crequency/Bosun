@@ -4,7 +4,7 @@
 
 ```powershell
 .\scripts\rust-build.ps1
-.\.meta\validation\windows-workflows.ps1 -Executable target/debug/bosun.exe
+.\scripts\validation\windows-workflows.ps1 -Executable target/debug/bosun.exe
 ```
 
 可用 `-Scenario LargeDirectory`、`Queue`、`MappedDrive` 或 `DriveAlias` 单独运行一条链路。脚本启动独立调试实例，每条链路输出一行 JSON。数据写入 `D:\Temp\Bosun-Test\_tmp`。大目录测试优先复用 `D:\Temp\Bosun-Test\big10w`，并在结束后删除专用变更标记。缺少此目录时，脚本在此次运行的数据目录内生成 10 万个空文件。
