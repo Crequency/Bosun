@@ -1,204 +1,47 @@
-use std::{cell::RefCell, ffi::c_void, sync::OnceLock};
-use windows::core::{s, w, Error, IInspectable_Vtbl, Interface, HRESULT, HSTRING, PCWSTR, PWSTR};
-use windows::Foundation::IClosable;
-use windows::System::{DispatcherQueue, DispatcherQueueController};
-use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Dwm::{
-    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-};
-use windows::Win32::Storage::Packaging::Appx::{
-    AddPackageDependencyOptions, CreatePackageDependencyOptions, PackageDependencyLifetimeKind,
-    PackageDependencyProcessorArchitectures, PACKAGEDEPENDENCY_CONTEXT, PACKAGE_VERSION,
-};
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-use windows::Win32::System::Memory::{GetProcessHeap, HeapFree, HEAP_FLAGS};
-use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
-use windows::Win32::System::WinRT::{
-    CreateDispatcherQueueController, DispatcherQueueOptions, RoActivateInstance, DQTAT_COM_NONE,
-    DQTYPE_THREAD_CURRENT,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
-};
+//! 菜单材质。
+//!
+//! 菜单的 GPUI 窗口是 `WS_EX_NOREDIRECTIONBITMAP` 的弹出窗口，它下面没有可画的表面，
+//! 所以给菜单配一个同尺寸的承载窗口（所有者是主窗口），由系统控制器在承载窗口里画
+//! 云母/亚克力；菜单窗口自己保持透明，圆角由承载窗口的 `RectangleClip` 裁出来。
+//!
+//! 两种材质只在控制器类名上不同（`runtime.rs`），所以云母和亚克力共用这一套代码：
+//! 26H2 上亚克力菜单不再走 accent 模糊（那条路径只画得出暗灰块），改为与云母对称的
+//! 控制器路径。
+
 use windows::UI::Composition::{
     CompositionBrush, CompositionClip, Compositor, Desktop::DesktopWindowTarget,
     ICompositionSupportsSystemBackdrop, ICompositionTarget, RectangleClip, SpriteVisual,
 };
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_POPUP,
+};
+use windows::core::{Interface, w};
 
-// Windows App SDK SystemBackdrops ABI from Microsoft.UI.winmd. The Windows SDK
-// bindings do not include these interfaces. Only the methods used here are called.
-windows::core::imp::define_interface!(
-    ISystemBackdropController,
-    ISystemBackdropControllerVtbl,
-    0x5632d76c_0b74_5b52_aa33_80262068aeb2
-);
-#[repr(C)]
-pub struct ISystemBackdropControllerVtbl {
-    base: IInspectable_Vtbl,
-    set_target_with_window_id:
-        unsafe extern "system" fn(*mut c_void, u64, *mut c_void, *mut bool) -> HRESULT,
-}
+use super::runtime::SystemBackdrop;
+use super::{BackdropWindow, Material};
 
-windows::core::imp::define_interface!(
-    ISystemBackdropControllerWithTargets,
-    ISystemBackdropControllerWithTargetsVtbl,
-    0x9c56fe7c_98eb_5f89_ad97_dad57fc30c8c
-);
-#[repr(C)]
-pub struct ISystemBackdropControllerWithTargetsVtbl {
-    base: IInspectable_Vtbl,
-    state: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
-    _add_target: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut bool) -> HRESULT,
-    _remove_all_targets: unsafe extern "system" fn(*mut c_void) -> HRESULT,
-    _remove_target: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut bool) -> HRESULT,
-    set_configuration: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
-}
-
-windows::core::imp::define_interface!(
-    ISystemBackdropConfiguration,
-    ISystemBackdropConfigurationVtbl,
-    0xebcce1b9_0e0c_5431_ab0e_00f3f0669962
-);
-#[repr(C)]
-pub struct ISystemBackdropConfigurationVtbl {
-    base: IInspectable_Vtbl,
-    _high_contrast_color: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT,
-    _set_high_contrast_color: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
-    _is_high_contrast: unsafe extern "system" fn(*mut c_void, *mut bool) -> HRESULT,
-    _set_is_high_contrast: unsafe extern "system" fn(*mut c_void, bool) -> HRESULT,
-    _is_input_active: unsafe extern "system" fn(*mut c_void, *mut bool) -> HRESULT,
-    set_is_input_active: unsafe extern "system" fn(*mut c_void, bool) -> HRESULT,
-    _theme: unsafe extern "system" fn(*mut c_void, *mut i32) -> HRESULT,
-    set_theme: unsafe extern "system" fn(*mut c_void, i32) -> HRESULT,
-}
-
-type CreateDependency = unsafe extern "system" fn(
-    *mut c_void,
-    PCWSTR,
-    PACKAGE_VERSION,
-    PackageDependencyProcessorArchitectures,
-    PackageDependencyLifetimeKind,
-    PCWSTR,
-    CreatePackageDependencyOptions,
-    *mut PWSTR,
-) -> HRESULT;
-type AddDependency = unsafe extern "system" fn(
-    PCWSTR,
-    i32,
-    AddPackageDependencyOptions,
-    *mut PACKAGEDEPENDENCY_CONTEXT,
-    *mut PWSTR,
-) -> HRESULT;
-
-fn ensure_runtime() -> windows::core::Result<()> {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    let available = AVAILABLE.get_or_init(|| unsafe {
-        // Resolve the Windows 11 package APIs at runtime so Windows 10 can still
-        // launch Bosun. This dependency lasts only for the current process.
-        let Ok(kernel) = GetModuleHandleW(w!("kernelbase.dll")) else {
-            return false;
-        };
-        let Some(create) = GetProcAddress(kernel, s!("TryCreatePackageDependency")) else {
-            return false;
-        };
-        let Some(add) = GetProcAddress(kernel, s!("AddPackageDependency")) else {
-            return false;
-        };
-        let create: CreateDependency = std::mem::transmute(create);
-        let add: AddDependency = std::mem::transmute(add);
-        let Ok(heap) = GetProcessHeap() else {
-            return false;
-        };
-        for family in [
-            w!("Microsoft.WindowsAppRuntime.1.8_8wekyb3d8bbwe"),
-            w!("Microsoft.WindowsAppRuntime.1.7_8wekyb3d8bbwe"),
-            w!("Microsoft.WindowsAppRuntime.1.6_8wekyb3d8bbwe"),
-        ] {
-            let mut id = PWSTR::null();
-            if create(
-                std::ptr::null_mut(),
-                family,
-                PACKAGE_VERSION::default(),
-                PackageDependencyProcessorArchitectures(0),
-                PackageDependencyLifetimeKind(0),
-                PCWSTR::null(),
-                CreatePackageDependencyOptions(0),
-                &mut id,
-            )
-            .is_err()
-            {
-                continue;
-            }
-            let mut context = PACKAGEDEPENDENCY_CONTEXT::default();
-            let result = add(
-                PCWSTR(id.0),
-                0,
-                AddPackageDependencyOptions(0),
-                &mut context,
-                std::ptr::null_mut(),
-            );
-            let _ = HeapFree(heap, HEAP_FLAGS(0), Some(id.0.cast()));
-            if result.is_ok() {
-                return true;
-            }
-        }
-        false
-    });
-    if *available {
-        Ok(())
-    } else {
-        Err(Error::from_hresult(windows::Win32::Foundation::E_NOTIMPL))
-    }
-}
-
-thread_local! {
-    static DISPATCHER: RefCell<Option<DispatcherQueueController>> = const { RefCell::new(None) };
-}
-
-fn ensure_dispatcher() -> windows::core::Result<()> {
-    if DispatcherQueue::GetForCurrentThread().is_ok() {
-        return Ok(());
-    }
-    let queue = unsafe {
-        CreateDispatcherQueueController(DispatcherQueueOptions {
-            dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
-            threadType: DQTYPE_THREAD_CURRENT,
-            apartmentType: DQTAT_COM_NONE,
-        })?
-    };
-    DISPATCHER.with(|dispatcher| *dispatcher.borrow_mut() = Some(queue));
-    Ok(())
-}
-
-struct BackdropWindow(HWND);
-
-impl Drop for BackdropWindow {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DestroyWindow(self.0);
-        }
-    }
-}
-
-/// The popup's bottom composition target belongs to GPUI. Give the system
-/// controller its own transparent, noninteractive HWND immediately below it.
-pub struct PopupMica {
-    owner: isize,
-    controller: IClosable,
-    policy: ISystemBackdropControllerWithTargets,
-    // Keep the target and compositor alive until after Close().
+/// 菜单的材质窗口。
+///
+/// `for_theme` 会整个重建而不是原地改配置：已绑定的控制器换主题时会异步在裁切层下方
+/// 换刷，先建一个隐藏的新目标、等画刷和裁切就绪再和菜单一起显示，才不会闪一帧旧主题。
+pub struct PopupMaterial {
+    // 先声明：控制器必须早于它绑定的合成目标与窗口释放。
+    backdrop: SystemBackdrop,
     target: DesktopWindowTarget,
     root: SpriteVisual,
     compositor: Compositor,
-    configuration: ISystemBackdropConfiguration,
     window: BackdropWindow,
 }
 
-impl PopupMica {
-    pub fn new(owner: isize, dark: bool) -> windows::core::Result<Self> {
-        ensure_runtime()?;
-        ensure_dispatcher()?;
+impl PopupMaterial {
+    pub fn new(owner: isize, material: Material, dark: bool) -> windows::core::Result<Self> {
+        // Compositor::new() 比控制器更早，需要先备好 DispatcherQueue（见 runtime::prepare）。
+        super::runtime::prepare()?;
         unsafe {
             let window = BackdropWindow(CreateWindowExW(
                 WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP,
@@ -221,7 +64,7 @@ impl PopupMica {
             let _ = super::attribute(window.0, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0);
             let compositor = Compositor::new()?;
             let target = compositor
-                .cast::<ICompositorDesktopInterop>()?
+                .cast::<windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop>()?
                 .CreateDesktopWindowTarget(window.0, false)?;
             let root = compositor.CreateSpriteVisual()?;
             let mut relative_size = root.RelativeSizeAdjustment()?;
@@ -230,62 +73,13 @@ impl PopupMica {
             root.SetRelativeSizeAdjustment(relative_size)?;
             target.SetRoot(&root)?;
             let composition_target = target.cast::<ICompositionTarget>()?;
-
-            let instance = RoActivateInstance(&HSTRING::from(
-                "Microsoft.UI.Composition.SystemBackdrops.MicaController",
-            ))?;
-            let controller = instance.cast::<ISystemBackdropController>()?;
-            let with_targets = instance.cast::<ISystemBackdropControllerWithTargets>()?;
-            let configuration = RoActivateInstance(&HSTRING::from(
-                "Microsoft.UI.Composition.SystemBackdrops.SystemBackdropConfiguration",
-            ))?
-            .cast::<ISystemBackdropConfiguration>()?;
-            let mut accepted = false;
-            (controller.vtable().set_target_with_window_id)(
-                controller.as_raw(),
-                window.0 .0 as u64,
-                composition_target.as_raw(),
-                &mut accepted,
-            )
-            .ok()?;
-            if !accepted {
-                return Err(Error::from_hresult(windows::Win32::Foundation::E_NOTIMPL));
-            }
-            let mica = Self {
-                owner,
-                controller: instance.cast()?,
-                policy: with_targets,
-                target,
-                root,
-                compositor,
-                configuration,
-                window,
-            };
-            let config = &mica.configuration;
-            (config.vtable().set_theme)(config.as_raw(), if dark { 2 } else { 1 }).ok()?;
-            (config.vtable().set_is_input_active)(config.as_raw(), true).ok()?;
-            (mica.policy.vtable().set_configuration)(mica.policy.as_raw(), config.as_raw()).ok()?;
-            Ok(mica)
+            let backdrop = SystemBackdrop::new(window.0, &composition_target, material, dark, true)?;
+            Ok(Self { backdrop, target, root, compositor, window })
         }
-    }
-
-    pub fn for_theme(&self, dark: bool) -> windows::core::Result<Self> {
-        // 已绑定的控制器切主题时会异步在裁切层下方换刷。直接创建新主题的
-        // 隐藏目标，待画刷和裁切就绪后再与菜单一起显示。
-        Self::new(self.owner, dark)
     }
 
     pub fn state(&self) -> Option<&'static str> {
-        let mut state = 0;
-        unsafe { (self.policy.vtable().state)(self.policy.as_raw(), &mut state) }
-            .ok()
-            .ok()?;
-        match state {
-            0 => Some("active"),
-            1 => Some("fallback"),
-            2 => Some("highContrast"),
-            _ => None,
-        }
+        self.backdrop.state()
     }
 
     pub fn raw_window(&self) -> isize {
@@ -339,11 +133,5 @@ impl PopupMica {
         let clip = self.root.Clip()?.cast::<RectangleClip>()?;
         clip.SetTop(hidden.max(0) as f32)?;
         clip.SetBottom((height + hidden.min(0)) as f32)
-    }
-}
-
-impl Drop for PopupMica {
-    fn drop(&mut self) {
-        let _ = self.controller.Close();
     }
 }

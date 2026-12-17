@@ -931,9 +931,70 @@ state 里同时带 `videoStatus / videoPlaybackState / videoDurationMs / videoPo
 videoPath / videoError`（由 debug_bridge 按 `objectName: "videoPreviewTool"` 从窗口树直接读，
 面板与 Main.qml 不需要转发）。
 
+## 26. 26H2 的材质：进程内模糊壁纸（2026-12-17）
 
+背景、备选方案与取舍见 `docs/adr/0016-backdrop-composition-fallback.md`；这里只记操作方法与坑。
 
+### 26.1 本机为什么必须换后端
 
+本机 `10.0.26300.9974`（26H2）上，两条老路径都是"API 成功、画面上什么都没有"：
 
+| 路径 | 读回/返回 | 实际画面 |
+| --- | --- | --- |
+| `DwmSetWindowAttribute(38, 2/3)` | 读回 `2` / `3` | 平底色：浅色 `#F2F2F2`、深色 `#202020` |
+| `SetWindowCompositionAttribute(state=4)` | 返回 TRUE | 纯黑或均匀暗灰（`GradientColor` 当平涂） |
+| `SetWindowCompositionAttribute(state=3)` | 返回 TRUE | 均匀暗灰块（亚克力菜单） |
+| 自绘模糊壁纸（当前实现） | 无需 API | 正常：壁纸渐变可见，云母比亚克力更不透 |
 
+**判断材质有没有真的画出来，不能只看返回值**。现在可以看截图：材质在窗口内容里，
+`shot` 抓到的就是用户看到的；另外 `state.backdropBackend` 与 stderr 的 `[backdrop]` 行
+能确认走的是哪条路径。
 
+### 26.2 怎么切后端（A/B 用）
+
+```powershell
+$env:RUSTUP_TOOLCHAIN='1.100.1-x86_64-pc-windows-msvc'   # 本机 stable 是 1.98，仓库要求 1.100
+$env:BOSUN_BACKDROP_BACKEND='dwm'          # 或 composition / auto（默认 auto = 按 build 判断）
+.\target\debug\bosun.exe --path D:\Temp\Bosun-Test --debug-pipe bosun-dev
+.\scripts\ui.ps1 -Pipe bosun-dev -Command @('{"cmd":"state"}','{"cmd":"shell","action":"window"}')
+```
+
+- 26H2 上 `state.backdropBackend` 应为 `composition`；25H2 上是 `dwm`。
+- 26H2 的启动日志没有 `[backdrop] … composition` 行（没有控制器可挂），能用的证据是
+  `state.backdrop` 与截图；返回纯色的情形仍然打 `… in-process unavailable; using solid`。
+- 强制 `dwm` 时日志会回到 `[backdrop] hwnd=… acrylic=dwm dwm=Some(3)`，画面与改动前一致。
+
+### 26.3 解壁纸：文件名没有扩展名
+
+`TranscodedWallpaper` 没有扩展名，`image::open` 只按扩展名选解码器 → 永远 `Unsupported`。
+必须 `image::ImageReader::open(path)?.with_guessed_format()?.decode()`。
+踩过的后果：壁纸亮度采样一直走 32px Shell 缩略图（`state.wallpaper.source = "thumb"`），
+进程内材质也拿不到底图，`apply_frosted` 直接退回纯色。
+
+### 26.4 底图与偏移：只算一次，之后只改偏移
+
+- `wallpaper::frosted()` 全局只建一次：覆盖虚拟桌面缩放（≤1280 宽）→ 居中裁切 → 高斯模糊
+  （σ = 短边 × 0.022）。用 1280 宽而不是屏幕全分辨率，是因为模糊之后高频信息已经没了，
+  显存从 2560×1440×4 ≈ 14.7 MB 降到约 3.7 MB。
+- `frost::layer(window, origin)`：`origin` 是"这层元素所在容器在窗口内的逻辑偏移"。
+  主窗口/设置窗口是 0；菜单卡要加上阴影内边距与展开动画的位移，否则壁纸会跟着卡片漂。
+- 偏移 = `-(窗口客户区屏幕物理原点 - 虚拟桌面原点) / scale`。**不要**按窗口大小重做模糊：
+  那会在拖动时逐帧重算，直接掉帧。
+- 验收方法：把窗口平移 N 像素前后各截一张，比较 `p(x + N) == q(x)`；本机实测平均绝对差 0。
+
+### 26.5 菜单：卡片自己画，窗口保持透明
+
+26H2 上菜单不再有承载窗口。GPUI 菜单窗口保持 `Transparent`（圆角外的阴影要透出桌面），
+卡片 `rounded + overflow_hidden` 里铺底图 + tint。两个细节：
+
+1. `Transparent` 会写 Accent Policy `state=2`，它与 DirectComposition 客户区冲突
+   （`docs/notes-rust-m0.md` §3.8），所以紧接着必须 `mica::clear_accent(hwnd)`。
+2. 菜单的底色比窗口更需要对比度，用 `theme::frost_popup_background`（同样多压一层），
+   不要把窗口那份半透明度直接搬过来。
+
+### 26.6 25H2 的云母菜单仍然走控制器
+
+`micaMenuFocus=window`（材质跟随窗口）时，25H2 的菜单依旧用承载窗口 + `MicaController`
+（`crates/bosun-win/src/mica/popup.rs`）；那条路径只在 `build < 26300` 且用户选了
+"跟随窗口"时生效，26H2 不会走到。**不要**在 26H2 上恢复它：承载窗口永远不是前台窗口，
+控制器只会画 fallback 平色（实测菜单内部恒为 `243,245,250`）。

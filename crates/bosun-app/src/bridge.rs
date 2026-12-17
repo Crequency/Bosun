@@ -2607,7 +2607,8 @@ fn observe_environment(
             bosun_ui::theme::set_surface_alpha(alpha + opacity_offset as f32 / 100.0);
             runtime.set_wallpaper_tint(tint);
             if material_changed {
-                let actual = requested.apply(window, hwnd);
+                // 主窗口自己画底图（26H2 的进程内模糊壁纸），菜单/弹窗仍走 `apply`。
+                let actual = requested.apply_frosted(window, hwnd);
                 runtime.set_backdrop(requested, actual);
                 runtime.set_window_style(bosun_win::window_chrome::style_snapshot(hwnd).map(style_json));
                 root.update(app, |root, cx| root.set_material(actual, cx));
@@ -2820,6 +2821,8 @@ fn shell_window(cx: &mut AsyncApp, window: AnyWindowHandle) -> String {
             "keyboardFocus": bosun_win::host_window::has_keyboard_focus(hwnd),
             "foreground": bosun_win::host_window::is_foreground(hwnd),
             "dwmBackdrop": bosun_win::mica::backdrop_type(hwnd),
+            // 26H2 起主窗口的材质由界面进程内绘制（bosun-ui/src/frost.rs），系统控制器
+            // 只剩菜单在用，所以这里不再有 "materialState" 一类的控制器诊断。
             "isZoomed": probe.is_zoomed,
             "cachedMaximized": probe.cached_maximized,
             "gpuiMaximized": gpui_maximized,

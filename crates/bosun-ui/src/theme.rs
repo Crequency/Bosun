@@ -291,6 +291,35 @@ pub fn window_background(material: crate::backdrop::Backdrop, settings: &bosun_c
     material_overlay(material, settings, tone(0x202020, 0xf6f8fb), opacity)
 }
 
+/// 26H2 进程内模式（`frost`）的窗口底色。
+///
+/// 与 `window_background` 同一个颜色，只把不透明度再压一档。原因：DWM 的系统材质本身
+/// 已经把壁纸重度模糊、去饱和并压平，面板色只是叠在"已经很淡的材质"上；进程内方案
+/// 直接采原始壁纸，若沿用同一份 alpha，花色壁纸会直接顶掉正文对比度——26H2 实测：
+/// 浅色云母下左侧导航的 `text_secondary` 几乎看不清。
+///
+/// `keep` 是**材质愿意露出的壁纸比例**：云母（系统的"透出壁纸"更收敛）留 25%，
+/// 亚克力留 62%（用户设置里的强度越高，这个比例越接近它的上限）。这是观感参数，
+/// 不是物理量——系统材质没有可移植的公式，数值按 26H2 实机截图定。
+pub fn frost_window_background(material: crate::backdrop::Backdrop, settings: &bosun_core::Settings) -> Rgba {
+    frost_veil(window_background(material, settings), material)
+}
+
+/// 设置窗口的进程内底色，理由同上。
+pub fn frost_settings_background(material: crate::backdrop::Backdrop, settings: &bosun_core::Settings) -> Rgba {
+    frost_veil(settings_background(material, settings), material)
+}
+
+/// 菜单的进程内底色，理由同上：菜单字号小、行密，比窗口更需要保证对比度。
+pub fn frost_popup_background(material: crate::backdrop::Backdrop, settings: &bosun_core::Settings) -> Rgba {
+    frost_veil(popup_background(material, settings), material)
+}
+
+fn frost_veil(base: Rgba, material: crate::backdrop::Backdrop) -> Rgba {
+    let keep = if material == crate::backdrop::Backdrop::Acrylic { 0.62 } else { 0.25 };
+    Rgba { a: 1.0 - (1.0 - base.a) * keep, ..base }
+}
+
 pub fn panel_background(mica: bool) -> Rgba {
     if mica { rgba(0) } else { rgb(tone(0x202020, 0xffffff)) }
 }

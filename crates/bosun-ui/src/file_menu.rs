@@ -369,14 +369,14 @@ impl RootView {
     pub fn file_menu_material_window(&self, cx: &mut Context<Self>) -> Option<isize> {
         cx.update_window(self.file_menu_window_handle()?, |view, _, app| {
             let popup = view.downcast::<FileMenuPopup>().ok()?;
-            Some(popup.read(app).native_mica.as_ref()?.raw_window())
+            Some(popup.read(app).native_material.as_ref()?.raw_window())
         }).ok().flatten()
     }
 
     pub fn file_menu_mica_state(&self, cx: &mut Context<Self>) -> Option<&'static str> {
         cx.update_window(self.file_menu_window_handle()?, |view, _, app| {
             let popup = view.downcast::<FileMenuPopup>().ok()?;
-            popup.read(app).native_mica.as_ref()?.state()
+            popup.read(app).native_material.as_ref()?.state()
         }).ok().flatten()
     }
 
@@ -475,7 +475,7 @@ impl RootView {
         }, move |window, cx| {
             let dark = theme::is_dark();
             let mut backdrop = None;
-            let mut native_mica = None;
+            let mut native_material = None;
             let mut removed_frame = None;
             let focus_transfer = host_window::hwnd_of(window).zip(owner_hwnd).and_then(|(popup, owner)| {
                 let bounds = initial.bounds;
@@ -485,22 +485,23 @@ impl RootView {
                     physical(bounds.size.width), physical(bounds.size.height),
                 );
                 bosun_win::mica::set_dark(popup, dark);
-                let actual = FileMenuPopup::apply_backdrop(window, popup, source);
-                backdrop = Some((source, actual, dark));
-                let activate = prefer_menu && actual == Backdrop::Mica;
-                host_window::attach_popup(popup, owner, activate);
-                if !prefer_menu && actual == Backdrop::Mica {
-                    if let Ok(mica) = bosun_win::mica::PopupMica::new(owner, dark) {
-                        // The system material is drawn by the window below the menu.
-                        window.set_background_appearance(gpui::WindowBackgroundAppearance::Transparent);
-                        bosun_win::mica::clear_accent(popup);
-                        bosun_win::mica::reset(popup);
+                let (actual, wanted) = FileMenuPopup::prepare_backdrop(window, popup, source, prefer_menu);
+                let mut actual = actual;
+                if let Some(material) = wanted {
+                    if let Ok(controller) = bosun_win::mica::PopupMaterial::new(owner, material, dark) {
+                        native_material = Some(controller);
                         if !show_shadow {
                             removed_frame = host_window::PopupFrame::remove(popup, scale).ok();
                         }
-                        native_mica = Some(mica);
+                    } else {
+                        // 控制器建不起来就退回纯色：菜单宁可没有材质，也不能是半透明底
+                        // 叠在没有材质的窗口上（那是 26H2 上"暗灰块"的来源）。
+                        actual = Backdrop::Solid.apply(window, popup);
                     }
                 }
+                backdrop = Some((source, actual, dark));
+                let activate = prefer_menu && actual == Backdrop::Mica && native_material.is_none();
+                host_window::attach_popup(popup, owner, activate);
                 activate.then_some((owner, popup))
             });
             window.bounds_changed(cx);
@@ -541,13 +542,14 @@ impl RootView {
                 FileMenuPopup {
                     root: root.downgrade(),
                     owner,
+                    owner_hwnd,
                     popup_id,
                     placement,
                     height: initial.bounds.size.height,
                     reveal: None,
                     focus_transfer,
                     focus: focus_transfer.map(|_| cx.focus_handle()),
-                    native_mica,
+                    native_material,
                     removed_frame,
                     backdrop,
                 }
@@ -1595,13 +1597,16 @@ impl MenuReveal {
 struct FileMenuPopup {
     root: WeakEntity<RootView>,
     owner: AnyWindowHandle,
+    // 主窗口 HWND：合成材质的承载窗口以它为所有者（菜单自己的 HWND 不能当所有者，
+    // 否则承载窗口会被强制排在菜单之上）。
+    owner_hwnd: Option<isize>,
     popup_id: u64,
     placement: MenuPlacement,
     height: Pixels,
     reveal: Option<MenuReveal>,
     focus_transfer: Option<(isize, isize)>,
     focus: Option<FocusHandle>,
-    native_mica: Option<bosun_win::mica::PopupMica>,
+    native_material: Option<bosun_win::mica::PopupMaterial>,
     removed_frame: Option<host_window::PopupFrame>,
     backdrop: Option<(Backdrop, Backdrop, bool)>,
 }
@@ -1613,7 +1618,7 @@ impl FileMenuPopup {
         let physical = (f32::from(height) * self.placement.scale).round() as i32;
         let shape = self.removed_frame.as_ref().map(|f| f.shape);
         let hidden = self.reveal.as_ref().map_or(0, |r| r.hidden(Duration::ZERO));
-        if host_window::position_popup(hwnd, self.native_mica.as_ref(), shape, physical, layout.opens_above, hidden).is_ok() {
+        if host_window::position_popup(hwnd, self.native_material.as_ref(), shape, physical, layout.opens_above, hidden).is_ok() {
             self.height = height;
             window.bounds_changed(cx);
         }
@@ -1624,7 +1629,7 @@ impl FileMenuPopup {
         let hidden = reveal.hidden(reveal.start.elapsed());
         let height = (f32::from(self.height) * self.placement.scale).round() as i32;
         if let (Some(frame), Some(mica), Some(hwnd)) = (
-            &self.removed_frame, &self.native_mica, host_window::hwnd_of(window),
+            &self.removed_frame, &self.native_material, host_window::hwnd_of(window),
         ) {
             if frame.shape.reveal(hwnd, mica, hidden, height) && hidden != 0 {
                 window.request_animation_frame();
@@ -1684,24 +1689,67 @@ impl FileMenuPopup {
         defer_menu_owner(self.root.clone(), self.owner, self.popup_id, cx, action);
     }
 
-    fn apply_backdrop(window: &Window, hwnd: isize, source: Backdrop) -> Backdrop {
-        use bosun_win::mica;
+    /// 决定菜单用哪种方式上材质。
+    ///
+    /// 返回值第二项是"还要由调用方创建的合成控制器材质"：菜单自己那个 GPUI 窗口没有
+    /// 可画材质的表面，控制器必须画在它下方的承载窗口里（`bosun-win/src/mica/popup.rs`）。
+    ///
+    /// 三条路径与 25H2 的现状一一对应：
+    /// - 云母 + 25H2 + 菜单独占焦点：菜单窗口自己吃 DWM 材质（激活态才活）；
+    /// - 云母 + 25H2 + 材质跟随窗口：系统控制器画在下方承载窗口里；
+    /// - 亚克力 + 25H2：accent 模糊（那时还能画出模糊）。
+    ///
+    /// 26H2 不再走控制器：承载窗口永远不是前台窗口，控制器只会画它的 fallback 平色
+    /// （实测菜单内部恒为 `243,245,250`，正是"死块"）。改成和主窗口同一条进程内路径
+    /// （`bosun-ui/src/frost.rs`），菜单保持不透明窗口自己画模糊壁纸。
+    fn prepare_backdrop(
+        window: &Window,
+        hwnd: isize,
+        source: Backdrop,
+        prefer_menu: bool,
+    ) -> (Backdrop, Option<bosun_win::mica::Material>) {
+        use bosun_win::mica::{self, Backend, Material};
         use gpui::WindowBackgroundAppearance as Background;
 
-        if !mica::popup_materials_enabled() {
-            return Backdrop::Solid.apply(window, hwnd);
+        let solid = || Backdrop::Solid.apply(window, hwnd);
+        if source == Backdrop::Solid || !mica::popup_materials_enabled() {
+            return (solid(), None);
         }
-        if source != Backdrop::Acrylic {
-            return source.apply(window, hwnd);
-        }
-        Backdrop::Solid.apply(window, hwnd);
-        if mica::supports_transparent_content(hwnd) {
-            window.set_background_appearance(Background::Transparent);
-            if mica::enable_popup_blur(hwnd) {
-                return Backdrop::Acrylic;
+        let composition = mica::backend() == Backend::Composition;
+        if composition {
+            // 进程内绘制：菜单窗口保持透明（圆角外的阴影要透出桌面），菜单卡自己铺
+            // 底图 + tint。仍然要先清 Accent Policy——GPUI 的 `Transparent` 会写
+            // state=2，而它与 DirectComposition 客户区冲突（`docs/notes-rust-m0.md` §3.8）。
+            if crate::frost::available() {
+                window.set_background_appearance(Background::Transparent);
+                mica::clear_accent(hwnd);
+                return (source, None);
             }
+            return (solid(), None);
         }
-        Backdrop::Solid.apply(window, hwnd)
+        if source == Backdrop::Mica && prefer_menu {
+            return (source.apply(window, hwnd), None);
+        }
+        if source == Backdrop::Acrylic {
+            let _ = solid();
+            if mica::supports_transparent_content(hwnd) {
+                window.set_background_appearance(Background::Transparent);
+                if mica::enable_popup_blur(hwnd) {
+                    return (Backdrop::Acrylic, None);
+                }
+            }
+            return (solid(), None);
+        }
+        // 云母 + 25H2 + 材质跟随窗口：菜单窗口完全透明，材质由下方承载窗口里的控制器绘制。
+        if !mica::supports_transparent_content(hwnd) || !mica::composition_available() {
+            return (source.apply(window, hwnd), None);
+        }
+        let _ = solid();
+        window.set_background_appearance(Background::Transparent);
+        // Transparent 会写 Accent Policy state=2；它与 DirectComposition 客户区冲突
+        // （docs/notes-rust-m0.md §3.8），会把系统材质压掉，所以紧接着清掉。
+        mica::clear_accent(hwnd);
+        (source, Some(Material::Mica))
     }
 
 }
@@ -1724,21 +1772,29 @@ impl Render for FileMenuPopup {
         if !self.backdrop.is_some_and(|(old, _, old_dark)| old == source && old_dark == dark) {
             if let Some(hwnd) = bosun_win::host_window::hwnd_of(window) {
                 bosun_win::mica::set_dark(hwnd, dark);
-                let next = self.native_mica.as_ref()
-                    .filter(|_| source == Backdrop::Mica && bosun_win::mica::popup_materials_enabled())
-                    .and_then(|mica| mica.for_theme(dark).ok());
-                let actual = if let Some(mica) = next {
-                    self.native_mica = Some(mica);
-                    replaced = true;
-                    Backdrop::Mica
-                } else {
-                    self.native_mica = None;
-                    Self::apply_backdrop(window, hwnd, source)
-                };
+                // 主题或来源材质变了就整块重建：控制器的画刷和裁切跟着主题走，
+                // 原地改配置会在裁切层下异步换刷，第一帧仍是旧主题。
+                self.native_material = None;
+                let prefer_menu = source == Backdrop::Mica
+                    && view.settings().text_value(MICA_MENU_FOCUS) == "menu";
+                let (actual, wanted) = Self::prepare_backdrop(window, hwnd, source, prefer_menu);
+                let mut actual = actual;
+                if let (Some(material), Some(owner)) = (wanted, self.owner_hwnd) {
+                    match bosun_win::mica::PopupMaterial::new(owner, material, dark) {
+                        Ok(controller) => {
+                            self.native_material = Some(controller);
+                            replaced = true;
+                        }
+                        Err(err) => {
+                            eprintln!("[menu] controller failed: {err}");
+                            actual = Backdrop::Solid.apply(window, hwnd);
+                        }
+                    }
+                }
                 self.backdrop = Some((source, actual, dark));
             }
         }
-        let frameless = self.native_mica.is_some() && !view.settings().bool_value(MICA_MENU_SHADOW);
+        let frameless = self.native_material.is_some() && !view.settings().bool_value(MICA_MENU_SHADOW);
         let was_frameless = self.removed_frame.is_some();
         if frameless != was_frameless {
             if let Some(hwnd) = host_window::hwnd_of(window) {
@@ -1750,7 +1806,9 @@ impl Render for FileMenuPopup {
             }
         }
         let actual = self.backdrop.map_or(Backdrop::Solid, |(_, actual, _)| actual);
-        let background = theme::popup_background(actual, view.settings());
+        // 两种底色先算好：`view` 借的是 `cx`，而下面 `position` / `root.update` 要可变借用。
+        let plain_background = theme::popup_background(actual, view.settings());
+        let frost_background = theme::frost_popup_background(actual, view.settings());
         if replaced || was_frameless != self.removed_frame.is_some() {
             self.reveal = None;
             self.position(&layout, window, cx);
@@ -1770,9 +1828,22 @@ impl Render for FileMenuPopup {
         }
         let hidden = self.reveal_clip(window);
         let clipped = px(hidden.unsigned_abs() as f32 / self.placement.scale);
+        // 26H2：材质是菜单卡自己画的模糊壁纸。卡片在窗口内的原点 = 阴影内边距（有
+        // 原生边框时才有）+ 展开动画的整体上移量，底图要按这个原点对齐，否则整块壁纸
+        // 会跟着卡片一起漂。
+        let pad = self
+            .removed_frame
+            .as_ref()
+            .map_or(0.0, |frame| frame.shape.shadow_inset() as f32 / self.placement.scale);
+        let shifted = if hidden > 0 { hidden.unsigned_abs() as f32 / self.placement.scale } else { 0.0 };
+        let frost = actual
+            .in_process()
+            .then(|| crate::frost::layer(window, (pad, pad + shifted)))
+            .flatten();
+        let background = if frost.is_some() { frost_background } else { plain_background };
         layout.scroll_height = (layout.scroll_height - f32::from(clipped)).max(0.);
         let owner = self.owner;
-        let menu = root.update(cx, |root, cx| render(root, &layout, owner, actual, background, cx));
+        let menu = root.update(cx, |root, cx| render(root, &layout, owner, actual, background, frost, cx));
         let mut container = div().size_full().relative();
         if let Some(frame) = &self.removed_frame {
             let padding = px(frame.shape.shadow_inset() as f32 / self.placement.scale);
@@ -1838,7 +1909,7 @@ fn separator() -> impl IntoElement {
 
 fn render(
     root: &RootView, layout: &MenuLayout, owner: AnyWindowHandle, material: Backdrop,
-    background: gpui::Rgba,
+    background: gpui::Rgba, frost: Option<AnyElement>,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
     let menu = root.file_menu.as_ref().unwrap();
@@ -2160,17 +2231,23 @@ fn render(
     let pinned_below = at_root && layout.opens_above;
     let (top_header, bottom_header) = if pinned_below { (None, header) } else { (header, None) };
 
+    // 26H2 的进程内材质：底图与 tint 都排在内容之前，卡片按圆角裁切。没有底图时
+    // 只用一层同色 tint——与原来 `.bg(background)` 是同一张画，只是统一成一棵子树。
+    let tint = div().absolute().left(px(0.)).top(px(0.)).size_full().bg(background);
+    let frosted = frost.is_some();
     div()
         .id("file-menu")
         .size_full()
         .relative()
         .rounded(px(FILE_MENU_CORNER_RADIUS))
+        .when(frosted, |menu| menu.overflow_hidden())
         .when_else(
             material == Backdrop::Mica,
             |menu| menu.p(px(7.)),
             |menu| menu.p(px(6.)).border_1().border_color(theme::settings_panel_border()),
         )
-        .bg(background)
+        .children(frost)
+        .child(tint)
         .flex()
         .flex_col()
         .font_family("Segoe UI")

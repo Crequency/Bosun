@@ -10,14 +10,14 @@
 //! 线性亮度会让同一张壁纸算出偏亮的值，透明度整体漂移。
 //!
 //! 解码分两条路：
-//! - 先用 `image` crate 直接解。本 workspace 的 image 只声明了 png feature，但 gpui 自己
-//!   依赖的那份打开了 jpeg，cargo 的 feature 合并让 jpg 也能解（实测本机壁纸就是 JPEG）。
+//! - 先用 `image` crate 直接解（workspace 显式开了 png + jpeg；本机壁纸就是 JPEG）。
 //!   这里不假设格式，能解就用；
 //! - 解不了（bmp、超大图、坏文件）走 Shell 缩略图（`IShellItemImageFactory`，32px 采样）。
 //!   不为一次启动采样把整个解码栈编进 exe。
 //! 两条都失败（纯色壁纸、权限、SPI 返回空）时回落 0.50，绝不 panic。
 
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::OnceLock;
 
 /// 亮度未知时的透明度：Qt 的 `surfaceAlphaForLuminance(-1)` 返回 0.50。
 pub const ALPHA_UNKNOWN: f32 = 0.50;
@@ -121,13 +121,22 @@ pub fn wallpaper_path() -> Option<String> {
     Some(String::from_utf16_lossy(&buffer[..end]))
 }
 
-/// 直解：`image::open` 自己按文件头判格式；解不了时返回 None，让调用方回落 Shell 缩略图。
-fn luminance_direct(path: &str) -> Option<f32> {
+/// 直解：按文件头判格式（不看扩展名），解不了时返回 None，让调用方回落 Shell 缩略图。
+///
+/// 不能用 `image::open`：它只按**扩展名**选解码器，而 Windows 的壁纸文件名是
+/// `TranscodedWallpaper`（没有扩展名），于是永远报 Unsupported——本机实测亮度采样
+/// 一直是 `source: "thumb"`（走 32px 缩略图），进程内材质也因此拿不到壁纸。
+fn decode_wallpaper(path: &str) -> Option<image::RgbaImage> {
     let metadata = std::fs::metadata(path).ok()?;
-    if metadata.len() > DIRECT_DECODE_LIMIT_BYTES {
+    if !metadata.is_file() || metadata.len() > DIRECT_DECODE_LIMIT_BYTES {
         return None;
     }
-    let rgba = image::open(path).ok()?.into_rgba8();
+    let reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    Some(reader.decode().ok()?.into_rgba8())
+}
+
+fn luminance_direct(path: &str) -> Option<f32> {
+    let rgba = decode_wallpaper(path)?;
     Some(luminance_of_rgba(rgba.width(), rgba.height(), rgba.as_raw()))
 }
 
@@ -169,3 +178,96 @@ pub fn luminance_of_rgba(width: u32, height: u32, rgba: &[u8]) -> f32 {
 /// 位图读不出来时的亮度：用 0.5 反推回"未知 α"同一条路径（0.5 亮度 = α 0.50）。
 /// 单独给常量是为了不把"0.5 是亮度还是 α"混在一个字面量里。
 const ALPHA_UNKNOWN_LUMINANCE: f32 = 0.5;
+
+/// 26H2 进程内材质用的壁纸底图：整张壁纸按"覆盖虚拟桌面"缩放后模糊一次。
+///
+/// 为什么是"整张、模糊一次"而不是"每帧按窗口裁一块再糊"：窗口拖动/缩放时如果每次
+/// 几何变化都在 CPU 上重糊一块图，模糊耗时会直接变成掉帧，材质就"不跟手"——这正是
+/// 26H2 之前那版承载窗口方案被否掉的原因。这里只在启动时做一次，之后每帧只改图片元素
+/// 的偏移量（GPU 裁切），拖动期间是零重算。
+///
+/// 坐标是**屏幕物理像素**：`screen` 给出这张位图覆盖的虚拟桌面矩形，调用方按
+/// `(窗口客户区原点 - screen 原点)` 换算偏移。位图分辨率低于屏幕是刻意的——模糊之后
+/// 高频信息已经没了，按 1280 宽保存既能保证内存/上传开销可控，放大绘制也看不出差别。
+#[derive(Debug)]
+pub struct Frosted {
+    pub width: u32,
+    pub height: u32,
+    /// RGBA8，不透明（alpha 统一写 255，见 `build_frosted`）。
+    pub rgba: Vec<u8>,
+    /// 位图覆盖的虚拟桌面物理像素矩形 `(x, y, width, height)`。
+    pub screen: (i32, i32, i32, i32),
+}
+
+/// 底图最大宽度：1280 宽的模糊壁纸放大到 4K 也看不出损失，但显存只占约 3.7 MB。
+const FROST_MAX_WIDTH: u32 = 1280;
+
+/// 全进程只建一次。解不开壁纸（纯色背景 / 权限 / 格式）时返回 `None`，调用方退回纯色。
+pub fn frosted() -> Option<&'static Frosted> {
+    static FROSTED: OnceLock<Option<Frosted>> = OnceLock::new();
+    FROSTED.get_or_init(build_frosted).as_ref()
+}
+
+fn build_frosted() -> Option<Frosted> {
+    use image::imageops::FilterType;
+
+    let path = wallpaper_path()?;
+    let screen = virtual_screen_rect();
+    if screen.2 <= 0 || screen.3 <= 0 {
+        return None;
+    }
+    let source = decode_wallpaper(&path)?;
+    if source.width() == 0 || source.height() == 0 {
+        return None;
+    }
+
+    // 覆盖（cover）虚拟桌面：Win11 壁纸默认填充方式是"填充"，等比放大到铺满再居中裁切。
+    // "适应/平铺"等非默认方式下这里会偏一点，但底图随后被大幅模糊，位移误差在观感上
+    // 不可分辨；要精确匹配填充方式得读注册表的 WallpaperStyle 并单独处理平铺，
+    // 不值得为一张模糊底图付出那份复杂度。
+    let (vw, vh) = (screen.2 as f32, screen.3 as f32);
+    let (iw, ih) = (source.width() as f32, source.height() as f32);
+    let shrink = (FROST_MAX_WIDTH as f32 / vw).min(1.0);
+    let scale = (vw / iw).max(vh / ih) * shrink;
+    let scaled_width = ((iw * scale).round() as u32).max(1);
+    let scaled_height = ((ih * scale).round() as u32).max(1);
+    let scaled = image::imageops::resize(&source, scaled_width, scaled_height, FilterType::Triangle);
+
+    let crop_width = ((vw * shrink).round() as u32).clamp(1, scaled_width);
+    let crop_height = ((vh * shrink).round() as u32).clamp(1, scaled_height);
+    let crop_x = (scaled_width - crop_width) / 2;
+    let crop_y = (scaled_height - crop_height) / 2;
+    let cropped = image::imageops::crop_imm(&scaled, crop_x, crop_y, crop_width, crop_height).to_image();
+
+    // 模糊半径跟底图边长走：同一份代码在 1080p/4K 上都得到相近的"糊开程度"。
+    // 0.022 是按 WinUI acrylic 的 30 物理像素观感反推的（1280 宽底图上约 16px，
+    // 屏幕上约 48 物理像素）。
+    let sigma = (crop_height.min(crop_width) as f32 * 0.022).clamp(4.0, 20.0);
+    let blurred = image::imageops::blur(&cropped, sigma);
+    let mut rgba = blurred.into_raw();
+    // 壁纸本身是 opaque 的，但 PNG 可能带 alpha；模糊会把 alpha 也糊开，这里统一不透明，
+    // 免得绘制端出现"半透明白雾"。
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel[3] = 255;
+    }
+    Some(Frosted { width: crop_width, height: crop_height, rgba, screen })
+}
+
+/// 虚拟桌面（所有显示器并集）的物理像素矩形 `(x, y, width, height)`。
+///
+/// 26H2 的进程内模糊背景按窗口在屏幕上的位置从壁纸裁切，需要这块尺寸来把
+/// "屏幕物理像素"换算成"壁纸上的像素"。进程是 per-monitor-v2 感知的（manifest 声明），
+/// 所以这里拿到的是物理像素，不需要再除 DPI。
+pub fn virtual_screen_rect() -> (i32, i32, i32, i32) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    };
+    unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    }
+}

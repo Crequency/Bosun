@@ -5061,6 +5061,17 @@ impl Render for RootView {
             div().into_any_element()
         };
 
+        // 26H2：材质由界面自己画（`frost`）。底图与 tint 必须排在内容之前——面板在 mica
+        // 模式下的底色是 `rgba(0)`，它们透出的就该是这层模糊壁纸，而不是窗口的清屏色。
+        let frost_layer = if self.backdrop.in_process() { crate::frost::layer(window, (0.0, 0.0)) } else { None };
+        let frost_tint = frost_layer.is_some().then(|| {
+            div()
+                .absolute()
+                .left(px(0.0))
+                .top(px(0.0))
+                .size_full()
+                .bg(theme::frost_window_background(self.backdrop, &self.settings))
+        });
         let root = div()
             .id("bosun-root")
             .font_family("Consolas")
@@ -5069,7 +5080,11 @@ impl Render for RootView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme::window_background(self.backdrop, &self.settings))
+            .bg(if frost_tint.is_some() {
+                gpui::rgba(0)
+            } else {
+                theme::window_background(self.backdrop, &self.settings)
+            })
             .on_modifiers_changed(cx.listener(|root, event: &gpui::ModifiersChangedEvent, _, cx| {
                 root.update_band_alt(event.modifiers.alt, cx);
             }))
@@ -5099,6 +5114,8 @@ impl Render for RootView {
                     root.handle_shortcut(event, window, cx);
                 },
             ))
+            .children(frost_layer)
+            .children(frost_tint)
             .child(titlebar::render(self, self.title.clone(), self.caption_hover, total_width, cx))
             .child(content)
             .child(status_bar::render(mica, &shell_status, self.shell.tab_order.status, cx))
