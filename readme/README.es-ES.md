@@ -44,7 +44,7 @@
 </table>
 
 
-> Las capturas usan una carpeta de demostración y un fondo degradado temporal; Mica se muestra cuando la ventana está activa.
+> Las capturas usan una carpeta de demostración y el fondo de pantalla del sistema; Mica se muestra cuando la ventana está activa.
 ## Estado
 
 La reescritura en Rust está en **v1.0.0-alpha.1**. Están implementados la navegación de archivos, la integración con Windows Shell, el espacio de trabajo con paneles divididos, la vista previa, la configuración y los flujos de compilación y empaquetado de Windows. La versión anterior Qt 6 / C++20 está disponible en [Releases](https://github.com/Crequency/Bosun/releases) y en el historial del repositorio en la etiqueta `v0.3.1`.

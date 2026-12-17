@@ -1,51 +1,46 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="1600" height="400" viewBox="0 0 1600 400" role="img" aria-labelledby="bt bd">
   <title id="bt">Bosun — Windows 11 的文件管理器与工作台</title>
-  <desc id="bd">浅色云母质感横幅：模糊的壁纸色斑透过半透明玻璃面板，左侧 Bosun 标志与标题，右侧抽象窗口。</desc>
+  <desc id="bd">浅色云母质感 Banner：低饱和的壁纸色调背景，左侧 Bosun 标志、标题与介绍，右侧半透明工作区窗口。</desc>
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#F7F4ED"/><stop offset="1" stop-color="#EEF1F7"/>
+      <stop offset="0" stop-color="#F4F4FA"/><stop offset="0.55" stop-color="#F1F1F8"/><stop offset="1" stop-color="#EEF0F8"/>
     </linearGradient>
-    <filter id="blur" x="-30%" y="-60%" width="160%" height="220%">
-      <feGaussianBlur stdDeviation="70"/>
+    <filter id="blur" x="-30%" y="-70%" width="160%" height="240%"><feGaussianBlur stdDeviation="95"/></filter>
+    <filter id="grain" x="0" y="0" width="100%" height="100%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.85" numOctaves="2" seed="11" stitchTiles="stitch"/>
+      <feColorMatrix type="matrix" values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 0.05 0"/>
     </filter>
-    <linearGradient id="titleG" x1="0" y1="0" x2="0.4" y2="1">
-      <stop offset="0" stop-color="#14213B"/><stop offset="1" stop-color="#1E3C77"/>
+    <linearGradient id="titleG" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#161E2E"/><stop offset="1" stop-color="#161E2E"/>
     </linearGradient>
-    <linearGradient id="glass" x1="0" y1="0" x2="0.6" y2="1">
+    <linearGradient id="winFill" x1="0" y1="0" x2="0.5" y2="1">
       <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.62"/>
-      <stop offset="0.45" stop-color="#FFFFFF" stop-opacity="0.34"/>
-      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="0.45" stop-color="#FFFFFF" stop-opacity="0.4"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.26"/>
     </linearGradient>
-    <linearGradient id="sheen" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0"/>
-      <stop offset="0.35" stop-color="#FFFFFF" stop-opacity="0.25"/>
-      <stop offset="0.55" stop-color="#FFFFFF" stop-opacity="0"/>
-    </linearGradient>
-    <radialGradient id="logoglow" cx="0.5" cy="0.5" r="0.5">
-      <stop offset="0" stop-color="#3A6CE2" stop-opacity="0.35"/>
-      <stop offset="1" stop-color="#3A6CE2" stop-opacity="0"/>
-    </radialGradient>
     <linearGradient id="logobg" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="#3A6CE2"/><stop offset="1" stop-color="#18348C"/>
     </linearGradient>
+    <radialGradient id="logoglow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#3A6CE2" stop-opacity="0.24"/>
+      <stop offset="1" stop-color="#3A6CE2" stop-opacity="0"/>
+    </radialGradient>
   </defs>
 
   <rect width="1600" height="400" fill="url(#bg)"/>
+  <!-- wallpaper through Mica: three large, low-saturation blurred washes -->
   <g filter="url(#blur)">
-    <ellipse cx="175" cy="70" rx="300" ry="260" fill="#9DBDFF" opacity="0.75"/>
-    <ellipse cx="560" cy="400" rx="320" ry="230" fill="#A7EEE5" opacity="0.62"/>
-    <ellipse cx="1030" cy="30" rx="380" ry="250" fill="#D2B8FF" opacity="0.62"/>
-    <ellipse cx="1390" cy="350" rx="330" ry="250" fill="#FFC2A6" opacity="0.62"/>
+    <ellipse cx="250" cy="70" rx="420" ry="290" fill="#D8DEFA" opacity="0.62"/>
+    <ellipse cx="1060" cy="140" rx="470" ry="300" fill="#F1DCEC" opacity="0.55"/>
+    <ellipse cx="560" cy="420" rx="430" ry="280" fill="#D8EEF2" opacity="0.53"/>
   </g>
-  <!-- soft frosted veil: Mica blur, not acrylic -->
-  <rect width="1600" height="400" fill="#F4F2EC" fill-opacity="0.22"/>
-  <!-- big hairline glass sheet over the right half -->
-  <rect x="0" y="0" width="1600" height="400" fill="url(#sheen)" opacity="0.5"/>
+  <rect width="1600" height="400" filter="url(#grain)" opacity="0.5"/>
 
-  <!-- Bosun mark -->
-  <circle cx="152" cy="200" r="108" fill="url(#logoglow)"/>
-  <g transform="translate(96 144) scale(0.4375)">
+  <!-- header block: logo + eyebrow + title + subtitles + chips -->
+  <circle cx="150" cy="152" r="92" fill="url(#logoglow)"/>
+  <g transform="translate(96 98) scale(0.40625)">
+    <title>Bosun</title>
     <rect width="256" height="256" rx="56" fill="url(#logobg)"/>
     <rect x="44" y="63" width="168" height="139" rx="14" fill="#DEE8FC"/>
     <rect x="44" y="63" width="90" height="23" rx="9" fill="#DEE8FC"/>
@@ -55,77 +50,88 @@
     <rect x="10" y="8" width="236" height="100" rx="48" fill="#FFFFFF" fill-opacity="0.10"/>
   </g>
 
-  <!-- wordmark -->
   <g font-family="'Segoe UI', 'Helvetica Neue', Arial, sans-serif">
-    <text x="244" y="214" font-size="96" font-weight="700" letter-spacing="-2" fill="url(#titleG)">Bosun</text>
-    <text x="248" y="264" font-size="25" font-weight="600" fill="#22344F" fill-opacity="1" font-family="'Segoe UI', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans SC', Arial, sans-serif">Windows 11 的文件管理器与工作台</text>
-    <text x="248" y="297" font-size="16.5" fill="#4F6488">A Windows 11 file manager &amp; workspace · Rust + GPUI</text>
+    <text x="226" y="108" font-size="11.5" font-weight="700" letter-spacing="2.6" fill="#4C6DB3">WINDOWS 11 · FILE MANAGER &amp; WORKSPACE</text>
+    <text x="222" y="194" font-size="92" font-weight="700" letter-spacing="-2" fill="url(#titleG)">Bosun</text>
+    <text x="226" y="234" font-size="23.5" font-weight="600" fill="#33415C" font-family="'Segoe UI', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans SC', Arial, sans-serif">Windows 11 的文件管理器与工作台</text>
+    <text x="226" y="261" font-size="15.5" fill="#5B6A83">A Windows 11 file manager &amp; workspace · Rust + GPUI</text>
+  </g>
+  <g font-family="'Segoe UI', Arial, sans-serif" font-size="12.5" font-weight="600">
+    <rect x="226" y="276" width="58" height="28" rx="14" fill="#FFFFFF" fill-opacity="0.62" stroke="#1C315A" stroke-opacity="0.14"/>
+    <text x="255" y="294.5" fill="#2C3D57" text-anchor="middle">Rust</text>
+    <rect x="292" y="276" width="64" height="28" rx="14" fill="#FFFFFF" fill-opacity="0.62" stroke="#1C315A" stroke-opacity="0.14"/>
+    <text x="324" y="294.5" fill="#2C3D57" text-anchor="middle">GPUI</text>
+    <rect x="364" y="276" width="72" height="28" rx="14" fill="#3A6CE2" fill-opacity="0.14" stroke="#3A6CE2" stroke-opacity="0.6"/>
+    <text x="400" y="294.5" fill="#2C3D57" text-anchor="middle">Mica</text>
+    <rect x="444" y="276" width="100" height="28" rx="14" fill="#FFFFFF" fill-opacity="0.62" stroke="#1C315A" stroke-opacity="0.14"/>
+    <text x="494" y="294.5" fill="#2C3D57" text-anchor="middle">WebView2</text>
   </g>
 
-  <!-- translucent chips -->
-  <g font-family="'Segoe UI', Arial, sans-serif" font-size="13.5" font-weight="600">
-    <rect x="248" y="320" width="66" height="28" rx="14" fill="#FFFFFF" fill-opacity="0.55" stroke="#16325E" stroke-opacity="0.16"/>
-    <text x="281" y="338.5" fill="#274169" text-anchor="middle">Rust</text>
-    <rect x="322" y="320" width="72" height="28" rx="14" fill="#FFFFFF" fill-opacity="0.55" stroke="#16325E" stroke-opacity="0.16"/>
-    <text x="358" y="338.5" fill="#274169" text-anchor="middle">GPUI</text>
-    <rect x="402" y="320" width="84" height="28" rx="14" fill="#3A6CE2" fill-opacity="0.16" stroke="#3A6CE2" stroke-opacity="0.55"/>
-    <text x="444" y="338.5" fill="#274169" text-anchor="middle">Mica</text>
-    <rect x="494" y="320" width="118" height="28" rx="14" fill="#FFFFFF" fill-opacity="0.55" stroke="#16325E" stroke-opacity="0.16"/>
-    <text x="553" y="338.5" fill="#274169" text-anchor="middle">WebView2</text>
-  </g>
-
-  <!-- abstract window: frosted glass panels -->
+  <!-- abstract Mica workspace window -->
   <g>
-    <rect x="888" y="64" width="636" height="292" rx="18" fill="#000" fill-opacity="0.1"/>
-    <rect x="884" y="54" width="636" height="292" rx="18" fill="url(#glass)" stroke="#FFFFFF" stroke-opacity="0.85" stroke-width="1.5"/>
-    <!-- titlebar -->
-    <circle cx="908" cy="74" r="4" fill="#3A6CE2"/>
-    <rect x="920" y="68" width="56" height="12" rx="3" fill="#2A4E8F" fill-opacity="0.3"/>
-    <rect x="992" y="63" width="96" height="28" rx="7" fill="#FFFFFF" fill-opacity="0.45"/>
-    <rect x="1002" y="72" width="52" height="8" rx="4" fill="#2A4E8F" fill-opacity="0.38"/>
-    <rect x="1098" y="67" width="24" height="20" rx="5" fill="none" stroke="#2A4E8F" stroke-opacity="0.28"/>
-    <g fill="none" stroke="#2A4E8F" stroke-opacity="0.34" stroke-width="1.6">
-      <path d="M1454 72 h12"/>
-      <rect x="1476" y="66" width="12" height="12" rx="1"/>
-      <path d="M1500 72 l12 12 M1512 72 l-12 12"/>
+    <rect x="887" y="60" width="632" height="296" rx="16" fill="#000000" fill-opacity="0.07"/>
+    <rect x="884" y="52" width="632" height="296" rx="16" fill="url(#winFill)" stroke="#FFFFFF" stroke-opacity="0.9" stroke-width="1.5"/>
+    <!-- title bar -->
+    <g transform="translate(900 65)">
+      <rect width="14" height="14" rx="4" fill="url(#logobg)"/>
+      <path d="M4 5 H10 V9 H4 Z M7 9 L9 11 L7 13 L5 11 Z" fill="#FFFFFF" fill-opacity="0.85"/>
     </g>
-    <rect x="884" y="96" width="636" height="1" fill="#16325E" fill-opacity="0.12"/>
-    <!-- sidebar glass column -->
-    <rect x="884" y="97" width="132" height="249" fill="#FFFFFF" fill-opacity="0.28"/>
-    <rect x="898" y="112" width="82" height="20" rx="6" fill="#3A6CE2" fill-opacity="0.18"/>
-    <rect x="902" y="166" width="70" height="7" rx="3.5" fill="#2A4E8F" fill-opacity="0.55"/>
-    <rect x="902" y="188" width="86" height="7" rx="3.5" fill="#2A4E8F" fill-opacity="0.28"/>
-    <rect x="902" y="210" width="62" height="7" rx="3.5" fill="#2A4E8F" fill-opacity="0.28"/>
-    <rect x="902" y="232" width="92" height="7" rx="3.5" fill="#2A4E8F" fill-opacity="0.28"/>
-    <rect x="902" y="254" width="74" height="7" rx="3.5" fill="#2A4E8F" fill-opacity="0.28"/>
-    <rect x="902" y="276" width="60" height="7" rx="3.5" fill="#2A4E8F" fill-opacity="0.28"/>
-    <rect x="902" y="298" width="80" height="7" rx="3.5" fill="#2A4E8F" fill-opacity="0.28"/>
+    <text x="922" y="76" font-family="'Segoe UI', Arial, sans-serif" font-size="12.5" font-weight="600" fill="#33415C">Bosun</text>
+    <rect x="988" y="60" width="96" height="24" rx="6" fill="#FFFFFF" fill-opacity="0.38" stroke="#1C315A" stroke-opacity="0.10"/>
+    <text x="1000" y="76" font-family="'Segoe UI', Arial, sans-serif" font-size="11" fill="#5A6780">Bosun-Demo</text>
+    <circle cx="1088" cy="72" r="4.5" fill="none" stroke="#5A6780" stroke-opacity="0.7" stroke-width="1.3"/>
+    <path d="M1086 74 L1094 67" stroke="#5A6780" stroke-opacity="0.7" stroke-width="1.3" stroke-linecap="round" transform="translate(-2 0)"/>
+
+    <!-- caption buttons: one common baseline (cy) -->
+    <g fill="none" stroke="#2B4368" stroke-opacity="0.55" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M1426.5 72 h11"/>
+      <rect x="1454.5" y="66.5" width="11" height="11" rx="1.6"/>
+      <path d="M1483 67 l10 10 M1493 67 l-10 10"/>
+    </g>
+    <rect x="884" y="92" width="632" height="1" fill="#1C315A" fill-opacity="0.10"/>
+
+    <!-- sidebar -->
+    <rect x="884" y="92" width="128" height="256" fill="#FFFFFF" fill-opacity="0.30"/>
+    <rect x="894" y="104" width="108" height="24" rx="5" fill="#3A6CE2" fill-opacity="0.13"/>
+    <rect x="902" y="114" width="72" height="6" rx="3" fill="#2B4368" fill-opacity="0.5"/>
+    <rect x="902" y="136" width="86" height="6" rx="3" fill="#2B4368" fill-opacity="0.16"/>
+    <rect x="902" y="158" width="60" height="6" rx="3" fill="#2B4368" fill-opacity="0.16"/>
+    <rect x="902" y="180" width="90" height="6" rx="3" fill="#2B4368" fill-opacity="0.16"/>
+    <rect x="902" y="202" width="70" height="6" rx="3" fill="#2B4368" fill-opacity="0.16"/>
+    <rect x="902" y="224" width="58" height="6" rx="3" fill="#2B4368" fill-opacity="0.16"/>
+    <rect x="902" y="246" width="80" height="6" rx="3" fill="#2B4368" fill-opacity="0.16"/>
     
-    <rect x="1016" y="96" width="1" height="250" fill="#16325E" fill-opacity="0.12"/>
-    <!-- list -->
-    <rect x="1026" y="108" width="436" height="22" rx="4" fill="#FFFFFF" fill-opacity="0.5"/>
-    <rect x="1034" y="160" width="250" height="8" rx="4" fill="#2A4E8F" fill-opacity="0.32"/>
-    <rect x="1034" y="186" width="150" height="8" rx="4" fill="#2A4E8F" fill-opacity="0.5"/>
-    <rect x="1024" y="183" width="3" height="14" rx="1.5" fill="#3A6CE2"/>
-    <rect x="1034" y="212" width="210" height="8" rx="4" fill="#2A4E8F" fill-opacity="0.32"/>
-    <rect x="1034" y="238" width="120" height="8" rx="4" fill="#2A4E8F" fill-opacity="0.32"/>
-    <rect x="1034" y="264" width="205" height="8" rx="4" fill="#2A4E8F" fill-opacity="0.32"/>
-    <rect x="1034" y="290" width="170" height="8" rx="4" fill="#2A4E8F" fill-opacity="0.32"/>
+    <rect x="1012" y="92" width="1" height="256" fill="#1C315A" fill-opacity="0.10"/>
+
+    <!-- main list -->
+    <rect x="1024" y="106" width="290" height="22" rx="4" fill="#FFFFFF" fill-opacity="0.38"/>
+    <rect x="1020" y="136" width="298" height="24" rx="4" fill="#3A6CE2" fill-opacity="0.11"/>
+    <rect x="1020" y="142" width="3" height="12" rx="1.5" fill="#3A6CE2"/>
+    <rect x="1036" y="148" width="218" height="7" rx="3.5" fill="#2B4368" fill-opacity="0.55"/>
+    <rect x="1036" y="172" width="158" height="7" rx="3.5" fill="#2B4368" fill-opacity="0.55"/>
+    <rect x="1036" y="196" width="204" height="7" rx="3.5" fill="#2B4368" fill-opacity="0.30"/>
+    <rect x="1036" y="220" width="124" height="7" rx="3.5" fill="#2B4368" fill-opacity="0.30"/>
+    <rect x="1036" y="244" width="182" height="7" rx="3.5" fill="#2B4368" fill-opacity="0.30"/>
+    <rect x="1036" y="268" width="150" height="7" rx="3.5" fill="#2B4368" fill-opacity="0.30"/>
     
-    <!-- preview column -->
-    <rect x="1354" y="96" width="1" height="250" fill="#16325E" fill-opacity="0.12"/>
-    <rect x="1368" y="110" width="136" height="88" rx="9" fill="#3A6CE2" fill-opacity="0.16" stroke="#3A6CE2" stroke-opacity="0.5"/>
-    <circle cx="1436" cy="146" r="17" fill="#3A6CE2" fill-opacity="0.55"/>
-    <rect x="1368" y="210" width="136" height="8" rx="4" fill="#2A4E8F" fill-opacity="0.32"/>
-    <rect x="1368" y="227" width="102" height="8" rx="4" fill="#2A4E8F" fill-opacity="0.2"/>
-    <rect x="1368" y="244" width="120" height="8" rx="4" fill="#2A4E8F" fill-opacity="0.2"/>
+    <rect x="1326" y="92" width="1" height="256" fill="#1C315A" fill-opacity="0.10"/>
+
+    <!-- preview pane -->
+    <rect x="1342" y="110" width="158" height="76" rx="8" fill="#3A6CE2" fill-opacity="0.12" stroke="#3A6CE2" stroke-opacity="0.45"/>
+    <circle cx="1421" cy="148" r="14" fill="#3A6CE2" fill-opacity="0.5"/>
+    <rect x="1342" y="200" width="150" height="7" rx="3.5" fill="#2B4368" fill-opacity="0.30"/>
+    <rect x="1342" y="216" width="108" height="7" rx="3.5" fill="#2B4368" fill-opacity="0.16"/>
+    <rect x="1342" y="232" width="132" height="7" rx="3.5" fill="#2B4368" fill-opacity="0.16"/>
+    <rect x="1342" y="248" width="88" height="7" rx="3.5" fill="#2B4368" fill-opacity="0.16"/>
+
     <!-- status bar -->
-    <rect x="885" y="324" width="634" height="21" rx="10" fill="#FFFFFF" fill-opacity="0.25"/>
-    <rect x="902" y="332" width="70" height="5" rx="2.5" fill="#2A4E8F" fill-opacity="0.3"/>
+    <rect x="884" y="324" width="632" height="1" fill="#1C315A" fill-opacity="0.10"/>
+    <rect x="900" y="333" width="70" height="5" rx="2.5" fill="#2B4368" fill-opacity="0.28"/>
+    <rect x="1446" y="333" width="54" height="5" rx="2.5" fill="#2B4368" fill-opacity="0.22"/>
   </g>
 
-  <g font-family="'Segoe UI', Arial, sans-serif" font-size="12" fill="#6B7A90" fill-opacity="0.85">
-    <text x="96" y="386">Crequency / Bosun</text>
+  <g font-family="'Segoe UI', Arial, sans-serif" font-size="11.5" fill="#77839A">
+    <text x="96" y="386" letter-spacing="0.4">Crequency / Bosun</text>
     <text x="1504" y="386" text-anchor="end">v1.0.0-alpha.1</text>
   </g>
 </svg>

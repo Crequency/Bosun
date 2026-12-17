@@ -44,7 +44,7 @@
 </table>
 
 
-> Die Screenshots verwenden einen Demo-Ordner und ein temporäres Verlaufs-Hintergrundbild; Mica wird nur bei aktiven Fenstern angezeigt.
+> Die Screenshots verwenden einen Demo-Ordner und das System-Hintergrundbild; Mica wird nur bei aktiven Fenstern angezeigt.
 ## Status
 
 Die Neufassung in Rust steht bei **v1.0.0-alpha.1**. Dateinavigation, Windows-Shell-Integration, der Arbeitsbereich mit geteilten Bereichen, die Vorschau, die Einstellungen sowie die Windows-Build- und Paketierungsabläufe sind umgesetzt. Die frühere Qt-6- / C++20-Version finden Sie unter [Releases](https://github.com/Crequency/Bosun/releases) und im Repository-Verlauf unter dem Tag `v0.3.1`.

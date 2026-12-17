@@ -44,7 +44,7 @@
 </table>
 
 
-> Screenshots use a demo directory and a temporary demo gradient wallpaper; Mica is rendered by Windows while the window is active.
+> Screenshots use a demo directory and the system wallpaper; Mica is rendered by Windows while the window is active.
 ## Status
 
 The Rust rewrite is at **v1.0.0-alpha.1**. File browsing, Windows Shell integration, the split-pane workspace, preview, settings, and the Windows build and packaging workflows are implemented. The previous Qt 6 / C++20 version is available on [Releases](https://github.com/Crequency/Bosun/releases) and in repository history at tag `v0.3.1`.
