@@ -68,6 +68,7 @@ main {
   scrollbar-width: thin;
 }
 main.editor { overflow: hidden; }
+main.visual-stage { scrollbar-gutter: stable; }
 .initial-text {
   margin: 0;
   padding: 8px 12px;
@@ -77,16 +78,19 @@ main.editor { overflow: hidden; }
 #stage.editor > .monaco-editor, .diff-surface .monaco-editor { outline: none; }
 main.centered { display: grid; place-items: safe center; }
 .notice { max-width: 46ch; margin: 20px auto; color: var(--muted); text-align: center; padding: 0 12px; }
-.media {
-  display: block;
-  max-width: calc(100% - 24px);
-  max-height: calc(100% - 24px);
-  margin: 12px;
-  object-fit: contain;
+.visual-content {
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  width: max-content;
+  min-width: 100%;
+  min-height: 100%;
+  padding: 12px;
 }
-.media.actual { max-width: none; max-height: none; }
-audio.media { width: min(640px, 90%); }
-.pdf-page { display: block; max-width: calc(100% - 24px); margin: 12px auto; box-shadow: 0 3px 24px #0005; }
+.visual-content.document-page { align-items: start; }
+.media, .pdf-page { display: block; }
+.media { object-fit: contain; }
+.pdf-page { box-shadow: 0 3px 24px #0005; }
 @media (prefers-color-scheme: light) {
   :root { color-scheme: light; --surface: #f3f3f5; --stage: #fafafa; --line: #0002; --muted: #56565e; --text: #24242a; --accent: #80cdf4; }
   button { background: #00000008; }

@@ -518,8 +518,10 @@ dependencies = [
  "encoding_rs",
  "flate2",
  "serde_json",
+ "tempfile",
  "webview2-com",
  "windows 0.61.3",
+ "windows-core 0.61.2",
  "zip",
 ]
 

@@ -160,6 +160,7 @@ pub struct RootView {
     pub(crate) preview: Option<WebViewHost>,
     viewers: std::collections::BTreeMap<(String, String), WebViewHost>,
     viewer_spares: Vec<WebViewHost>,
+    preview_spare: Option<WebViewHost>,
     editor_warmup_enabled: bool,
     tool_warmup_pending: bool,
     directory_watch: crate::directory_watch::DirectoryWatch,
@@ -408,6 +409,7 @@ impl RootView {
             preview: None,
             viewers: Default::default(),
             viewer_spares: Vec::new(),
+            preview_spare: None,
             editor_warmup_enabled: false,
             tool_warmup_pending: false,
             directory_watch,
@@ -659,6 +661,7 @@ impl RootView {
                 user_data_dir: PathBuf::from(self.data_dir.as_ref()).join("webview2"),
                 url: bosun_preview::webview::DEFAULT_URL.to_string(),
                 viewer_path: None,
+                warm_editor: false,
                 dark_mode: self.theme_override(),
                 diff: None,
             };
@@ -878,6 +881,9 @@ impl RootView {
             keep
         });
         self.viewer_spares.retain(WebViewHost::is_alive);
+        if self.preview_spare.as_ref().is_some_and(|host| !host.is_alive()) {
+            self.preview_spare = None;
+        }
         let dark_mode = self.theme_override();
         if !covered {
             for pane in panes {
@@ -905,7 +911,7 @@ impl RootView {
                             .or_else(|| (!self.viewer_spares.is_empty()).then_some(0))
                             .map(|index| self.viewer_spares.remove(index))
                     } else {
-                        None
+                        self.preview_spare.take()
                     };
                     let host = if let Some(host) = spare {
                         host.bind_warm_viewer(path.clone(), diff);
@@ -915,6 +921,7 @@ impl RootView {
                             user_data_dir: PathBuf::from(self.data_dir.as_ref()).join("webview2"),
                             url: bosun_preview::webview::VIEWER_URL.to_owned(),
                             viewer_path: Some(path.clone()),
+                            warm_editor: false,
                             dark_mode,
                             diff,
                         })
@@ -939,16 +946,23 @@ impl RootView {
         const EDITOR_STANDBY: usize = 2;
         if minimized || self.closing.is_some() {
             self.viewer_spares.clear();
-        } else if self.editor_warmup_enabled && self.viewer_spares.len() < EDITOR_STANDBY
-            && self.viewer_spares.iter().all(WebViewHost::monaco_ready)
-        {
-            self.viewer_spares.push(WebViewHost::spawn(hwnd, RectPx::default(), scale, WebViewConfig {
+            self.preview_spare = None;
+        } else if self.editor_warmup_enabled && self.viewer_spares.iter().all(WebViewHost::monaco_ready) {
+            let spawn = |warm_editor| WebViewHost::spawn(hwnd, RectPx::default(), scale, WebViewConfig {
                 user_data_dir: PathBuf::from(self.data_dir.as_ref()).join("webview2"),
                 url: bosun_preview::webview::VIEWER_URL.to_owned(),
                 viewer_path: None,
-                dark_mode: self.theme_override(),
+                warm_editor,
+                dark_mode,
                 diff: None,
-            }));
+            });
+            if self.preview_spare.is_none() {
+                self.preview_spare = Some(spawn(false));
+            } else if self.viewer_spares.len() < EDITOR_STANDBY
+                && self.preview_spare.as_ref().is_some_and(WebViewHost::page_ready)
+            {
+                self.viewer_spares.push(spawn(true));
+            }
         }
         for (pid, command) in forwarded {
             if !self.panes.contains_key(&pid) { continue; }
@@ -1604,7 +1618,8 @@ impl RootView {
             cx.notify();
         }
         if self.viewers.values().any(WebViewHost::has_unhandled_activity)
-            || (self.editor_warmup_enabled && self.viewer_spares.len() == 1
+            || (self.editor_warmup_enabled && self.viewer_spares.len() < 2
+                && self.preview_spare.as_ref().is_some_and(WebViewHost::page_ready)
                 && self.viewer_spares.iter().all(WebViewHost::monaco_ready))
         {
             cx.notify();
@@ -2414,6 +2429,7 @@ impl RootView {
             "fileMenu": self.file_menu.as_ref().map(file_panel::file_menu::FileMenu::probe),
             "contentSearch": self.active_panel().everything.probe(),
             "searchSuggestions": self.active_panel().search_suggestions(),
+            "previewStandbyReady": self.preview_spare.as_ref().is_some_and(WebViewHost::page_ready),
             "viewerStartup": self.viewers.get(&(self.active_pane.clone(), self.active_panel().location().to_owned())).map(|host| json!({
                 "nativeText": host.initial_text().is_some(),
                 "monacoReady": host.monaco_ready(),
@@ -2624,7 +2640,7 @@ impl RootView {
             bosun_win::mica::set_dark(hwnd, dark);
         }
         if self.applied_theme.is_none_or(|(previous, _)| previous != choice) {
-            for host in self.preview.iter().chain(self.viewers.values()).chain(&self.viewer_spares) {
+            for host in self.preview.iter().chain(self.viewers.values()).chain(&self.viewer_spares).chain(&self.preview_spare) {
                 host.set_color_scheme(choice);
             }
         }

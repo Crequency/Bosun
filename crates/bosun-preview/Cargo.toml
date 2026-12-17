@@ -32,6 +32,7 @@ windows = { version = "0.61", features = [
     "Storage_Streams",
 ] }
 webview2-com = { workspace = true }
+windows-core = "0.61"
 serde_json = { workspace = true }
 flate2 = "1"
 zip = { version = "4", default-features = false, features = ["deflate-flate2"] }
@@ -40,3 +41,6 @@ bosun-core = { workspace = true }
 bosun-win = { workspace = true }
 # 虚拟主机的页面字节直接来自 web/preview（前端原样复用，不复制一份）。
 # include_str! 的路径相对本文件，指向仓库根的 web/preview。
+
+[dev-dependencies]
+tempfile = "3"

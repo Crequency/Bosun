@@ -195,7 +195,15 @@ button svg { display: block; margin: auto; width: 14px; height: 14px; pointer-ev
 
 /* 视频 */
 .video-wrap { height: 100%; display: flex; flex-direction: column; background: #000; }
-.video-wrap video { flex: 1 1 auto; width: 100%; min-height: 0; background: #000; }
+.playback-viewport { min-height: 0; min-width: 0; overflow: auto; }
+.video-wrap .playback-viewport { flex: 1 1 auto; }
+.video-wrap video {
+  display: block;
+  width: calc(100% * var(--preview-scale, 1));
+  height: calc(100% * var(--preview-scale, 1));
+  margin-inline: auto;
+  background: #000;
+}
 .video-bar {
   display: flex;
   align-items: center;
@@ -245,6 +253,7 @@ button svg { display: block; margin: auto; width: 14px; height: 14px; pointer-ev
   overflow: hidden;
 }
 .pdf-cover {
+  transform: scale(var(--preview-scale, 1));
   max-width: 100%;
   max-height: calc(100% - 34px);
   border-radius: 4px;
@@ -413,4 +422,4 @@ button svg { display: block; margin: auto; width: 14px; height: 14px; pointer-ev
 .splitter { touch-action: none; }
 
 .audio-wrap { display: flex; flex-direction: column; justify-content: center; gap: 5px; height: 100%; padding: 8px; }
-.audio-wrap audio { width: 100%; }
+.audio-wrap audio { display: block; width: calc(100% * var(--preview-scale, 1)); }

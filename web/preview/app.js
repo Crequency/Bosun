@@ -288,6 +288,7 @@
     if (preview.path !== key) {
       preview.dispose?.();
       preview.path = key;
+      preview.node.style.removeProperty("--preview-scale");
       requests.srcSets += 1;
       preview.failed = false;
       preview.dispose = BosunMedia.attach(preview.node, fileUrl(item), item.name, () => {
@@ -297,7 +298,9 @@
     }
     preview.bar = bar;
     if (preview.failed) bar.textContent = "无法播放此编码，可用默认程序打开";
-    wrap.append(preview.node, bar);
+    const viewport = el("div", "playback-viewport");
+    viewport.append(preview.node);
+    wrap.append(viewport, bar);
     return wrap;
   }
 
@@ -417,6 +420,7 @@
     pdf.item = item;
     if (pdf.path !== key) {
       pdf.path = key;
+      pdf.cover.style.removeProperty("--preview-scale");
       state.pdf.coverState = "loading";
       pdf.cover.classList.remove("placeholder-cover");
       assignSrc(pdf.cover, coverUrl(item), "pdf-cover");
@@ -658,6 +662,20 @@
     splitter.appendChild(el("div", "handle"));
     const node = { section, head, body, splitter, headerKey: "", bodyKey: "", actions: null };
     attachSplitter(splitter, kind, body);
+    body.addEventListener("wheel", (event) => {
+      if (!event.ctrlKey || !event.deltaY) return;
+      if (kind === "image") {
+        event.preventDefault();
+        transform(event.deltaY < 0 ? "zoomIn" : "zoomOut");
+        return;
+      }
+      const visual = kind === "pdf" ? node.pdf?.cover : media[kind]?.node;
+      if (!visual || !["pdf", "video", "audio"].includes(kind)) return;
+      event.preventDefault();
+      const current = Number(visual.style.getPropertyValue("--preview-scale")) || 1;
+      const zoom = Math.min(4, Math.max(0.25, current * (event.deltaY < 0 ? 1.15 : 1 / 1.15)));
+      visual.style.setProperty("--preview-scale", zoom);
+    }, { passive: false });
     section.append(head, body, splitter);
     section.addEventListener("focusin", function () { focusTool(kind); });
     section.addEventListener("pointerdown", function () { focusTool(kind); });

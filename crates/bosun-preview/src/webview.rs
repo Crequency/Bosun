@@ -35,7 +35,6 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -159,6 +158,7 @@ pub struct WebViewConfig {
     pub user_data_dir: PathBuf,
     pub url: String,
     pub viewer_path: Option<PathBuf>,
+    pub warm_editor: bool,
     pub dark_mode: Option<bool>,
     pub diff: Option<bosun_core::location::GitDiff>,
 }
@@ -169,6 +169,7 @@ impl Default for WebViewConfig {
             user_data_dir: std::env::temp_dir().join("bosun-webview2"),
             url: DEFAULT_URL.to_string(),
             viewer_path: None,
+            warm_editor: false,
             dark_mode: None,
             diff: None,
         }
@@ -220,7 +221,7 @@ pub struct Stats {
 pub struct RequestRecord {
     pub path: String,
     pub status: i32,
-    pub bytes: usize,
+    pub bytes: u64,
     /// Range 请求的原始头（空串 = 没带）。验收要证明 206 确实是被 Range 触发的。
     pub range: String,
 }
@@ -253,6 +254,7 @@ pub struct ForwardKey {
 struct Resources {
     central: bool,
     warm: bool,
+    warm_editor: bool,
     viewer_path: Option<PathBuf>,
     diff: Option<bosun_core::location::GitDiff>,
     document: Option<viewer::Document>,
@@ -280,6 +282,15 @@ impl Resources {
             self.commands.remove(0);
         }
         self.commands.push(value);
+    }
+
+    fn cache_info(&mut self, key: String, info: pdf::PdfInfo) {
+        if self.infos.len() >= PDF_CACHE_LIMIT && !self.infos.contains_key(&key) {
+            if let Some(old) = self.infos.keys().next().cloned() {
+                self.infos.remove(&old);
+            }
+        }
+        self.infos.insert(key, info);
     }
 
     fn cache_thumb(&mut self, key: String, thumb: pdf::PdfThumb) -> pdf::PdfThumb {
@@ -353,6 +364,7 @@ impl WebViewHost {
         let resources = Arc::new(Mutex::new(Resources {
             central,
             warm: central && config.viewer_path.is_none(),
+            warm_editor: config.warm_editor,
             viewer_path: config.viewer_path.clone(),
             diff: config.diff.clone(),
             local_escape: central,
@@ -409,6 +421,10 @@ impl WebViewHost {
 
     pub fn set_color_scheme(&self, dark: Option<bool>) {
         let _ = self.cmd.send(Cmd::ColorScheme(dark));
+    }
+
+    pub fn page_ready(&self) -> bool {
+        self.stats.lock().is_ok_and(|stats| stats.page_ready)
     }
 
     pub fn monaco_ready(&self) -> bool {
@@ -1255,10 +1271,15 @@ fn register_handlers(
             webview.AddWebResourceRequestedFilter(filter, context)
         };
         result.map_err(|e| format!("AddWebResourceRequestedFilter: {}", e.message()))?;
-        if central {
-            if let Ok(settings) = webview.Settings().and_then(|settings| settings.cast::<ICoreWebView2Settings3>()) {
-                let _ = settings.SetAreBrowserAcceleratorKeysEnabled(false);
+        if let Ok(settings) = webview.Settings() {
+            let _ = settings.SetIsZoomControlEnabled(false);
+            if central {
+                if let Ok(settings) = settings.cast::<ICoreWebView2Settings3>() {
+                    let _ = settings.SetAreBrowserAcceleratorKeysEnabled(false);
+                }
             }
+        }
+        if central {
             let navigation = NavigationStartingEventHandler::create(Box::new(|_, args| {
                 if let Some(args) = args {
                     let mut raw = PWSTR::null();
@@ -1304,12 +1325,12 @@ fn register_handlers(
             }
             Err(_) => String::new(),
         };
-        let reply = serve(&resources_for_res, &uri, &method, &range, &stats_for_res);
-        let body_len = reply.body.len();
+        let mut reply = serve(&resources_for_res, &uri, &method, &range, &stats_for_res);
+        let body_len = reply.file.as_ref().map_or(reply.body.len() as u64, |(_, _, length)| *length);
         let (status, path) = (reply.status, reply.path.clone());
-        let stream = match unsafe { SHCreateMemStream(Some(&reply.body)) } {
-            Some(stream) => stream,
-            None => return Err(windows::core::Error::from(E_FAIL)),
+        let stream = match reply.file.take() {
+            Some((file, start, length)) => crate::file_response::file_response(file, start, length),
+            None => unsafe { SHCreateMemStream(Some(&reply.body)) }.ok_or(E_FAIL)?,
         };
         let headers = wide(&reply.headers());
         let reason = wide(&reply.reason);
@@ -1591,6 +1612,7 @@ fn register_handlers(
 /// 一条虚拟主机请求的响应。`headers()` 只拼一次，正文单独持有。
 struct Reply {
     body: Vec<u8>,
+    file: Option<(std::fs::File, u64, u64)>,
     mime: String,
     status: i32,
     reason: String,
@@ -1605,6 +1627,7 @@ impl Reply {
     fn text(status: i32, reason: &str, path: String, mime: &str, body: impl Into<Vec<u8>>) -> Self {
         Self {
             body: body.into(),
+            file: None,
             mime: mime.to_string(),
             status,
             reason: reason.to_string(),
@@ -1654,7 +1677,7 @@ fn serve(
         let shell = include_str!("../../../web/preview/viewer.html");
         let attributes = resources.lock().ok().map_or("", |state| {
             if state.warm {
-                " data-warm-monaco data-await-source"
+                if state.warm_editor { " data-warm-monaco data-await-source" } else { " data-await-source" }
             } else if state.diff.is_some() || state.viewer_path.as_deref().is_some_and(viewer::warms_editor) {
                 " data-warm-monaco"
             } else {
@@ -1755,6 +1778,7 @@ fn serve(
             None => match pdf::render_thumb(&file_path, page, width) {
                 Ok(thumb) => {
                     if let Ok(mut resources) = resources.lock() {
+                        resources.cache_info(file_path.to_ascii_lowercase(), thumb.info.clone());
                         resources.cache_thumb(key, thumb.clone());
                     }
                     thumb
@@ -1773,7 +1797,10 @@ fn serve(
             },
         };
         let mut reply = Reply::text(200, "OK", file_path, "image/png", thumb.png.clone());
-        reply.extra_headers = format!("Content-Length: {}\r\n", thumb.png.len());
+        reply.extra_headers = format!(
+            "Content-Length: {}\r\nX-Bosun-Pdf-Pages: {}\r\n",
+            thumb.png.len(), thumb.info.pages,
+        );
         return reply;
     }
 
@@ -1795,14 +1822,7 @@ fn serve(
             None => match pdf::info(&file_path) {
                 Ok(info) => {
                     if let Ok(mut resources) = resources.lock() {
-                        while resources.infos.len() >= PDF_CACHE_LIMIT {
-                            if let Some(old) = resources.infos.keys().next().cloned() {
-                                resources.infos.remove(&old);
-                            } else {
-                                break;
-                            }
-                        }
-                        resources.infos.insert(key, info.clone());
+                        resources.cache_info(key, info.clone());
                     }
                     info
                 }
@@ -1834,20 +1854,10 @@ fn serve(
 
 /// /file/ 的真实读取：整份 200 或按 Range 206，越界 416。
 fn serve_file(path: &str, method: &str, range: &str) -> Reply {
-    let meta = match std::fs::metadata(path) {
-        Ok(meta) => meta,
-        Err(err) => {
-            return Reply::text(
-                404,
-                "Not Found",
-                path.to_string(),
-                "text/plain; charset=utf-8",
-                format!("open failed: {err}"),
-            );
-        }
-    };
+    let Ok(file) = std::fs::File::open(path) else { return Reply::not_found(path.to_owned()); };
+    let Ok(meta) = file.metadata() else { return Reply::not_found(path.to_owned()); };
     if !meta.is_file() {
-        return Reply::not_found(path.to_string());
+        return Reply::not_found(path.to_owned());
     }
     let size = meta.len();
     let mime = route::mime_for(path);
@@ -1879,49 +1889,21 @@ fn serve_file(path: &str, method: &str, range: &str) -> Reply {
         }
         route::RangeOutcome::Partial { start, end } => {
             let length = end - start + 1;
-            match read_slice(path, start, length) {
-                Ok(bytes) => {
-                    let mut reply = Reply::text(206, "Partial Content", path.to_string(), mime, bytes);
-                    reply.extra_headers = format!(
-                        "Content-Range: {}\r\nContent-Length: {}\r\n",
-                        route::content_range(start, end, size),
-                        reply.body.len()
-                    );
-                    reply
-                }
-                Err(err) => Reply::text(
-                    500,
-                    "Internal Server Error",
-                    path.to_string(),
-                    "text/plain; charset=utf-8",
-                    format!("read failed: {err}"),
-                ),
-            }
+            let mut reply = Reply::text(206, "Partial Content", path.to_owned(), mime, Vec::new());
+            reply.extra_headers = format!(
+                "Content-Range: {}\r\nContent-Length: {length}\r\n",
+                route::content_range(start, end, size),
+            );
+            reply.file = Some((file, start, length));
+            reply
         }
-        route::RangeOutcome::Full => match std::fs::read(path) {
-            Ok(bytes) => {
-                let mut reply = Reply::text(200, "OK", path.to_string(), mime, bytes);
-                reply.extra_headers = format!("Content-Length: {}\r\n", reply.body.len());
-                reply
-            }
-            Err(err) => Reply::text(
-                500,
-                "Internal Server Error",
-                path.to_string(),
-                "text/plain; charset=utf-8",
-                format!("read failed: {err}"),
-            ),
-        },
+        route::RangeOutcome::Full => {
+            let mut reply = Reply::text(200, "OK", path.to_owned(), mime, Vec::new());
+            reply.extra_headers = format!("Content-Length: {size}\r\n");
+            reply.file = Some((file, 0, size));
+            reply
+        }
     }
-}
-
-/// 按字节区间读文件（视频 seek 只读窗口内的那一块，不整份进内存）。
-fn read_slice(path: &str, start: u64, length: u64) -> std::io::Result<Vec<u8>> {
-    let mut file = std::fs::File::open(path)?;
-    file.seek(SeekFrom::Start(start))?;
-    let mut buffer = Vec::with_capacity(length.min(8 * 1024 * 1024) as usize);
-    file.take(length).read_to_end(&mut buffer)?;
-    Ok(buffer)
 }
 
 // ---------------------------------------------------------------------------

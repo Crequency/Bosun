@@ -19,6 +19,7 @@
 //! `route.rs` 是纯逻辑（无 COM），所以 `--self-test` 能直接覆盖白名单与 Range。
 
 // M4：WebView2 宿主（虚拟主机 / 选择集 / 空闲销毁）。
+mod file_response;
 pub mod webview;
 // M4：虚拟主机的纯逻辑（URL 解码 / Range / 路径白名单 / MIME）。
 // 独立成模块是为了让安全边界能被 --self-test 直接覆盖，而不是只能手测。
