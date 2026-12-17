@@ -855,6 +855,48 @@ struct DropOverlayGeometry {
     grid: Option<(usize, f32, f32)>,
 }
 
+impl DropHover {
+    fn allowed_effect(&self) -> Option<DropEffect> {
+        self.effect.filter(|_| self.blocked.is_none())
+    }
+
+    fn verb(&self) -> &'static str {
+        match self.effect {
+            Some(DropEffect::Copy) => "复制",
+            Some(DropEffect::Move) => "移动",
+            None => "放入",
+        }
+    }
+
+    fn label(&self) -> String {
+        let verb = self.verb();
+        let destination = self.destination.as_deref().and_then(|path| Path::new(path).file_name())
+            .and_then(|name| name.to_str()).unwrap_or("此文件夹");
+        self.blocked.map_or_else(|| format!("{verb}到 {destination}"), str::to_owned)
+    }
+}
+
+impl DropOverlayGeometry {
+    fn target_rect(self, row: Option<usize>) -> Option<[f32; 4]> {
+        let (left, top, width, height) = match (row, self.grid) {
+            (Some(row), Some((cols, cell_width, cell_height))) => (
+                (row % cols) as f32 * cell_width + 4.,
+                (row / cols) as f32 * cell_height - self.scroll + 2.,
+                cell_width - 8., cell_height - 4.,
+            ),
+            (Some(row), None) => (
+                theme::GUTTER_WIDTH, row as f32 * theme::ROW_HEIGHT - self.scroll + 1.,
+                self.width - theme::GUTTER_WIDTH - FILE_SCROLL_GUTTER, theme::ROW_HEIGHT - 2.,
+            ),
+            (None, _) => (0., 0., self.width, self.height),
+        };
+        let right = (left + width).min(self.width);
+        let bottom = (top + height).min(self.height);
+        let top = top.max(0.);
+        (right > left && bottom > top).then_some([left, top, right - left, bottom - top])
+    }
+}
+
 #[derive(Default)]
 struct DropOverlay {
     hover: Option<DropHover>,
@@ -868,30 +910,27 @@ impl gpui::Render for DropOverlay {
         let accent = if hover.blocked.is_some() { theme::danger() } else { theme::accent() };
         let geometry = self.geometry;
         if let Some(row) = hover.row {
-            let (left, top, width, height) = if let Some((cols, cell_width, cell_height)) = geometry.grid {
-                ((row % cols) as f32 * cell_width + 4., (row / cols) as f32 * cell_height - geometry.scroll + 2.,
-                    cell_width - 8., cell_height - 4.)
-            } else {
-                (theme::GUTTER_WIDTH, row as f32 * theme::ROW_HEIGHT - geometry.scroll + 1.,
-                    geometry.width - theme::GUTTER_WIDTH - FILE_SCROLL_GUTTER, theme::ROW_HEIGHT - 2.)
-            };
-            if top + height > 0. && top < geometry.height {
+            if let Some([left, top, width, height]) = geometry.target_rect(Some(row)) {
                 layer = layer.child(div().absolute().left(px(left)).top(px(top))
-                    .w(px(width.max(0.))).h(px(height.max(0.))).rounded(px(5.))
+                    .w(px(width)).h(px(height)).rounded(px(5.))
                     .border_2().border_color(accent)
                     .bg(if hover.blocked.is_some() { theme::danger_background() } else { theme::band_fill() }));
             }
         } else {
             layer = layer.rounded(px(6.)).border_1().border_color(accent).bg(theme::band_fill());
         }
-        let verb = match hover.effect { Some(DropEffect::Copy) => "复制", Some(DropEffect::Move) => "移动", None => "放入" };
-        let destination = hover.destination.as_deref().and_then(|path| std::path::Path::new(path).file_name())
-            .and_then(|name| name.to_str()).unwrap_or("此文件夹");
-        let label = hover.blocked.map_or_else(|| format!("{verb}到 {destination}"), str::to_owned);
+        let label = hover.label();
         layer.child(div().absolute().left(px(12.)).right(px(12.)).bottom(px(10.)).flex()
             .child(div().h(px(28.)).min_w(px(0.)).px(px(10.)).gap(px(8.)).rounded(px(5.))
                 .flex().items_center().bg(theme::palette_card()).border_1().border_color(accent)
                 .text_size(px(12.)).text_color(theme::text_primary())
+                .children(hover.allowed_effect().map(|effect| {
+                    let icon = match effect {
+                        DropEffect::Copy => "copy",
+                        DropEffect::Move => "forward",
+                    };
+                    div().flex_shrink_0().child(icon_font::icon(icon, 14., theme::text_primary()))
+                }))
                 .child(div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(SharedString::from(label)))
                 .children(hover.effect.is_some().then(|| div().flex_shrink_0().text_color(theme::text_secondary()).child("Shift 切换")))))
     }
@@ -901,6 +940,7 @@ struct IncomingDrop {
     sources: std::sync::Arc<drag_drop::DropSources>,
     modifiers: drag_drop::DropModifiers,
     preference: drag_drop::DropPreference,
+    native: bool,
 }
 
 pub(crate) fn drop_preference(settings: &bosun_core::Settings) -> drag_drop::DropPreference {
@@ -1936,6 +1976,10 @@ impl FilePanel {
     fn visible_rows(&self) -> usize {
         let rows = (self.list_height() / theme::ROW_HEIGHT).floor() as usize;
         rows.max(1)
+    }
+
+    fn visible_grid_rows(&self) -> usize {
+        ((self.list_height() / self.icon_cell_height.max(1.)).floor() as usize).max(1)
     }
 
     fn icon_rows(&self) -> usize {
@@ -3209,32 +3253,34 @@ impl FilePanel {
 
     pub(crate) fn update_drop_hover(
         &mut self, sources: &std::sync::Arc<drag_drop::DropSources>, position: Point<Pixels>,
-        preference: drag_drop::DropPreference, cx: &mut Context<RootView>,
-    ) {
+        preference: drag_drop::DropPreference, modifiers: drag_drop::DropModifiers, native: bool,
+        cx: &mut Context<RootView>,
+    ) -> bool {
         let Some((row, target)) = self.drop_destination(position) else {
             self.clear_drop_hover(cx);
-            return;
+            return false;
         };
-        let modifiers = drag_drop::current_modifiers();
         let same_drag = self.incoming_drop.as_ref()
             .is_some_and(|old| std::sync::Arc::ptr_eq(&old.sources, sources));
         if same_drag && self.incoming_drop.as_ref().is_some_and(|drag| {
-            drag.modifiers == modifiers && drag.preference == preference
+            drag.modifiers == modifiers && drag.preference == preference && drag.native == native
         }) && self.drop_hover.as_ref().is_some_and(|hover| {
             hover.row == row && hover.destination.as_deref() == Some(target.as_ref())
         }) {
-            return;
+            return self.drop_hover.as_ref().is_some_and(|hover| hover.blocked.is_none());
         }
         let target = target.into_owned();
-        self.incoming_drop = Some(IncomingDrop { sources: sources.clone(), modifiers, preference });
+        self.incoming_drop = Some(IncomingDrop { sources: sources.clone(), modifiers, preference, native });
         let effect = sources.effect(&target, preference, modifiers);
         let hover = DropHover {
             row, blocked: sources.blocked(&target, effect), destination: Some(target), effect: Some(effect),
         };
+        let accepted = hover.blocked.is_none();
         if self.drop_hover.as_ref() != Some(&hover) {
             self.drop_hover = Some(hover);
             self.publish_drop_overlay(cx);
         }
+        accepted
     }
 
     pub(crate) fn refresh_drop_modifiers(&mut self, cx: &mut Context<RootView>) -> bool {
@@ -3259,28 +3305,81 @@ impl FilePanel {
     }
 
     fn publish_drop_overlay(&self, cx: &mut Context<RootView>) {
+        let hover = self.gpui_drop_hover();
         self.drop_overlay.update(cx, |overlay, cx| {
-            overlay.hover.clone_from(&self.drop_hover);
-            cx.notify();
+            if overlay.hover.as_ref() != hover {
+                overlay.hover = hover.cloned();
+                cx.notify();
+            }
         });
     }
 
-    fn external_drop(
+    fn gpui_drop_hover(&self) -> Option<&DropHover> {
+        if self.incoming_drop.as_ref().is_some_and(|drag| drag.native) {
+            None
+        } else {
+            self.drop_hover.as_ref()
+        }
+    }
+
+    fn drop_overlay_geometry(&self, width: f32, height: f32) -> DropOverlayGeometry {
+        DropOverlayGeometry {
+            width, height, scroll: self.scroll_offset(),
+            grid: (self.view_mode == "icons").then_some((
+                self.icon_cols.max(1), self.icon_cell_width, self.icon_cell_height,
+            )),
+        }
+    }
+
+    pub(crate) fn native_drop_feedback(&self, scale: f32) -> Option<bosun_win::drop_feedback::DropFeedback> {
+        let hover = self.drop_hover.as_ref()?;
+        let bounds = self.list_bounds.get()?;
+        let [width, height] = [f32::from(bounds.size.width), f32::from(bounds.size.height)];
+        let geometry = self.drop_overlay_geometry(width, height);
+        let target = geometry.target_rect(hover.row)?;
+        let px = |value: f32| (value * scale).round() as i32;
+        let rect = |[left, top, width, height]: [f32; 4]| {
+            let x = f32::from(bounds.origin.x) + left;
+            let y = f32::from(bounds.origin.y) + top;
+            [px(x), px(y), px(x + width) - px(x), px(y + height) - px(y)]
+        };
+        let color = |value| u32::from(value).to_be_bytes();
+        // The highlighted row identifies the destination. Keep the caption stable as it moves,
+        // so passing over another folder only repositions the already-painted highlight.
+        let text = hover.blocked.map_or_else(|| format!("{}到此处   ·   Shift 切换", hover.verb()), str::to_owned);
+        let mut surface = color(theme::palette_card());
+        surface[3] = 255;
+        Some(bosun_win::drop_feedback::DropFeedback {
+            target: rect(target),
+            caption: rect([12., (height - 38.).max(0.), (width - 24.).clamp(0., 226.), height.min(28.)]),
+            border_width: px(if hover.row.is_some() { 2. } else { 1. }).max(1),
+            font_size: px(12.).max(1),
+            accent: color(if hover.blocked.is_some() { theme::danger() } else { theme::accent() }),
+            fill: color(if hover.blocked.is_some() { theme::danger_background() } else { theme::band_fill() }),
+            surface,
+            text_color: color(theme::text_primary()),
+            effect: hover.allowed_effect(),
+            text,
+        })
+    }
+
+    pub(crate) fn external_drop(
         &mut self,
         sources: &drag_drop::DropSources,
         position: Point<Pixels>,
         preference: drag_drop::DropPreference,
+        modifiers: drag_drop::DropModifiers,
         cx: &mut Context<RootView>,
-    ) {
+    ) -> bool {
         self.clear_drop_hover(cx);
         self.drag_press = None;
-        let Some((_, target)) = self.drop_destination(position) else { return; };
+        let Some((_, target)) = self.drop_destination(position) else { return false; };
         let target = target.into_owned();
-        let effect = sources.effect(&target, preference, drag_drop::current_modifiers());
+        let effect = sources.effect(&target, preference, modifiers);
         if let Some(blocked) = sources.blocked(&target, effect) {
             self.status_message = Some(blocked.into());
             cx.notify();
-            return;
+            return false;
         }
         let sources = sources.paths_for(&target, effect);
         let count = sources.len();
@@ -3288,11 +3387,14 @@ impl FilePanel {
             DropEffect::Copy => ("复制", file_ops::Op::copy(sources, target)),
             DropEffect::Move => ("移动", file_ops::Op::move_to(sources, target)),
         };
-        self.status_message = Some(match file_ops::submit(op) {
+        let result = file_ops::submit(op);
+        let submitted = result.is_ok();
+        self.status_message = Some(match result {
             Ok(_) => format!("{verb} {count} 项已加入队列"),
             Err(err) => format!("拖入失败：{err}"),
         });
         cx.notify();
+        submitted
     }
 
     pub(crate) fn drop_visual_state(&self) -> Option<serde_json::Value> {
@@ -5126,14 +5228,12 @@ pub fn render_pane(
 
     let drop_overlay = root.panel_for(pid).drop_overlay.clone();
     let panel = root.panel_for(pid);
-    let geometry = DropOverlayGeometry {
-        width: rect.width, height: panel.list_height(), scroll: panel.scroll_offset(),
-        grid: (view_mode == "icons").then_some((panel.icon_cols.max(1), panel.icon_cell_width, panel.icon_cell_height)),
-    };
+    let geometry = panel.drop_overlay_geometry(rect.width, panel.list_height());
+    let hover = panel.gpui_drop_hover();
     drop_overlay.update(cx, |overlay, cx| {
-        if overlay.geometry != geometry || overlay.hover != panel.drop_hover {
+        if overlay.geometry != geometry || overlay.hover.as_ref() != hover {
             overlay.geometry = geometry;
-            overlay.hover.clone_from(&panel.drop_hover);
+            overlay.hover = hover.cloned();
             if overlay.hover.is_some() { cx.notify(); }
         }
     });
@@ -5348,7 +5448,9 @@ pub fn render_pane(
                         let preference = drop_preference(root.settings());
                         root.activate_pane(pid.as_ref(), cx);
                         let sources = root.file_drag_sources(paths);
-                        root.panel_mut_for(pid.as_ref()).external_drop(&sources, window.mouse_position(), preference, cx);
+                        root.panel_mut_for(pid.as_ref()).external_drop(
+                            &sources, window.mouse_position(), preference, drag_drop::current_modifiers(), cx,
+                        );
                         root.clear_file_drag_hover(cx);
                         root.end_file_drag();
                         cx.stop_propagation();

@@ -71,6 +71,7 @@ pub struct RootView {
     hovered_file_pane: Option<String>,
     file_drag_sources: Option<FileDragSources>,
     file_drag_keys_running: bool,
+    native_file_drop_installed: bool,
     /// 窗口标题（M0 固定 "Bosun"）。
     title: SharedString,
     /// `--path` 生效后的数据目录，状态栏与探针 state 共用同一份。
@@ -338,6 +339,7 @@ impl RootView {
             hovered_file_pane: None,
             file_drag_sources: None,
             file_drag_keys_running: false,
+            native_file_drop_installed: false,
             panes,
             layout: session.layout,
             center_area: None,
@@ -2000,24 +2002,77 @@ impl RootView {
         self.file_drag_sources = None;
     }
 
-    fn move_file_drag(&mut self, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, cx: &mut Context<Self>) {
-        let position = event.event.position;
-        let next = if self.file_menu.is_none() && self.palette.is_none() {
-            self.panes.iter().find(|(_, panel)| panel.accepts_file_drop(position)).map(|(id, _)| id.clone())
-        } else {
-            None
-        };
-        if self.hovered_file_pane != next {
+    fn file_drop_pane_at(&self, position: Point<Pixels>) -> Option<&str> {
+        if self.file_menu.is_some() || self.palette.is_some() || self.window_page.is_some() {
+            return None;
+        }
+        if let Some(id) = &self.hovered_file_pane {
+            if self.panes.get(id).is_some_and(|panel| panel.accepts_file_drop(position)) {
+                return Some(id);
+            }
+        }
+        self.panes.iter().find(|(_, panel)| panel.accepts_file_drop(position)).map(|(id, _)| id.as_str())
+    }
+
+    fn hover_file_at(
+        &mut self, sources: &std::sync::Arc<bosun_win::drag_drop::DropSources>, position: Point<Pixels>,
+        modifiers: bosun_win::drag_drop::DropModifiers, native: bool, cx: &mut Context<Self>,
+    ) -> bool {
+        let next = self.file_drop_pane_at(position);
+        if self.hovered_file_pane.as_deref() != next {
+            let next = next.map(str::to_owned);
             self.clear_file_drag_hover(cx);
             self.hovered_file_pane = next;
         }
-        let Some(id) = self.hovered_file_pane.clone() else { return; };
-        let Some(paths) = event.dragged_item().downcast_ref::<gpui::ExternalPaths>() else { return; };
+        let Some(id) = self.hovered_file_pane.as_ref() else { return false; };
         let preference = file_panel::drop_preference(&self.settings);
-        let sources = self.file_drag_sources(paths);
-        if let Some(panel) = self.panes.get_mut(&id) {
-            panel.update_drop_hover(&sources, position, preference, cx);
+        self.panes.get_mut(id).is_some_and(|panel| panel.update_drop_hover(sources, position, preference, modifiers, native, cx))
+    }
+
+    pub fn set_native_file_drop_installed(&mut self, installed: bool) {
+        self.native_file_drop_installed = installed;
+    }
+
+    pub fn native_file_drop(
+        &mut self, event: bosun_win::drag_drop::NativeFileDrop, window: &mut Window, cx: &mut Context<Self>,
+    ) -> bool {
+        use bosun_win::drag_drop::NativeFileDrop;
+        let scale = window.scale_factor();
+        let logical = |[x, y]: [i32; 2]| gpui::point(px(x as f32 / scale), px(y as f32 / scale));
+        match event {
+            NativeFileDrop::Hover { sources, client, modifiers } => {
+                self.hover_file_at(&sources, logical(client), modifiers, true, cx)
+            }
+            NativeFileDrop::Submit { sources, client, modifiers } => {
+                let position = logical(client);
+                let target = self.file_drop_pane_at(position).map(str::to_owned);
+                self.clear_file_drag_hover(cx);
+                let Some(id) = target else { return false; };
+                let preference = file_panel::drop_preference(&self.settings);
+                let submitted = self.panes.get_mut(&id)
+                    .is_some_and(|panel| panel.external_drop(&sources, position, preference, modifiers, cx));
+                if submitted {
+                    self.activate_pane(&id, cx);
+                    self.focus_active_list(window, cx);
+                }
+                submitted
+            }
+            NativeFileDrop::Exit => {
+                self.clear_file_drag_hover(cx);
+                false
+            }
         }
+    }
+
+    pub fn native_drop_feedback(&self, scale: f32) -> Option<bosun_win::drop_feedback::DropFeedback> {
+        self.hovered_file_pane.as_ref().and_then(|id| self.panes.get(id))?.native_drop_feedback(scale)
+    }
+
+    fn move_file_drag(&mut self, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, cx: &mut Context<Self>) {
+        let Some(paths) = event.dragged_item().downcast_ref::<gpui::ExternalPaths>() else { return; };
+        let sources = self.file_drag_sources(paths);
+        self.hover_file_at(&sources, event.event.position, bosun_win::drag_drop::current_modifiers(), false, cx);
+        if self.hovered_file_pane.is_none() { return; }
         if self.file_drag_keys_running { return; }
         self.file_drag_keys_running = true;
         // OLE reports position changes separately from keyboard changes. A
@@ -2644,6 +2699,7 @@ impl RootView {
             "closeProgress": self.close_progress,
             "closeFadeMs": self.close_animation_duration().as_millis(),
             "motionPace": self.settings.text_value(bosun_core::settings::MOTION_PACE),
+            "nativeFileDropInstalled": self.native_file_drop_installed,
             "fileDrop": self.panes.iter().filter_map(|(id, panel)| {
                 panel.drop_visual_state().map(|state| (id, state))
             }).collect::<BTreeMap<_, _>>(),

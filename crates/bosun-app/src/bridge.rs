@@ -120,6 +120,11 @@ use bosun_win::file_ops::{Collision, Op, OpKind, OpResult, Progress, QueueSnapsh
 use bosun_ui::file_panel::MenuTarget;
 use bosun_ui::RootView;
 
+use std::{cell::RefCell, rc::Rc};
+
+use bosun_win::drag_drop::{self, NativeFileDrop};
+use bosun_win::drop_feedback::DropFeedbackWindows;
+
 use crate::runtime::{Backdrop, RectLogical, RectPx, RuntimeState};
 
 /// 主线程回写的通道类型。sync_channel(1) 足够：一个命令一个响应。
@@ -1702,6 +1707,9 @@ pub async fn pump(
 
     start_caption_poll(cx, window, runtime.clone());
     register_close_fade(cx, window);
+    let native_file_drop = install_native_file_drop(cx, window);
+    let _ = run_root(cx, window, |root, _, _| root.set_native_file_drop_installed(native_file_drop.is_some()));
+    let mut probe_drop_sources: Option<std::sync::Arc<bosun_win::drag_drop::DropSources>> = None;
 
     // 把刚装好的窗口样式和壁纸采样应用到标题栏。
     let _ = run_root(cx, window, |_root, _window, cx| cx.notify());
@@ -2222,6 +2230,42 @@ pub async fn pump(
                 shift,
                 respond,
             } => {
+                if let (Some(feedback), Some(file_drop), false) =
+                    (native_file_drop.as_ref(), file_drop.as_ref(), settings_window)
+                {
+                    use drag_drop::{DropModifiers, DropSources};
+                    let started = std::time::Instant::now();
+                    let scale = cx.update_window(window, |_, window, _| window.scale_factor()).unwrap_or(1.);
+                    let client = [(x * scale).round() as i32, (y * scale).round() as i32];
+                    let modifiers = DropModifiers { control: ctrl, shift };
+                    let event = match file_drop {
+                        FileDropProbe::Enter { paths } => {
+                            let paths = paths.iter().map(|path| path.to_string_lossy().into_owned()).collect();
+                            let sources = std::sync::Arc::new(DropSources::new(paths));
+                            probe_drop_sources = Some(sources.clone());
+                            Some(NativeFileDrop::Hover { sources, client, modifiers })
+                        }
+                        FileDropProbe::Move => probe_drop_sources.clone()
+                            .map(|sources| NativeFileDrop::Hover { sources, client, modifiers }),
+                        FileDropProbe::Drop => probe_drop_sources.take()
+                            .map(|sources| NativeFileDrop::Submit { sources, client, modifiers }),
+                        FileDropProbe::Exit => {
+                            probe_drop_sources = None;
+                            Some(NativeFileDrop::Exit)
+                        }
+                    };
+                    let accepted = event.is_some_and(|event| dispatch_file_drop(cx, window, feedback, event));
+                    let handler_micros = started.elapsed().as_micros() as u64;
+                    let _ = respond.send(result_json(json!({
+                        "dispatched": true,
+                        "accepted": accepted,
+                        "native": true,
+                        "overlayVisible": feedback.borrow().visible(),
+                        "overlayInterceptsPoint": feedback.borrow().intercepts_point(client),
+                        "handlerMicros": handler_micros,
+                    })));
+                    continue;
+                }
                 if window_relative || settings_window || file_drop.is_some() || phase != ClickPhase::Click {
                     let target = match probe_window(cx, window, settings_window) {
                         Ok(target) => target,
@@ -2422,6 +2466,52 @@ fn probe_window(cx: &mut AsyncApp, main: AnyWindowHandle, settings: bool) -> Res
 fn probe_file_menu(cx: &mut AsyncApp, main: AnyWindowHandle) -> Result<AnyWindowHandle, String> {
     run_root(cx, main, |root, _, _| root.file_menu_window_handle())?
         .ok_or_else(|| "右键菜单未打开".to_string())
+}
+
+fn install_native_file_drop(cx: &mut AsyncApp, window: AnyWindowHandle) -> Option<Rc<RefCell<DropFeedbackWindows>>> {
+    let hwnd = cx.update_window(window, |_, window, _| hwnd_of(window)).ok()??;
+    let result = (|| {
+        let feedback = Rc::new(RefCell::new(DropFeedbackWindows::new(hwnd)?));
+        let app = cx.clone();
+        let overlay = feedback.clone();
+        drag_drop::install_file_drop_target(hwnd, move |event| {
+            dispatch_file_drop(&mut app.clone(), window, &overlay, event)
+        })?;
+        Ok::<_, windows::core::Error>(feedback)
+    })();
+    match result {
+        Ok(feedback) => Some(feedback),
+        Err(error) => {
+            eprintln!("[bosun] native file drop target: {error}");
+            None
+        }
+    }
+}
+
+fn dispatch_file_drop(
+    app: &mut AsyncApp,
+    handle: AnyWindowHandle,
+    overlay: &RefCell<DropFeedbackWindows>,
+    event: NativeFileDrop,
+) -> bool {
+    if !matches!(&event, NativeFileDrop::Hover { .. }) {
+        // Hide immediately on release or escape, even if GPUI is busy.
+        overlay.borrow_mut().hide();
+    }
+    let outcome = run_root(app, handle, |root, window, cx| {
+        let accepted = root.native_file_drop(event, window, cx);
+        (accepted, root.native_drop_feedback(window.scale_factor()))
+    });
+    let Ok((accepted, visual)) = outcome else { return false; };
+    let mut overlay = overlay.borrow_mut();
+    if let Some(visual) = visual {
+        if overlay.show(visual).is_err() {
+            overlay.hide();
+        }
+    } else {
+        overlay.hide();
+    }
+    accepted
 }
 
 fn run_root<R>(

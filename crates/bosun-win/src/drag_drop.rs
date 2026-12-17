@@ -1,12 +1,8 @@
 //! 文件拖放：外部文件拖入（CF_HDROP 目标）与列表拖出（CF_HDROP 源）。
 //!
 //! 哪些是 GPUI 给的、哪些是这里补的（M2b2 实测结论）：
-//! - **拖入**：gpui_platform_windows 已经给窗口 RegisterDragDrop 了一个 IDropTarget，
-//!   把 CF_HDROP 解析成 FileDropEvent::{Entered,Pending,Submit,Exited}，再翻译成内部
-//!   拖放事件，.on_drop(|paths: &ExternalPaths|) 就能拿到外部路径。这部分**不重写**。
-//!   但它的 DragEnter/DragOver/Drop 固定把 pdweffect 写成 DROPEFFECT_COPY，
-//!   也不把 Shift/Ctrl 带进事件，因此 Bosun 通过键盘状态计算自己的操作提示，
-//!   并在实际放下时使用同一套规则。
+//! - **拖入**：主窗口用自己的 IDropTarget，只刷新文件落点覆盖层。GPUI 的默认处理会
+//!   把每个 OLE 移动事件转成拖拽预览刷新并要求重绘整窗。辅助窗口保留 GPUI 的目标处理。
 //! - **拖出**：GPUI 0.3.0 的类型里有 ExternalDragPayload / start_external_drag，但
 //!   gpui_platform_windows-0.3.0 **没有实现** can_start_external_drag（默认 false）与
 //!   start_external_drag，external_drag_payload 在这条平台上是个空操作。所以
@@ -20,20 +16,21 @@
 //! 写盘路径（复制/移动/重名改名）与拖入、dropTargetProbe 共用 apply_drop，
 //! 不存在"探针一套、鼠标一套"的两份逻辑。
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use windows::core::{implement, BOOL, PCWSTR};
 use windows::Win32::Foundation::{
     COLORREF, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DV_E_FORMATETC, E_INVALIDARG, E_NOTIMPL,
-    E_OUTOFMEMORY, GlobalFree, HGLOBAL, OLE_E_ADVISENOTSUPPORTED, POINT, RPC_E_CHANGED_MODE, S_OK,
+    E_OUTOFMEMORY, GlobalFree, HGLOBAL, HWND, OLE_E_ADVISENOTSUPPORTED, POINT, POINTL, RPC_E_CHANGED_MODE, S_OK,
     SIZE,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, SelectObject, BITMAPINFO,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, ScreenToClient, SelectObject, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
 };
 use windows::Win32::System::Com::{
@@ -46,16 +43,135 @@ use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
 use windows::Win32::System::Ole::{
-    DoDragDrop, IDropSource, IDropSource_Impl, ReleaseStgMedium, CF_HDROP, DROPEFFECT,
-    DROPEFFECT_COPY, DROPEFFECT_MOVE,
+    DoDragDrop, IDropSource, IDropSource_Impl, IDropTarget, IDropTarget_Impl, RegisterDragDrop,
+    ReleaseStgMedium, RevokeDragDrop, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE,
+    DROPEFFECT_NONE,
 };
-use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
+use windows::Win32::System::SystemServices::{MK_CONTROL, MK_LBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_SHIFT};
 use windows::Win32::UI::Shell::{
-    DragQueryFileW, IDragSourceHelper, SHCreateStdEnumFmtEtc, SHGetFileInfoW, CLSID_DragDropHelper,
+    DragQueryFileW, IDragSourceHelper, IDropTargetHelper, SHCreateStdEnumFmtEtc, SHGetFileInfoW, CLSID_DragDropHelper,
     DROPFILES, HDROP, SHDRAGIMAGE, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, DI_NORMAL, HICON};
+
+pub enum NativeFileDrop {
+    Hover { sources: Arc<DropSources>, client: [i32; 2], modifiers: DropModifiers },
+    Submit { sources: Arc<DropSources>, client: [i32; 2], modifiers: DropModifiers },
+    Exit,
+}
+
+/// Route file drags through the overlay without GPUI's drag-preview mouse event.
+/// GPUI keeps ownership of the HWND and revokes this registration on window destruction.
+pub fn install_file_drop_target(
+    hwnd: isize,
+    on_event: impl Fn(NativeFileDrop) -> bool + 'static,
+) -> windows::core::Result<()> {
+    let hwnd = HWND(hwnd as *mut c_void);
+    let helper = unsafe { CoCreateInstance(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER) }.ok();
+    let target: IDropTarget = FileDropTarget {
+        hwnd, sources: RefCell::default(), helper, on_event: Box::new(on_event),
+    }.into();
+    unsafe {
+        RevokeDragDrop(hwnd)?;
+        RegisterDragDrop(hwnd, &target)
+    }
+}
+
+#[implement(IDropTarget)]
+struct FileDropTarget {
+    hwnd: HWND,
+    sources: RefCell<Option<Arc<DropSources>>>,
+    helper: Option<IDropTargetHelper>,
+    on_event: Box<dyn Fn(NativeFileDrop) -> bool>,
+}
+
+impl FileDropTarget {
+    fn pointer(&self, point: &POINTL) -> Option<[i32; 2]> {
+        let mut client = POINT { x: point.x, y: point.y };
+        unsafe { ScreenToClient(self.hwnd, &mut client).as_bool() }.then_some([client.x, client.y])
+    }
+
+    fn hover(&self, point: &POINTL, keys: MODIFIERKEYS_FLAGS) -> bool {
+        let sources = self.sources.borrow().clone();
+        if let (Some(sources), Some(client)) = (sources, self.pointer(point)) {
+            (self.on_event)(NativeFileDrop::Hover { sources, client, modifiers: ole_modifiers(keys) })
+        } else {
+            false
+        }
+    }
+}
+
+fn ole_modifiers(keys: MODIFIERKEYS_FLAGS) -> DropModifiers {
+    DropModifiers { control: keys.contains(MK_CONTROL), shift: keys.contains(MK_SHIFT) }
+}
+
+fn acknowledge_file_drop(accepted: bool) -> DROPEFFECT {
+    // The operation is queued. Returning MOVE would let the source delete
+    // its own files before Bosun's IFileOperation has completed.
+    if accepted { DROPEFFECT_COPY } else { DROPEFFECT_NONE }
+}
+
+#[allow(non_snake_case)]
+impl IDropTarget_Impl for FileDropTarget_Impl {
+    fn DragEnter(
+        &self, data: windows::core::Ref<IDataObject>, keys: MODIFIERKEYS_FLAGS, point: &POINTL,
+        effect: *mut DROPEFFECT,
+    ) -> windows::core::Result<()> {
+        let Some(effect) = (unsafe { effect.as_mut() }) else { return Ok(()); };
+        let data = data.ok()?;
+        let paths = if effect.contains(DROPEFFECT_COPY) {
+            read_file_paths(data).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        *self.sources.borrow_mut() = (!paths.is_empty()).then(|| Arc::new(DropSources::new(paths)));
+        *effect = acknowledge_file_drop(self.hover(point, keys));
+        if let Some(helper) = &self.helper {
+            let _ = unsafe { helper.DragEnter(self.hwnd, data, &POINT { x: point.x, y: point.y }, *effect) };
+        }
+        Ok(())
+    }
+
+    fn DragOver(
+        &self, keys: MODIFIERKEYS_FLAGS, point: &POINTL, effect: *mut DROPEFFECT,
+    ) -> windows::core::Result<()> {
+        let Some(effect) = (unsafe { effect.as_mut() }) else { return Ok(()); };
+        *effect = acknowledge_file_drop(self.hover(point, keys));
+        if let Some(helper) = &self.helper {
+            let _ = unsafe { helper.DragOver(&POINT { x: point.x, y: point.y }, *effect) };
+        }
+        Ok(())
+    }
+
+    fn DragLeave(&self) -> windows::core::Result<()> {
+        self.sources.borrow_mut().take();
+        (self.on_event)(NativeFileDrop::Exit);
+        if let Some(helper) = &self.helper {
+            let _ = unsafe { helper.DragLeave() };
+        }
+        Ok(())
+    }
+
+    fn Drop(
+        &self, data: windows::core::Ref<IDataObject>, keys: MODIFIERKEYS_FLAGS, point: &POINTL,
+        effect: *mut DROPEFFECT,
+    ) -> windows::core::Result<()> {
+        let Some(effect) = (unsafe { effect.as_mut() }) else { return Ok(()); };
+        let sources = self.sources.borrow_mut().take();
+        let accepted = if let (Some(sources), Some(client)) = (sources, self.pointer(point)) {
+            (self.on_event)(NativeFileDrop::Submit { sources, client, modifiers: ole_modifiers(keys) })
+        } else {
+            false
+        };
+        *effect = acknowledge_file_drop(accepted);
+        (self.on_event)(NativeFileDrop::Exit);
+        if let (Some(helper), Ok(data)) = (&self.helper, data.ok()) {
+            let _ = unsafe { helper.Drop(data, &POINT { x: point.x, y: point.y }, *effect) };
+        }
+        Ok(())
+    }
+}
 
 /// 开始拖出的鼠标位移阈值（逻辑像素）。4 是 Explorer 的手感量级；
 /// 太小会在"点一下"时误判成拖拽，太大则拖起来发涩。state.dragThreshold 报的就是它。
@@ -844,13 +960,7 @@ pub fn make_file_data_object(paths: &[String]) -> Result<IDataObject, String> {
     Ok(object)
 }
 
-/// 从数据对象里把 CF_HDROP 与 "Preferred DropEffect" 读回来（探针用）。
-pub struct DataObjectProbe {
-    pub paths: Vec<String>,
-    pub preferred: u32,
-}
-
-pub fn read_file_data_object(data: &IDataObject) -> Result<DataObjectProbe, String> {
+fn read_file_paths(data: &IDataObject) -> Result<Vec<String>, String> {
     let hdrop_format = format_etc(CF_HDROP.0);
     let queried = unsafe { data.QueryGetData(&hdrop_format) };
     if queried.is_err() {
@@ -881,7 +991,17 @@ pub fn read_file_data_object(data: &IDataObject) -> Result<DataObjectProbe, Stri
     };
     // HDROP 的内存归 STGMEDIUM 所有；这里读的是我们自己的对象，也照 OLE 的规矩释放。
     unsafe { ReleaseStgMedium(&mut medium) };
+    Ok(paths)
+}
 
+/// 从数据对象里把 CF_HDROP 与 "Preferred DropEffect" 读回来（探针用）。
+pub struct DataObjectProbe {
+    pub paths: Vec<String>,
+    pub preferred: u32,
+}
+
+pub fn read_file_data_object(data: &IDataObject) -> Result<DataObjectProbe, String> {
+    let paths = read_file_paths(data)?;
     let preferred_format = format_etc(preferred_drop_effect_format());
     let preferred = if unsafe { data.QueryGetData(&preferred_format) }.is_ok() {
         match unsafe { data.GetData(&preferred_format) } {

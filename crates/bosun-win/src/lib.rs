@@ -19,6 +19,7 @@ pub mod clipboard;
 pub mod context_menu;
 pub mod dpi;
 pub mod drag_drop;
+pub mod drop_feedback;
 // M3b：卷枚举（左侧栏"此电脑"的数据源：快速层 + 后台卷层）。
 pub mod drives;
 pub mod file_ops;
