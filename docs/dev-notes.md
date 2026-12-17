@@ -111,7 +111,7 @@ Get-Content "$env:TEMP\o.log" -Encoding utf8
 | M12 | 原生 Shell 右键菜单（条目 + 空白背景）、多选（Ctrl/Shift/框选/Ctrl+A/Esc） | 屏幕抓图带出 BowPad/Git/Everything/PowerRename；合成输入实测 Ctrl+A=17 项、框选=10 项 |
 | M13 | 全盘索引与搜索（USN 优先 + 16 线程回退）、工具栏搜索框与结果浮层 | 6.1M 条目 12.5 s 建索引、query 164 ms；20 万条目 4–8 ms；`--search` CLI 有命中 |
 | M14 | 搜索命中直接定位：回车/点击结果跳目录并选中文件 | 实测搜索 note-05 → 回车 → 左窗格选中 index=19 的 note-05.txt |
-| M15 | IPreviewHandler 原生预览宿主（PDF/DOCX）+ 自动降级 | PDF 在面板内真实渲染（截图见 docs/images/ui-preview-pdf.png）；MP4 无处理器干净降级 |
+| M15 | IPreviewHandler 原生预览宿主（PDF/DOCX）+ 自动降级 | PDF 在面板内真实渲染（Qt 线截图已随重写移除）；MP4 无处理器干净降级 |
 
 ### 这一轮踩到、且容易复发的坑
 
