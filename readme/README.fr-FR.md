@@ -43,6 +43,8 @@
   </tr>
 </table>
 
+
+> Les captures utilisent un dossier de démonstration et un fond dégradé temporaire ; le Mica s'affiche lorsque la fenêtre est active.
 ## État
 
 La réécriture en Rust est en **v1.0.0-alpha.1**. La navigation de fichiers, l'intégration Windows Shell, l'espace de travail à panneaux divisés, l'aperçu, les paramètres ainsi que les flux de compilation et d'empaquetage Windows sont implémentés. La version précédente Qt 6 / C++20 est disponible dans [Releases](https://github.com/Crequency/Bosun/releases) et dans l'historique du dépôt au tag `v0.3.1`.

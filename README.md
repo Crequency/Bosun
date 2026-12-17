@@ -43,6 +43,8 @@
   </tr>
 </table>
 
+
+> 截图使用演示目录和演示用的渐变壁纸；云母材质在窗口处于活动状态时呈现。
 ## 状态
 
 Rust 重写版当前为 **v1.0.0-alpha.1**。文件浏览、Windows Shell 集成、分栏工作区、预览、设置以及 Windows 构建与打包流程均已实现。上一代 Qt 6 / C++20 版本可在 [Releases](https://github.com/Crequency/Bosun/releases) 与仓库历史 tag `v0.3.1` 中找到。

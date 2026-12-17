@@ -43,6 +43,8 @@
   </tr>
 </table>
 
+
+> 스크린샷은 데모 폴더와 데모용 그라디언트 배경을 사용했습니다. Mica는 창이 활성화된 상태에서 표시됩니다.
 ## 상태
 
 Rust 재작성 버전은 현재 **v1.0.0-alpha.1** 입니다. 파일 탐색, Windows Shell 통합, 분할 창 작업 공간, 미리 보기, 설정, Windows 빌드 및 패키징 워크플로가 구현되어 있습니다. 이전 Qt 6 / C++20 버전은 [Releases](https://github.com/Crequency/Bosun/releases) 및 저장소 기록의 태그 `v0.3.1` 에서 확인할 수 있습니다.
