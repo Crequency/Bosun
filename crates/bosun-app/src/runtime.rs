@@ -305,6 +305,10 @@ impl RuntimeState {
             "backdropRequested": requested.name(),
             "backdrop": actual.name(),
             "backdropFallback": requested != actual,
+            // 材质后端（`dwm` 或 `composition`）与系统 build 一起放进 state：26H2 上
+            // "state 说 acrylic、屏幕上是灰块"这种问题，只能靠这两项现场区分。
+            "backdropBackend": bosun_win::mica::backend().name(),
+            "windowsBuild": bosun_win::mica::build_number(),
             "dataDir": self.data_dir.clone(),
             "paneCount": self.pane_count.load(Ordering::Relaxed),
             // --- M3a 外壳：左右栏宽度/可见性、下栏、窗格与页签数 ---

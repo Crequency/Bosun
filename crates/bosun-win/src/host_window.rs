@@ -187,7 +187,7 @@ impl PopupShape {
         unsafe { let _ = SetWindowSubclass(hwnd, Some(nonactivating_popup_proc), 0, data); }
     }
 
-    pub fn reveal(self, raw: isize, mica: &crate::mica::PopupMica, hidden: i32, height: i32) -> bool {
+    pub fn reveal(self, raw: isize, mica: &crate::mica::PopupMaterial, hidden: i32, height: i32) -> bool {
         if mica.reveal(hidden, height).is_err() { return false; }
         self.hit_clip(HWND(raw as *mut _), hidden);
         true
@@ -337,7 +337,7 @@ pub fn menu_animation_enabled() -> bool {
 /// 一次提交菜单与材质窗口的位置和可见性。禁止系统在扩展时搬运旧客户区，
 /// 否则向上展开时旧内容会跟着顶边跳动一帧。
 pub fn position_popup(
-    raw: isize, material: Option<&crate::mica::PopupMica>, shape: Option<PopupShape>,
+    raw: isize, material: Option<&crate::mica::PopupMaterial>, shape: Option<PopupShape>,
     menu_height: i32, pin_bottom: bool, hidden: i32,
 ) -> windows::core::Result<()> {
     let hwnd = HWND(raw as *mut _);

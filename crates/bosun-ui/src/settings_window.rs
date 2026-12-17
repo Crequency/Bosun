@@ -896,7 +896,7 @@ impl Render for SettingsWindow {
                 self.caption_dark = Some(dark);
             }
             if self.applied_backdrop.map(|(source, _)| source) != Some(backdrop) {
-                self.applied_backdrop = Some((backdrop, backdrop.apply(window, hwnd)));
+                self.applied_backdrop = Some((backdrop, backdrop.apply_frosted(window, hwnd)));
             }
         }
         let actual = self.applied_backdrop.map_or(Backdrop::Solid, |(_, actual)| actual);
@@ -1075,13 +1075,28 @@ impl Render for SettingsWindow {
                     ),
             );
 
+        // 与主窗口同一条 26H2 路径：材质是自己画的模糊壁纸，底图和 tint 排在内容之前，
+        // 页面/栏的半透明底色透出的就是它们。
+        let frost_layer = if actual.in_process() { crate::frost::layer(window, (0.0, 0.0)) } else { None };
+        let frost_tint = frost_layer.is_some().then(|| {
+            div()
+                .absolute()
+                .left(px(0.0))
+                .top(px(0.0))
+                .size_full()
+                .bg(theme::frost_settings_background(actual, &settings))
+        });
         div()
             .id("settings-window")
             .size_full()
             .relative()
             .flex()
             .font_family("Segoe UI")
-            .bg(theme::settings_background(actual, &settings))
+            .bg(if frost_tint.is_some() {
+                gpui::rgba(0)
+            } else {
+                theme::settings_background(actual, &settings)
+            })
             .track_focus(&focus)
             .on_mouse_move(cx.listener(|root, event: &gpui::MouseMoveEvent, _, cx| {
                 if event.pressed_button == Some(MouseButton::Left) {
@@ -1138,6 +1153,8 @@ impl Render for SettingsWindow {
                 }
                 cx.stop_propagation();
             }))
+            .children(frost_layer)
+            .children(frost_tint)
             .child(page_column(category, material, cx))
             .child(content)
     }

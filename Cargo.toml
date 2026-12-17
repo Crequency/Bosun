@@ -85,8 +85,11 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-# 只开 PNG：debug bridge 的 shot 命令要写 PNG，其余编解码器白拖编译时间。
-image = { version = "0.25", default-features = false, features = ["png"] }
+# PNG：debug bridge 的 shot 命令要写 PNG。
+# JPEG：26H2 的进程内材质要解系统壁纸（`TranscodedWallpaper` 是 JPEG），
+# 原来靠 gpui 那份 image 的 feature 合并"顺带"能解，实测已不可靠（壁纸采样退回
+# Shell 缩略图），所以在这里显式声明。
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 # WebView2 的绑定：它自带 CoreWebView2* 接口与事件处理器宏，
 # 不必像 Qt 线那样手写 webview2_abi.h。
