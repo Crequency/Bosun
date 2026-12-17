@@ -1,6 +1,6 @@
 <div align="center">
 
-<a href="https://github.com/Crequency/Bosun"><img src="../assets/readme/banner.svg" alt="Bosun — Windows 11 파일 관리자 및 작업 공간"></a>
+<a href="https://github.com/Crequency/Bosun"><picture><source media="(prefers-color-scheme: dark)" srcset="../assets/readme/banner-dark.svg"><img src="../assets/readme/banner-light.svg" alt="Bosun — Windows 11 파일 관리자 및 작업 공간"></picture></a>
 
 <!-- languages:start -->
 <p align="center">

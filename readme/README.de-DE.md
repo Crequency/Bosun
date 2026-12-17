@@ -1,6 +1,6 @@
 <div align="center">
 
-<a href="https://github.com/Crequency/Bosun"><img src="../assets/readme/banner.svg" alt="Bosun — Dateimanager und Arbeitsumgebung für Windows 11"></a>
+<a href="https://github.com/Crequency/Bosun"><picture><source media="(prefers-color-scheme: dark)" srcset="../assets/readme/banner-dark.svg"><img src="../assets/readme/banner-light.svg" alt="Bosun — Dateimanager und Arbeitsumgebung für Windows 11"></picture></a>
 
 <!-- languages:start -->
 <p align="center">
