@@ -3756,8 +3756,10 @@ impl FilePanel {
                     return true;
                 }
             }
+            let grid_selection_space = !self.search_open && self.view_mode == "icons"
+                && stroke.key == "space" && stroke.modifiers.shift;
             let typed = stroke.key_char.as_deref().filter(|text| {
-                !stroke.modifiers.control && !stroke.modifiers.alt && !stroke.modifiers.platform
+                !grid_selection_space && !stroke.modifiers.control && !stroke.modifiers.alt && !stroke.modifiers.platform
                     && !text.is_empty() && text.chars().all(|ch| !ch.is_control())
             });
             if self.search_open || (probe && typed.is_some()) {
@@ -3845,6 +3847,24 @@ impl FilePanel {
         }
         let extend = modifiers.shift;
         let count = self.model.row_count();
+        let grid = self.view_mode == "icons";
+        if grid && !modifiers.alt && !modifiers.platform {
+            if let Some(target) = grid_navigation_target(
+                &key, self.model.current_row(), count, self.icon_cols, self.visible_grid_rows(),
+            ) {
+                if modifiers.shift {
+                    self.model.select_range_to(target, modifiers.control);
+                } else if modifiers.control {
+                    self.model.focus_row(target);
+                } else {
+                    self.model.select_only(target);
+                }
+                self.scroll_to_model_row(target);
+                self.dirty = true;
+                cx.notify();
+                return true;
+            }
+        }
         match key.as_str() {
             "up" => self.model.move_current(-1, extend),
             "down" => self.model.move_current(1, extend),
@@ -3866,6 +3886,9 @@ impl FilePanel {
             // M2c 的约定是"Esc 是取消，不是取消选择"，清空选中是点空白的事。
             "escape" => self.dirty = true,
             "a" if modifiers.control => self.model.select_all(),
+            "space" if grid && modifiers.shift && !modifiers.control && !modifiers.alt && !modifiers.platform => {
+                self.model.add_row_to_selection(self.model.current_row().unwrap_or(0));
+            }
             "space" if modifiers.control => self.model.toggle_row(
                 self.model.current_row().unwrap_or(0),
             ),
@@ -4413,8 +4436,22 @@ pub(crate) fn file_op_status(result: &OpResult) -> String {
 }
 
 #[cfg(test)]
-mod queue_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn grid_navigation_follows_columns_and_stays_in_bounds() {
+        let next = |key, item| grid_navigation_target(key, Some(item), 11, 4, 2);
+        assert_eq!(next("right", 2), Some(3));
+        assert_eq!(next("right", 3), Some(3));
+        assert_eq!(next("left", 4), Some(4));
+        assert_eq!(next("down", 2), Some(6));
+        assert_eq!(next("down", 7), Some(10));
+        assert_eq!(next("up", 10), Some(6));
+        assert_eq!(next("pagedown", 1), Some(9));
+        assert_eq!(next("pageup", 9), Some(1));
+        assert_eq!(grid_navigation_target("down", None, 0, 4, 2), None);
+    }
 
     fn result(op_id: u64) -> OpResult {
         OpResult {
@@ -4490,6 +4527,34 @@ fn show_properties(paths: &[String]) -> Result<(), String> {
         }
     };
     bosun_win::context_menu::invoke_queried(id)
+}
+
+fn grid_navigation_target(key: &str, current: Option<usize>, count: usize, cols: usize, page: usize) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+    let cols = cols.max(1);
+    if key == "home" { return Some(0); }
+    if key == "end" { return Some(last); }
+    let current = match current {
+        Some(row) => row.min(last),
+        None => return match key {
+            "left" | "up" | "pageup" => Some(last),
+            "right" | "down" | "pagedown" => Some(0),
+            _ => None,
+        },
+    };
+    let row = current / cols;
+    let col = current % cols;
+    let last_row = last / cols;
+    let target_row = match key {
+        "left" => return Some(if col > 0 { current - 1 } else { current }),
+        "right" => return Some(if col + 1 < cols { (current + 1).min(last) } else { current }),
+        "up" => row.saturating_sub(1),
+        "down" => (row + 1).min(last_row),
+        "pageup" => row.saturating_sub(page),
+        "pagedown" => row.saturating_add(page).min(last_row),
+        _ => return None,
+    };
+    Some((target_row * cols + col).min(last))
 }
 
 fn normalize_key(raw: &str) -> String {
@@ -6505,6 +6570,7 @@ fn render_icon_cell(
     let icon = root.thumb_icon(pid, &data.spec, &data.name, data.is_dir, cx);
     let pid_key = SharedString::from(pid);
     let active_pane = root.is_active_pane(pid);
+    let keyboard_focus = active_pane && root.panel_for(pid).model.current_row() == Some(index);
     let hovered = root.panel_for(pid).hover_row == Some(index);
     let chrome = row_chrome(selected, hovered, active_pane);
     div()
@@ -6516,7 +6582,7 @@ fn render_icon_cell(
         .my(px(2.0))
         .rounded(px(6.0))
         .border_1()
-        .border_color(if selected && active_pane { gpui::rgba(0x60cdff55) } else { gpui::rgba(0) })
+        .border_color(if keyboard_focus { theme::accent() } else if selected && active_pane { gpui::rgba(0x60cdff55) } else { gpui::rgba(0) })
         .flex()
         .flex_col()
         .items_center()
@@ -6584,6 +6650,7 @@ fn render_two_column_cell(
     let icon = root.thumb_icon(pid, &data.spec, &data.name, data.is_dir, cx);
     let pid_key = SharedString::from(pid);
     let active_pane = root.is_active_pane(pid);
+    let keyboard_focus = active_pane && root.panel_for(pid).model.current_row() == Some(index);
     let hovered = root.panel_for(pid).hover_row == Some(index);
     let chrome = row_chrome(data.selected, hovered, active_pane);
     div()
@@ -6598,6 +6665,7 @@ fn render_two_column_cell(
         .gap(px(6.0))
         .px(px(8.0))
         .rounded(px(5.0))
+        .border_1().border_color(if keyboard_focus { theme::accent() } else { gpui::rgba(0) })
         .overflow_hidden()
         // 双栏格与详情行/图标格同一套光标语义：默认箭头。
         .bg(chrome.background)

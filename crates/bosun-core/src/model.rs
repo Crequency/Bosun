@@ -324,6 +324,18 @@ impl DirModel {
         self.anchor = self.current;
     }
 
+    /// Keyboard focus can move independently of selection.
+    pub fn focus_row(&mut self, row: usize) {
+        self.current = self.entry_index_at(row);
+    }
+
+    pub fn add_row_to_selection(&mut self, row: usize) {
+        if let Some(index) = self.entry_index_at(row) {
+            self.selected.insert(index);
+            self.current = Some(index);
+        }
+    }
+
     pub fn toggle_row(&mut self, row: usize) {
         let Some(index) = self.visible.get(row).copied() else {
             return;
