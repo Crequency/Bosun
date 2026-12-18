@@ -39,8 +39,8 @@ AppSupportURL={#AppUrl}/issues
 AppUpdatesURL={#AppUrl}/releases
 
 ; 运行时依赖：release 产物是**静态 CRT**（RUSTFLAGS=-C target-feature=+crt-static 构建，
-; 见 scripts\package.ps1）。因此这里不需要 VC++ 运行库，dist\Bosun 里除了 bosun.exe
-; 没有别的 DLL。哪天改回动态 CRT，就必须同时把 VC_redist.x64 加进 [Files]/[Run]。
+; 见 scripts\package.ps1）。暂存目录包含 bosun.exe、许可证、第三方声明和对应源码信息。
+; 如果改用动态 CRT，需要另行分发 VC++ 运行时。
 ; 只链系统 DLL：d3d11 / dwmapi / d3dcompiler_47 / shell32 / ole32 等，都是 Windows 自带。
 
 ; 默认按用户安装：不需要管理员权限、不弹 UAC，卸载项进 HKCU。

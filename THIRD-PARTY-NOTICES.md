@@ -21,7 +21,9 @@ licenses:
 - **WebView2**: the preview and editor surfaces are rendered by the Microsoft Edge WebView2
   Runtime, which must be installed on the user's machine. `WebView2Loader.dll` is redistributed
   under the Microsoft WebView2 SDK license.
-- Other Rust crates are declared in `Cargo.lock`; their licenses are those published on
-  crates.io (mostly MIT / Apache-2.0).
+- Binary packages include the vendored license texts under `licenses/`, along with an
+  inventory of Windows-target Cargo dependencies and their available upstream license and
+  notice files under `licenses/cargo/`. `BUILD.txt` records the corresponding source commit.
+  The WebView2 Runtime is a separately installed Windows component.
 
 If you modify or redistribute these components, follow the terms of their own licenses.

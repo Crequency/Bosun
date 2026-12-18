@@ -30,6 +30,7 @@
     dist\Bosun\                                    便携目录（zip 与安装器的共同来源）
     dist\Bosun-<version>-win64-portable.zip        便携包（解压出一个 Bosun 文件夹）
     dist\Bosun-<version>-win64-setup.exe           Inno Setup 安装器
+    dist\Bosun-<version>-win64-SHA256SUMS.txt      发行产物 SHA-256
 #>
 [CmdletBinding()]
 param(
@@ -43,6 +44,7 @@ $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $dist = Join-Path $repo 'dist'
 $payload = Join-Path $dist 'Bosun'
+if ($SkipZip -and $SkipInstaller) { throw 'Select at least one release archive or installer.' }
 $exe = Join-Path $repo 'target\release\bosun.exe'
 
 function Assert-True {
@@ -193,7 +195,7 @@ if ($SkipBuild) {
 
     Write-Host '[package] cargo build --release -j 4（限流，GPUI release 编译较重）' -ForegroundColor Cyan
     $swBuild = [System.Diagnostics.Stopwatch]::StartNew()
-    & cargo build --release -j 4
+    & cargo build --release --locked -j 4
     $buildExit = $LASTEXITCODE
     $swBuild.Stop()
     $buildSeconds = [math]::Round($swBuild.Elapsed.TotalSeconds, 1)
@@ -221,14 +223,32 @@ New-Item -ItemType Directory -Path $payload -Force | Out-Null
 Copy-Item -LiteralPath $exe -Destination (Join-Path $payload 'bosun.exe') -Force
 Assert-True (Test-Path -LiteralPath (Join-Path $payload 'bosun.exe')) 'dist\Bosun 里没有 bosun.exe'
 
-# 随包 DLL 列表：当前 release **不需要**任何第三方 DLL——windows crate 只链系统 DLL，
-# 静态 CRT 不带 vcruntime140.dll；WebView2Loader.dll 属于 M4 预览子系统，落地时加在这里。
-$runtimeDlls = @()
-foreach ($dll in $runtimeDlls) {
-    $source = Join-Path $repo $dll
-    Assert-True (Test-Path -LiteralPath $source) "随包 DLL 不存在：$source"
-    Copy-Item -LiteralPath $source -Destination $payload -Force
+# ZIP and installer consume this same, fully assembled payload.
+Copy-Item -LiteralPath (Join-Path $repo 'LICENSE'), (Join-Path $repo 'THIRD-PARTY-NOTICES.md') -Destination $payload
+$licenseRoot = Join-Path $payload 'licenses'
+$vendorLicenses = @{
+    'monaco/LICENSE' = 'web/preview/monaco/LICENSE'
+    'monaco/ThirdPartyNotices.txt' = 'web/preview/monaco/ThirdPartyNotices.txt'
+    'mpegts/LICENSE' = 'web/preview/mpegts/LICENSE'
+    'material-icons/LICENSE' = 'assets/icons/material/LICENSE'
+    'fluent-icons/LICENSE.txt' = 'assets/fonts/LICENSE-FluentSystemIcons.txt'
 }
+foreach ($entry in $vendorLicenses.GetEnumerator()) {
+    $destination = Join-Path $licenseRoot $entry.Key
+    New-Item -ItemType Directory -Path (Split-Path -Parent $destination) -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $repo $entry.Value) -Destination $destination
+}
+& (Join-Path $PSScriptRoot 'collect-cargo-notices.ps1') -Repository $repo -Destination (Join-Path $licenseRoot 'cargo')
+
+$sourceCommit = (& git -C $repo rev-parse HEAD)
+Assert-True ($LASTEXITCODE -eq 0) 'Could not determine the source commit.'
+@(
+    "Bosun $version"
+    "Source commit: $sourceCommit"
+    "Release source: https://github.com/Crequency/Bosun/tree/v$version"
+    "Build instructions: https://github.com/Crequency/Bosun/blob/v$version/docs/development.md"
+) | Set-Content -LiteralPath (Join-Path $payload 'BUILD.txt') -Encoding utf8
+
 $payloadFiles = Get-ChildItem -LiteralPath $payload -File -Force
 Write-Host ("[package] dist\Bosun：{0} 个文件，{1}" -f $payloadFiles.Count, (Format-MB ($payloadFiles | Measure-Object Length -Sum).Sum)) -ForegroundColor DarkGray
 
@@ -266,6 +286,14 @@ if (-not $SkipInstaller) {
     $setup = $expectedSetup
     Write-Host ("[package] 安装器：{0}（{1}）" -f $setup, (Format-MB (Get-Item -LiteralPath $setup).Length)) -ForegroundColor Green
 }
+
+# Hash only the artifacts produced by this invocation.
+$checksums = Join-Path $dist "Bosun-$version-win64-SHA256SUMS.txt"
+@($zip, $setup) | Where-Object { $_ } | ForEach-Object {
+    $hash = (Get-FileHash -LiteralPath $_ -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$hash  $(Split-Path -Leaf $_)"
+} | Set-Content -LiteralPath $checksums -Encoding ascii
+Write-Host "[package] SHA-256: $checksums" -ForegroundColor Green
 
 # ---------------------------------------------------------------- 6. 汇总
 $swTotal.Stop()

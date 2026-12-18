@@ -2,6 +2,7 @@
 #
 # 只被 .github/workflows/{ci,release}.yml 调用；本地开发用 rust-build.ps1 / package.ps1
 # （它们会自己探测 fxc 与 ISCC）。写给后序 step 的 GPUI_FXC_PATH 必须走 GITHUB_ENV。
+param([switch]$SkipInstaller)
 $ErrorActionPreference = 'Stop'
 
 # ---- fxc.exe（Windows SDK 的 Direct3D shader 编译器；GPUI 的 build.rs 依赖它）----
@@ -23,6 +24,7 @@ foreach ($root in $sdkRoots) {
 if (-not $fxc) { throw '找不到 Windows SDK 的 x64 fxc.exe' }
 if ($env:GITHUB_ENV) { "GPUI_FXC_PATH=$fxc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8 }
 Write-Host "GPUI_FXC_PATH=$fxc"
+if ($SkipInstaller) { return }
 
 # ---- Inno Setup 6（package.ps1 需要 ISCC.exe）----
 $pf86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')

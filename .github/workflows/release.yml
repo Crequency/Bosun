@@ -1,96 +1,117 @@
 name: release
 
-# 只由「符合版本号规则的 tag」触发：tag 必须是 v<Cargo.toml 的 [workspace.package] version>。
-# 版本不一致直接失败，不发错版本。
-#
-# 正常流程：
-#   1) main 的 push 触发 ci.yml，打包并把发行产物上传为 artifact「bosun-release」
-#   2) 在该提交上推 tag（如 v1.0.0-alpha.1）-> 本 workflow 校验版本、下载 CI 的 artifact
-#   3) softprops/action-gh-release 直接发布（非草稿）；预发布版本（带 -）标 prerelease
-#   3') 找不到该提交的成功 CI 运行（或没有产物）时，回退到本机同一条 package.ps1 路径重建
 on:
   push:
-    tags:
-      - "v*"
+    tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
   actions: read
 
 jobs:
-  release:
+  package:
+    name: Verify tagged build
     runs-on: windows-latest
     timeout-minutes: 90
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
 
-      - name: 校验 tag 与 Cargo.toml 版本
+      - name: Validate tag and version
         id: version
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $tag = '${{ github.ref_name }}'
-          if ($tag -notmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
-              throw "tag '$tag' 不符合版本号规则 v<semver>（例：v1.0.0-alpha.1）"
+          $tag = $env:RELEASE_TAG
+          if ($tag -notmatch '^v\d+\.\d+\.\d+(-[0-9A-Za-z]+(\.[0-9A-Za-z-]+)*)?$') {
+            throw "Unsupported release tag '$tag'."
           }
-          $inPackage = $false
-          $version = $null
-          foreach ($line in Get-Content -LiteralPath 'Cargo.toml') {
-              if ($line -match '^\s*\[workspace\.package\]\s*$') { $inPackage = $true; continue }
-              if ($line -match '^\s*\[') { $inPackage = $false; continue }
-              if ($inPackage -and $line -match '^\s*version\s*=\s*"([^"]+)"\s*$') { $version = $Matches[1]; break }
-          }
-          if (-not $version) { throw 'Cargo.toml 的 [workspace.package] 里找不到 version' }
-          if ($tag -ne "v$version") {
-              throw "tag '$tag' 与 Cargo.toml 的 version '$version' 不一致（应为 v$version）"
-          }
-          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Host "tag=$tag version=$version"
+          $package = (Get-Content Cargo.toml -Raw) -split '(?m)^\[workspace\.package\]\s*$', 2
+          $versionBlock = $package[1] -split '(?m)^\[', 2
+          if ($versionBlock[0] -notmatch '(?m)^\s*version\s*=\s*"([^"]+)"') { throw 'Missing workspace version.' }
+          $version = $Matches[1]
+          if ($tag -cne "v$version") { throw "Tag must match workspace version v$version." }
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          if ($LASTEXITCODE -ne 0) { throw 'Release tags must identify a commit on main.' }
+          "version=$version" >> $env:GITHUB_OUTPUT
 
-      - name: 从 CI 复用构建产物
+      - name: Try to reuse exact-commit artifacts
         id: reuse
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          "reused=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          $runId = gh run list --workflow ci.yml --commit '${{ github.sha }}' --status success --limit 1 --json databaseId --jq '.[0].databaseId'
-          if ([string]::IsNullOrWhiteSpace($runId)) {
-              Write-Host '没有找到该提交的成功 ci 运行 —— 回退到本地打包'
-              exit 0
+          $commit = git rev-parse HEAD
+          $run = gh run list --workflow ci.yml --commit $commit --branch main --event push --status success --limit 1 --json databaseId --jq '.[0].databaseId'
+          if ($LASTEXITCODE -ne 0 -or !$run) { "reused=false" >> $env:GITHUB_OUTPUT; exit 0 }
+          gh run download $run --name bosun-release --dir dist
+          if ($LASTEXITCODE -ne 0) { "reused=false" >> $env:GITHUB_OUTPUT; exit 0 }
+          try {
+            .\scripts\verify-release.ps1 -ExpectedCommit $commit
+            "reused=true" >> $env:GITHUB_OUTPUT
+          } catch {
+            Write-Warning "Ignoring unverifiable CI artifacts: $_"
+            "reused=false" >> $env:GITHUB_OUTPUT
           }
-          Write-Host "复用 ci run $runId 的 bosun-release artifact"
-          gh run download $runId --name bosun-release --dir dist
-          $files = @(Get-ChildItem dist -File | Where-Object { $_.Name -match '^Bosun-.*-win64-(portable\.zip|setup\.exe)$' })
-          if ($files.Count -eq 0) { throw "ci run $runId 的 bosun-release artifact 里没有发行产物" }
-          $files | ForEach-Object { Write-Host ('  {0} ({1:N2} MB)' -f $_.Name, ($_.Length / 1MB)) }
-          "reused=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          exit 0
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         if: steps.reuse.outputs.reused != 'true'
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: steps.reuse.outputs.reused != 'true'
-        with:
-          prefix-key: v1-release
 
-      - name: 回退：环境准备（fxc、Inno Setup）
+      - name: Build and verify when reuse is unavailable
         if: steps.reuse.outputs.reused != 'true'
         shell: pwsh
-        run: .\scripts\ci-env.ps1
+        run: |
+          $commit = git rev-parse HEAD
+          .\scripts\ci-env.ps1
+          .\scripts\package.ps1
+          .\scripts\verify-release.ps1 -ExpectedCommit $commit -SmokeInstall
 
-      - name: 回退：本地打包（release 构建 + 自检 + zip + 安装器）
-        if: steps.reuse.outputs.reused != 'true'
-        shell: pwsh
-        run: .\scripts\package.ps1
-
-      - name: 发布 GitHub Release
-        uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          draft: false
-          prerelease: ${{ contains(steps.version.outputs.version, '-') }}
-          generate_release_notes: true
-          files: |
+          name: verified-release
+          path: |
             dist/Bosun-*-win64-portable.zip
             dist/Bosun-*-win64-setup.exe
+            dist/Bosun-*-win64-SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish:
+    name: Publish verified assets
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: verified-release
+          path: dist
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.package.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft' >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists. Its published assets were left intact."
+            exit 0
+          fi
+          options=(--verify-tag --title "Bosun $VERSION")
+          if [[ "$VERSION" == *-* ]]; then options+=(--prerelease --latest=false); fi
+          notes="docs/releases/$RELEASE_TAG.md"
+          if [[ -f "$notes" ]]; then options+=(--notes-file "$notes"); else options+=(--generate-notes); fi
+          gh release create "$RELEASE_TAG" "dist/Bosun-$VERSION-win64-portable.zip" "dist/Bosun-$VERSION-win64-setup.exe" "dist/Bosun-$VERSION-win64-SHA256SUMS.txt" "${options[@]}"
