@@ -93,6 +93,17 @@ pub fn auto_scroll_step(overflow: f32) -> f32 {
 }
 
 
+/// File drops scroll inside the viewport, without needing to leave the list.
+fn drop_edge_scroll_speed(y: f32, height: f32) -> f32 {
+    if height <= 0.0 || !(0.0..height).contains(&y) {
+        return 0.0;
+    }
+    let edge = 56.0_f32.min(height * 0.4);
+    let proximity = (1.0 - y.min(height - y) / edge).max(0.0);
+    let direction = if y < height / 2.0 { -1.0 } else { 1.0 };
+    direction * AUTO_SCROLL_MAX_SPEED * proximity * proximity
+}
+
 // ---- P2 滚动系统：数值与行为逐条照 Qt SmoothScrollBar.qml ----
 
 /// 滚动参数的**运行期真值**（M5a 起从 settings 读，不再是硬编码常量）。
@@ -941,6 +952,7 @@ struct IncomingDrop {
     modifiers: drag_drop::DropModifiers,
     preference: drag_drop::DropPreference,
     native: bool,
+    position: Point<Pixels>,
 }
 
 pub(crate) fn drop_preference(settings: &bosun_core::Settings) -> drag_drop::DropPreference {
@@ -3267,10 +3279,13 @@ impl FilePanel {
         }) && self.drop_hover.as_ref().is_some_and(|hover| {
             hover.row == row && hover.destination.as_deref() == Some(target.as_ref())
         }) {
+            if let Some(drag) = &mut self.incoming_drop {
+                drag.position = position;
+            }
             return self.drop_hover.as_ref().is_some_and(|hover| hover.blocked.is_none());
         }
         let target = target.into_owned();
-        self.incoming_drop = Some(IncomingDrop { sources: sources.clone(), modifiers, preference, native });
+        self.incoming_drop = Some(IncomingDrop { sources: sources.clone(), modifiers, preference, native, position });
         let effect = sources.effect(&target, preference, modifiers);
         let hover = DropHover {
             row, blocked: sources.blocked(&target, effect), destination: Some(target), effect: Some(effect),
@@ -3281,6 +3296,36 @@ impl FilePanel {
             self.publish_drop_overlay(cx);
         }
         accepted
+    }
+
+    pub(crate) fn drop_pointer(&self) -> Option<Point<Pixels>> {
+        self.incoming_drop.as_ref().map(|drag| drag.position)
+    }
+
+    pub(crate) fn drop_autoscroll_speed(&self) -> f32 {
+        let Some(position) = self.drop_pointer().filter(|position| self.accepts_file_drop(*position)) else { return 0.0; };
+        let Some(local) = self.local_point(position) else { return 0.0; };
+        let speed = drop_edge_scroll_speed(local.y, self.list_height());
+        let offset = self.scroll_offset();
+        if (speed < 0.0 && offset <= 0.0) || (speed > 0.0 && offset >= self.max_scroll_offset()) {
+            0.0
+        } else {
+            speed
+        }
+    }
+
+    pub(crate) fn drop_autoscroll_tick(&mut self, elapsed: Duration, cx: &mut Context<RootView>) {
+        let speed = self.drop_autoscroll_speed();
+        let Some(drag) = self.incoming_drop.as_ref().filter(|_| speed != 0.0) else { return; };
+        let (sources, position, preference, modifiers, native) =
+            (drag.sources.clone(), drag.position, drag.preference, drag.modifiers, drag.native);
+        self.scroll_anim = None;
+        self.set_scroll_offset(self.scroll_offset() + speed * elapsed.as_secs_f32().min(0.05));
+        self.poke_scrollbar();
+        self.dirty = true;
+        // The pointer has not moved, but a different model row may now be under it.
+        self.update_drop_hover(&sources, position, preference, modifiers, native, cx);
+        cx.notify();
     }
 
     pub(crate) fn refresh_drop_modifiers(&mut self, cx: &mut Context<RootView>) -> bool {
@@ -4540,6 +4585,20 @@ pub(crate) fn file_op_status(result: &OpResult) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_drop_scroll_accelerates_towards_each_edge() {
+        let speed = |y| drop_edge_scroll_speed(y, 300.0);
+        assert_eq!(speed(150.0), 0.0);
+        assert_eq!(speed(56.0), 0.0);
+        assert_eq!(speed(244.0), 0.0);
+        assert_eq!(speed(-1.0), 0.0);
+        assert_eq!(speed(300.0), 0.0);
+        assert!(speed(3.0) < speed(28.0) && speed(28.0) < 0.0);
+        assert!(speed(297.0) > speed(272.0) && speed(272.0) > 0.0);
+        assert_eq!(speed(3.0), -speed(297.0));
+        assert_eq!(drop_edge_scroll_speed(20.0, 40.0), 0.0);
+    }
 
     #[test]
     fn grid_navigation_follows_columns_and_stays_in_bounds() {

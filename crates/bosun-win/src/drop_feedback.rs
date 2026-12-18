@@ -1,4 +1,8 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use crate::drag_drop::DropEffect;
 
@@ -12,10 +16,10 @@ use windows::Win32::Graphics::Gdi::{
     OUT_DEFAULT_PRECIS, PS_SOLID, Polyline, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, IsWindowVisible, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow,
-    WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
-    WindowFromPoint,
+    CreateWindowExW, DestroyWindow, IsWindowVisible, KillTimer, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowPos, ShowWindow, ULW_ALPHA,
+    UpdateLayeredWindow, WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_POPUP, WindowFromPoint,
 };
 use windows::core::{Result, w};
 
@@ -35,6 +39,7 @@ pub struct DropFeedback {
 
 pub struct DropFeedbackWindows {
     owner: HWND,
+    scroll_timer: Option<ScrollTimer>,
     target: Layer,
     caption: Layer,
 }
@@ -46,7 +51,23 @@ impl DropFeedbackWindows {
             owner,
             target: Layer::new(owner)?,
             caption: Layer::new(owner)?,
+            scroll_timer: None,
         })
+    }
+
+    pub fn on_autoscroll(&mut self, interval_ms: u32, callback: impl Fn(Duration) + 'static) {
+        self.scroll_timer = Some(ScrollTimer {
+            hwnd: self.target.hwnd,
+            interval_ms,
+            callback: Rc::new(callback),
+            active: false,
+        });
+    }
+
+    pub fn set_autoscroll(&mut self, enabled: bool) {
+        if let Some(timer) = &mut self.scroll_timer {
+            timer.set_active(enabled);
+        }
     }
 
     pub fn show(&mut self, feedback: DropFeedback) -> Result<()> {
@@ -112,6 +133,83 @@ impl DropFeedbackWindows {
             let hit = WindowFromPoint(point);
             hit == self.target.hwnd || hit == self.caption.hwnd
         }
+    }
+}
+
+// HWND timers continue to receive messages during OLE's modal drag loop, even
+// when the mouse is still. Only one timer is active for a window's current target.
+type ScrollCallback = Rc<dyn Fn(Duration)>;
+
+struct ScrollTimer {
+    hwnd: HWND,
+    interval_ms: u32,
+    callback: ScrollCallback,
+    active: bool,
+}
+
+struct ScrollTick {
+    callback: ScrollCallback,
+    previous: Instant,
+}
+
+thread_local! {
+    static SCROLL_TICKS: RefCell<HashMap<usize, ScrollTick>> = RefCell::new(HashMap::new());
+}
+
+impl ScrollTimer {
+    const ID: usize = 1;
+
+    fn set_active(&mut self, enabled: bool) {
+        if self.active == enabled {
+            return;
+        }
+        let key = self.hwnd.0 as usize;
+        if enabled {
+            self.active = unsafe {
+                SetTimer(
+                    Some(self.hwnd),
+                    Self::ID,
+                    self.interval_ms,
+                    Some(scroll_timer_proc),
+                ) != 0
+            };
+            if self.active {
+                SCROLL_TICKS.with(|ticks| {
+                    ticks.borrow_mut().insert(
+                        key,
+                        ScrollTick {
+                            callback: self.callback.clone(),
+                            previous: Instant::now(),
+                        },
+                    )
+                });
+            }
+        } else {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), Self::ID);
+            }
+            SCROLL_TICKS.with(|ticks| ticks.borrow_mut().remove(&key));
+            self.active = false;
+        }
+    }
+}
+
+impl Drop for ScrollTimer {
+    fn drop(&mut self) {
+        self.set_active(false);
+    }
+}
+
+unsafe extern "system" fn scroll_timer_proc(hwnd: HWND, _: u32, _: usize, _: u32) {
+    let tick = SCROLL_TICKS.with(|ticks| {
+        let mut ticks = ticks.borrow_mut();
+        let tick = ticks.get_mut(&(hwnd.0 as usize))?;
+        let now = Instant::now();
+        let elapsed = now - std::mem::replace(&mut tick.previous, now);
+        Some((tick.callback.clone(), elapsed))
+    });
+    if let Some((callback, elapsed)) = tick {
+        callback(elapsed);
     }
 }
 

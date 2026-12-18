@@ -2068,6 +2068,26 @@ impl RootView {
         self.hovered_file_pane.as_ref().and_then(|id| self.panes.get(id))?.native_drop_feedback(scale)
     }
 
+    fn file_drop_scroll_pane(&self) -> Option<&str> {
+        let id = self.hovered_file_pane.as_deref()?;
+        let panel = self.panes.get(id)?;
+        let position = panel.drop_pointer()?;
+        (self.file_drop_pane_at(position) == Some(id) && panel.drop_autoscroll_speed() != 0.0).then_some(id)
+    }
+
+    pub fn file_drop_can_scroll(&self) -> bool {
+        self.file_drop_scroll_pane().is_some()
+    }
+
+    pub fn file_drop_scroll_tick(&mut self, elapsed: Duration, cx: &mut Context<Self>) {
+        if let Some(id) = self.file_drop_scroll_pane().map(str::to_owned) {
+            if let Some(panel) = self.panes.get_mut(&id) {
+                panel.drop_autoscroll_tick(elapsed, cx);
+            }
+            self.ensure_scroll_ticker(&id, cx);
+        }
+    }
+
     fn move_file_drag(&mut self, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, cx: &mut Context<Self>) {
         let Some(paths) = event.dragged_item().downcast_ref::<gpui::ExternalPaths>() else { return; };
         let sources = self.file_drag_sources(paths);
@@ -2075,23 +2095,29 @@ impl RootView {
         if self.hovered_file_pane.is_none() { return; }
         if self.file_drag_keys_running { return; }
         self.file_drag_keys_running = true;
-        // OLE reports position changes separately from keyboard changes. A
-        // stationary drag only needs to update when its modifiers actually change.
-        cx.spawn(async |this, cx| loop {
-            cx.background_executor().timer(Duration::from_millis(25)).await;
-            let keep = this.update(cx, |root, cx| {
-                let keep = root.hovered_file_pane.as_ref().and_then(|id| root.panes.get_mut(id))
-                    .is_some_and(|panel| panel.refresh_drop_modifiers(cx));
-                if !keep {
-                    root.file_drag_keys_running = false;
-                    if !cx.has_active_drag() {
-                        root.clear_file_drag_hover(cx);
-                        root.end_file_drag();
+        cx.spawn(async |this, cx| {
+            let mut previous = Instant::now();
+            loop {
+                cx.background_executor().timer(Duration::from_millis(file_panel::AUTO_SCROLL_FRAME_MS)).await;
+                let now = Instant::now();
+                let elapsed = now - previous;
+                previous = now;
+                let keep = this.update(cx, |root, cx| {
+                    let keep = root.hovered_file_pane.as_ref().and_then(|id| root.panes.get_mut(id))
+                        .is_some_and(|panel| panel.refresh_drop_modifiers(cx));
+                    if keep {
+                        root.file_drop_scroll_tick(elapsed, cx);
+                    } else {
+                        root.file_drag_keys_running = false;
+                        if !cx.has_active_drag() {
+                            root.clear_file_drag_hover(cx);
+                            root.end_file_drag();
+                        }
                     }
-                }
-                keep
-            }).unwrap_or(false);
-            if !keep { break; }
+                    keep
+                }).unwrap_or(false);
+                if !keep { break; }
+            }
         }).detach();
     }
 

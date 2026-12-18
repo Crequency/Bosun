@@ -123,7 +123,7 @@ use bosun_ui::RootView;
 use std::{cell::RefCell, rc::Rc};
 
 use bosun_win::drag_drop::{self, NativeFileDrop};
-use bosun_win::drop_feedback::DropFeedbackWindows;
+use bosun_win::drop_feedback::{DropFeedback, DropFeedbackWindows};
 
 use crate::runtime::{Backdrop, RectLogical, RectPx, RuntimeState};
 
@@ -2472,6 +2472,17 @@ fn install_native_file_drop(cx: &mut AsyncApp, window: AnyWindowHandle) -> Optio
     let hwnd = cx.update_window(window, |_, window, _| hwnd_of(window)).ok()??;
     let result = (|| {
         let feedback = Rc::new(RefCell::new(DropFeedbackWindows::new(hwnd)?));
+        let scroll_overlay = Rc::downgrade(&feedback);
+        let scroll_app = cx.clone();
+        feedback.borrow_mut().on_autoscroll(bosun_ui::file_panel::AUTO_SCROLL_FRAME_MS as u32, move |elapsed| {
+            let Some(overlay) = scroll_overlay.upgrade() else { return; };
+            if let Ok((visual, can_scroll)) = run_root(&mut scroll_app.clone(), window, |root, window, cx| {
+                root.file_drop_scroll_tick(elapsed, cx);
+                (root.native_drop_feedback(window.scale_factor()), root.file_drop_can_scroll())
+            }) {
+                update_drop_feedback(&overlay, visual, can_scroll);
+            }
+        });
         let app = cx.clone();
         let overlay = feedback.clone();
         drag_drop::install_file_drop_target(hwnd, move |event| {
@@ -2496,14 +2507,20 @@ fn dispatch_file_drop(
 ) -> bool {
     if !matches!(&event, NativeFileDrop::Hover { .. }) {
         // Hide immediately on release or escape, even if GPUI is busy.
-        overlay.borrow_mut().hide();
+        update_drop_feedback(overlay, None, false);
     }
     let outcome = run_root(app, handle, |root, window, cx| {
         let accepted = root.native_file_drop(event, window, cx);
-        (accepted, root.native_drop_feedback(window.scale_factor()))
+        (accepted, root.native_drop_feedback(window.scale_factor()), root.file_drop_can_scroll())
     });
-    let Ok((accepted, visual)) = outcome else { return false; };
+    let Ok((accepted, visual, can_scroll)) = outcome else { return false; };
+    update_drop_feedback(overlay, visual, can_scroll);
+    accepted
+}
+
+fn update_drop_feedback(overlay: &RefCell<DropFeedbackWindows>, visual: Option<DropFeedback>, can_scroll: bool) {
     let mut overlay = overlay.borrow_mut();
+    overlay.set_autoscroll(can_scroll);
     if let Some(visual) = visual {
         if overlay.show(visual).is_err() {
             overlay.hide();
@@ -2511,7 +2528,6 @@ fn dispatch_file_drop(
     } else {
         overlay.hide();
     }
-    accepted
 }
 
 fn run_root<R>(
