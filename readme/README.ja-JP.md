@@ -17,7 +17,7 @@
 
 <p>Bosun は Windows 11 向けのネイティブファイルマネージャーです。名前付きワークスペースにファイル、プレビュー、検索、Git をまとめられます。</p>
 
-<p><a href="https://github.com/Crequency/Bosun/releases/tag/v1.1.0-alpha.1"><strong>Windows Alpha をダウンロード · v1.1.0-alpha.1</strong></a> · <a href="../docs/getting-started.md">インストールと検証</a> · <a href="https://github.com/Crequency/Bosun/issues/new?template=bug_report.yml">不具合を報告</a></p>
+<p><a href="https://github.com/Crequency/Bosun/releases/tag/v1.1.0"><strong>Windows 版をダウンロード · v1.1.0</strong></a> · <a href="../docs/getting-started.md">インストールと検証</a> · <a href="https://github.com/Crequency/Bosun/issues/new?template=bug_report.yml">不具合を報告</a></p>
 
 [![CI](https://github.com/Crequency/Bosun/actions/workflows/ci.yml/badge.svg)](https://github.com/Crequency/Bosun/actions/workflows/ci.yml)
 [![GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](../LICENSE)
@@ -30,7 +30,7 @@
 
 ## はじめに
 
-ポータブル ZIP を展開して `bosun.exe` を起動するか、インストーラーを実行してください。この Alpha は Windows 11 x64 向けで、アプリの表示言語は現在、簡体字中国語です。
+ポータブル ZIP を展開して `bosun.exe` を起動するか、インストーラーを実行してください。このバージョンは Windows 11 x64 向けで、アプリの表示言語は現在、簡体字中国語です。
 
 プレビューと Monaco には WebView2 Runtime、インデックス検索には Everything、Git ワークスペースには PATH 上の `git.exe` が必要です。
 

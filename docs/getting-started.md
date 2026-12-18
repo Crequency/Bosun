@@ -1,10 +1,10 @@
 # Get started with Bosun
 
-Bosun 1.1.0 Alpha targets **Windows 11 x64**. The application interface currently uses Simplified Chinese.
+Bosun 1.1.0 targets **Windows 11 x64**. The application interface currently uses Simplified Chinese.
 
-1. Open [Bosun 1.1.0 Alpha 1](https://github.com/Crequency/Bosun/releases/tag/v1.1.0-alpha.1).
-2. Run `Bosun-1.1.0-alpha.1-win64-setup.exe` for a per-user installation, or extract
-   `Bosun-1.1.0-alpha.1-win64-portable.zip` and start `Bosun\bosun.exe`. The portable ZIP skips
+1. Open [Bosun 1.1.0](https://github.com/Crequency/Bosun/releases/tag/v1.1.0).
+2. Run `Bosun-1.1.0-win64-setup.exe` for a per-user installation, or extract
+   `Bosun-1.1.0-win64-portable.zip` and start `Bosun\bosun.exe`. The portable ZIP skips
    installation and still stores user settings in `%USERPROFILE%\.bosun`.
 3. Open a folder, split the view from its toolbar and use the workspace control beside the Bosun
    logo to save layouts. Use `Ctrl+E` for global search and `Ctrl+Shift+P` for commands.
@@ -21,14 +21,14 @@ or use the `everything://` prefix to search subdirectories when Everything is av
 
 ## Verify or remove a download
 
-The first alpha binaries are unsigned. Compare the download with the SHA-256 manifest attached
+Release binaries are unsigned. Compare the download with the SHA-256 manifest attached
 to the same release before running it. In PowerShell, use `Get-FileHash -Algorithm SHA256 <download>`.
 A checksum checks the downloaded bytes against the published manifest.
 
 Use **Settings → Apps → Installed apps** to uninstall an installed copy, or remove the extracted
 folder for a portable copy. Settings and workspaces remain in `%USERPROFILE%\.bosun` separately.
-The Rust alpha and legacy Qt versions use different settings layouts. Keep a backup before
-replacing an existing installation, and use the portable build to evaluate the alpha alongside it.
+The Rust and legacy Qt versions use different settings layouts. Keep a backup before
+replacing an existing installation, and use the portable build to evaluate the new version alongside it.
 
-For known limits or feedback, read the [alpha release notes](releases/v1.1.0-alpha.1.md) or
+For known limits or feedback, read the [release notes](releases/v1.1.0.md) or
 [open a bug report](https://github.com/Crequency/Bosun/issues/new?template=bug_report.yml).

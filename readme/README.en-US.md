@@ -17,7 +17,7 @@
 
 <p>Bosun is a native file manager for Windows 11. Organize files, previews, search and Git in named workspaces.</p>
 
-<p><a href="https://github.com/Crequency/Bosun/releases/tag/v1.1.0-alpha.1"><strong>Download Windows Alpha · v1.1.0-alpha.1</strong></a> · <a href="../docs/getting-started.md">Installation and verification</a> · <a href="https://github.com/Crequency/Bosun/issues/new?template=bug_report.yml">Report a bug</a></p>
+<p><a href="https://github.com/Crequency/Bosun/releases/tag/v1.1.0"><strong>Download for Windows · v1.1.0</strong></a> · <a href="../docs/getting-started.md">Installation and verification</a> · <a href="https://github.com/Crequency/Bosun/issues/new?template=bug_report.yml">Report a bug</a></p>
 
 [![CI](https://github.com/Crequency/Bosun/actions/workflows/ci.yml/badge.svg)](https://github.com/Crequency/Bosun/actions/workflows/ci.yml)
 [![GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](../LICENSE)
@@ -30,7 +30,7 @@
 
 ## Get started
 
-Extract the portable ZIP and run `bosun.exe`, or run the installer. This alpha targets Windows 11 x64 and the app interface is currently in Simplified Chinese.
+Extract the portable ZIP and run `bosun.exe`, or run the installer. This release targets Windows 11 x64 and the app interface is currently in Simplified Chinese.
 
 Previews and Monaco need WebView2 Runtime. Indexed search uses Everything, and the Git workspace needs `git.exe` on PATH.
 

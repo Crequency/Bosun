@@ -17,7 +17,7 @@
 
 <p>Bosun — нативный файловый менеджер для Windows 11. Именованные рабочие пространства объединяют файлы, предпросмотр, поиск и Git.</p>
 
-<p><a href="https://github.com/Crequency/Bosun/releases/tag/v1.1.0-alpha.1"><strong>Скачать альфа-версию для Windows · v1.1.0-alpha.1</strong></a> · <a href="../docs/getting-started.md">Установка и проверка</a> · <a href="https://github.com/Crequency/Bosun/issues/new?template=bug_report.yml">Сообщить об ошибке</a></p>
+<p><a href="https://github.com/Crequency/Bosun/releases/tag/v1.1.0"><strong>Скачать для Windows · v1.1.0</strong></a> · <a href="../docs/getting-started.md">Установка и проверка</a> · <a href="https://github.com/Crequency/Bosun/issues/new?template=bug_report.yml">Сообщить об ошибке</a></p>
 
 [![CI](https://github.com/Crequency/Bosun/actions/workflows/ci.yml/badge.svg)](https://github.com/Crequency/Bosun/actions/workflows/ci.yml)
 [![GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](../LICENSE)
@@ -30,7 +30,7 @@
 
 ## Начало работы
 
-Распакуйте портативный ZIP и запустите `bosun.exe` или воспользуйтесь установщиком. Альфа предназначена для Windows 11 x64, а интерфейс пока доступен на упрощённом китайском.
+Распакуйте портативный ZIP и запустите `bosun.exe` или воспользуйтесь установщиком. Версия предназначена для Windows 11 x64, а интерфейс пока доступен на упрощённом китайском.
 
 Для предпросмотра и Monaco нужна среда WebView2 Runtime, для индексированного поиска — Everything, а для Git — `git.exe` в PATH.
 

@@ -17,7 +17,7 @@
 
 <p>Bosun은 Windows 11용 네이티브 파일 관리자입니다. 이름이 있는 작업 공간에서 파일, 미리 보기, 검색, Git을 관리할 수 있습니다.</p>
 
-<p><a href="https://github.com/Crequency/Bosun/releases/tag/v1.1.0-alpha.1"><strong>Windows Alpha 다운로드 · v1.1.0-alpha.1</strong></a> · <a href="../docs/getting-started.md">설치 및 검증</a> · <a href="https://github.com/Crequency/Bosun/issues/new?template=bug_report.yml">버그 신고</a></p>
+<p><a href="https://github.com/Crequency/Bosun/releases/tag/v1.1.0"><strong>Windows 다운로드 · v1.1.0</strong></a> · <a href="../docs/getting-started.md">설치 및 검증</a> · <a href="https://github.com/Crequency/Bosun/issues/new?template=bug_report.yml">버그 신고</a></p>
 
 [![CI](https://github.com/Crequency/Bosun/actions/workflows/ci.yml/badge.svg)](https://github.com/Crequency/Bosun/actions/workflows/ci.yml)
 [![GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](../LICENSE)
@@ -30,7 +30,7 @@
 
 ## 시작하기
 
-포터블 ZIP을 풀고 `bosun.exe`를 실행하거나 설치 프로그램을 실행하세요. 이 알파는 Windows 11 x64용이며 앱 인터페이스는 현재 중국어 간체입니다.
+포터블 ZIP을 풀고 `bosun.exe`를 실행하거나 설치 프로그램을 실행하세요. 이 버전은 Windows 11 x64용이며 앱 인터페이스는 현재 중국어 간체입니다.
 
 미리 보기와 Monaco에는 WebView2 Runtime, 인덱스 검색에는 Everything, Git 작업 공간에는 PATH의 `git.exe`가 필요합니다.
 
