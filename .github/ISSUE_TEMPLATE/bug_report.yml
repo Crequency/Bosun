@@ -11,21 +11,16 @@ body:
     id: version
     attributes:
       label: Bosun version
-      description: Shown in the window title or in the executable's file properties.
+      description: Shown in the About screen or in the executable's file properties.
       placeholder: "1.0.0-alpha.1"
     validations:
       required: true
-  - type: dropdown
+  - type: input
     id: windows
     attributes:
-      label: Windows version
-      options:
-        - Windows 11 26H1
-        - Windows 11 24H2
-        - Windows 11 23H2
-        - Windows 11 22H2
-        - Windows 10 (unsupported, best effort)
-        - Other (describe below)
+      label: Windows version and build
+      description: Run winver to find the version and OS build.
+      placeholder: "Windows 11 25H2, OS build 26200.x"
     validations:
       required: true
   - type: input

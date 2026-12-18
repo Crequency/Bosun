@@ -1,0 +1,14 @@
+# Bosun documentation
+
+- [Install and start using Bosun](getting-started.md)
+- [Build, test and package the current Rust app](development.md)
+- [Release notes for the first Rust alpha](releases/v1.0.0-alpha.1.md)
+- [Architecture decisions](adr/README.md)
+- [Rust and GPUI migration](adr/0014-rust-gpui-rewrite.md)
+- [Workspace layout](adr/0015-vscode-shell-layout.md)
+- [Windows workflow validation](notes-windows-workflows.md)
+- [Contributing](../CONTRIBUTING.md) and [security reporting](../SECURITY.md)
+
+The [Qt setup guide](dev-setup.md), [Qt packaging notes](packaging.md) and
+[historical handoff](handoff.md) describe the earlier C++/QML line. The
+[legacy Qt release](https://github.com/Crequency/Bosun/releases/tag/v0.3.1) remains available.
