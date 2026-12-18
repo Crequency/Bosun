@@ -12,7 +12,7 @@ members = [
 
 [workspace.package]
 # 发布版本号唯一来源：package.ps1 / CI release 都从这里读，build.rs 把它写进 exe 的版本资源。
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 # 另见根目录 LICENSE 与 README 的 License 段（含商业授权的说明）。
 license = "GPL-3.0-or-later"

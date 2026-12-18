@@ -2,6 +2,7 @@
 
 - [Install and start using Bosun](getting-started.md)
 - [Build, test and package the current Rust app](development.md)
+- [Release notes for Bosun 1.1.1](releases/v1.1.1.md)
 - [Release notes for Bosun 1.1.0](releases/v1.1.0.md)
 - [Release notes for Bosun 1.1.0 Alpha 1](releases/v1.1.0-alpha.1.md)
 - [Release notes for the first Rust alpha (1.0.0 Alpha 1)](releases/v1.0.0-alpha.1.md)
