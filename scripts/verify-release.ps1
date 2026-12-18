@@ -60,6 +60,8 @@ if ($SmokeInstall) {
         $registration = Join-Path $root "Microsoft\Windows\CurrentVersion\Uninstall\$appid"
         if (Test-Path -LiteralPath $registration) { throw 'Run the installer smoke test on a machine without an existing Bosun installation.' }
     }
+    $startMenuLink = Join-Path ([Environment]::GetFolderPath('Programs')) 'Bosun.lnk'
+    if (Test-Path -LiteralPath $startMenuLink) { throw 'The smoke test requires a clean Start menu.' }
     $scratch = Join-Path 'D:\Temp\Bosun-Test' "release-$([guid]::NewGuid().ToString('N'))"
     New-Item -ItemType Directory -Path $scratch -Force | Out-Null
     $install = Join-Path $scratch 'installed'
@@ -95,9 +97,10 @@ if ($SmokeInstall) {
         $selfTest = @('--self-test', '--skip-clipboard-test', '--path', $profile)
         Invoke-CheckedProcess (Join-Path $portable 'Bosun\bosun.exe') $selfTest -ShowSelfTest
         Invoke-CheckedProcess $verified[$archives[1]] @(
-            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', '/NOICONS',
+            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER',
             "/DIR=$install", "/LOG=$scratch\installer.log"
         )
+        if (!(Test-Path -LiteralPath $startMenuLink -PathType Leaf)) { throw 'Setup did not create its default Start menu shortcut.' }
         foreach ($item in $contents) {
             if (!(Test-Path -LiteralPath (Join-Path $install $item) -PathType Leaf)) { throw "Installer omitted $item." }
         }
@@ -108,6 +111,7 @@ if ($SmokeInstall) {
         }
     }
     if (Test-Path -LiteralPath (Join-Path $install 'bosun.exe')) { throw 'Uninstall left the executable behind.' }
+    if (Test-Path -LiteralPath $startMenuLink) { throw 'Uninstall left the Start menu shortcut behind.' }
     Write-Host 'Portable and installed executables passed smoke checks.'
 }
 

@@ -99,10 +99,19 @@ Name: "chinesesimplified"; MessagesFile: "{#ChineseIsl}"
 #endif
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+[CustomMessages]
+english.CreateStartMenuShortcut=Create a &Start menu shortcut
+#ifdef ChineseIsl
+chinesesimplified.CreateStartMenuShortcut=创建开始菜单快捷方式(&S)
+#endif
+
 [Tasks]
+Name: "startmenuicon"; Description: "{cm:CreateStartMenuShortcut}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [InstallDelete]
+; Remove a shortcut left by an older installation if the user opts out on upgrade.
+Type: files; Name: "{autoprograms}\{#AppName}.lnk"; Tasks: not startmenuicon
 ; 只清 Qt 线留下的部署目录：从 v0.3.x 升级上来时它们会和新产物混在一起（旧 Qt 插件
 ; 被加载器优先选中，表现成"装完就坏"）。这些目录都是安装器自己部署的，不含用户数据。
 Type: filesandordirs; Name: "{app}\platforms"
@@ -121,7 +130,7 @@ Type: filesandordirs; Name: "{app}\platforminputcontexts"
 Source: "{#SourcePath}..\dist\Bosun\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: startmenuicon
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
 
 [Run]

@@ -10,6 +10,8 @@
 
 // 探针 state 的 `json!` 快照字段很多，默认 128 层展开不够（M3a 加了 layoutSummary）。
 #![recursion_limit = "256"]
+// Explorer and Setup must launch Release without creating a console.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod args;
 mod bridge;
