@@ -96,6 +96,16 @@ fn main() -> ExitCode {
     );
 
     let runtime = Arc::new(runtime::RuntimeState::new(&args, data_dir.clone()));
+    let updates_allowed = !cfg!(debug_assertions)
+        && cfg!(target_arch = "x86_64")
+        && args.data_dir.is_none()
+        && args.debug_pipe.is_none()
+        && args.session_dir.is_none()
+        && std::env::current_exe().is_ok_and(|exe| {
+            !exe.ancestors().any(|path| {
+                path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("target"))
+            })
+        });
     let (command_tx, command_rx) = unbounded::<bridge::UiCommand>();
     let pipe_name = args.debug_pipe.clone();
 
@@ -119,6 +129,7 @@ fn main() -> ExitCode {
                         root_settings.clone(),
                         Some(root_settings_file.clone()),
                         restored,
+                        updates_allowed,
                         cx,
                     )
                 })

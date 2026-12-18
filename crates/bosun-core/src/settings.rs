@@ -23,7 +23,7 @@ pub type SettingsValue = serde_json::Value;
 pub const DEFAULT_SEARCH_LIMIT: u32 = 200;
 pub const MAX_SEARCH_LIMIT: u32 = 2000;
 
-/// 7 个分类（Qt `SettingsWindow.qml` 的 pages）。左栏顺序就是这里的顺序。
+/// 设置分类。左栏顺序由设置窗口决定。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingPage {
     Appearance,
@@ -32,18 +32,20 @@ pub enum SettingPage {
     Sidebar,
     Files,
     Search,
+    Updates,
     Advanced,
 }
 
 impl SettingPage {
     /// 左栏从上到下的顺序。设置窗口与探针的 `settingsPage` 都按它枚举。
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Appearance,
         Self::View,
         Self::Scroll,
         Self::Sidebar,
         Self::Files,
         Self::Search,
+        Self::Updates,
         Self::Advanced,
     ];
 
@@ -56,6 +58,7 @@ impl SettingPage {
             Self::Sidebar => "sidebar",
             Self::Files => "files",
             Self::Search => "search",
+            Self::Updates => "updates",
             Self::Advanced => "advanced",
         }
     }
@@ -68,6 +71,7 @@ impl SettingPage {
             Self::Sidebar => "侧栏",
             Self::Files => "文件操作",
             Self::Search => "搜索",
+            Self::Updates => "更新",
             Self::Advanced => "高级",
         }
     }
@@ -80,6 +84,7 @@ impl SettingPage {
             Self::Sidebar => "侧栏宽度与目录树行为",
             Self::Files => "删除与确认",
             Self::Search => "Everything 全局与目录搜索",
+            Self::Updates => "版本通道与检查频率",
             Self::Advanced => "管理和重置设置",
         }
     }
@@ -93,6 +98,7 @@ impl SettingPage {
             "sidebar" | "preview" | "侧栏" | "侧栏与预览" => Some(Self::Sidebar),
             "files" | "文件操作" => Some(Self::Files),
             "search" | "搜索" => Some(Self::Search),
+            "updates" | "更新" => Some(Self::Updates),
             "advanced" | "高级" => Some(Self::Advanced),
             _ => None,
         }
@@ -277,8 +283,11 @@ const SETTING_MICA_PANEL_OPACITY_OFFSET: SettingDef = SettingDef {
     risk_when_off: "",
 };
 
+pub const UPDATE_AUTO: &str = "updates.autoCheck";
+pub const UPDATE_CHANNEL: &str = "updates.channel";
+
 /// 设置定义表（顺序即写入顺序，与旧线 `definitions()` 一致）。
-pub const SETTING_DEFS: [SettingDef; 55] = [
+pub const SETTING_DEFS: [SettingDef; 57] = [
     SettingDef {
         key: "appearance.theme",
         page: SettingPage::Appearance,
@@ -693,6 +702,27 @@ pub const SETTING_DEFS: [SettingDef; 55] = [
         risk_when_off: "",
     },
     SettingDef {
+        key: UPDATE_AUTO,
+        page: SettingPage::Updates,
+        label: "自动检查更新",
+        hint: "发行版在后台检查；也可在「关于 Bosun」手动检查。",
+        kind: SettingKind::Bool,
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: UPDATE_CHANNEL,
+        page: SettingPage::Updates,
+        label: "更新通道",
+        hint: "切回稳定通道不会降级，Bosun 会等待更新的稳定版本。",
+        kind: SettingKind::Choice {
+            options: &["stable", "preview"],
+            labels: &["稳定版", "预览版"],
+        },
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
         key: "advanced.crashHelper",
         page: SettingPage::Advanced,
         label: "崩溃看门狗",
@@ -861,6 +891,8 @@ impl Settings {
             ("search.resultLimit", DEFAULT_SEARCH_LIMIT.into()),
             ("advanced.logRetentionDays", 7.into()),
             ("advanced.crashHelper", true.into()),
+            (UPDATE_AUTO, true.into()),
+            (UPDATE_CHANNEL, "stable".into()),
             (ADDRESS_NAVIGATE, ADDRESS_DEFAULTS[0].into()),
             (ADDRESS_OPEN, ADDRESS_DEFAULTS[1].into()),
             (ADDRESS_PREVIEW, ADDRESS_DEFAULTS[2].into()),

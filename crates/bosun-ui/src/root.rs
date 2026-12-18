@@ -111,6 +111,7 @@ pub struct RootView {
     settings_file: Option<PathBuf>,
     /// 上一次写进去的内容：内容没变就不重复写（滚动/选中每 150ms 会走一次落盘）。
     settings_saved: Settings,
+    pub(crate) updates: crate::updates::Updates,
     /// 独立设置窗口。
     settings_window: Option<gpui::WindowHandle<crate::settings_window::SettingsWindow>>,
     settings_page: SettingPage,
@@ -229,6 +230,7 @@ impl RootView {
         settings: Settings,
         settings_file: Option<PathBuf>,
         session_restored: bool,
+        updates_allowed: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut session = session.normalized();
@@ -361,6 +363,7 @@ impl RootView {
             git_workspace: crate::git_workspace::Workspace::new(cx),
             recycle: crate::recycle_view::RecycleState::new(),
             settings_saved: settings.clone(),
+            updates: crate::updates::Updates::new(updates_allowed),
             settings,
             settings_file,
             settings_window: None,
@@ -3360,6 +3363,11 @@ impl RootView {
                 self.set_tree_option(true, self.settings.bool_value(key), cx);
             }
             "search.resultLimit" => self.apply_search_limit(),
+            bosun_core::settings::UPDATE_CHANNEL => {
+                self.updates.result = None;
+                self.schedule_update_check(cx);
+            }
+            bosun_core::settings::UPDATE_AUTO => self.schedule_update_check(cx),
             bosun_core::settings::MOTION_PACE => self.apply_panel_settings(cx),
             key if key.starts_with("appearance.") || matches!(key,
                 bosun_core::settings::ITEM_MENU_PINS | bosun_core::settings::BACKGROUND_MENU_PINS
@@ -3378,6 +3386,8 @@ impl RootView {
     /// 恢复默认：各项回默认值，所有生效点重新套一遍，并立刻落盘。
     pub fn reset_settings(&mut self, cx: &mut Context<Self>) {
         self.settings.reset_to_defaults();
+        self.updates.result = None;
+        self.schedule_update_check(cx);
         theme::set_dark(theme::resolve_dark(self.theme_override(), cx.window_appearance()));
         cx.refresh_windows();
         self.apply_panel_settings(cx);
@@ -3504,6 +3514,10 @@ impl RootView {
             "settingsOpen": self.settings_open(),
             "effectiveTheme": if theme::is_dark() { "dark" } else { "light" },
             "settingsPage": self.settings_page.key(),
+            "updates": {
+                "available": self.updates.available(),
+                "checking": self.updates.checking,
+            },
             "settingsPages": SettingPage::ALL
                 .iter()
                 .map(|page| json!({
@@ -5579,6 +5593,7 @@ impl Render for RootView {
         // 首帧给列表焦点：否则全局快捷键没有派发起点（见 RootView::focus_initialized）。
         if !self.focus_initialized {
             self.focus_initialized = true;
+            self.schedule_update_check(cx);
             cx.observe_window_activation(window, |root, window, cx| {
                 if !window.is_window_active() && !root.file_menu_is_active() {
                     root.dismiss_file_menu(cx);

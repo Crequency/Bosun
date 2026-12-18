@@ -21,12 +21,13 @@ use crate::root::RootView;
 use crate::{icon_font, theme};
 
 const COLUMN_WIDTH: f32 = 194.0;
-const PAGES: [SettingPage; 6] = [
+const PAGES: [SettingPage; 7] = [
     SettingPage::Appearance,
     SettingPage::View,
     SettingPage::Sidebar,
     SettingPage::Files,
     SettingPage::Search,
+    SettingPage::Updates,
     SettingPage::Advanced,
 ];
 
@@ -793,6 +794,7 @@ fn page_column(current: SettingPage, material: bool, cx: &mut Context<SettingsWi
             SettingPage::Sidebar => "panel-right",
             SettingPage::Files => "folder",
             SettingPage::Search => "search",
+            SettingPage::Updates => "refresh",
             SettingPage::Advanced => "settings",
         };
         row = row.child(icon_font::icon(

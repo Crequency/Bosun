@@ -41,6 +41,7 @@ jobs:
           "version=$version" >> $env:GITHUB_OUTPUT
 
       - name: Try to reuse exact-commit artifacts
+        if: vars.BOSUN_UPDATE_METADATA_URL == '' && vars.BOSUN_UPDATE_ROOT_JSON == ''
         id: reuse
         shell: pwsh
         env:
@@ -69,8 +70,20 @@ jobs:
       - name: Build and verify when reuse is unavailable
         if: steps.reuse.outputs.reused != 'true'
         shell: pwsh
+        env:
+          BOSUN_UPDATE_METADATA_URL: ${{ vars.BOSUN_UPDATE_METADATA_URL }}
+          BOSUN_UPDATE_ROOT_JSON: ${{ vars.BOSUN_UPDATE_ROOT_JSON }}
         run: |
           $commit = git rev-parse HEAD
+          $hasUpdateUrl = -not [string]::IsNullOrWhiteSpace($env:BOSUN_UPDATE_METADATA_URL)
+          $hasUpdateRoot = -not [string]::IsNullOrWhiteSpace($env:BOSUN_UPDATE_ROOT_JSON)
+          if ($hasUpdateUrl -ne $hasUpdateRoot) {
+            throw 'Set BOSUN_UPDATE_METADATA_URL and BOSUN_UPDATE_ROOT_JSON together.'
+          }
+          if ($hasUpdateRoot) {
+            $env:BOSUN_UPDATE_ROOT = Join-Path $env:RUNNER_TEMP 'bosun-update-root.json'
+            [IO.File]::WriteAllText($env:BOSUN_UPDATE_ROOT, $env:BOSUN_UPDATE_ROOT_JSON)
+          }
           .\scripts\ci-env.ps1
           .\scripts\package.ps1
           .\scripts\verify-release.ps1 -ExpectedCommit $commit -SmokeInstall

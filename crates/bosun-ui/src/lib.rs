@@ -31,6 +31,7 @@ pub mod this_pc_view;
 pub mod titlebar;
 mod workspaces;
 mod window_page;
+mod updates;
 mod motion;
 
 pub use file_panel::{FilePanel, PanelInit, PanelMetrics};

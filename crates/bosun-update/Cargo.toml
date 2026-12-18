@@ -1,0 +1,22 @@
+[package]
+name = "bosun-update"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Bosun signed update discovery"
+publish = false
+
+[dependencies]
+async-trait = "0.1"
+futures.workspace = true
+hex = "0.4"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "system-proxy"] }
+semver = { version = "1", features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "time", "net"] }
+tough = "0.24.1"
+winreg = "0.56"

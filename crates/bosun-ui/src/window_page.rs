@@ -56,7 +56,7 @@ pub(crate) fn render(
     cx: &mut Context<RootView>,
 ) -> AnyElement {
     let body = match page {
-        WindowPage::About => about(cx),
+        WindowPage::About => about(root, cx),
         WindowPage::WorkspaceAppearance { index, draft } => {
             editor(root.workspace_label(index), draft, cx)
         }
@@ -92,7 +92,7 @@ pub(crate) fn render(
         .into_any_element()
 }
 
-fn about(cx: &mut Context<RootView>) -> AnyElement {
+fn about(root: &RootView, cx: &mut Context<RootView>) -> AnyElement {
     div()
         .id("about-bosun")
         .flex_1()
@@ -156,8 +156,54 @@ fn about(cx: &mut Context<RootView>) -> AnyElement {
                                     cx.open_url("https://github.com/Crequency/Bosun/issues")
                                 })),
                         ),
-                ),
+                )
+                .child(update_card(root, cx)),
         )
+        .into_any_element()
+}
+
+fn update_card(root: &RootView, cx: &mut Context<RootView>) -> AnyElement {
+    use bosun_update::{Channel, Outcome};
+
+    let channel = match root.update_channel() {
+        Channel::Stable => "稳定通道",
+        Channel::Preview => "预览通道",
+    };
+    let updates = &root.updates;
+    let mut notes = bosun_update::RELEASES_URL.to_owned();
+    let mut summary = None;
+    let status = if !updates.allowed {
+        "开发或隔离实例不检查线上更新。".into()
+    } else if !updates.available() {
+        "此构建未配置可信更新源。".into()
+    } else if updates.checking {
+        "正在检查并验证更新…".into()
+    } else {
+        match &updates.result {
+            None => "尚未检查更新。".into(),
+            Some(Ok(Outcome::Current)) => "当前已是此通道的最新版本。".into(),
+            Some(Ok(Outcome::Incompatible)) => "有新版，但与当前 Windows 或检查协议不兼容。".into(),
+            Some(Ok(Outcome::Available(release))) => {
+                notes = release.notes_url();
+                summary = release.summary.clone();
+                format!("已确认 Bosun {} · 安装包 {:.1} MiB", release.version, release.setup_bytes as f64 / 1_048_576.)
+            }
+            Some(Err(error)) => format!("检查失败：{error}"),
+        }
+    };
+    let actions = div().flex().justify_center().gap(px(8.))
+        .children((updates.available() && !updates.checking).then(|| {
+            button("about-check-updates", "检查更新").bg(theme::settings_card())
+                .on_click(cx.listener(|root, _, _, cx| root.check_for_updates(false, cx)))
+        }))
+        .child(button("about-release-notes", "GitHub 发布页").bg(theme::settings_card())
+            .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&notes))));
+    div().id("about-updates").w_full().pt(px(10.)).flex().flex_col().gap(px(6.))
+        .border_t_1().border_color(theme::divider()).text_size(px(13.))
+        .child(format!("更新 · {channel}"))
+        .child(div().text_color(theme::text_secondary()).child(status))
+        .children(summary.map(|text| div().text_color(theme::text_secondary()).child(text)))
+        .child(actions)
         .into_any_element()
 }
 

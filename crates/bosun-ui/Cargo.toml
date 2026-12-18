@@ -16,6 +16,7 @@ futures = { workspace = true }
 # 两个 image 版本会得到不兼容的 Frame 类型。
 image = { workspace = true }
 bosun-core = { workspace = true }
+bosun-update = { workspace = true }
 # Win32 包装只经 bosun-win 暴露：图标/缩略图到这里是普通 RGBA 位图，没有句柄。
 bosun-win = { workspace = true }
 # M4 spike：右侧栏的 WebView2 预览面（真实 HWND，不是 GPUI 元素）。
