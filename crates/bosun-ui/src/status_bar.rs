@@ -36,17 +36,17 @@ pub enum ToastKind {
 impl ToastKind {
     pub fn color(self) -> Rgba {
         match self {
-            ToastKind::Success => gpui::rgb(0x6fcf97),
-            ToastKind::Error => gpui::rgb(0xe06c75),
+            ToastKind::Success => gpui::rgb(if theme::is_dark() { 0x6fcf97 } else { 0x236641 }),
+            ToastKind::Error => gpui::rgb(if theme::is_dark() { 0xe06c75 } else { 0xaa291f }),
         }
     }
 
-    /// toast 底色：把语气色压到很暗的一档，做成不透明的药丸。
+    /// toast 底色：配合深浅主题的语气色，做成不透明的药丸。
     /// 不能直接用半透明语气色：toast 浮在 Mica 半透明面板上，0.09 alpha 会看不清边界。
     fn background(self) -> Rgba {
         match self {
-            ToastKind::Success => gpui::rgb(0x1f2b22),
-            ToastKind::Error => gpui::rgb(0x2b1f20),
+            ToastKind::Success => gpui::rgb(if theme::is_dark() { 0x1f2b22 } else { 0xe3f2e8 }),
+            ToastKind::Error => gpui::rgb(if theme::is_dark() { 0x2b1f20 } else { 0xfbeae9 }),
         }
     }
 

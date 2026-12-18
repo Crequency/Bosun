@@ -2978,6 +2978,7 @@ impl RootView {
         if switching {
             self.remember_workspace_folder_views();
             self.restore_workspace(creating, window.scale_factor(), cx);
+            self.sync_theme(window, cx);
         }
         Ok(())
     }

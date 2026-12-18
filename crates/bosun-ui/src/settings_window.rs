@@ -868,14 +868,14 @@ fn footer_button(id: &'static str, label: &'static str, strength: f32) -> gpui::
         })
         .text_size(px(12.0))
         .text_color(if primary {
-            theme::sidebar_background(false)
+            theme::on_accent()
         } else {
             theme::text_primary()
         })
         .cursor_pointer()
         .hover(move |style| {
             style.bg(if primary {
-                gpui::rgb(0x88dbff)
+                theme::accent_hover()
             } else {
                 theme::row_hover_background()
             })

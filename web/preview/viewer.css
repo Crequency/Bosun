@@ -7,6 +7,10 @@
   --muted: #b8b8bf;
   --text: #f4f4f7;
   --accent: #70cefa;
+  --accent-hover: #a3e2ff;
+  --on-accent: #10202a;
+  --control: #ffffff0a;
+  --control-hover: #ffffff1c;
 }
 
 * { box-sizing: border-box; }
@@ -46,7 +50,7 @@ footer {
 #actions { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 5px; }
 button {
   color: inherit;
-  background: #ffffff0a;
+  background: var(--control);
   border: 1px solid var(--line);
   border-radius: 5px;
   min-height: 26px;
@@ -54,11 +58,11 @@ button {
   font: inherit;
   cursor: pointer;
 }
-button:hover:not(:disabled) { background: #ffffff1c; }
+button:hover:not(:disabled) { background: var(--control-hover); }
 button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 button:disabled { opacity: .45; cursor: default; }
-button.primary { color: #10202a; background: var(--accent); }
-button.primary:hover:not(:disabled) { background: #a3e2ff; }
+button.primary { color: var(--on-accent); background: var(--accent); }
+button.primary:hover:not(:disabled) { background: var(--accent-hover); }
 
 main {
   flex: 1;
@@ -92,9 +96,7 @@ main.centered { display: grid; place-items: safe center; }
 .media { object-fit: contain; }
 .pdf-page { box-shadow: 0 3px 24px #0005; }
 @media (prefers-color-scheme: light) {
-  :root { color-scheme: light; --surface: #f3f3f5; --stage: #fafafa; --line: #0002; --muted: #56565e; --text: #24242a; --accent: #80cdf4; }
-  button { background: #00000008; }
-  button:hover:not(:disabled) { background: #00000014; }
+  :root { color-scheme: light; --surface: #f3f3f5; --stage: #fafafa; --line: #0002; --muted: #56565e; --text: #24242a; --accent: #005e9c; --accent-hover: #075384; --on-accent: #ffffff; --control: #00000008; --control-hover: #00000014; }
 }
 
 select {

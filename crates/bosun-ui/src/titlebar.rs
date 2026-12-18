@@ -134,7 +134,7 @@ fn search_launcher(width: f32, cx: &mut Context<RootView>) -> AnyElement {
         .items_center()
         .gap(px(9.))
         .rounded(px(6.))
-        .bg(gpui::rgba(0xffffff0c))
+        .bg(theme::header_control_background())
         .border_1()
         .border_color(theme::divider())
         .cursor_pointer()

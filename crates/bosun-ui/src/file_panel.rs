@@ -5706,7 +5706,7 @@ fn render_tab_bar(root: &mut RootView, pid: &str, window: &Window, cx: &mut Cont
                 .text_color(if active_tab { theme::text_primary() } else { theme::text_secondary() })
                 .cursor_pointer()
                 .hover(move |style| style.bg(if active_tab {
-                    gpui::rgb(0x363636)
+                    theme::row_selected_inactive()
                 } else {
                     theme::row_hover_background()
                 }))
@@ -6069,7 +6069,7 @@ fn file_op_overlay(
         .w_full()
         .flex()
         .flex_col()
-        .bg(gpui::rgb(0x292929))
+        .bg(theme::palette_card())
         // 顶部 1px 分隔线就是"浮层与列表的分界"，比整圈边框更贴近系统进度条观感。
         .child(div().h(px(1.0)).w_full().bg(theme::divider()))
         .child(
@@ -6183,7 +6183,7 @@ fn rename_overlay(
                 .px(px(20.0))
                 .py(px(18.0))
                 .rounded(px(9.0))
-                .bg(gpui::rgb(0x292929))
+                .bg(theme::palette_card())
                 .border_1()
                 .border_color(theme::input_border())
                 .child(
@@ -6228,8 +6228,8 @@ fn rename_overlay(
                                 .justify_center()
                                 .rounded(px(5.0))
                                 .cursor_pointer()
-                                .bg(gpui::rgb(0x343434))
-                                .hover(|style| style.bg(gpui::rgb(0x414141)))
+                                .bg(theme::settings_card())
+                                .hover(|style| style.bg(theme::row_selected_inactive()))
                                 .border_1()
                                 .border_color(theme::divider())
                                 .text_size(px(12.0))
@@ -6253,11 +6253,10 @@ fn rename_overlay(
                                 .justify_center()
                                 .rounded(px(5.0))
                                 .cursor_pointer()
-                                .bg(gpui::rgb(0x343434))
-                                .hover(|style| style.bg(gpui::rgb(0x88daff)))
                                 .bg(theme::accent())
+                                .hover(|style| style.bg(theme::accent_hover()))
                                 .text_size(px(12.5))
-                                .text_color(gpui::rgb(0x101010))
+                                .text_color(theme::on_accent())
                                 .on_click(cx.listener({
                                     let pid = pid_key.clone();
                                     move |root, _event: &ClickEvent, _window, cx| {
@@ -6332,7 +6331,7 @@ fn confirm_overlay(
                 .px(px(20.0))
                 .py(px(18.0))
                 .rounded(px(9.0))
-                .bg(gpui::rgb(0x292929))
+                .bg(theme::palette_card())
                 .border_1()
                 .border_color(theme::input_border())
                 .child(
@@ -6369,8 +6368,8 @@ fn confirm_overlay(
                                 .justify_center()
                                 .rounded(px(5.0))
                                 .cursor_pointer()
-                                .bg(gpui::rgb(0x343434))
-                                .hover(|style| style.bg(gpui::rgb(0x414141)))
+                                .bg(theme::settings_card())
+                                .hover(|style| style.bg(theme::row_selected_inactive()))
                                 .border_1()
                                 .border_color(cancel_border)
                                 .text_size(px(12.0))
@@ -6394,8 +6393,8 @@ fn confirm_overlay(
                                 .justify_center()
                                 .rounded(px(5.0))
                                 .cursor_pointer()
-                                .bg(gpui::rgb(0x343434))
-                                .hover(|style| style.bg(gpui::rgb(0x414141)))
+                                .bg(theme::settings_card())
+                                .hover(|style| style.bg(theme::row_selected_inactive()))
                                 .border_1()
                                 .border_color(delete_border)
                                 .text_size(px(12.0))
@@ -6743,7 +6742,7 @@ fn render_icon_cell(
         .my(px(2.0))
         .rounded(px(6.0))
         .border_1()
-        .border_color(if keyboard_focus { theme::accent() } else if selected && active_pane { gpui::rgba(0x60cdff55) } else { gpui::rgba(0) })
+        .border_color(if keyboard_focus { theme::accent() } else if selected && active_pane { theme::selection_border() } else { gpui::rgba(0) })
         .flex()
         .flex_col()
         .items_center()

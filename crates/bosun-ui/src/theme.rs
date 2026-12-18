@@ -347,6 +347,14 @@ pub fn accent() -> Rgba {
     rgb(tone(0x60cdff, 0x005e9c))
 }
 
+pub fn accent_hover() -> Rgba {
+    rgb(tone(0x88daff, 0x075384))
+}
+
+pub fn on_accent() -> Rgba {
+    rgb(tone(0x101010, 0xffffff))
+}
+
 pub fn divider() -> Rgba {
     rgba(tone(0xffffff17, 0x172b4021))
 }
@@ -357,6 +365,10 @@ pub fn input_border() -> Rgba {
 
 pub fn band_fill() -> Rgba {
     rgba(tone(0x60cdff30, 0x0066b335))
+}
+
+pub fn selection_border() -> Rgba {
+    rgba(tone(0x60cdff55, 0x005e9c55))
 }
 
 pub fn view_mode_active_background() -> Rgba {
@@ -381,6 +393,10 @@ pub fn file_icon() -> Rgba {
 
 pub fn hover_background() -> Rgba {
     rgba(tone(0xffffff15, 0x172b4015))
+}
+
+pub fn header_control_background() -> Rgba {
+    rgba(tone(0xffffff0c, 0x172b400c))
 }
 
 pub fn caption_glyph_color() -> Rgba {
