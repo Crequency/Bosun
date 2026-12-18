@@ -17,7 +17,7 @@
 
 <p>Bosun ist ein nativer Dateimanager für Windows 11. Organisiere Dateien, Vorschauen, Suche und Git in benannten Arbeitsbereichen.</p>
 
-<p><a href="https://github.com/Crequency/Bosun/releases/tag/v1.1.1"><strong>Für Windows herunterladen · v1.1.1</strong></a> · <a href="../docs/getting-started.md">Installation und Prüfung</a> · <a href="https://github.com/Crequency/Bosun/issues/new?template=bug_report.yml">Fehler melden</a></p>
+<p><a href="https://github.com/Crequency/Bosun/releases/tag/v1.1.2"><strong>Für Windows herunterladen · v1.1.2</strong></a> · <a href="../docs/getting-started.md">Installation und Prüfung</a> · <a href="https://github.com/Crequency/Bosun/issues/new?template=bug_report.yml">Fehler melden</a></p>
 
 [![CI](https://github.com/Crequency/Bosun/actions/workflows/ci.yml/badge.svg)](https://github.com/Crequency/Bosun/actions/workflows/ci.yml)
 [![GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](../LICENSE)
