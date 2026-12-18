@@ -1,6 +1,6 @@
 # Bosun Windows 自更新方案
 
-> 阶段一已实现可信版本检查。生产更新源待配置和验收。站内下载安装、重启和回滚仍在后续阶段。
+> 阶段一已交付可信版本检查。阶段二的下载、安装、重启和回滚已通过 Windows Sandbox 实验。生产更新源与应用内安装待接入。
 
 ## 目标与现状
 
@@ -66,3 +66,14 @@
 - **阶段三：便携版与进阶能力。** 验证新旧便携布局、恶意/损坏 ZIP、磁盘切换、共享安装及权限边界；再决定是否交付所有用户安装的应用内更新、分批推送和差分包。差分失败必须能回落到同版本的已签名全量包。
 
 验收使用一次性 Windows 虚拟机和两个连续版本，实际跑通手动检查、后台检查、退出安装、首启确认、断网回滚和卸载。常规 UI 验证沿用应用调试管道；开发机只在 `D:\Temp\Bosun-Test` 下操作测试夹具，不对真实安装运行升级脚本。单元层验证协议解析、版本选择和事务状态；每个公开更新至少保留一条旧版到新版的端到端升级记录。
+
+## 阶段二 Windows Sandbox 实验
+
+隔离验收入口在 [bosun-update 的 Windows 测试目录](../crates/bosun-update/tests/windows/)。实验使用相邻的 1.1.1 和 1.1.2 官方 Inno 安装器，先与各自发行页的 SHA-256 清单核对，再对测试副本使用临时 Authenticode 证书签名。脚本用临时 TUF 密钥生成签名元数据，HTTPS 仅监听沙盒环回地址。发行工作流和正式应用均不会构建或调用这个示例。
+
+1. 用 MSVC 环境构建实验工具 `cargo build --locked -p bosun-update --features update-lab --example update-lab`。把 `update-lab.exe`、`run-lab.ps1`、`serve-feed.ps1` 和测试 feed 放在同一个临时目录。若沙盒缺少动态 MSVC 运行库，可以在构建实验工具时设置 `RUSTFLAGS=-C target-feature=+crt-static`。
+2. 用 `prepare-feed.py <官方产物目录> <临时目录>/feed <signtool.exe> 1.1.1=<提交SHA> 1.1.2=<提交SHA>` 创建测试源。Python 需要 `cryptography`。不要将生成的测试证书、PFX 或安装包放进源码仓库。
+3. 启动禁用外部网络和剪贴板重定向的 Windows Sandbox，只把临时目录映射到 `C:\BosunLab`，允许写入测试日志。通过沙盒的 System 会话用 `certutil -f -addstore` 把 `C:\BosunLab\feed\signer.cer` 加入沙盒的 `Root` 和 `TrustedPublisher`。使用沙盒登录用户运行 `C:\BosunLab\run-lab.ps1`，驱动独立目录中的真实安装和应用进程。
+4. 查看 `result.txt`、`transaction.json` 和 Inno 日志。脚本应拒绝不完整的 HTTPS 传输和被篡改的待安装包，正常升级后验证新的窗口与版本。随后分别注入安装后的版本验收失败和新版首启失败。首启失败场景额外移去新版安装包。两种情况均在 HTTPS 服务已退出的情况下用已验证的旧包恢复，并验证设置、用户文件和按用户卸载。
+
+实验流程通过现成的调试管道判断应用窗口就绪，并由外部 PowerShell 驱动退出、安装和恢复。正式更新助手、生产健康握手和事务中断后的跨进程恢复仍需单独实现和验收。

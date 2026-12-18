@@ -1,5 +1,4 @@
-//! Read-only update discovery. The TUF repository describes full release assets;
-//! this phase does not fetch or execute any of them.
+//! Signed update discovery. Only the isolated lab feature downloads installers.
 
 use std::{
     fs::{self, OpenOptions},
@@ -15,6 +14,8 @@ use tough::{
     Limits, RepositoryLoader, Transport, TransportError, TransportErrorKind, TransportStream,
 };
 
+#[cfg(feature = "update-lab")]
+pub mod lab;
 #[cfg(test)]
 mod tests;
 mod trusted_root;
@@ -151,6 +152,7 @@ pub fn check(
     let transport = Https {
         client,
         base: base.clone(),
+        targets: None,
     };
     let result = runtime.block_on(async {
         tokio::time::timeout(
@@ -187,6 +189,22 @@ async fn verified_check(
     channel: Channel,
     windows_build: u32,
 ) -> Result<Outcome, String> {
+    let repository = load_repository(root, base.clone(), base, transport, cache).await?;
+    select(
+        &repository.targets().signed.targets,
+        current,
+        channel,
+        windows_build,
+    )
+}
+
+async fn load_repository(
+    root: &[u8],
+    base: Url,
+    targets: Url,
+    transport: impl Transport + Clone + 'static,
+    cache: &Path,
+) -> Result<tough::Repository, String> {
     let limits = Limits {
         max_root_updates: trusted_root::MAX_ROOT_UPDATES,
         max_root_size: MAX_RESPONSE as u64,
@@ -194,19 +212,13 @@ async fn verified_check(
     };
     let (root, transport) = trusted_root::with_cache(root, cache, transport)
         .map_err(|err| format!("无法验证更新信任根：{err}"))?;
-    let repository = RepositoryLoader::new(&root, base.clone(), base)
+    RepositoryLoader::new(&root, base, targets)
         .transport(transport)
         .datastore(cache)
         .limits(limits)
         .load()
         .await
-        .map_err(|err| format!("无法获取或验证更新元数据：{err}"))?;
-    select(
-        &repository.targets().signed.targets,
-        current,
-        channel,
-        windows_build,
-    )
+        .map_err(|err| format!("无法获取或验证更新元数据：{err}"))
 }
 
 fn select(
@@ -277,22 +289,32 @@ fn select(
 struct Https {
     client: reqwest::Client,
     base: Url,
+    targets: Option<Url>,
 }
+
+const MAX_INSTALLER: usize = 512 * 1024 * 1024;
 
 #[async_trait::async_trait]
 impl Transport for Https {
     async fn fetch(&self, url: Url) -> Result<TransportStream, TransportError> {
         let failure = || TransportError::new(TransportErrorKind::Other, &url);
-        if url.origin() != self.base.origin()
-            || !url.path().starts_with(self.base.path())
-            || !url.username().is_empty()
+        if !url.username().is_empty()
             || url.password().is_some()
             || url.query().is_some()
             || url.fragment().is_some()
         {
             return Err(failure());
         }
-        let mut response =
+        let matches =
+            |base: &Url| url.origin() == base.origin() && url.path().starts_with(base.path());
+        let limit = if matches(&self.base) {
+            MAX_RESPONSE
+        } else if self.targets.as_ref().is_some_and(matches) {
+            MAX_INSTALLER
+        } else {
+            return Err(failure());
+        };
+        let response =
             self.client.get(url.clone()).send().await.map_err(|err| {
                 TransportError::new_with_cause(TransportErrorKind::Other, &url, err)
             })?;
@@ -307,19 +329,26 @@ impl Transport for Https {
                 error,
             ));
         }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|err| TransportError::new_with_cause(TransportErrorKind::Other, &url, err))?
+        if response
+            .content_length()
+            .is_some_and(|length| length > limit as u64)
         {
-            if chunk.len() > MAX_RESPONSE - bytes.len() {
-                return Err(failure());
-            }
-            bytes.extend_from_slice(&chunk);
+            return Err(failure());
         }
-        Ok(Box::pin(futures::stream::once(std::future::ready(Ok(
-            bytes.into(),
-        )))))
+        Ok(Box::pin(futures::stream::try_unfold(
+            (response, limit, url),
+            |(mut response, remaining, url)| async move {
+                let chunk = response.chunk().await.map_err(|err| {
+                    TransportError::new_with_cause(TransportErrorKind::Other, &url, err)
+                })?;
+                if chunk.as_ref().is_some_and(|chunk| chunk.len() > remaining) {
+                    return Err(TransportError::new(TransportErrorKind::Other, &url));
+                }
+                Ok(chunk.map(|chunk| {
+                    let remaining = remaining - chunk.len();
+                    (chunk, (response, remaining, url))
+                }))
+            },
+        )))
     }
 }
