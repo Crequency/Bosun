@@ -150,6 +150,16 @@ const VIEW_MODE_LABELS: &[&str] = &["详细信息", "图标"];
 const PREVIEW_OPTIONS: &[&str] = &["web", "native"];
 const PREVIEW_LABELS: &[&str] = &["WebView2（默认）", "原生（回退）"];
 
+pub const ADDRESS_NAVIGATE: &str = "files.addressNavigateKey";
+pub const ADDRESS_OPEN: &str = "files.addressOpenKey";
+pub const ADDRESS_PREVIEW: &str = "files.addressPreviewKey";
+const ADDRESS_KEYS: [&str; 3] = [ADDRESS_NAVIGATE, ADDRESS_OPEN, ADDRESS_PREVIEW];
+const ADDRESS_DEFAULTS: [&str; 3] = ["enter", "shift+enter", "ctrl+enter"];
+const ADDRESS_CHOICES: SettingKind = SettingKind::Choice {
+    options: &["enter", "shift+enter", "ctrl+enter", "alt+enter", "ctrl+shift+enter", "ctrl+alt+enter", "shift+alt+enter", "ctrl+shift+alt+enter"],
+    labels: &["Enter", "Shift + Enter", "Ctrl + Enter", "Alt + Enter", "Ctrl + Shift + Enter", "Ctrl + Alt + Enter", "Shift + Alt + Enter", "Ctrl + Shift + Alt + Enter"],
+};
+
 pub const ITEM_MENU_PINS: &str = "files.itemMenuPins";
 pub const BACKGROUND_MENU_PINS: &str = "files.backgroundMenuPins";
 pub const DRIVE_MENU_PINS: &str = "files.driveMenuPins";
@@ -268,7 +278,7 @@ const SETTING_MICA_PANEL_OPACITY_OFFSET: SettingDef = SettingDef {
 };
 
 /// 设置定义表（顺序即写入顺序，与旧线 `definitions()` 一致）。
-pub const SETTING_DEFS: [SettingDef; 52] = [
+pub const SETTING_DEFS: [SettingDef; 55] = [
     SettingDef {
         key: "appearance.theme",
         page: SettingPage::Appearance,
@@ -593,6 +603,33 @@ pub const SETTING_DEFS: [SettingDef; 52] = [
         risk_when_off: "永久删除不可撤销：关闭确认后，文件会被直接删除，无法从回收站恢复。",
     },
     SettingDef {
+        key: ADDRESS_NAVIGATE,
+        page: SettingPage::Files,
+        label: "地址栏：进入文件所在目录",
+        hint: "编辑地址时生效。选择已分配的组合键会交换两项的按键。",
+        kind: ADDRESS_CHOICES,
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: ADDRESS_OPEN,
+        page: SettingPage::Files,
+        label: "地址栏：用默认应用打开文件",
+        hint: "编辑地址时生效。选择已分配的组合键会交换两项的按键。",
+        kind: ADDRESS_CHOICES,
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: ADDRESS_PREVIEW,
+        page: SettingPage::Files,
+        label: "地址栏：在 Bosun 中预览文件",
+        hint: "编辑地址时生效。选择已分配的组合键会交换两项的按键。",
+        kind: ADDRESS_CHOICES,
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
         key: ITEM_MENU_PINS,
         page: SettingPage::Files,
         label: "文件和文件夹",
@@ -824,6 +861,9 @@ impl Settings {
             ("search.resultLimit", DEFAULT_SEARCH_LIMIT.into()),
             ("advanced.logRetentionDays", 7.into()),
             ("advanced.crashHelper", true.into()),
+            (ADDRESS_NAVIGATE, ADDRESS_DEFAULTS[0].into()),
+            (ADDRESS_OPEN, ADDRESS_DEFAULTS[1].into()),
+            (ADDRESS_PREVIEW, ADDRESS_DEFAULTS[2].into()),
         ];
         let mut values = BTreeMap::new();
         for (key, value) in table {
@@ -852,6 +892,12 @@ impl Settings {
     ) -> Result<SettingsValue, String> {
         let def = definition(key).ok_or_else(|| format!("未知设置项：{key}"))?;
         let fixed = coerce(def, &value)?;
+        if let Some(index) = ADDRESS_KEYS.iter().position(|candidate| *candidate == key) {
+            if let Some(other) = ADDRESS_KEYS.into_iter().find(|other| *other != key && self.get(other) == Some(&fixed)) {
+                let previous = self.get(key).cloned().unwrap_or_else(|| ADDRESS_DEFAULTS[index].into());
+                self.values.insert(other.to_owned(), previous);
+            }
+        }
         self.values.insert(key.to_string(), fixed.clone());
         Ok(fixed)
     }
@@ -904,6 +950,12 @@ impl Settings {
                     let value = out.values[old].clone();
                     out.values.insert(new.to_string(), value);
                 }
+            }
+        }
+        let bindings = ADDRESS_KEYS.map(|key| out.text_value(key));
+        if (0..bindings.len()).any(|index| bindings[..index].contains(&bindings[index])) {
+            for (key, value) in ADDRESS_KEYS.into_iter().zip(ADDRESS_DEFAULTS) {
+                out.values.insert(key.to_owned(), value.into());
             }
         }
         out
@@ -1052,6 +1104,16 @@ mod tests {
             assert_eq!(settings.text_value("appearance.backdrop"), "mica");
             assert_eq!(settings.mica(), enabled);
         }
+    }
+
+    #[test]
+    fn assigning_an_address_shortcut_swaps_the_existing_binding() {
+        let mut settings = Settings::defaults();
+        settings.set_clamped(ADDRESS_PREVIEW, "enter".into()).unwrap();
+        assert_eq!(settings.text_value(ADDRESS_PREVIEW), "enter");
+        assert_eq!(settings.text_value(ADDRESS_NAVIGATE), "ctrl+enter");
+        assert_eq!(settings.text_value(ADDRESS_OPEN), "shift+enter");
+        assert_eq!(settings.normalized().text_value(ADDRESS_PREVIEW), "enter");
     }
 
     #[test]

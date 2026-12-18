@@ -141,22 +141,22 @@ impl WorkspaceMenuPage {
 }
 
 const FILE: &[Command] = &[
-    (Cut, "cut", "剪切", ""),
-    (Copy, "copy", "复制", ""),
-    (Paste, "paste", "粘贴", ""),
+    (Cut, "cut", "剪切", "Ctrl+X"),
+    (Copy, "copy", "复制", "Ctrl+C"),
+    (Paste, "paste", "粘贴", "Ctrl+V"),
     (Rename, "rename", "重命名", ""),
     (Share, "share", "分享", ""),
     (Delete, "delete", "删除", ""),
     (Open, "folder-open", "打开", "Enter"),
-    (Path, "document", "复制路径", ""),
+    (Path, "document", "复制绝对路径", "Ctrl+Shift+C"),
     (Properties, "info", "属性", "Alt+Enter"),
 ];
 const BACKGROUND: &[Command] = &[
-    (Paste, "paste", "粘贴", ""),
+    (Paste, "paste", "粘贴", "Ctrl+V"),
     (NewFolder, "add", "新建文件夹", ""),
     (Refresh, "refresh", "刷新", ""),
     (SelectAll, "view-details", "全选", "Ctrl+A"),
-    (Path, "document", "复制当前路径", ""),
+    (Path, "document", "复制当前路径", "Ctrl+Shift+C"),
 ];
 const THIS_PC_BACKGROUND: &[Command] = &[
     (Refresh, "refresh", "刷新", ""),
@@ -381,6 +381,8 @@ impl FileMenu {
             "drive": self.drive.as_ref().map(|drive| drive.kind.as_str()),
             "thisPcBackground": self.request.is_none() && self.workspace.is_none(),
             "workspace": self.workspace.as_ref().map(|workspace| workspace.index),
+            "shortcuts": self.at_root().then(|| commands.iter().filter(|entry| !entry.3.is_empty())
+                .map(|entry| (entry.0.key(), entry.3)).collect::<std::collections::BTreeMap<_, _>>()),
             "pinned": self.at_root().then(|| commands[..pinned].iter().map(|command| command.0.key()).collect::<Vec<_>>()),
             "builtinRows": self.at_root().then(|| commands[pinned..].iter().map(|command| command.0.key()).collect::<Vec<_>>()),
             "commands": (self.drive.is_some() || self.request.is_none()).then(|| self.layout().0.iter().map(|&(action, _, label, _)| {
@@ -1072,17 +1074,14 @@ impl RootView {
                 Ok(())
             }
             Open => {
-                let MenuTarget::Selection(paths) = request.target else {
+                let MenuTarget::Selection(_) = request.target else {
                     return;
                 };
                 let Some(&row) = panel.model.selected_rows(1).first() else {
                     return;
                 };
-                if panel.open_row(row, cx) {
-                    Ok(())
-                } else {
-                    bosun_win::shell_open::open(&paths[0])
-                }
+                panel.open_row(row, cx);
+                Ok(())
             }
             Share => {
                 let MenuTarget::Selection(paths) = request.target else {
@@ -2037,7 +2036,9 @@ fn render(
                     .child(icon(glyph, 17., ink))
                     .child(div().max_w_full().overflow_hidden().whitespace_nowrap().text_ellipsis()
                         .child(short_label.to_owned()))
-                    .tooltip(crate::file_panel::toolbar_tip(label))
+                    .tooltip(crate::file_panel::toolbar_tip(
+                        if hint.is_empty() { label } else { format!("{label}  {hint}") }
+                    ))
                     .into_any_element(),
             );
         } else {

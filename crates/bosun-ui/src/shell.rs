@@ -337,6 +337,11 @@ pub fn left_sidebar(root: &mut RootView, width: f32, window: &gpui::Window, cx: 
 
     div()
         .id("left-sidebar")
+        .track_focus(&root.shell_focus[0])
+        .capture_any_mouse_down(cx.listener(|root, _, window, cx| {
+            RootView::focus_host(window);
+            window.focus(&root.shell_focus[0], cx);
+        }))
         .w(px(width))
         .h_full()
         .flex_shrink_0()
@@ -467,6 +472,11 @@ pub fn right_sidebar(
 
     div()
         .id("right-sidebar")
+        .track_focus(&root.shell_focus[1])
+        .capture_any_mouse_down(cx.listener(|root, _, window, cx| {
+            RootView::focus_host(window);
+            window.focus(&root.shell_focus[1], cx);
+        }))
         .h_full()
         .flex_shrink_0()
         .flex()
@@ -556,6 +566,11 @@ pub fn bottom_panel(root: &mut RootView, height: f32, cx: &mut Context<RootView>
 
     div()
         .id("bottom-panel")
+        .track_focus(&root.shell_focus[2])
+        .capture_any_mouse_down(cx.listener(|root, _, window, cx| {
+            RootView::focus_host(window);
+            window.focus(&root.shell_focus[2], cx);
+        }))
         .h(px(height))
         .w_full()
         .flex_shrink_0()

@@ -108,6 +108,12 @@ const BOOT_SCRIPT: &str = r#"(function () {
     } catch (e) { /* 宿主通道不可用时静默 */ }
   }
   send('scriptStart');
+  window.addEventListener('pointerdown', function (event) {
+    if (event.isTrusted) send('previewFocus', { value: true });
+  }, true);
+  window.addEventListener('blur', function (event) {
+    if (event.target === window) send('previewFocus', { value: false });
+  });
   window.addEventListener('DOMContentLoaded', function () { send('domReady'); });
   window.addEventListener('load', function () { send('pageReady'); });
   window.addEventListener('error', function (ev) {
@@ -252,6 +258,7 @@ pub struct ForwardKey {
 
 #[derive(Default)]
 struct Resources {
+    preview_focused_by_pointer: bool,
     central: bool,
     warm: bool,
     warm_editor: bool,
@@ -1517,6 +1524,11 @@ fn register_handlers(
                 }
                 // 页面 → 宿主的命令（copyPath / open / reveal）。剪贴板与 Shell 调用只能在
                 // UI 线程做（要和用户的其它线程共用 STA 语义），这里只排队。
+                "previewFocus" if !central => {
+                    if let Ok(mut state) = resources_for_msg.lock() {
+                        state.preview_focused_by_pointer = value["value"].as_bool().unwrap_or(false);
+                    }
+                }
                 "previewEsc" => {
                     if let Ok(mut resources) = resources_for_msg.lock() {
                         resources.local_escape = value["local"].as_bool().unwrap_or(false);
@@ -1587,8 +1599,10 @@ fn register_handlers(
                 }
                 // 主窗快捷键（Ctrl+F 等）在页面有焦点时也必须生效：拦下来交给 UI 线程重放，
                 // 并告诉页面"这个键已处理"，否则 Ctrl+F 会同时触发 Chromium 的页内查找。
-                let central = resources_for_key.lock().is_ok_and(|state| state.central);
-                if let Some(forward) = accelerator_forward(key).filter(|forward| {
+                let (central, incidental_preview_focus) = resources_for_key.lock().map(|state| {
+                    (state.central, !state.central && !state.preview_focused_by_pointer)
+                }).unwrap_or_default();
+                if let Some(forward) = accelerator_forward(key, incidental_preview_focus).filter(|forward| {
                     !central || matches!(forward.key.as_str(), "w" | "t" | "tab" | ",")
                         || (forward.shift && forward.key == "p")
                 }) {
@@ -1931,7 +1945,7 @@ fn serve_file(path: &str, method: &str, range: &str) -> Reply {
 ///
 /// 只承认主窗口**真的绑定过**的组合（root.rs 的 handle_shortcut_keys）：其余组合仍然
 /// 归页面（例如 Ctrl+C 在页面里选中文本时应该由 Chromium 处理）。
-fn accelerator_forward(vk: u32) -> Option<ForwardKey> {
+fn accelerator_forward(vk: u32, incidental_preview_focus: bool) -> Option<ForwardKey> {
     let control = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
     let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
     let alt = unsafe { GetKeyState(VK_MENU.0 as i32) } < 0;
@@ -1939,7 +1953,9 @@ fn accelerator_forward(vk: u32) -> Option<ForwardKey> {
         return None;
     }
     let key = vk_key_name(vk)?;
-    if !is_main_window_shortcut(key) {
+    let file_key = incidental_preview_focus && !alt
+        && (matches!(key, "a" | "c" | "v" | "x") && (!shift || key == "c"));
+    if !file_key && !is_main_window_shortcut(key) {
         return None;
     }
     Some(ForwardKey {

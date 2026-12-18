@@ -1053,6 +1053,11 @@ pub struct WheelReport {
 }
 
 /// 文件面板状态。
+pub(crate) fn is_file_shortcut(key: &str, modifiers: Modifiers) -> bool {
+    modifiers.control && !modifiers.alt && !modifiers.platform
+        && matches!(key, "a" | "c" | "v" | "x") && (!modifiers.shift || key == "c")
+}
+
 pub struct FilePanel {
     pub(crate) selected_drive: Option<char>,
     pub model: DirModel,
@@ -1064,6 +1069,7 @@ pub struct FilePanel {
     pub(crate) everything: crate::content_search::Search,
     search_limit: u32,
     address: Option<gpui::Entity<address_bar::Editor>>,
+    address_request: u64,
     filter_text: String,
     view_mode: &'static str,
     /// 缩放档位（真值）：view_mode 由它派生，尺寸也由它派生。
@@ -1208,6 +1214,7 @@ impl FilePanel {
             selected_drive: None,
             search_limit: init.search_limit,
             address: None,
+            address_request: 0,
             filter_text: String::new(),
             view_mode,
             zoom_level,
@@ -2049,14 +2056,7 @@ impl FilePanel {
         let Some(entry) = self.model.entry_at(row) else {
             return false;
         };
-        if !entry.is_dir() {
-            return false;
-        }
-        let location = Location::Fs(PathBuf::from(entry.path.as_ref()));
-        let uri = location.to_uri();
-        self.record_history(&uri);
-        self.navigate_to(&location);
-        cx.notify();
+        self.open_item(entry.path.to_string(), entry.is_dir(), cx);
         true
     }
 
@@ -2064,15 +2064,19 @@ impl FilePanel {
         let Some((path, is_dir)) = self.model.enter_target() else {
             return false;
         };
-        if !is_dir {
-            return false;
-        }
-        let location = Location::Fs(PathBuf::from(path));
-        let uri = location.to_uri();
-        self.record_history(&uri);
-        self.navigate_to(&location);
-        cx.notify();
+        self.open_item(path, is_dir, cx);
         true
+    }
+
+    fn open_item(&mut self, path: String, is_dir: bool, cx: &mut Context<RootView>) {
+        if is_dir {
+            let location = Location::Fs(PathBuf::from(path));
+            self.record_history(&location.to_uri());
+            self.navigate_to(&location);
+            cx.notify();
+        } else {
+            RootView::open_external_files(vec![path], cx);
+        }
     }
 
     // ---- 视图 / 排序 / 过滤 ----
@@ -3947,6 +3951,19 @@ impl FilePanel {
                 cx.notify();
                 return true;
             }
+            if is_file_shortcut(&stroke.key, stroke.modifiers) {
+                match stroke.key.as_str() {
+                    "a" => self.everything.select_all(),
+                    "c" if stroke.modifiers.shift => self.copy_absolute_paths(cx),
+                    "c" => self.copy_selection_to_clipboard(clipboard::ClipEffect::Copy, cx),
+                    "x" => self.copy_selection_to_clipboard(clipboard::ClipEffect::Move, cx),
+                    "v" => self.paste_from_clipboard(cx),
+                    _ => unreachable!(),
+                }
+                cx.stop_propagation();
+                cx.notify();
+                return true;
+            }
             return false;
         }
         self.key_down(event, cx)
@@ -4032,7 +4049,7 @@ impl FilePanel {
             // Esc 只关浮层（浮层在上面已经拦掉了）。列表上没有浮层时**不清空选中**：
             // M2c 的约定是"Esc 是取消，不是取消选择"，清空选中是点空白的事。
             "escape" => self.dirty = true,
-            "a" if modifiers.control => self.model.select_all(),
+            "a" if is_file_shortcut(&key, modifiers) => self.model.select_all(),
             "space" if grid && modifiers.shift && !modifiers.control && !modifiers.alt && !modifiers.platform => {
                 self.model.add_row_to_selection(self.model.current_row().unwrap_or(0));
             }
@@ -4062,17 +4079,17 @@ impl FilePanel {
                 self.status_message = Some("已刷新".to_string());
             }
             "z" if modifiers.control => self.undo_step(cx),
-            "c" if modifiers.control => {
+            "c" if modifiers.control && modifiers.shift && !modifiers.alt && !modifiers.platform => {
+                self.copy_absolute_paths(cx);
+            }
+            "c" if modifiers.control && !modifiers.shift && !modifiers.alt && !modifiers.platform => {
                 self.copy_selection_to_clipboard(clipboard::ClipEffect::Copy, cx)
             }
-            "x" if modifiers.control => {
+            "x" if is_file_shortcut(&key, modifiers) => {
                 self.copy_selection_to_clipboard(clipboard::ClipEffect::Move, cx)
             }
-            "v" if modifiers.control => {
-                if let Err(err) = self.paste_here(cx) {
-                    self.status_message = Some(err);
-                    cx.notify();
-                }
+            "v" if is_file_shortcut(&key, modifiers) => {
+                self.paste_from_clipboard(cx);
             }
             other => {
                 let mut chars = other.chars();
@@ -4388,13 +4405,30 @@ impl FilePanel {
         cx.notify();
     }
 
+    fn copy_absolute_paths(&mut self, cx: &mut Context<RootView>) {
+        let paths = if self.everything.active() { self.everything.selected_paths() }
+            else { self.model.selected_paths(usize::MAX) };
+        let text = if paths.is_empty() {
+            self.path.as_ref().map(|path| path.to_string_lossy().into_owned())
+        } else {
+            Some(paths.join("\r\n"))
+        };
+        if let Some(text) = text {
+            self.status_message = Some(match clipboard::set_text(&text) {
+                Ok(_) => "已复制绝对路径".into(),
+                Err(error) => format!("复制路径失败：{error}"),
+            });
+            cx.notify();
+        }
+    }
+
     /// Ctrl+C / Ctrl+X：写 CF_HDROP + Preferred DropEffect，Explorer 能直接粘贴。
     fn copy_selection_to_clipboard(
         &mut self,
         effect: clipboard::ClipEffect,
         cx: &mut Context<RootView>,
     ) {
-        let paths = self.action_paths();
+        let paths = if self.everything.active() { self.everything.selected_paths() } else { self.action_paths() };
         if paths.is_empty() {
             self.status_message = Some("剪贴板：没有选中项".to_string());
             cx.notify();
@@ -4411,6 +4445,13 @@ impl FilePanel {
         });
         self.dirty = true;
         cx.notify();
+    }
+
+    fn paste_from_clipboard(&mut self, cx: &mut Context<RootView>) {
+        if let Err(error) = self.paste_here(cx) {
+            self.status_message = Some(error);
+            cx.notify();
+        }
     }
 
     /// Ctrl+V / 探针 paste：读剪贴板，按 DropEffect 走队列。
@@ -4994,12 +5035,11 @@ fn render_virtual_pane(
         .flex_col()
         .overflow_hidden()
         .track_focus(&root.panel_for(pid).list_focus)
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |root, _event: &MouseDownEvent, _window, cx| {
-                root.activate_pane(pid_key.as_ref(), cx);
-            }),
-        )
+        .capture_any_mouse_down(cx.listener(move |root, _, window, cx| {
+            if !root.panel_for(pid_key.as_ref()).editing_address() {
+                root.focus_content_pane(pid_key.as_ref(), window, cx);
+            }
+        }))
         .on_drop(cx.listener(move |root, tab: &TabDrag, window, cx| {
             root.move_tab(&tab.pane, tab.index, destination.as_ref(), window, cx);
         }))
@@ -5360,13 +5400,13 @@ pub fn render_pane(
         .flex()
         .flex_col()
         .overflow_hidden()
-        // 点格子里的任何地方先成为活动窗格：导航只作用于活动窗格。
-        .on_mouse_down(
-            MouseButton::Left,
+        .capture_any_mouse_down(
             cx.listener({
                 let pid = pid_key.clone();
-                move |root, _event: &MouseDownEvent, _window, cx| {
-                    root.activate_pane(pid.as_ref(), cx);
+                move |root, _event: &MouseDownEvent, window, cx| {
+                    if !root.panel_for(pid.as_ref()).editing_address() {
+                        root.focus_content_pane(pid.as_ref(), window, cx);
+                    }
                 }
             }),
         )
@@ -5397,6 +5437,17 @@ pub fn render_pane(
                 .flex()
                 .flex_col()
                 .track_focus(&list_focus)
+                .capture_any_mouse_down(cx.listener({
+                    let pid = pid_key.clone();
+                    move |root, _, _, cx| {
+                        let panel = root.panel_mut_for(pid.as_ref());
+                        if panel.search_open {
+                            panel.search_open = false;
+                            panel.filter_focused = false;
+                            cx.notify();
+                        }
+                    }
+                }))
                 .on_key_down(cx.listener({
                     let pid = pid_key.clone();
                     move |root, event: &KeyDownEvent, window, cx| {
@@ -5410,10 +5461,9 @@ pub fn render_pane(
                     cx.listener({
                         let pid = pid_key.clone();
                         move |root, event: &MouseDownEvent, window, cx| {
-                            root.activate_pane(pid.as_ref(), cx);
+                            root.focus_content_pane(pid.as_ref(), window, cx);
                             // 新手势开始：作废上一轮排着的空白单击（否则它会把刚选的清掉）。
                             root.begin_pointer_gesture();
-                            window.focus(&root.panel_for(pid.as_ref()).list_focus.clone(), cx);
                             let outcome = {
                                 root.panel_mut_for(pid.as_ref())
                                     .list_mouse_down(event, cx)
@@ -6013,8 +6063,9 @@ fn render_filter(
             .rounded(px(5.)).bg(theme::settings_card()).border_1()
             .border_color(if invalid { theme::danger() } else if focused { theme::accent() } else { theme::input_border() })
             .on_mouse_down(MouseButton::Left, cx.listener(move |root, _, window, cx| {
-                root.activate_pane(pane.as_ref(), cx);
                 root.focus_pane_list(pane.as_ref(), window, cx);
+                root.panel_mut_for(pane.as_ref()).mark_filter_focused();
+                cx.notify();
             }))
             .child(icon_font::icon("filter", 15., if focused { theme::accent() } else { theme::icon_color() }))
             .child(editor)

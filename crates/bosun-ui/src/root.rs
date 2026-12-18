@@ -93,8 +93,10 @@ pub struct RootView {
     pub(crate) output: Vec<String>,
     /// 命令面板（None = 关闭）。
     pub(crate) palette: Option<Palette>,
+    pub(crate) crumb_menu: Option<crate::file_panel::address_bar::CrumbMenu>,
     window_page: Option<WindowPage>,
     window_page_focus: gpui::FocusHandle,
+    pub(crate) shell_focus: [gpui::FocusHandle; 3],
     pub(crate) file_menu: Option<file_panel::file_menu::FileMenu>,
     pub(crate) prepared_file_menu: Option<file_panel::file_menu::PreparedFileMenu>,
     /// 左侧栏的快捷导航（目录树 / 快速访问 / 此电脑三个视图 + 滚动与固定项）。
@@ -349,8 +351,10 @@ impl RootView {
             shell: session.shell,
             output: Vec::new(),
             palette: None,
+            crumb_menu: None,
             window_page: None,
             window_page_focus: cx.focus_handle(),
+            shell_focus: std::array::from_fn(|_| cx.focus_handle()),
             file_menu: None,
             prepared_file_menu: None,
             left,
@@ -599,7 +603,14 @@ impl RootView {
                 alt: forward.alt,
                 ..Modifiers::default()
             };
-            if self.handle_shortcut_keys(&forward.key, modifiers, window, cx) {
+            if crate::file_panel::is_file_shortcut(&forward.key, modifiers) {
+                let event = KeyDownEvent {
+                    keystroke: gpui::Keystroke { key: forward.key, modifiers, key_char: None },
+                    is_held: false,
+                    prefer_character_input: false,
+                };
+                self.active_panel_mut().list_key_down(&event, false, window, cx);
+            } else if self.handle_shortcut_keys(&forward.key, modifiers, window, cx) {
                 cx.notify();
             }
         }
@@ -809,6 +820,25 @@ impl RootView {
             return;
         }
         self.open_viewer(Location::Preview(path), cx);
+    }
+
+    pub(crate) fn open_external_files(paths: Vec<String>, cx: &mut Context<Self>) {
+        let (send, receive) = futures::channel::oneshot::channel();
+        // Shell association and DDE callbacks can pump messages. Keep them out of
+        // GPUI's event dispatch and entity updates.
+        let worker = std::thread::Builder::new().name("bosun-open-file".into()).spawn(move || {
+            let result = paths.iter().try_for_each(|path| bosun_win::shell_open::open(path));
+            let _ = send.send(result);
+        });
+        cx.spawn(async move |root, cx| {
+            let result = match worker {
+                Ok(_) => receive.await.unwrap_or_else(|_| Err("打开文件的线程意外退出".into())),
+                Err(err) => Err(format!("无法启动打开文件的线程：{err}")),
+            };
+            if let Err(err) = result {
+                let _ = root.update(cx, |root, cx| root.show_toast(err, crate::status_bar::ToastKind::Error, cx));
+            }
+        }).detach();
     }
 
     pub(crate) fn open_viewer(&mut self, location: Location, cx: &mut Context<Self>) {
@@ -1903,7 +1933,7 @@ impl RootView {
     }
 
     pub(crate) fn focus_pane_list(&mut self, pid: &str, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.panel_for(pid).list_focus.clone(), cx);
+        self.focus_content_pane(pid, window, cx);
     }
 
     pub(crate) fn move_tab(&mut self, source: &str, index: usize, destination: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -3046,6 +3076,7 @@ impl RootView {
     }
 
     fn open_window_page(&mut self, page: WindowPage, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_crumb_menu(cx);
         self.begin_pointer_gesture();
         self.dismiss_file_menu(cx);
         self.close_palette(cx);
@@ -3105,6 +3136,7 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.dismiss_crumb_menu(cx);
         let mut palette = Palette::new(mode, self.settings.int_value("search.resultLimit") as u32, cx);
         if let Some(text) = text {
             palette.text = text.to_string();
@@ -3124,6 +3156,20 @@ impl RootView {
     pub fn close_palette(&mut self, cx: &mut Context<Self>) {
         if self.palette.take().is_some() {
             cx.notify();
+        }
+    }
+
+    pub(crate) fn focus_content_pane(&mut self, pid: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.activate_pane(pid, cx);
+        Self::focus_host(window);
+        self.focus_active_list(window, cx);
+    }
+
+    pub(crate) fn focus_host(window: &Window) {
+        if let Some(hwnd) = bosun_win::host_window::hwnd_of(window) {
+            if bosun_win::host_window::is_active(hwnd) && !bosun_win::host_window::has_keyboard_focus(hwnd) {
+                bosun_win::host_window::focus_window(hwnd);
+            }
         }
     }
 
@@ -3853,7 +3899,7 @@ impl RootView {
             if folder {
                 self.open_location_tab(&path, false, cx)?;
             } else {
-                self.view_item(&path, cx);
+                Self::open_external_files(vec![path.clone()], cx);
             }
             json!({ "command": "everything.open", "path": path, "folder": folder })
         } else {
@@ -3877,8 +3923,10 @@ impl RootView {
                 self.show_toast(error, crate::status_bar::ToastKind::Error, cx);
                 return;
             }
-        } else {
+        } else if preview {
             self.view_item(path, cx);
+        } else {
+            Self::open_external_files(vec![path.to_owned()], cx);
         }
         self.close_palette(cx);
         self.focus_active_list(window, cx);
@@ -4246,6 +4294,9 @@ impl RootView {
             self.menu_key(&normalize_probe_key(key), window, cx);
             return Ok(json!({"handled":true, "menuOpen":self.file_menu.is_some()}));
         }
+        if self.crumb_menu_key(&normalize_probe_key(key), window, cx) {
+            return Ok(json!({"handled":true, "crumbMenuOpen":self.crumb_menu.is_some()}));
+        }
         if self.palette.is_some() {
             let key = normalize_probe_key(key);
             let event = KeyDownEvent {
@@ -4268,7 +4319,8 @@ impl RootView {
             let normalized = normalize_probe_key(key);
             let text = if normalized == "space" { " " } else { key };
             let typed = (text.chars().count() == 1).then_some(text);
-            if self.active_panel_mut().address_key(&normalized, modifiers, typed, window, cx) {
+            let pane = self.active_pane.clone();
+            if self.address_key(&pane, &normalized, modifiers, typed, window, cx) {
                 let mut result = self.selection_result();
                 result["key"] = json!(key);
                 result["handled"] = json!(true);
@@ -4276,9 +4328,10 @@ impl RootView {
                 return Ok(result);
             }
         }
-        // 带 Ctrl/Alt 的键先交给外壳快捷键：与真实按键同一段逻辑。
-        if (modifiers.control || modifiers.alt) && self.palette.is_none() {
-            let normalized = normalize_probe_key(key);
+        // Ctrl/Alt bindings and Everything's Enter action use the root handler.
+        if (modifiers.control || modifiers.alt || (normalized == "enter" && self.active_panel().everything.active()))
+            && self.palette.is_none()
+        {
             if self.handle_shortcut_keys(&normalized, modifiers, window, cx) {
                 let mut result = self.selection_result();
                 result["key"] = json!(key);
@@ -4295,6 +4348,9 @@ impl RootView {
             result["handled"] = json!(false);
             result["addressText"] = json!(self.active_panel().address_text(cx));
             return Ok(result);
+        }
+        if self.shell_focus.iter().any(|focus| focus.is_focused(window)) {
+            return Ok(json!({"handled":false}));
         }
         // 焦点决定这个键归谁：过滤框有焦点时，按键必须先落到过滤框。
         // 这正是 Qt 的 textInputFocused() 守卫；探针照这条真路走，
@@ -5223,7 +5279,8 @@ impl RootView {
             root.toggle_shell(target, cx);
         };
         match (key.as_str(), modifiers.control, modifiers.shift, modifiers.alt) {
-            ("enter", false, shift, false) if self.active_panel().everything.active() => {
+            ("enter", false, shift, false) if self.active_panel().everything.active()
+                && self.active_panel().list_focus.is_focused(window) => {
                 if let Some((path, folder)) = self.active_panel().everything.selected() {
                     self.activate_search_result(&path, folder, shift, window, cx);
                 }
@@ -5324,6 +5381,10 @@ impl RootView {
         if self.workspace_empty {
             let mut empty = div().id("empty-workspace").size_full()
                 .track_focus(&self.active_panel().list_focus)
+                .capture_any_mouse_down(cx.listener(|root, _, window, cx| {
+                    let pane = root.active_pane.clone();
+                    root.focus_content_pane(&pane, window, cx);
+                }))
                 .bg(theme::panel_background(self.mica()));
             let duration = pace.duration(175.);
             if let Some((title, started)) = &self.departing_last_tab {
@@ -5521,6 +5582,7 @@ impl Render for RootView {
             cx.observe_window_activation(window, |root, window, cx| {
                 if !window.is_window_active() && !root.file_menu_is_active() {
                     root.dismiss_file_menu(cx);
+                    root.dismiss_crumb_menu(cx);
                 }
             }).detach();
             // GPUI 激活状态改变也会调用 bounds_changed。焦点交给菜单时，
@@ -5531,13 +5593,15 @@ impl Render for RootView {
                 if geometry != next {
                     geometry = next;
                     root.dismiss_file_menu(cx);
+                    root.dismiss_crumb_menu(cx);
                     if root.palette.as_ref().is_some_and(|palette| palette.workspace_overflow.is_some()) {
                         root.close_palette(cx);
                         root.focus_active_list(window, cx);
                     }
                 }
             }).detach();
-            self.focus_active_list(window, cx);
+            let pane = self.active_pane.clone();
+            self.focus_content_pane(&pane, window, cx);
         }
 
         // 700ms 门：首帧时刻从这里起算；门开了才允许把侧栏宽度写回会话。
@@ -5715,6 +5779,10 @@ impl Render for RootView {
                     cx.stop_propagation();
                     return;
                 }
+                if root.crumb_menu_key(&event.keystroke.key, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "escape" && root.workspace_band.is_some() {
                     root.cancel_workspace_band();
                     cx.stop_propagation();
@@ -5741,7 +5809,8 @@ impl Render for RootView {
             .child(Self::scroll_drag_layer(cx));
         // toast 浮在状态栏上方：绝对定位，不占布局高度（状态栏 therefore 不会被顶上去）。
         let toast_layer = self.toast_layer();
-        let root = root.child(toast_layer);
+        let root = root.child(toast_layer)
+            .children(crate::file_panel::address_bar::render_crumb_menu(self, cx));
         self.sync_file_menu_popup(window, cx);
         let root = if palette_open {
             root.child(palette_layer)

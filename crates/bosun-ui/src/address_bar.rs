@@ -2,14 +2,16 @@
 
 use super::{FilePanel, RootView};
 use crate::{icon_font, theme};
+use crate::nav_tree::DirChild;
+use bosun_core::settings::{ADDRESS_NAVIGATE, ADDRESS_OPEN, ADDRESS_PREVIEW};
 use bosun_win::clipboard;
 use gpui::{
     canvas, div, fill, point, prelude::*, px, size, AnyElement, Bounds, ClickEvent, Context,
     CursorStyle, ElementInputHandler, EntityInputHandler, FocusHandle, KeyDownEvent, Modifiers,
     MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ShapedLine, SharedString, TextRun,
-    UTF16Selection, Window, container_query,
+    UTF16Selection, Window, anchored, container_query,
 };
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{cell::RefCell, ops::Range, path::Path, rc::Rc};
 
 /// UNC 的服务器名和共享名合成一个根，避免把不可枚举的 \\server 当成上级目录。
 fn crumbs(path: &str) -> Vec<(&str, &str)> {
@@ -69,6 +71,29 @@ fn target(raw: &str, current: Option<&str>) -> Result<String, &'static str> {
     Ok(bosun_core::normalize_path(&path))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FileAction {
+    Navigate,
+    Open,
+    Preview,
+}
+
+fn enter_binding(modifiers: Modifiers) -> Option<&'static str> {
+    if modifiers.platform {
+        return None;
+    }
+    Some(match (modifiers.control, modifiers.shift, modifiers.alt) {
+        (false, false, false) => "enter",
+        (false, true, false) => "shift+enter",
+        (true, false, false) => "ctrl+enter",
+        (false, false, true) => "alt+enter",
+        (true, true, false) => "ctrl+shift+enter",
+        (true, false, true) => "ctrl+alt+enter",
+        (false, true, true) => "shift+alt+enter",
+        (true, true, true) => "ctrl+shift+alt+enter",
+    })
+}
+
 impl FilePanel {
     pub(crate) fn edit_address(&mut self, window: &mut Window, cx: &mut Context<RootView>) {
         let text = self
@@ -116,15 +141,19 @@ impl FilePanel {
         cx.notify();
     }
 
+}
+
+impl RootView {
     pub(crate) fn address_key(
         &mut self,
+        pid: &str,
         key: &str,
         modifiers: Modifiers,
         probe: Option<&str>,
         window: &mut Window,
         cx: &mut Context<RootView>,
     ) -> bool {
-        let Some(editor) = self.address.clone() else {
+        let Some(editor) = self.panel_for(pid).address.clone() else {
             return false;
         };
         if editor.read(cx).buffer.marked.is_some() {
@@ -132,14 +161,23 @@ impl FilePanel {
             return false;
         }
         match key {
-            "escape" => self.close_address(window, cx),
+            "escape" => self.panel_mut_for(pid).close_address(window, cx),
             "enter" => {
-                let path = self.path.as_ref().and_then(|p| p.to_str());
-                let location = target(&editor.read(cx).buffer.text, path).map_err(str::to_string);
-                match location.and_then(|path| self.navigate(&path, cx)) {
-                    Ok(_) => self.close_address(window, cx),
+                let Some(binding) = enter_binding(modifiers) else { return true };
+                let action = [(ADDRESS_NAVIGATE, FileAction::Navigate), (ADDRESS_OPEN, FileAction::Open),
+                    (ADDRESS_PREVIEW, FileAction::Preview)]
+                    .into_iter().find_map(|(setting, action)| (self.settings().text_value(setting) == binding).then_some(action));
+                let Some(action) = action else { return true };
+                let panel = self.panel_for(pid);
+                let raw = editor.read(cx).buffer.text.clone();
+                let path = panel.path.as_ref().and_then(|p| p.to_str());
+                match target(&raw, path) {
+                    Ok(path) if matches!(path.as_str(), "thispc:" | "recycle:") => {
+                        self.navigate_address(pid, &path, window, cx);
+                    }
+                    Ok(path) => self.submit_path(pid, editor, raw, path, action, window, cx),
                     Err(message) => {
-                        self.status_message = Some(message);
+                        self.panel_mut_for(pid).status_message = Some(message.into());
                         cx.notify();
                     }
                 }
@@ -154,13 +192,74 @@ impl FilePanel {
                 match handled {
                     Ok(value) => return value,
                     Err(message) => {
-                        self.status_message = Some(message);
+                        self.panel_mut_for(pid).status_message = Some(message);
                         cx.notify();
                     }
                 }
             }
         }
         true
+    }
+
+    fn navigate_address(&mut self, pid: &str, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let panel = self.panel_mut_for(pid);
+        match panel.navigate(path, cx) {
+            Ok(_) => panel.close_address(window, cx),
+            Err(message) => {
+                panel.status_message = Some(message);
+                cx.notify();
+            }
+        }
+    }
+
+    fn submit_path(
+        &mut self, pid: &str, editor: gpui::Entity<Editor>, raw: String, path: String,
+        action: FileAction, window: &Window, cx: &mut Context<Self>,
+    ) {
+        let panel = self.panel_mut_for(pid);
+        panel.address_request = panel.address_request.wrapping_add(1);
+        let request = panel.address_request;
+        let pid = pid.to_owned();
+        let editor = editor.downgrade();
+        let lookup = path.clone();
+        let metadata = cx.background_executor().spawn(async move { std::fs::metadata(lookup) });
+        cx.spawn_in(window, async move |root, cx| {
+            let result = metadata.await;
+            let _ = root.update_in(cx, |root, window, cx| {
+                let Some(panel) = root.panes.get(&pid) else { return };
+                if !root.is_active_pane(&pid)
+                    || panel.address_request != request
+                    || !panel.address.as_ref().is_some_and(|current| *current == editor
+                        && current.read(cx).focus.is_focused(window)
+                        && current.read(cx).buffer.text == raw)
+                {
+                    return;
+                }
+                match result {
+                    Ok(metadata) if metadata.is_dir() => root.navigate_address(&pid, &path, window, cx),
+                    Ok(_) if action == FileAction::Navigate => {
+                        if let Some(parent) = Path::new(&path).parent().and_then(Path::to_str) {
+                            root.navigate_address(&pid, parent, window, cx);
+                        }
+                    }
+                    Ok(_) if action == FileAction::Preview => {
+                        root.panel_mut_for(&pid).close_address(window, cx);
+                        root.view_item(&path, cx);
+                    }
+                    Ok(_) => match bosun_win::shell_open::open(&path) {
+                        Ok(()) => root.panel_mut_for(&pid).close_address(window, cx),
+                        Err(error) => {
+                            root.panel_mut_for(&pid).status_message = Some(error);
+                            cx.notify();
+                        }
+                    },
+                    Err(error) => {
+                        root.panel_mut_for(&pid).status_message = Some(format!("无法访问路径：{error}"));
+                        cx.notify();
+                    }
+                }
+            });
+        }).detach();
     }
 }
 
@@ -212,14 +311,18 @@ pub(super) fn render(
             .on_mouse_down_out(cx.listener(move |root, _: &MouseDownEvent, window, cx| {
                 if root.file_menu.is_some() { return; }
                 if let Some(panel) = root.panes.get_mut(outside.as_ref()) {
-                    if panel.address.is_some() {
-                        panel.close_address(window, cx);
+                    if let Some(editor) = panel.address.take() {
+                        if editor.read(cx).focus.is_focused(window) {
+                            window.focus(&panel.list_focus, cx);
+                        }
+                        cx.notify();
                     }
                 }
             }))
             .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
                 let stroke = &event.keystroke;
-                if root.panel_mut_for(id.as_ref()).address_key(
+                if root.address_key(
+                    id.as_ref(),
                     &stroke.key.to_ascii_lowercase(),
                     stroke.modifiers,
                     None,
@@ -250,6 +353,137 @@ const CRUMB_PADDING: f32 = 8.;
 const CRUMB_GAP: f32 = 3.;
 const CHEVRON_WIDTH: f32 = 11.;
 const CRUMB_SEPARATOR: f32 = CHEVRON_WIDTH + 2. * CRUMB_GAP;
+
+pub(crate) struct CrumbMenu {
+    pane: SharedString,
+    at: Point<Pixels>,
+    ancestors: bool,
+    entries: Option<Result<Vec<DirChild>, String>>,
+    cursor: Option<usize>,
+    scroll: gpui::ScrollHandle,
+    _load: Option<gpui::Task<()>>,
+}
+
+impl RootView {
+    fn show_crumb_menu(
+        &mut self, pane: SharedString, at: Point<Pixels>, path: String, ancestors: Vec<DirChild>,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        self.focus_content_pane(&pane, window, cx);
+        let show_ancestors = !ancestors.is_empty();
+        let load = (!show_ancestors).then(|| {
+            let task = cx.background_executor().spawn(async move { crate::nav_tree::children_for(&path) });
+            cx.spawn(async move |root, cx| {
+                let entries = task.await;
+                let _ = root.update(cx, |root, cx| {
+                    if let Some(menu) = &mut root.crumb_menu {
+                        menu.entries = Some(entries);
+                        cx.notify();
+                    }
+                });
+            })
+        });
+        self.crumb_menu = Some(CrumbMenu {
+            pane, at, ancestors: show_ancestors, entries: show_ancestors.then_some(Ok(ancestors)),
+            cursor: None, scroll: gpui::ScrollHandle::new(), _load: load,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_crumb_menu(&mut self, cx: &mut Context<Self>) {
+        if self.crumb_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn crumb_menu_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(menu) = &mut self.crumb_menu else { return false };
+        if key == "escape" {
+            self.dismiss_crumb_menu(cx);
+            return true;
+        }
+        if !matches!(key, "up" | "down" | "enter" | "right") {
+            return false;
+        }
+        let Some(Ok(entries)) = &menu.entries else { return true };
+        if entries.is_empty() {
+            return true;
+        }
+        match key {
+            "up" | "down" => {
+                let count = entries.len();
+                let index = match menu.cursor {
+                    Some(index) if key == "up" => (index + count - 1) % count,
+                    Some(index) => (index + 1) % count,
+                    None if key == "up" => count - 1,
+                    None => 0,
+                };
+                menu.cursor = Some(index);
+                menu.scroll.scroll_to_item(index);
+                cx.notify();
+            }
+            _ => {
+                if let Some(index) = menu.cursor {
+                    let (pane, at, path) = (menu.pane.clone(), menu.at, entries[index].path.clone());
+                    if key == "enter" {
+                        self.dismiss_crumb_menu(cx);
+                        self.navigate_address(&pane, &path, window, cx);
+                    } else if menu.ancestors {
+                        self.show_crumb_menu(pane, at, path, Vec::new(), window, cx);
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+pub(crate) fn render_crumb_menu(root: &RootView, cx: &mut Context<RootView>) -> Option<AnyElement> {
+    let menu = root.crumb_menu.as_ref()?;
+    let mut body = div().id("crumb-menu").w(px(260.)).max_h(px(300.)).p(px(4.))
+        .rounded(px(8.)).border_1().border_color(theme::input_border())
+        .bg(theme::palette_card()).shadow_lg().text_size(px(13.))
+        .overflow_y_scroll().track_scroll(&menu.scroll).occlude()
+        .on_mouse_down_out(cx.listener(|root, _, _, cx| root.dismiss_crumb_menu(cx)));
+    let status = match &menu.entries {
+        None => Some("正在读取子目录…".to_owned()),
+        Some(Err(error)) => Some(error.clone()),
+        Some(Ok(entries)) if entries.is_empty() => Some("没有子目录".to_owned()),
+        Some(Ok(entries)) => {
+            body = body.children(entries.iter().enumerate().map(|(index, entry)| {
+                let pane = menu.pane.clone();
+                let path = entry.path.clone();
+                let mut row = div().id(index).h(px(28.)).flex().items_center().px(px(8.)).gap_2()
+                    .rounded(px(4.)).cursor_pointer()
+                    .when(menu.cursor == Some(index), |row| row.bg(theme::palette_selected()))
+                    .hover(|style| style.bg(theme::row_hover_background()))
+                    .child(icon_font::icon("folder", 15., theme::icon_color()))
+                    .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap()
+                        .text_ellipsis().child(entry.name.clone()))
+                    .on_click(cx.listener(move |root, _, window, cx| {
+                        root.dismiss_crumb_menu(cx);
+                        root.navigate_address(&pane, &path, window, cx);
+                    }));
+                if menu.ancestors {
+                    let (pane, at, path) = (menu.pane.clone(), menu.at, entry.path.clone());
+                    row = row.child(div().id("children").size(px(23.)).flex().items_center()
+                        .justify_center().rounded(px(4.)).hover(|style| style.bg(theme::hover_background()))
+                        .child(icon_font::icon("chevron-right", 12., theme::icon_color()))
+                        .on_click(cx.listener(move |root, _, window, cx| {
+                            cx.stop_propagation();
+                            root.show_crumb_menu(pane.clone(), at, path.clone(), Vec::new(), window, cx);
+                        })));
+                }
+                row
+            }));
+            None
+        }
+    };
+    body = body.children(status.map(|text| div().px(px(8.)).py(px(6.))
+        .text_color(theme::text_secondary()).child(text)));
+    Some(div().absolute().top(px(0.)).left(px(0.))
+        .child(anchored().position(menu.at).snap_to_window().child(body)).into_any_element())
+}
 
 /// 先尝试完整路径。需要折叠时，保留当前目录和尽可能多的上级。
 fn visible_crumbs(widths: &[f32], ellipsis: f32, budget: f32) -> Vec<(usize, bool)> {
@@ -301,38 +535,64 @@ fn render_crumbs(path: String, pane: SharedString, cx: &Context<RootView>) -> An
         };
         let widths: Vec<_> = parts.iter().map(|(label, _)| measure(label)).collect();
         let ellipsis = measure("…");
-        let budget = f32::from(space.width).max(0.);
-        let selected = visible_crumbs(&widths, ellipsis, budget);
+        let directory = Path::new(&path).is_absolute();
+        let budget = (f32::from(space.width) - if directory { CRUMB_SEPARATOR } else { 0. }).max(0.);
+        let mut selected = visible_crumbs(&widths, ellipsis, budget);
+        let narrow = directory && parts.len() > 1 && selected.len() == 1
+            && budget > ellipsis + CRUMB_SEPARATOR;
+        if narrow {
+            selected.insert(0, (parts.len() - 2, true));
+        }
         let mut row = div().size_full().flex().items_center().gap(px(CRUMB_GAP)).overflow_hidden();
-        for (position, (index, collapsed)) in selected.into_iter().enumerate() {
+        for (position, &(index, collapsed)) in selected.iter().enumerate() {
             let (label, destination) = parts[index];
-            let width = if collapsed { ellipsis } else { widths[index] }.min(budget);
-            if position > 0 {
-                row = row.child(icon_font::icon("chevron-right", CHEVRON_WIDTH, theme::text_secondary()));
-            }
-            let root = root.clone();
-            let pane = pane.clone();
+            let label_budget = if narrow && !collapsed { budget - ellipsis - CRUMB_SEPARATOR } else { budget };
+            let width = if collapsed { ellipsis } else { widths[index] }.min(label_budget);
+            let weak = root.clone();
+            let pid = pane.clone();
             let dest = destination.to_owned();
+            let ancestors: Vec<_> = if collapsed {
+                let start = if position == 0 { 0 } else { selected[position - 1].0 + 1 };
+                parts[start..=index].iter().map(|&(name, path)| DirChild {
+                    name: name.to_owned(), path: path.to_owned(),
+                }).collect()
+            } else {
+                Vec::new()
+            };
             row = row.child(
                 div().id(SharedString::from(format!("crumb-{pane}-{index}-{collapsed}")))
                     .w(px(width)).flex_shrink_0().px(px(CRUMB_PADDING / 2.)).h(px(22.))
                     .flex().items_center().rounded(px(3.)).cursor_pointer()
                     .hover(|s| s.bg(theme::row_hover_background()))
-                    .on_click(move |_: &ClickEvent, window, app| {
+                    .on_click(move |event: &ClickEvent, window, app| {
                         app.stop_propagation();
-                        let _ = root.update(app, |root, cx| {
-                            root.activate_pane(pane.as_ref(), cx);
-                            let panel = root.panel_mut_for(pane.as_ref());
-                            if let Err(err) = panel.navigate(&dest, cx) {
-                                panel.status_message = Some(err);
+                        let _ = weak.update(app, |root, cx| {
+                            if collapsed {
+                                root.show_crumb_menu(pid.clone(), event.position() + point(px(0.), px(13.)),
+                                    dest.clone(), ancestors.clone(), window, cx);
+                            } else {
+                                root.dismiss_crumb_menu(cx);
+                                root.focus_content_pane(&pid, window, cx);
+                                root.navigate_address(&pid, &dest, window, cx);
                             }
-                            window.focus(&panel.list_focus, cx);
-                            cx.notify();
                         });
                     })
                     .child(div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis()
                         .child(SharedString::from(if collapsed { "…" } else { label }.to_owned()))),
             );
+            if directory && !collapsed {
+                let (weak, pid, dest) = (root.clone(), pane.clone(), destination.to_owned());
+                row = row.child(div().id(("crumb-children", index)).w(px(CHEVRON_WIDTH)).h(px(22.))
+                    .flex_shrink_0().flex().items_center().justify_center().rounded(px(3.))
+                    .cursor_pointer().hover(|style| style.bg(theme::row_hover_background()))
+                    .tooltip(crate::file_panel::toolbar_tip("查看子目录"))
+                    .child(icon_font::icon("chevron-down", CHEVRON_WIDTH, theme::text_secondary()))
+                    .on_click(move |event: &ClickEvent, window, app| {
+                        app.stop_propagation();
+                        let _ = weak.update(app, |root, cx| root.show_crumb_menu(pid.clone(),
+                            event.position() + point(px(0.), px(13.)), dest.clone(), Vec::new(), window, cx));
+                    }));
+            }
         }
         row
     })
