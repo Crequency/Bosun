@@ -2,7 +2,8 @@
 
 - [Install and start using Bosun](getting-started.md)
 - [Build, test and package the current Rust app](development.md)
-- [Release notes for the first Rust alpha](releases/v1.0.0-alpha.1.md)
+- [Release notes for Bosun 1.1.0 Alpha 1](releases/v1.1.0-alpha.1.md)
+- [Release notes for the first Rust alpha (1.0.0 Alpha 1)](releases/v1.0.0-alpha.1.md)
 - [Architecture decisions](adr/README.md)
 - [Rust and GPUI migration](adr/0014-rust-gpui-rewrite.md)
 - [Workspace layout](adr/0015-vscode-shell-layout.md)
