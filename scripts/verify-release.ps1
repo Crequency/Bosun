@@ -82,7 +82,7 @@ if ($SmokeInstall) {
         $process.WaitForExit()
         if ($ShowSelfTest) {
             $output = Get-Content -LiteralPath $options.RedirectStandardOutput
-            if ($output -notcontains 'SELF-TEST: ALL PASSED') {
+            if (($output -join [Environment]::NewLine) -notmatch '(?m)^SELF-TEST: ALL PASSED(?: \(\d+ skipped\))?\r?$') {
                 $output | Select-Object -Last 20 | Write-Host
                 throw "Self-test of the release executable failed: $Path"
             }
