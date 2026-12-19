@@ -17,7 +17,7 @@ use bosun_core::{
     SplitDirection, WindowState, MAX_PANES, SPLITTER_SIZE,
 };
 use gpui::{
-    div, px, AnyElement, Context, InteractiveElement, IntoElement, KeyDownEvent, Modifiers,
+    div, px, AnyElement, AppContext, Context, InteractiveElement, IntoElement, KeyDownEvent, Modifiers,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Point, Pixels, Render,
     SharedString, Styled, Subscription, Window,
 };
@@ -68,6 +68,7 @@ struct FileDragSources {
 
 pub struct RootView {
     pub(crate) batch_renames: std::collections::HashMap<u64, gpui::Entity<crate::batch_rename::Page>>,
+    pub(crate) env_vars: Option<gpui::Entity<crate::env_vars::Page>>,
     pub(crate) scroll_drag: Option<ScrollDrag>,
     hovered_file_pane: Option<String>,
     file_drag_sources: Option<FileDragSources>,
@@ -375,6 +376,7 @@ impl RootView {
             last_status: BTreeMap::new(),
             io_results: bosun_win::file_ops::subscribe_results(),
             batch_renames: Default::default(),
+            env_vars: None,
             pending_undo: Vec::new(),
             shell_drag: None,
             pane_drag: None,
@@ -863,6 +865,122 @@ impl RootView {
         } else if let Err(error) = self.open_location_tab(&location, false, cx) {
             self.show_toast(error, crate::status_bar::ToastKind::Error, cx);
         }
+    }
+
+    /// 确保环境变量页存在；首次打开时创建并按需读取注册表。
+    pub(crate) fn env_vars_page(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> gpui::Entity<crate::env_vars::Page> {
+        if let Some(page) = &self.env_vars {
+            return page.clone();
+        }
+        let page = cx.new(|cx| crate::env_vars::Page::new(bosun_win::env_vars::Scope::User, cx));
+        self.env_vars = Some(page.clone());
+        page
+    }
+
+    /// 左栏「环境变量」expander 的入口：打开/切到 env: 页签并切到指定作用域。
+    pub fn open_env_vars(
+        &mut self,
+        scope: bosun_win::env_vars::Scope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let page = self.env_vars_page(cx);
+        page.update(cx, |page, cx| page.set_scope(scope, cx));
+        self.open_viewer(Location::Environment, cx);
+        let handle = page.read(cx).focus_handle();
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    /// 自动验收用的写入草稿入口（不保存到注册表）。
+    pub fn probe_env_select(
+        &mut self,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        let Some(page) = self.env_vars.clone() else {
+            return Err("环境变量页尚未打开".into());
+        };
+        page.update(cx, |page, cx| page.probe_select(name, cx));
+        Ok(serde_json::json!({ "ok": true }))
+    }
+
+    pub fn probe_env_save(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        if !bosun_win::env_vars::is_test_scope() {
+            return Err("仅沙盒测试键允许调试保存".into());
+        }
+        let Some(page) = self.env_vars.clone() else {
+            return Err("环境变量页尚未打开".into());
+        };
+        page.update(cx, |page, cx| page.save(window, cx));
+        Ok(serde_json::json!({ "ok": true }))
+    }
+
+    pub fn probe_env_confirm_delete(
+        &mut self,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        if !bosun_win::env_vars::is_test_scope() {
+            return Err("仅沙盒测试键允许调试删除".into());
+        }
+        let Some(page) = self.env_vars.clone() else {
+            return Err("环境变量页尚未打开".into());
+        };
+        page.update(cx, |page, cx| page.probe_confirm_delete(name, cx));
+        Ok(serde_json::json!({ "ok": true }))
+    }
+
+    pub fn probe_env_sandbox(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        bosun_win::env_vars::set_test_scope(enabled);
+        if let Some(page) = self.env_vars.clone() {
+            page.update(cx, |page, cx| page.probe_reload(cx));
+        }
+        Ok(serde_json::json!({ "sandbox": enabled }))
+    }
+
+    pub fn probe_env_confirm(
+        &mut self,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        let Some(page) = self.env_vars.clone() else {
+            return Err("环境变量页尚未打开".into());
+        };
+        page.update(cx, |page, cx| page.probe_confirm(name, cx));
+        Ok(serde_json::json!({ "ok": true }))
+    }
+
+    pub fn probe_env_draft(
+        &mut self,
+        new: Option<bool>,
+        name: Option<&str>,
+        value: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        let Some(page) = self.env_vars.clone() else {
+            return Err("环境变量页尚未打开".into());
+        };
+        page.update(cx, |page, cx| page.probe_draft(new, name, value, cx));
+        Ok(serde_json::json!({ "ok": true }))
+    }
+
+    pub fn env_vars_probe(&self, cx: &gpui::App) -> serde_json::Value {
+        self.env_vars
+            .as_ref()
+            .map(|page| page.read(cx).probe(cx))
+            .unwrap_or(serde_json::Value::Null)
     }
 
     pub(crate) fn viewer_ready(&self, pid: &str, location: &str) -> bool {
@@ -4788,6 +4906,7 @@ impl RootView {
             "thispc" => "此电脑".to_string(),
             "recycle" => "回收站".to_string(),
             "batch-rename" => "批量重命名".to_string(),
+            "env" => "环境变量".to_string(),
             "preview" => location.strip_prefix("preview:").unwrap_or(location).to_string(),
             "git-diff" => match Location::parse(location) {
                 Ok(Location::GitDiff(diff)) => diff.root.join(diff.path).display().to_string(),
@@ -5584,6 +5703,7 @@ pub fn location_kind(location: &str) -> &'static str {
         Ok(Location::Preview(_)) => "preview",
         Ok(Location::GitDiff(_)) => "git-diff",
         Ok(Location::BatchRename(_)) => "batch-rename",
+        Ok(Location::Environment) => "env",
         Err(_) => "unknown",
     }
 }

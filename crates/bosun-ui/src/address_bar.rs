@@ -762,6 +762,12 @@ impl Editor {
         self.search_cancelled = false;
     }
 
+    /// 填充但把光标放在开头：长值（PATH 等）默认显示前缀而不是尾巴。
+    pub(crate) fn set_search_text_start(&mut self, text: &str) {
+        self.buffer = Buffer { text: text.to_string(), anchor: 0, cursor: 0, marked: None };
+        self.search_cancelled = false;
+    }
+
     pub(super) fn take_search_cancelled(&mut self) -> bool {
         std::mem::take(&mut self.search_cancelled)
     }

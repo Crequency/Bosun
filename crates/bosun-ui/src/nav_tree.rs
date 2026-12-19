@@ -638,7 +638,83 @@ pub fn render_tree(root: &mut RootView, window: &gpui::Window, cx: &mut Context<
 
 /// 快速访问视图。
 pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
-    render_rows(root, cx, RowsMode::QuickAccess, 1., None)
+    let body = render_rows(root, cx, RowsMode::QuickAccess, 1., None);
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.))
+        .child(body)
+        .child(environment_footer(root, cx))
+        .into_any_element()
+}
+
+/// 快速访问列表底部的固定 expander：默认展开的用户/系统环境变量入口。
+fn environment_footer(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
+    let expanded = root.left.env_expanded;
+    let header = div()
+        .id("left-env-toggle")
+        .h(px(28.))
+        .flex_shrink_0()
+        .px(px(6.))
+        .flex()
+        .items_center()
+        .gap_1()
+        .rounded(px(5.))
+        .text_size(px(11.5))
+        .text_color(theme::text_secondary())
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::row_hover_background()))
+        .on_click(cx.listener(|root, _, _, cx| {
+            root.left.env_expanded = !root.left.env_expanded;
+            cx.notify();
+        }))
+        .child(icon_font::icon("terminal", 15., theme::icon_color()))
+        .child("环境变量")
+        .child(div().flex_1())
+        .child(icon_font::icon(
+            if expanded { "chevron-down" } else { "chevron-right" },
+            14.,
+            theme::icon_color(),
+        ));
+    let mut footer = div()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(1.))
+        .p(px(4.))
+        .border_t_1()
+        .border_color(theme::divider())
+        .child(header);
+    if expanded {
+        for (scope, label, glyph) in [
+            (bosun_win::env_vars::Scope::User, "用户变量", "settings"),
+            (bosun_win::env_vars::Scope::System, "系统变量", "shield"),
+        ] {
+            footer = footer.child(
+                div()
+                    .id(SharedString::from(format!("left-env-{}", label)))
+                    .h(px(26.))
+                    .flex_shrink_0()
+                    .pl(px(22.))
+                    .pr(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .rounded(px(5.))
+                    .text_size(px(12.))
+                    .text_color(theme::text_secondary())
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme::row_hover_background()).text_color(theme::text_primary()))
+                    .on_click(cx.listener(move |root, _, window, cx| {
+                        root.open_env_vars(scope, window, cx);
+                    }))
+                    .child(icon_font::icon(glyph, 14., theme::icon_color()))
+                    .child(label),
+            );
+        }
+    }
+    footer.into_any_element()
 }
 
 fn render_rows(

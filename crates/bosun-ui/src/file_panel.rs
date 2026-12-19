@@ -4799,7 +4799,7 @@ fn parse_location(target: &str) -> Result<Location, String> {
     };
     match Location::parse(&raw) {
         // 文件系统与两个虚拟位置都放行；搜索等还没实现的 scheme 继续报错。
-        Ok(location @ Location::Fs(_)) | Ok(location @ Location::ThisPc) | Ok(location @ Location::RecycleBin) | Ok(location @ Location::Preview(_)) | Ok(location @ Location::GitDiff(_)) | Ok(location @ Location::BatchRename(_)) => {
+        Ok(location @ Location::Fs(_)) | Ok(location @ Location::ThisPc) | Ok(location @ Location::RecycleBin) | Ok(location @ Location::Preview(_)) | Ok(location @ Location::GitDiff(_)) | Ok(location @ Location::BatchRename(_)) | Ok(location @ Location::Environment) => {
             Ok(location)
         }
         Ok(other) => Err(format!("不支持的位置：{}", other.scheme())),
@@ -4961,6 +4961,9 @@ pub fn tab_title(location: &str) -> String {
     if location.starts_with("batch-rename:") {
         return "批量重命名".into();
     }
+    if location.starts_with("env:") {
+        return "环境变量".into();
+    }
     if let Ok(Location::GitDiff(diff)) = Location::parse(location) {
         return format!("{} ({})", diff.file_name(), if diff.staged { "已暂存" } else { "未暂存" });
     }
@@ -5002,6 +5005,10 @@ fn render_virtual_pane(
         .map(|_| address_bar::standalone(root, pid, cx));
     let body = if location.starts_with("thispc:") {
         crate::this_pc_view::render(root, pid, rect.width, scale, cx)
+    } else if location.starts_with("env:") {
+        let page = root.env_vars_page(cx);
+        crate::env_vars::Page::resize(&page, rect.width, rect.height - theme::TAB_BAR_HEIGHT, cx);
+        page.into_any_element()
     } else if let Ok(Location::BatchRename(id)) = Location::parse(location) {
         root.batch_renames.get(&id).map(|page| {
             crate::batch_rename::Page::resize(page, rect.width, rect.height - theme::TAB_BAR_HEIGHT, cx);
@@ -5091,7 +5098,7 @@ pub fn render_pane(
     // 非文件系统的位置（此电脑 / 回收站）走另一条渲染路径：没有工具条/列标题/列表，
     // 也没有枚举器 —— 它们的页面本身就是内容。
     let location = root.panel_for(pid).location.clone();
-    if let Ok(Location::ThisPc | Location::RecycleBin | Location::Preview(_) | Location::GitDiff(_) | Location::BatchRename(_)) = Location::parse(&location) {
+    if let Ok(Location::ThisPc | Location::RecycleBin | Location::Preview(_) | Location::GitDiff(_) | Location::BatchRename(_) | Location::Environment) = Location::parse(&location) {
         let _ = active;
         let _ = window;
         return render_virtual_pane(root, pid, rect, &location, window, cx);
@@ -5738,6 +5745,8 @@ fn render_tab_bar(root: &mut RootView, pid: &str, window: &Window, cx: &mut Cont
             "git-branch"
         } else if location.starts_with("batch-rename:") {
             "rename"
+        } else if location.starts_with("env:") {
+            "settings"
         } else if location.starts_with("preview:") {
             "eye"
         } else if active_tab {

@@ -38,3 +38,4 @@ pub use file_panel::{FilePanel, PanelInit, PanelMetrics};
 pub use root::RootView;
 pub use settings_window::SettingsWindow;
 mod batch_rename;
+mod env_vars;

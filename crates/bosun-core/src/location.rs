@@ -38,6 +38,7 @@ pub enum Location {
     Preview(PathBuf),
     GitDiff(GitDiff),
     BatchRename(u64),
+    Environment,
 }
 
 /// 解析失败的原因。
@@ -102,6 +103,7 @@ impl Location {
             }
             "batch-rename" => rest.parse().map(Location::BatchRename)
                 .map_err(|_| LocationError::MissingPath(text.to_string())),
+            "env" => Ok(Location::Environment),
             "thispc" => Ok(Location::ThisPc),
             "recycle" => Ok(Location::RecycleBin),
             "search" => {
@@ -131,6 +133,7 @@ impl Location {
                 serde_json::to_string(diff).expect("Git diff location can be serialized")
             ),
             Location::BatchRename(id) => format!("batch-rename:{id}"),
+            Location::Environment => "env:".to_string(),
             Location::ThisPc => "thispc:".to_string(),
             Location::RecycleBin => "recycle:".to_string(),
             Location::Search(keyword) => format!("search:{keyword}"),
@@ -147,6 +150,7 @@ impl Location {
             Location::Preview(_) => "preview",
             Location::GitDiff(_) => "git-diff",
             Location::BatchRename(_) => "batch-rename",
+            Location::Environment => "env",
         }
     }
 }

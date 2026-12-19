@@ -54,6 +54,8 @@ pub struct LeftSidebar {
     pub tree: NavTree,
     pub(crate) branch_motion: Option<crate::nav_tree::BranchMotion>,
     pub link_tree: bool,
+    /// 快速访问底栏的固定 expander：默认展开，固定常驻。
+    pub env_expanded: bool,
     pub drives: Vec<DriveInfo>,
     /// 左栏的 Material 图标缓存（目录树的 folder/folder-open）。
     ///
@@ -105,6 +107,7 @@ impl LeftSidebar {
             tree,
             branch_motion: None,
             link_tree: sidecar.link_tree,
+            env_expanded: true,
             drives: Vec::new(),
             shell_nav_icons: crate::icons::IconState::new(),
             nav_icons: crate::file_icons::MaterialIcons::new(),

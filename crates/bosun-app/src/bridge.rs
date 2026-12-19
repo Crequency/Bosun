@@ -30,6 +30,10 @@
 //!   {"cmd":"batchOptions","regex":true,"all":false,"sensitive":false,"scope":"full|stem|extension","case":"original|lower|upper|sentence|words"}
 //!   {"cmd":"batchRules","open":false}              -> 窄分栏规则区展开/折叠
 //!   {"cmd":"batchApply"}                           -> 走页脚按钮的 apply 路径
+//!   {"cmd":"envOpen","scope":"user|system"}        -> 打开环境变量页并切作用域
+//!   {"cmd":"envDraft","new":true,"name":"X","value":"Y"} -> 写编辑草稿（不保存）
+//!   {"cmd":"envSandbox","enabled":true}           -> 重定向到 HKCU\Software\Bosun\Tests\... 沙盒（自动化用）
+//!   {"cmd":"envSave"} / {"cmd":"envConfirmDelete","name":"X"} -> 仅沙盒允许的保存/确认删除
 //!   {"cmd":"dragSourceProbe","selected":[0,1]}    -> {"ok":true,"result":{paths,preferredDropEffect,...}}
 //!   {"cmd":"dropTargetProbe","paths":[...],"target":"D:/Temp/x","effect":"copy|move"}
 //!                                                 -> {"ok":true,"result":{copied,moved,renamed,...}}
@@ -293,6 +297,42 @@ pub enum UiCommand {
         sensitive: Option<bool>,
         scope: Option<String>,
         case: Option<String>,
+        respond: Responder,
+    },
+    /// 打开环境变量页并切到用户/系统作用域。
+    EnvOpen {
+        scope: String,
+        respond: Responder,
+    },
+    /// 选中一个环境变量并填充编辑框（不保存）。
+    EnvSelect {
+        name: String,
+        respond: Responder,
+    },
+    /// 打开删除确认对话框（不删除）。
+    EnvConfirm {
+        name: String,
+        respond: Responder,
+    },
+    /// 写入环境变量编辑草稿（不保存）。
+    EnvDraft {
+        new: Option<bool>,
+        name: Option<String>,
+        value: Option<String>,
+        respond: Responder,
+    },
+    /// 切换注册表沙盒作用域（自动化用）。
+    EnvSandbox {
+        enabled: bool,
+        respond: Responder,
+    },
+    /// 仅沙盒：走页面保存路径。
+    EnvSave {
+        respond: Responder,
+    },
+    /// 仅沙盒：走页面确认删除路径。
+    EnvConfirmDelete {
+        name: String,
         respond: Responder,
     },
     /// M3a：外壳布局（左右栏/下栏的开合与尺寸）。
@@ -563,6 +603,49 @@ pub enum Request {
         find: Option<String>,
         #[serde(default)]
         replace: Option<String>,
+    },
+    /// 打开环境变量页并切到用户/系统作用域。
+    #[serde(rename = "envOpen")]
+    EnvOpen {
+        #[serde(default)]
+        scope: String,
+    },
+    /// 选中一个环境变量并填充编辑框（不保存）。
+    #[serde(rename = "envSelect")]
+    EnvSelect {
+        #[serde(default)]
+        name: String,
+    },
+    /// 打开删除确认对话框（不删除）。
+    #[serde(rename = "envConfirm")]
+    EnvConfirm {
+        #[serde(default)]
+        name: String,
+    },
+    /// 写入环境变量编辑草稿（不保存）。
+    #[serde(rename = "envDraft")]
+    EnvDraft {
+        #[serde(default)]
+        new: Option<bool>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        value: Option<String>,
+    },
+    /// 切换注册表沙盒作用域（自动化用）。
+    #[serde(rename = "envSandbox")]
+    EnvSandbox {
+        #[serde(default)]
+        enabled: bool,
+    },
+    /// 仅沙盒：走页面保存路径。
+    #[serde(rename = "envSave")]
+    EnvSave,
+    /// 仅沙盒：走页面确认删除路径。
+    #[serde(rename = "envConfirmDelete")]
+    EnvConfirmDelete {
+        #[serde(default)]
+        name: String,
     },
     /// 设置正则/匹配全部/大小写/范围/文本格式（自动化用）。
     #[serde(rename = "batchOptions")]
@@ -1329,6 +1412,25 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
             )
         }
         Request::BatchApply => dispatch(|respond| UiCommand::BatchApply { respond }, commands),
+        Request::EnvOpen { scope } => {
+            dispatch(|respond| UiCommand::EnvOpen { scope, respond }, commands)
+        }
+        Request::EnvSelect { name } => {
+            dispatch(|respond| UiCommand::EnvSelect { name, respond }, commands)
+        }
+        Request::EnvSandbox { enabled } => {
+            dispatch(|respond| UiCommand::EnvSandbox { enabled, respond }, commands)
+        }
+        Request::EnvSave => dispatch(|respond| UiCommand::EnvSave { respond }, commands),
+        Request::EnvConfirmDelete { name } => {
+            dispatch(|respond| UiCommand::EnvConfirmDelete { name, respond }, commands)
+        }
+        Request::EnvConfirm { name } => {
+            dispatch(|respond| UiCommand::EnvConfirm { name, respond }, commands)
+        }
+        Request::EnvDraft { new, name, value } => {
+            dispatch(|respond| UiCommand::EnvDraft { new, name, value, respond }, commands)
+        }
         Request::BatchRules { open } => {
             dispatch(|respond| UiCommand::BatchRules { open, respond }, commands)
         }
@@ -1840,6 +1942,7 @@ pub async fn pump(
                 if let Ok(shell) = run_root(cx, window, |root, window, cx| {
                     let mut shell = root.shell_state();
                     shell["batchRename"] = root.batch_rename_probe(window, cx);
+                    shell["envVars"] = root.env_vars_probe(cx);
                     if let Some(menu) = shell["fileMenu"].as_object_mut() {
                         menu.insert("nativeMicaState".into(), json!(root.file_menu_mica_state(cx)));
                     }
@@ -2269,6 +2372,65 @@ pub async fn pump(
             }
             UiCommand::BatchApply { respond } => {
                 let reply = match run_root(cx, window, |root, _, cx| root.probe_batch_apply(cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::EnvOpen { scope, respond } => {
+                let reply = match run_root(cx, window, |root, window, cx| {
+                    let scope = match scope.as_str() {
+                        "user" => bosun_win::env_vars::Scope::User,
+                        "system" => bosun_win::env_vars::Scope::System,
+                        other => return Err(format!("未知作用域：{other}")),
+                    };
+                    root.open_env_vars(scope, window, cx);
+                    Ok::<_, String>(json!({ "opened": true }))
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::EnvSave { respond } => {
+                let reply = match run_root(cx, window, |root, window, cx| root.probe_env_save(window, cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::EnvConfirmDelete { name, respond } => {
+                let reply = match run_root(cx, window, |root, _, cx| root.probe_env_confirm_delete(&name, cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::EnvSandbox { enabled, respond } => {
+                let reply = match run_root(cx, window, |root, _, cx| root.probe_env_sandbox(enabled, cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::EnvConfirm { name, respond } => {
+                let reply = match run_root(cx, window, |root, _, cx| root.probe_env_confirm(&name, cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::EnvSelect { name, respond } => {
+                let reply = match run_root(cx, window, |root, _, cx| root.probe_env_select(&name, cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::EnvDraft { new, name, value, respond } => {
+                let reply = match run_root(cx, window, |root, _, cx| {
+                    root.probe_env_draft(new, name.as_deref(), value.as_deref(), cx)
+                }) {
                     Ok(Ok(value)) => result_json(value),
                     Ok(Err(err)) | Err(err) => error_json(err),
                 };
