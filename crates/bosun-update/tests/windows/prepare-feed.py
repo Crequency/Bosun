@@ -46,13 +46,19 @@ def export_pfx(path, key, cert, password):
     ))
 
 
-def make_feed(metadata, entries, now):
+def tuf_roles():
     roles = {}
     for role in ("root", "targets", "snapshot", "timestamp"):
         key = ed25519.Ed25519PrivateKey.generate()
         public = {"keytype": "ed25519", "scheme": "ed25519",
                   "keyval": {"public": key.public_key().public_bytes_raw().hex()}}
         roles[role] = (sha256(canonical(public)), key, public)
+    return roles
+
+
+def make_feed(metadata, entries, now, roles=None):
+    if roles is None:
+        roles = tuf_roles()
     expires = (now + timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     def sign(role, **fields):

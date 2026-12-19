@@ -24,4 +24,22 @@ fn main() {
         }
         _ => panic!("BOSUN_UPDATE_ROOT and BOSUN_UPDATE_METADATA_URL must be set together"),
     }
+    if env::var_os("CARGO_FEATURE_MANAGED_LAB").is_some() {
+        for (key, filename) in [
+            ("BOSUN_MANAGED_LAB_ROOT", "managed-root.json"),
+            ("BOSUN_MANAGED_LAB_CA", "managed-ca.pem"),
+            ("BOSUN_MANAGED_LAB_SIGNER", "managed-signer.cer"),
+        ] {
+            println!("cargo:rerun-if-env-changed={key}");
+            let bytes = env::var_os(key)
+                .map(|path| {
+                    let path = fs::canonicalize(path).expect("locate sandbox trust fixture");
+                    println!("cargo:rerun-if-changed={}", path.display());
+                    fs::read(path).expect("read sandbox trust fixture")
+                })
+                .unwrap_or_default();
+            let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(filename);
+            fs::write(output, bytes).expect("embed sandbox trust fixture");
+        }
+    }
 }

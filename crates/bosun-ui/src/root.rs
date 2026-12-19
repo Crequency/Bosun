@@ -3068,6 +3068,9 @@ impl RootView {
     }
 
     pub(crate) fn open_about(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(policy) = &self.updates.managed {
+            self.updates.managed_status = Some(policy.status());
+        }
         self.open_window_page(WindowPage::About, window, cx);
     }
 
@@ -3517,6 +3520,10 @@ impl RootView {
             "updates": {
                 "available": self.updates.available(),
                 "checking": self.updates.checking,
+                "managed": self.updates.managed.is_some(),
+                "downloading": self.updates.downloading,
+                "transaction": self.updates.managed_status.as_ref().and_then(|result| result.as_ref().ok()).and_then(Option::as_ref),
+                "error": self.updates.managed_status.as_ref().and_then(|result| result.as_ref().err()),
             },
             "settingsPages": SettingPage::ALL
                 .iter()
@@ -3539,6 +3546,34 @@ impl RootView {
                 .map(|path| path.display().to_string())
                 .unwrap_or_default(),
         })
+    }
+
+    pub(crate) fn install_managed_update(&mut self, cx: &mut Context<Self>) {
+        let Some(policy) = self.updates.managed.clone() else { return };
+        if self.updates.downloading || self.updates.installing {
+            return;
+        }
+        if self.viewers.values().any(WebViewHost::editor_dirty) {
+            self.warn_unsaved_preview(cx);
+            return;
+        }
+        if self.any_busy() {
+            self.show_toast("请等待文件操作结束后再安装更新", crate::status_bar::ToastKind::Error, cx);
+            return;
+        }
+        self.save_session();
+        match policy.arm() {
+            Ok(()) => {
+                self.updates.installing = true;
+                self.close_settings_window(cx);
+                bosun_win::context_menu::close();
+                cx.quit();
+            }
+            Err(error) => {
+                self.show_toast(format!("无法启动更新：{error}"), crate::status_bar::ToastKind::Error, cx);
+                cx.notify();
+            }
+        }
     }
 
     /// 探针 `settings`：open / close / page / set / get / defaults。
@@ -5593,6 +5628,13 @@ impl Render for RootView {
         // 首帧给列表焦点：否则全局快捷键没有派发起点（见 RootView::focus_initialized）。
         if !self.focus_initialized {
             self.focus_initialized = true;
+            if let Some(health) = self.updates.health.take() {
+                window.on_next_frame(move |_, _| {
+                    if let Err(error) = health.ready() {
+                        eprintln!("[update] {error}");
+                    }
+                });
+            }
             self.schedule_update_check(cx);
             cx.observe_window_activation(window, |root, window, cx| {
                 if !window.is_window_active() && !root.file_menu_is_active() {

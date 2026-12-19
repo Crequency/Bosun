@@ -93,6 +93,8 @@ pub(crate) fn render(
 }
 
 fn about(root: &RootView, cx: &mut Context<RootView>) -> AnyElement {
+    let version = root.updates.managed.as_ref().map(|policy| policy.version().to_string())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
     div()
         .id("about-bosun")
         .flex_1()
@@ -122,7 +124,7 @@ fn about(root: &RootView, cx: &mut Context<RootView>) -> AnyElement {
                     div()
                         .text_size(px(13.))
                         .text_color(theme::text_secondary())
-                        .child(concat!("版本 ", env!("CARGO_PKG_VERSION"))),
+                        .child(format!("版本 {version}")),
                 )
                 .child(
                     div()
@@ -164,12 +166,46 @@ fn about(root: &RootView, cx: &mut Context<RootView>) -> AnyElement {
 
 fn update_card(root: &RootView, cx: &mut Context<RootView>) -> AnyElement {
     use bosun_update::{Channel, Outcome};
+    use bosun_update::managed::Phase;
 
     let channel = match root.update_channel() {
         Channel::Stable => "稳定通道",
         Channel::Preview => "预览通道",
     };
     let updates = &root.updates;
+    if updates.managed.is_some() {
+        let phase = updates.managed_status.as_ref().and_then(|item| item.as_ref().ok()).and_then(Option::as_ref);
+        let status = if updates.downloading {
+            "正在下载并验证更新和恢复安装包…".into()
+        } else if let Some(Err(error)) = &updates.managed_status {
+            format!("无法准备更新：{error}")
+        } else if let Some(status) = phase {
+            match status.phase {
+                Phase::Prepared => match &status.error {
+                    Some(error) => format!("Bosun {} 已准备好。上次安装暂停：{error}", status.version),
+                    None => format!("Bosun {} 已验证，可以退出并安装。", status.version),
+                },
+                Phase::Confirmed => format!("已更新到 Bosun {}。", status.version),
+                Phase::Restored => format!("Bosun {} 未通过验收，已恢复旧版。", status.version),
+                _ => "更新事务正在等待完成。".into(),
+            }
+        } else {
+            "可以检查并下载更新。".into()
+        };
+        let action = if phase.is_some_and(|status| status.phase == Phase::Prepared) {
+            button("about-install-update", "退出并安装").bg(theme::settings_card())
+                .on_click(cx.listener(|root, _, _, cx| root.install_managed_update(cx)))
+        } else {
+            button("about-download-update", "检查并下载更新").bg(theme::settings_card())
+                .on_click(cx.listener(|root, _, _, cx| root.download_managed_update(cx)))
+        };
+        return div().id("about-managed-update").w_full().pt(px(10.)).flex().flex_col().gap(px(6.))
+            .border_t_1().border_color(theme::divider()).text_size(px(13.))
+            .child("Bosun 更新")
+            .child(div().text_color(theme::text_secondary()).child(status))
+            .children((!updates.downloading && !updates.installing).then(|| div().flex().justify_center().child(action)))
+            .into_any_element();
+    }
     let mut notes = bosun_update::RELEASES_URL.to_owned();
     let mut summary = None;
     let status = if !updates.allowed {

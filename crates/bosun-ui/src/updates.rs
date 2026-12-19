@@ -1,10 +1,11 @@
 use std::{path::Path, time::Duration};
 
 use bosun_core::settings::{UPDATE_AUTO, UPDATE_CHANNEL};
+use bosun_update::managed::{Health, Policy, Status};
 use bosun_update::{Channel, Outcome};
 use gpui::{Context, Task};
 
-use crate::{RootView, status_bar::ToastKind};
+use crate::{status_bar::ToastKind, RootView};
 
 pub(crate) struct Updates {
     pub(crate) allowed: bool,
@@ -12,6 +13,11 @@ pub(crate) struct Updates {
     pub(crate) result: Option<Result<Outcome, String>>,
     timer: Option<Task<()>>,
     announced: Option<String>,
+    pub(crate) managed: Option<Policy>,
+    pub(crate) installing: bool,
+    pub(crate) downloading: bool,
+    pub(crate) managed_status: Option<Result<Option<Status>, String>>,
+    pub(crate) health: Option<Health>,
 }
 
 impl Updates {
@@ -22,6 +28,11 @@ impl Updates {
             result: None,
             timer: None,
             announced: None,
+            managed: None,
+            installing: false,
+            downloading: false,
+            managed_status: None,
+            health: None,
         }
     }
 
@@ -31,6 +42,36 @@ impl Updates {
 }
 
 impl RootView {
+    pub fn initialize_managed_update(&mut self, policy: Policy, health: Option<Health>) {
+        self.updates.managed_status = Some(policy.status());
+        self.updates.managed = Some(policy);
+        self.updates.health = health;
+    }
+
+    pub(crate) fn download_managed_update(&mut self, cx: &mut Context<Self>) {
+        let Some(policy) = self.updates.managed.clone() else {
+            return;
+        };
+        if self.updates.downloading || self.updates.installing {
+            return;
+        }
+        self.updates.downloading = true;
+        let task = cx.background_executor().spawn(async move {
+            policy.download()?;
+            policy.status()
+        });
+        cx.spawn(async move |root, cx| {
+            let status = task.await;
+            let _ = root.update(cx, |root, cx| {
+                root.updates.downloading = false;
+                root.updates.managed_status = Some(status);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(crate) fn update_channel(&self) -> Channel {
         match self.settings().text_value(UPDATE_CHANNEL).as_str() {
             "preview" => Channel::Preview,

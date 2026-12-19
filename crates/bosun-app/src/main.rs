@@ -33,6 +33,15 @@ use bosun_core::{Session, WindowState};
 use bosun_ui::RootView;
 
 fn main() -> ExitCode {
+    if std::env::args().nth(1).is_some_and(|arg| bosun_update::managed::is_worker_argument(&arg)) {
+        return match bosun_update::managed::worker(runtime::VERSION) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("[update] {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let args = args::AppArgs::parse(std::env::args().skip(1));
     for unknown in &args.unknown {
         eprintln!("[args] ignoring unknown argument: {unknown}");
@@ -53,6 +62,22 @@ fn main() -> ExitCode {
     if args.self_test {
         return selftest::run(&args, &data_dir);
     }
+    let admission = match bosun_update::managed::startup(runtime::VERSION) {
+        Ok(bosun_update::managed::Startup::Unmanaged) => None,
+        Ok(bosun_update::managed::Startup::Exit) => return ExitCode::SUCCESS,
+        Ok(bosun_update::managed::Startup::Run(admission)) => Some(admission),
+        Err(error) => {
+            eprintln!("[update] {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    #[cfg(feature = "managed-lab")]
+    if admission.as_ref().is_some_and(|admission| admission.health.is_some())
+        && std::env::var("BOSUN_MANAGED_LAB_HEALTH_FAIL_VERSION").as_deref() == Ok(runtime::VERSION)
+    {
+        return ExitCode::FAILURE;
+    }
+    let managed = admission.as_ref().map(|state| (state.policy.clone(), state.health.clone()));
 
     // 会话：--session-dir 存在才读写；--path 隔离模式下默认不碰用户的真实布局。
     let session_file = args.session_file();
@@ -121,7 +146,7 @@ fn main() -> ExitCode {
             let root_settings_file = settings_file.clone();
             let window_task = cx.open_window(options, move |_, cx| {
                 cx.new(move |cx| {
-                    RootView::new(
+                    let mut root = RootView::new(
                         "Bosun".into(),
                         root_data_dir.clone().into(),
                         root_session.clone(),
@@ -131,7 +156,11 @@ fn main() -> ExitCode {
                         restored,
                         updates_allowed,
                         cx,
-                    )
+                    );
+                    if let Some((policy, health)) = managed {
+                        root.initialize_managed_update(policy, health);
+                    }
+                    root
                 })
             });
 

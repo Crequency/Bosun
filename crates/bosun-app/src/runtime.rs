@@ -15,7 +15,7 @@ use crate::args::AppArgs;
 /// `state.uiBackend`：探针用它断言"跑的是新线还是旧线"。
 pub const UI_BACKEND: &str = "gpui";
 /// 与 Cargo.toml 保持一致；旧线把版本号写进 state 供脚本断言。
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = env!("BOSUN_APP_VERSION");
 
 /// 窗口的物理像素矩形（`GetWindowRect` 语义）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

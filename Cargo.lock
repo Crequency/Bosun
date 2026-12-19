@@ -597,6 +597,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tough",
+ "windows-sys 0.61.2",
  "winreg",
 ]
 

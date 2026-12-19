@@ -11,11 +11,15 @@ use semver::Version;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tough::{
-    Limits, RepositoryLoader, Transport, TransportError, TransportErrorKind, TransportStream,
+    ExpirationEnforcement, Limits, RepositoryLoader, Transport, TransportError, TransportErrorKind,
+    TransportStream,
 };
 
 #[cfg(feature = "update-lab")]
 pub mod lab;
+#[cfg(not(feature = "update-lab"))]
+mod lab;
+pub mod managed;
 #[cfg(test)]
 mod tests;
 mod trusted_root;
@@ -189,7 +193,15 @@ async fn verified_check(
     channel: Channel,
     windows_build: u32,
 ) -> Result<Outcome, String> {
-    let repository = load_repository(root, base.clone(), base, transport, cache).await?;
+    let repository = load_repository(
+        root,
+        base.clone(),
+        base,
+        transport,
+        cache,
+        ExpirationEnforcement::Safe,
+    )
+    .await?;
     select(
         &repository.targets().signed.targets,
         current,
@@ -204,6 +216,7 @@ async fn load_repository(
     targets: Url,
     transport: impl Transport + Clone + 'static,
     cache: &Path,
+    expiration: ExpirationEnforcement,
 ) -> Result<tough::Repository, String> {
     let limits = Limits {
         max_root_updates: trusted_root::MAX_ROOT_UPDATES,
@@ -214,6 +227,7 @@ async fn load_repository(
         .map_err(|err| format!("无法验证更新信任根：{err}"))?;
     RepositoryLoader::new(&root, base, targets)
         .transport(transport)
+        .expiration_enforcement(expiration)
         .datastore(cache)
         .limits(limits)
         .load()

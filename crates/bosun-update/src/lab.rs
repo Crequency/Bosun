@@ -44,7 +44,15 @@ pub async fn stage(
         base: base.clone(),
         targets: Some(targets.clone()),
     };
-    let repository = load_repository(root, base, targets, transport, cache).await?;
+    let repository = load_repository(
+        root,
+        base,
+        targets,
+        transport,
+        cache,
+        ExpirationEnforcement::Safe,
+    )
+    .await?;
     let Outcome::Available(release) = select(
         &repository.targets().signed.targets,
         current,
@@ -94,7 +102,22 @@ pub async fn verify(
     let metadata =
         Url::from_directory_path(staged.join("metadata")).map_err(|_| "invalid metadata path")?;
     let targets = Url::from_directory_path(staged).map_err(|_| "invalid staging path")?;
-    let repository = load_repository(root, metadata, targets, FilesystemTransport, cache).await?;
+    // Only the previous version of an interrupted transaction can use the
+    // cached repository after its timestamp expires. Signatures and hashes still apply.
+    let expiration = if rollback_only {
+        ExpirationEnforcement::Unsafe
+    } else {
+        ExpirationEnforcement::Safe
+    };
+    let repository = load_repository(
+        root,
+        metadata,
+        targets,
+        FilesystemTransport,
+        cache,
+        expiration,
+    )
+    .await?;
     let names = [&packages.current, &packages.candidate];
     let names = if rollback_only {
         &names[..1]
@@ -123,7 +146,7 @@ pub async fn verify(
     Ok(packages)
 }
 
-fn package_names(current: &Version, candidate: &Version) -> Result<Packages, String> {
+pub(crate) fn package_names(current: &Version, candidate: &Version) -> Result<Packages, String> {
     if !candidate.cmp_precedence(current).is_gt()
         || [current, candidate]
             .iter()

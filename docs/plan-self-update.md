@@ -1,6 +1,6 @@
 # Bosun Windows 自更新方案
 
-> 阶段一已交付可信版本检查。阶段二的下载、安装、重启和回滚已通过 Windows Sandbox 实验。生产更新源与应用内安装待接入。
+> 阶段一已交付可信版本检查。阶段二的应用内入口、更新助手和事务恢复已接入沙盒构建。生产自更新保持关闭。
 
 ## 目标与现状
 
@@ -76,4 +76,15 @@
 3. 启动禁用外部网络和剪贴板重定向的 Windows Sandbox，只把临时目录映射到 `C:\BosunLab`，允许写入测试日志。通过沙盒的 System 会话用 `certutil -f -addstore` 把 `C:\BosunLab\feed\signer.cer` 加入沙盒的 `Root` 和 `TrustedPublisher`。使用沙盒登录用户运行 `C:\BosunLab\run-lab.ps1`，驱动独立目录中的真实安装和应用进程。
 4. 查看 `result.txt`、`transaction.json` 和 Inno 日志。脚本应拒绝不完整的 HTTPS 传输和被篡改的待安装包，正常升级后验证新的窗口与版本。随后分别注入安装后的版本验收失败和新版首启失败。首启失败场景额外移去新版安装包。两种情况均在 HTTPS 服务已退出的情况下用已验证的旧包恢复，并验证设置、用户文件和按用户卸载。
 
-实验流程通过现成的调试管道判断应用窗口就绪，并由外部 PowerShell 驱动退出、安装和恢复。正式更新助手、生产健康握手和事务中断后的跨进程恢复仍需单独实现和验收。
+这一实验使用外部 PowerShell 驱动安装与恢复，作为下面原生实现的对照。
+
+## 受管理更新助手与断点恢复
+
+- 「关于 Bosun」提供「检查并下载更新」和「退出并安装」。下载在后台完成，暂存新版与用于恢复的旧版。确认安装时检查未保存的预览编辑和文件操作，保存会话，再让独立助手等待该安装的所有 Bosun 进程正常退出。
+- 助手是签名 Bosun 程序的独立副本，安装包的 TUF 元数据、SHA-256 和 Authenticode 发布者由助手重新验证。安装器及其子进程在 Windows Job Object 中运行。助手在安装中退出时，Windows 会结束该作业中的进程，避免下一次恢复与上一次安装重叠。
+- 事务记录写入用户的更新目录。安装前中断可以重新进入准备流程，进入安装阶段后被中断则优先恢复前一版本。新版或恢复后的旧版，在首帧后通过进程 ID、版本和一次性令牌确认就绪。再次启动 Bosun 或在重新登录时可恢复中断的事务。如果仍有另一个实例在使用该安装，则暂缓安装。
+- 新版安装始终要求有效期内的元数据。已进入安装阶段的离线恢复允许使用过期的本地元数据来验证事务中的旧版本，签名、文件散列和允许的发布者仍需通过校验。
+
+原生路径可用 `managed-lab` 功能在 Windows Sandbox 测试。先运行 `prepare-managed.py <沙盒工作目录> prepare` 生成测试根、TLS 证书和 Authenticode 证书。构建时向 `bosun-app` 的同一功能提供 `BOSUN_MANAGED_LAB_ROOT`、`BOSUN_MANAGED_LAB_CA` 和 `BOSUN_MANAGED_LAB_SIGNER` 三个公开信任文件，并分别将 `BOSUN_MANAGED_LAB_VERSION` 设为 `1.1.2` 和 `1.1.3`。用每个版本自己的可执行文件生成 Inno 包，再用 `prepare-managed.py` 的 `sign` 和 `publish` 准备已签名的应用及安装包。对应脚本位于 [Windows 测试目录](../crates/bosun-update/tests/windows/)。
+
+沙盒只映射只读的输入目录和独立的可写证据目录。运行 `build-managed-installers.ps1` 可用沙盒里的 Inno Setup 编译测试包，运行 `run-managed.ps1` 则通过应用调试管道点击真实更新控件。验收覆盖正常升级、首帧失败回滚、助手在安装期间或安装完成后中断，以及另一个实例仍运行时的安全暂缓。测试会在确认安装前关闭 HTTPS 服务。生产包不启用 `managed-lab`。

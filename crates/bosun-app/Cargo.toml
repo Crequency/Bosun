@@ -7,6 +7,9 @@ rust-version.workspace = true
 description = "Bosun 可执行入口：参数解析、窗口创建、debug bridge、self-test"
 publish = false
 
+[features]
+managed-lab = ["bosun-update/managed-lab"]
+
 [[bin]]
 name = "bosun"
 path = "src/main.rs"

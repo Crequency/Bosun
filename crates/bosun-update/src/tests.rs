@@ -117,6 +117,53 @@ fn rejects_tampered_expired_and_replayed_metadata() {
 }
 
 #[test]
+fn expired_local_metadata_can_only_restore_the_previous_verified_package() {
+    let fixture = fixture();
+    let feed = Feed::from(&fixture, "expired");
+    let cache = tempfile::tempdir().unwrap();
+    let staging = tempfile::tempdir().unwrap();
+    let metadata = staging.path().join("metadata");
+    fs::create_dir(&metadata).unwrap();
+    for (name, data) in feed.metadata {
+        fs::write(metadata.join(name), data).unwrap();
+    }
+    let previous = staging.path().join("Bosun-1.2.0-win64-setup.exe");
+    let next = staging.path().join("Bosun-1.4.0-win64-setup.exe");
+    fs::write(&previous, b"fake installer for tests").unwrap();
+    fs::write(&next, b"fake installer for tests").unwrap();
+    let current = Version::parse("1.2.0").unwrap();
+    let candidate = Version::parse("1.4.0").unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let verify = |restore| {
+        runtime.block_on(lab::verify(
+            fixture["root"].as_str().unwrap().as_bytes(),
+            cache.path(),
+            staging.path(),
+            &current,
+            &candidate,
+            restore,
+        ))
+    };
+    assert!(
+        verify(false).is_err(),
+        "expired metadata must never authorize an update"
+    );
+    fs::remove_file(next).unwrap();
+    assert!(
+        verify(true).is_ok(),
+        "recovery needs only the previous signed package"
+    );
+    fs::write(previous, b"fake installer for testz").unwrap();
+    assert!(
+        verify(true).is_err(),
+        "recovery still verifies the installer hash"
+    );
+}
+
+#[test]
 fn retains_verified_rotation_when_timestamp_fails() {
     let fixture = fixture();
     let cache = tempfile::tempdir().unwrap();
