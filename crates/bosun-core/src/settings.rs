@@ -82,7 +82,7 @@ impl SettingPage {
             Self::View => "文件列表、布局与滚动",
             Self::Scroll => "滚轮与动画手感",
             Self::Sidebar => "侧栏宽度与目录树行为",
-            Self::Files => "删除与确认",
+            Self::Files => "删除、确认与哈希校验",
             Self::Search => "Everything 全局与目录搜索",
             Self::Updates => "版本通道与检查频率",
             Self::Advanced => "管理和重置设置",
@@ -189,6 +189,8 @@ impl BackdropProfile {
 
 pub const DROP_SAME_VOLUME: &str = "files.dropSameVolume";
 pub const DROP_CROSS_VOLUME: &str = "files.dropCrossVolume";
+pub const HASH_AUTO_LIMIT: &str = "files.hashAutoLimitMB";
+pub const HASH_CONCURRENCY: &str = "files.hashConcurrency";
 pub const MOTION_PACE: &str = "appearance.motionPace";
 pub const WORKSPACE_LAYOUT: &str = "appearance.workspaceLayout";
 pub const MICA_MENU_FOCUS: &str = "appearance.micaMenuFocus";
@@ -287,7 +289,7 @@ pub const UPDATE_AUTO: &str = "updates.autoCheck";
 pub const UPDATE_CHANNEL: &str = "updates.channel";
 
 /// 设置定义表（顺序即写入顺序，与旧线 `definitions()` 一致）。
-pub const SETTING_DEFS: [SettingDef; 57] = [
+pub const SETTING_DEFS: [SettingDef; 59] = [
     SettingDef {
         key: "appearance.theme",
         page: SettingPage::Appearance,
@@ -731,6 +733,24 @@ pub const SETTING_DEFS: [SettingDef; 57] = [
         applied: false,
         risk_when_off: "",
     },
+    SettingDef {
+        key: HASH_AUTO_LIMIT,
+        page: SettingPage::Files,
+        label: "自动计算哈希的大小上限",
+        hint: "单选文件小于此值时自动计算全部哈希；更大的文件需要点开状态栏的哈希面板才计算。0 表示从不自动计算。",
+        kind: num!(0.0, 8192.0, 64.0, 0, " MB"),
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: HASH_CONCURRENCY,
+        page: SettingPage::Files,
+        label: "哈希计算并发数",
+        hint: "同时计算的算法数量（1–7）。默认 4；并行度越高，后台 CPU 占用越明显。",
+        kind: num!(1.0, 7.0, 1.0, 0, " 个"),
+        applied: true,
+        risk_when_off: "",
+    },
 ];
 
 /// 按键取定义；不在表内的键返回 None。
@@ -884,6 +904,8 @@ impl Settings {
             (DROP_CROSS_VOLUME, "copy".into()),
             ("files.confirmTrash", false.into()),
             ("files.permanentDeleteConfirm", true.into()),
+            (HASH_AUTO_LIMIT, 512.into()),
+            (HASH_CONCURRENCY, 4.into()),
             (ITEM_MENU_PINS, serde_json::json!(["cut", "copy", "paste", "rename", "share", "delete"])),
             (BACKGROUND_MENU_PINS, serde_json::json!(["paste", "newFolder", "refresh"])),
             (DRIVE_MENU_PINS, serde_json::json!(["copy", "paste", "rename"])),

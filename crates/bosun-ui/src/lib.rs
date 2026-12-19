@@ -22,6 +22,7 @@ pub mod settings_window;
 pub mod shell;
 mod folder_views;
 mod content_search;
+mod file_hash;
 mod git_workspace;
 mod git_history;
 mod directory_watch;

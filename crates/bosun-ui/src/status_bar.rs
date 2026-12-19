@@ -163,7 +163,13 @@ pub struct ShellStatus {
     pub path_chars: usize,
 }
 
-pub fn render(mica: bool, shell: &ShellStatus, order: [usize; 3], cx: &mut Context<RootView>) -> AnyElement {
+pub fn render(
+    mica: bool,
+    shell: &ShellStatus,
+    hash_part: Option<AnyElement>,
+    order: [usize; 3],
+    cx: &mut Context<RootView>,
+) -> AnyElement {
     let mut bar = div()
         .id("status-bar")
         .h(theme::status_bar_height())
@@ -177,6 +183,8 @@ pub fn render(mica: bool, shell: &ShellStatus, order: [usize; 3], cx: &mut Conte
         .bg(theme::status_bar_background(mica))
         .text_size(px(12.))
         .text_color(theme::text_secondary());
+    let mut hash_part = hash_part;
+    let mut first_part = true;
     for index in order {
         let item = div().id(("status-item", index)).h_full().flex().items_center().whitespace_nowrap();
         let (item, label) = match index {
@@ -199,6 +207,12 @@ pub fn render(mica: bool, shell: &ShellStatus, order: [usize; 3], cx: &mut Conte
             _ => continue,
         };
         bar = bar.child(draggable_tab(item, TabStrip::Status, index, label, cx));
+        // 哈希 part 放在第一个状态项（路径）之后，让它离右边缘有余量：
+        // 锚定面板是 500 DIP 宽的，贴在最后一个 part 上会在右边缘溢出、无法居中。
+        if first_part {
+            first_part = false;
+            bar = bar.children(hash_part.take());
+        }
     }
-    bar.into_any_element()
+    bar.children(hash_part).into_any_element()
 }

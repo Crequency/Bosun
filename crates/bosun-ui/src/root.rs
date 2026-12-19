@@ -155,6 +155,7 @@ pub struct RootView {
     scroll_ticker_generation: u64,
     /// 状态提示 toast（None = 没有）。footer 旁边浮出，2800ms 自动消失。
     toast: Option<crate::status_bar::Toast>,
+    pub(crate) hash: crate::file_hash::HashController,
     toast_generation: u64,
     /// 首帧渲染时刻：侧栏宽度的 700ms 门从这里起算（Qt 的 sidebarWidthReady）。
     ///
@@ -381,6 +382,7 @@ impl RootView {
             io_results: bosun_win::file_ops::subscribe_results(),
             batch_renames: Default::default(),
             env_vars: None,
+            hash: crate::file_hash::HashController::default(),
             env_confirm_window: None,
             env_confirm_owner: None,
             env_confirm_acrylic: None,
@@ -6031,9 +6033,15 @@ impl Render for RootView {
             }
             self.schedule_update_check(cx);
             cx.observe_window_activation(window, |root, window, cx| {
-                if !window.is_window_active() && !root.file_menu_is_active() {
-                    root.dismiss_file_menu(cx);
-                    root.dismiss_crumb_menu(cx);
+                if !window.is_window_active() {
+                    if !root.file_menu_is_active() {
+                        root.dismiss_file_menu(cx);
+                        root.dismiss_crumb_menu(cx);
+                    }
+                    if root.hash.panel_open {
+                        root.hash.panel_open = false;
+                        cx.notify();
+                    }
                 }
             }).detach();
             // GPUI 激活状态改变也会调用 bounds_changed。焦点交给菜单时，
@@ -6137,6 +6145,8 @@ impl Render for RootView {
         );
 
         self.sync_directory_watches();
+        self.sync_file_hash(cx);
+        let hash_part = self.hash_status_part(cx);
 
         let shell_status = status_bar::ShellStatus {
             path: self.status_path(),
@@ -6249,6 +6259,15 @@ impl Render for RootView {
                     root.end_shell_drag(cx);
                 }),
             )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|root, _event: &gpui::MouseDownEvent, _window, cx| {
+                    if root.hash.panel_open {
+                        root.hash.panel_open = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .on_key_down(cx.listener(
                 |root, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>| {
                     root.handle_shortcut(event, window, cx);
@@ -6256,7 +6275,14 @@ impl Render for RootView {
             ))
             .child(titlebar::render(self, self.title.clone(), self.caption_hover, total_width, window, cx))
             .child(content)
-            .child(status_bar::render(mica, &shell_status, self.shell.tab_order.status, cx))
+            .child(status_bar::render(
+                mica,
+                &shell_status,
+                hash_part,
+                self.shell.tab_order.status,
+                cx,
+            ))
+            .child(self.hash_panel_layer(cx))
             .child(Self::scroll_drag_layer(cx));
         // toast 浮在状态栏上方：绝对定位，不占布局高度（状态栏 therefore 不会被顶上去）。
         let toast_layer = self.toast_layer();

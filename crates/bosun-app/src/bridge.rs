@@ -336,6 +336,13 @@ pub enum UiCommand {
         name: String,
         respond: Responder,
     },
+    /// 打开/关闭哈希面板（自动化用）。
+    HashOpen {
+        respond: Responder,
+    },
+    HashClose {
+        respond: Responder,
+    },
     /// 列表变量（PATH 等）专用编辑页的自动化入口。
     EnvList {
         action: String,
@@ -676,6 +683,11 @@ pub enum Request {
         #[serde(default)]
         name: String,
     },
+    /// 打开/关闭哈希面板（自动化用）。
+    #[serde(rename = "hashOpen")]
+    HashOpen,
+    #[serde(rename = "hashClose")]
+    HashClose,
     /// 列表变量（PATH 等）专用编辑页的自动化入口。
     #[serde(rename = "envList")]
     EnvList {
@@ -1485,6 +1497,8 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
         Request::EnvConfirmDelete { name } => {
             dispatch(|respond| UiCommand::EnvConfirmDelete { name, respond }, commands)
         }
+        Request::HashOpen => dispatch(|respond| UiCommand::HashOpen { respond }, commands),
+        Request::HashClose => dispatch(|respond| UiCommand::HashClose { respond }, commands),
         Request::EnvList { action, name, index, value } => {
             dispatch(
                 |respond| UiCommand::EnvList { action, name, index, value, respond },
@@ -2022,6 +2036,7 @@ pub async fn pump(
                     shell["batchRename"] = root.batch_rename_probe(window, cx);
                     shell["envVars"] = root.env_vars_probe(cx);
                 shell["envConfirm"] = root.env_confirm_probe();
+                shell["hash"] = root.hash_probe();
                     if let Some(menu) = shell["fileMenu"].as_object_mut() {
                         menu.insert("nativeMicaState".into(), json!(root.file_menu_mica_state(cx)));
                     }
@@ -2482,6 +2497,20 @@ pub async fn pump(
             }
             UiCommand::EnvSave { respond } => {
                 let reply = match run_root(cx, window, |root, window, cx| root.probe_env_save(window, cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::HashOpen { respond } => {
+                let reply = match run_root(cx, window, |root, _, cx| root.probe_hash_open(cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::HashClose { respond } => {
+                let reply = match run_root(cx, window, |root, _, cx| root.probe_hash_close(cx)) {
                     Ok(Ok(value)) => result_json(value),
                     Ok(Err(err)) | Err(err) => error_json(err),
                 };
