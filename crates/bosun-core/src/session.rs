@@ -627,7 +627,13 @@ impl Session {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let text = serde_json::to_string_pretty(self)?;
+        let text = if self.has_batch_rename_drafts() {
+            let mut persistent = self.clone();
+            persistent.drop_batch_rename_drafts();
+            serde_json::to_string_pretty(&persistent)?
+        } else {
+            serde_json::to_string_pretty(self)?
+        };
         let temp = temp_path(path);
         std::fs::write(&temp, text)?;
         std::fs::rename(&temp, path)
@@ -635,6 +641,33 @@ impl Session {
 
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    pub fn has_batch_rename_drafts(&self) -> bool {
+        self.panes.iter().any(|pane| pane.location.starts_with("batch-rename:") || pane.tabs.iter().any(|tab| {
+            tab.location.starts_with("batch-rename:") || tab.history.iter().any(|uri| uri.starts_with("batch-rename:"))
+        }))
+    }
+
+    pub fn drop_batch_rename_drafts(&mut self) {
+        let draft = |uri: &str| uri.starts_with("batch-rename:");
+        for pane in &mut self.panes {
+            let active = pane.active_tab;
+            pane.active_tab = pane.tabs.iter().take(active).filter(|tab| !draft(&tab.location)).count();
+            pane.tabs.retain(|tab| !draft(&tab.location));
+            if pane.tabs.is_empty() && draft(&pane.location) {
+                pane.tabs.push(TabState::default());
+            }
+            pane.active_tab = pane.active_tab.min(pane.tabs.len().saturating_sub(1));
+            for tab in &mut pane.tabs {
+                if tab.history.iter().any(|uri| draft(uri)) {
+                    let index = tab.history_index.max(0) as usize;
+                    tab.history_index = tab.history.iter().take(index + 1).filter(|uri| !draft(uri)).count() as i64 - 1;
+                    tab.history.retain(|uri| !draft(uri));
+                }
+            }
+            pane.sync_active_tab();
+        }
     }
 
     /// 恢复后统一收口：树与窗格对齐、比例夹取、外壳宽度夹取。

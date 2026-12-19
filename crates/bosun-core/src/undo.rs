@@ -56,6 +56,15 @@ pub struct UndoCopyItem {
     pub bytes: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchRenameItem {
+    pub path: std::path::PathBuf,
+    pub name: String,
+    /// （卷序号, 文件索引, 0）。第三位恒为 0：NTFS 文件系统隧道会在改名后把旧名字的
+    /// 创建时间带到新名字上，创建时间不能作为跨改名的稳定身份。
+    pub identity: (u32, u64, u64),
+}
+
 /// 一条逆操作。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UndoAction {
@@ -65,6 +74,7 @@ pub enum UndoAction {
     MoveBack { items: Vec<UndoMoveItem> },
     /// Rename 的逆：改回原名。
     RenameBack { current: String, name: String },
+    BatchRenameBack { items: Vec<BatchRenameItem> },
     /// 删除到回收站的逆：从回收站还原。
     RestoreRecycled { items: Vec<UndoRestoreItem> },
     /// CreateFolder 的逆：删掉这个（此时应为空的）目录。
@@ -87,6 +97,7 @@ impl UndoAction {
             Self::MoveBack { items } => items.len(),
             Self::RestoreRecycled { items } => items.len(),
             Self::RenameBack { .. } => 1,
+            Self::BatchRenameBack { items } => items.len(),
             Self::Irreversible { .. } => 0,
         }
     }
@@ -96,6 +107,7 @@ impl UndoAction {
             Self::RemoveCopies { .. } => "removeCopies",
             Self::MoveBack { .. } => "moveBack",
             Self::RenameBack { .. } => "renameBack",
+            Self::BatchRenameBack { .. } => "batchRenameBack",
             Self::RestoreRecycled { .. } => "restoreRecycled",
             Self::RemoveFolder { .. } => "removeFolder",
             Self::Irreversible { .. } => "irreversible",
