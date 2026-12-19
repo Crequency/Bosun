@@ -44,6 +44,32 @@ pub(crate) struct Page {
     load_id: u64,
     task: Option<Task<()>>,
     _inputs: [Subscription; 2],
+    list_editor: Option<ListEditor>,
+}
+
+/// PATH 一类列表变量的专用编辑页草稿。
+struct ListEditor {
+    name: String,
+    original: Vec<String>,
+    items: Vec<String>,
+    editing: Option<usize>,
+    entry: gpui::Entity<Editor>,
+    entry_focus: FocusHandle,
+    error: Option<String>,
+}
+
+impl ListEditor {
+    fn dirty(&self) -> bool {
+        self.items != self.original
+    }
+}
+
+fn parse_list_value(value: &str) -> Vec<String> {
+    value
+        .split(';')
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 trait ScopeExt {
@@ -106,6 +132,7 @@ impl Page {
             load_id: 0,
             task: None,
             _inputs: inputs,
+            list_editor: None,
         };
         page.reload(true, cx);
         page
@@ -129,6 +156,7 @@ impl Page {
         self.selected = None;
         self.new_mode = false;
         self.confirm = None;
+        self.list_editor = None;
         self.clear_draft(cx);
         self.reload(true, cx);
     }
@@ -203,6 +231,7 @@ impl Page {
             {
                 self.selected = None;
                 self.new_mode = false;
+                self.list_editor = None;
                 self.clear_draft(cx);
             }
         }
@@ -283,6 +312,7 @@ impl Page {
         self.selected = None;
         self.new_mode = true;
         self.confirm = None;
+        self.list_editor = None;
         self.clear_draft(cx);
         window.focus(&self.name_focus, cx);
         cx.notify();
@@ -313,8 +343,252 @@ impl Page {
         cx.notify();
     }
 
+    fn edit_or_open_variable(
+        &mut self,
+        name: String,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if env_vars::is_list_variable(&name) {
+            self.open_list_editor(name, value, window, cx);
+        } else {
+            self.edit_variable(name, value, window, cx);
+        }
+    }
+
+    fn open_list_editor(
+        &mut self,
+        name: String,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let items = parse_list_value(&value);
+        let focus = cx.focus_handle();
+        let entry = cx.new(|_| Editor::text_field(focus.clone()));
+        // 返回普通编辑面板时这里必须已有名称与原始值，否则会出现“选中了变量
+        // 但值是空的”的假草稿。
+        self.name.update(cx, |editor, cx| {
+            editor.set_search_text_start(&name);
+            cx.notify();
+        });
+        self.value.update(cx, |editor, cx| {
+            editor.set_search_text_start(&value);
+            cx.notify();
+        });
+        self.selected = Some(name.clone());
+        self.new_mode = false;
+        self.confirm = None;
+        self.notice = None;
+        self.list_editor = Some(ListEditor {
+            name,
+            original: items.clone(),
+            items,
+            editing: None,
+            entry,
+            entry_focus: focus.clone(),
+            error: None,
+        });
+        if self.editable() {
+            window.focus(&focus, cx);
+        } else {
+            window.focus(&self.focus, cx);
+        }
+        cx.notify();
+    }
+
+    fn close_list_editor(&mut self, cx: &mut Context<Self>) {
+        self.list_editor = None;
+        cx.notify();
+    }
+
+    fn clear_list_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.list_editor.as_mut() else {
+            return;
+        };
+        editor.editing = None;
+        editor.error = None;
+        editor.entry.update(cx, |entry, cx| {
+            entry.set_search_text_start("");
+            cx.notify();
+        });
+        window.focus(&editor.entry_focus, cx);
+        cx.notify();
+    }
+
+    fn list_add_or_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editable() {
+            return;
+        }
+        let Some(editor) = self.list_editor.as_mut() else {
+            return;
+        };
+        let text = editor
+            .entry
+            .read(cx)
+            .committed_search_text()
+            .unwrap_or_default()
+            .to_owned();
+        let value = text.trim().to_owned();
+        if value.is_empty() {
+            editor.error = Some("请输入条目内容".into());
+            cx.notify();
+            return;
+        }
+        if value.contains(';') {
+            editor.error = Some("单个条目不能包含分号；请拆成多行添加".into());
+            cx.notify();
+            return;
+        }
+        if let Some(index) = editor.editing.take() {
+            if let Some(slot) = editor.items.get_mut(index) {
+                *slot = value;
+            }
+        } else {
+            editor.items.push(value);
+        }
+        editor.error = None;
+        editor.entry.update(cx, |entry, cx| {
+            entry.set_search_text_start("");
+            cx.notify();
+        });
+        window.focus(&editor.entry_focus, cx);
+        cx.notify();
+    }
+
+    fn list_edit(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editable() {
+            return;
+        }
+        let Some(editor) = self.list_editor.as_mut() else {
+            return;
+        };
+        let Some(value) = editor.items.get(index).cloned() else {
+            return;
+        };
+        editor.editing = Some(index);
+        editor.error = None;
+        editor.entry.update(cx, |entry, cx| {
+            entry.set_search_text_start(&value);
+            cx.notify();
+        });
+        window.focus(&editor.entry_focus, cx);
+        cx.notify();
+    }
+
+    fn list_delete(&mut self, index: usize, cx: &mut Context<Self>) {
+        if !self.editable() {
+            return;
+        }
+        let Some(editor) = self.list_editor.as_mut() else {
+            return;
+        };
+        if index >= editor.items.len() {
+            return;
+        }
+        editor.items.remove(index);
+        editor.error = None;
+        match editor.editing {
+            Some(editing) if editing == index => {
+                editor.editing = None;
+                editor.entry.update(cx, |entry, cx| {
+                    entry.set_search_text_start("");
+                    cx.notify();
+                });
+            }
+            Some(editing) if editing > index => editor.editing = Some(editing - 1),
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn list_move(&mut self, index: usize, up: bool, cx: &mut Context<Self>) {
+        if !self.editable() {
+            return;
+        }
+        let Some(editor) = self.list_editor.as_mut() else {
+            return;
+        };
+        let target = if up {
+            index.checked_sub(1)
+        } else {
+            (index + 1 < editor.items.len()).then_some(index + 1)
+        };
+        let Some(target) = target else {
+            return;
+        };
+        editor.items.swap(index, target);
+        editor.editing = match editor.editing {
+            Some(editing) if editing == index => Some(target),
+            Some(editing) if editing == target => Some(index),
+            other => other,
+        };
+        editor.error = None;
+        cx.notify();
+    }
+
+    fn list_sort(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editable() {
+            return;
+        }
+        let Some(editor) = self.list_editor.as_mut() else {
+            return;
+        };
+        editor.items.sort_by_key(|item| item.to_lowercase());
+        editor.editing = None;
+        editor.error = None;
+        editor.entry.update(cx, |entry, cx| {
+            entry.set_search_text_start("");
+            cx.notify();
+        });
+        window.focus(&editor.entry_focus, cx);
+        cx.notify();
+    }
+
+    fn save_list_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editable() {
+            return;
+        }
+        let Some(editor) = self.list_editor.as_ref() else {
+            return;
+        };
+        if !editor.dirty() {
+            return;
+        }
+        let name = editor.name.clone();
+        let joined = editor.items.join(";");
+        let count = editor.items.len();
+        if let Err(error) = env_vars::validate(&name, &joined) {
+            if let Some(editor) = self.list_editor.as_mut() {
+                editor.error = Some(error);
+            }
+            cx.notify();
+            return;
+        }
+        match env_vars::set(self.scope, &name, &joined) {
+            Ok(()) => {
+                self.list_editor = None;
+                self.reload_current(cx);
+                self.edit_variable(name.clone(), joined, window, cx);
+                let message = format!("已保存 {name}（{count} 个条目）");
+                cx.defer_in(window, move |page, _, cx| {
+                    page.notice = Some((true, message));
+                    cx.notify();
+                });
+            }
+            Err(error) => {
+                if let Some(editor) = self.list_editor.as_mut() {
+                    editor.error = Some(error);
+                }
+                cx.notify();
+            }
+        }
+    }
+
     fn cancel(&mut self, cx: &mut Context<Self>) {
         self.confirm = None;
+        self.list_editor = None;
         self.selected = None;
         self.new_mode = false;
         self.notice = None;
@@ -484,6 +758,95 @@ impl Page {
         cx.notify();
     }
 
+    fn require_list_editor(&self) -> Result<(), String> {
+        if self.list_editor.is_some() {
+            Ok(())
+        } else {
+            Err("列表编辑页未打开".into())
+        }
+    }
+
+    pub(crate) fn probe_list(
+        &mut self,
+        action: &str,
+        name: Option<&str>,
+        index: Option<usize>,
+        value: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let action_index = || index.ok_or_else(|| "该操作需要 index".to_owned());
+        match action {
+            "open" => {
+                let name = name.ok_or_else(|| "envList open 需要 name".to_owned())?;
+                let variable = self
+                    .variables
+                    .iter()
+                    .find(|variable| variable.name.eq_ignore_ascii_case(name))
+                    .cloned()
+                    .ok_or_else(|| format!("找不到变量 {name}"))?;
+                self.open_list_editor(variable.name, variable.value, window, cx);
+                Ok(())
+            }
+            "entry" => {
+                let editor = self
+                    .list_editor
+                    .as_mut()
+                    .ok_or_else(|| "列表编辑页未打开".to_owned())?;
+                editor.entry.update(cx, |entry, cx| {
+                    entry.set_search_text(value.unwrap_or_default());
+                    cx.notify();
+                });
+                editor.error = None;
+                cx.notify();
+                Ok(())
+            }
+            "add" => {
+                self.require_list_editor()?;
+                self.list_add_or_update(window, cx);
+                Ok(())
+            }
+            "edit" => {
+                self.require_list_editor()?;
+                let index = action_index()?;
+                self.list_edit(index, window, cx);
+                Ok(())
+            }
+            "delete" => {
+                self.require_list_editor()?;
+                let index = action_index()?;
+                self.list_delete(index, cx);
+                Ok(())
+            }
+            "up" | "down" => {
+                self.require_list_editor()?;
+                let index = action_index()?;
+                self.list_move(index, action == "up", cx);
+                Ok(())
+            }
+            "sort" => {
+                self.require_list_editor()?;
+                self.list_sort(window, cx);
+                Ok(())
+            }
+            "cancelEdit" => {
+                self.require_list_editor()?;
+                self.clear_list_entry(window, cx);
+                Ok(())
+            }
+            "save" => {
+                self.require_list_editor()?;
+                self.save_list_editor(window, cx);
+                Ok(())
+            }
+            "back" => {
+                self.close_list_editor(cx);
+                Ok(())
+            }
+            other => Err(format!("未知 envList action：{other}")),
+        }
+    }
+
     pub fn probe(&self, cx: &gpui::App) -> serde_json::Value {
         let (name, value, composing) = self.draft(cx);
         serde_json::json!({
@@ -502,6 +865,14 @@ impl Page {
             "draftError": self.draft_error(cx),
             "notice": self.notice,
             "confirm": self.confirm,
+            "listEditor": self.list_editor.as_ref().map(|editor| serde_json::json!({
+                "name": editor.name,
+                "original": editor.original,
+                "items": editor.items,
+                "editing": editor.editing,
+                "dirty": editor.dirty(),
+                "error": editor.error,
+            })),
             "variables": self.variables.iter().take(20).map(|variable| serde_json::json!({
                 "name": variable.name, "value": variable.value,
                 "list": env_vars::is_list_variable(&variable.name),
@@ -820,7 +1191,12 @@ impl Page {
                     .cursor_pointer()
                     .tooltip(toolbar_tip(info))
                     .on_click(cx.listener(move |page, _, window, cx| {
-                        page.edit_variable(edit_name.clone(), edit_value.clone(), window, cx);
+                        page.edit_or_open_variable(
+                            edit_name.clone(),
+                            edit_value.clone(),
+                            window,
+                            cx,
+                        );
                     }))
                     .child(content)
                     .child(
@@ -831,7 +1207,7 @@ impl Page {
                         )
                         .on_click(cx.listener(
                             move |page, _, window, cx| {
-                                page.edit_variable(
+                                page.edit_or_open_variable(
                                     edit_name_2.clone(),
                                     edit_value_2.clone(),
                                     window,
@@ -1081,20 +1457,50 @@ impl Page {
                             }),
                     )
                     .when(self.is_path_like(cx), |stack| {
-                        stack.child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(theme::text_tertiary())
-                                .child(format!(
-                                    "列表变量：{} 个分号分隔条目",
-                                    self.value
-                                        .read(cx)
-                                        .committed_search_text()
-                                        .unwrap_or_default()
-                                        .split(';')
-                                        .count()
-                                )),
-                        )
+                        stack
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme::text_tertiary())
+                                    .child(format!(
+                                        "列表变量：{} 个分号分隔条目",
+                                        self.value
+                                            .read(cx)
+                                            .committed_search_text()
+                                            .unwrap_or_default()
+                                            .split(';')
+                                            .count()
+                                    )),
+                            )
+                            .when(!self.new_mode && self.selected.is_some(), |stack| {
+                                stack.child(
+                                    custom_button(
+                                        "env-list-open",
+                                        "sort",
+                                        if editable {
+                                            "打开列表编辑"
+                                        } else {
+                                            "查看列表"
+                                        },
+                                        true,
+                                        false,
+                                    )
+                                    .tooltip(toolbar_tip("以表格逐项编辑 PATH 这类分号分隔变量"))
+                                    .on_click(cx.listener(
+                                        |page, _, window, cx| {
+                                            if let Some(name) = page.selected.clone() {
+                                                let value = page
+                                                    .value
+                                                    .read(cx)
+                                                    .committed_search_text()
+                                                    .unwrap_or_default()
+                                                    .to_owned();
+                                                page.open_list_editor(name, value, window, cx);
+                                            }
+                                        },
+                                    )),
+                                )
+                            })
                     }),
             )
             .children(error.clone().map(|error| {
@@ -1158,6 +1564,358 @@ impl Page {
             }))
     }
 
+    fn list_editor_view(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let editable = self.editable();
+        let scope = self.scope;
+        let Some(editor) = self.list_editor.as_ref() else {
+            return div().into_any_element();
+        };
+        let name = editor.name.clone();
+        let items = editor.items.clone();
+        let editing = editor.editing;
+        let error = editor.error.clone();
+        let dirty = editor.dirty();
+        let count = items.len();
+        let rows = items
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                let mut row = div()
+                    .id(("env-list-row", index))
+                    .h(px(38.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .border_b_1()
+                    .border_color(theme::divider())
+                    .when(editing == Some(index), |row| {
+                        row.bg(theme::view_mode_active_background())
+                    })
+                    .hover(|style| style.bg(theme::row_hover_background()))
+                    .child(
+                        div()
+                            .w(px(28.))
+                            .flex_shrink_0()
+                            .text_size(px(10.5))
+                            .text_color(theme::text_tertiary())
+                            .child(format!("{}", index + 1)),
+                    )
+                    .child(
+                        div()
+                            .id(("env-list-value", index))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(px(12.))
+                            .text_color(theme::text_primary())
+                            .tooltip(toolbar_tip(value.clone()))
+                            .child(value.clone()),
+                    );
+                if editable {
+                    let mut actions = div()
+                        .w(px(104.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(1.));
+                    let up_id = gpui::SharedString::from(format!("env-list-up-{index}"));
+                    actions = actions.child(if index > 0 {
+                        icon_button(up_id, "chevron-up", "上移").on_click(cx.listener(
+                            move |page, _, _, cx| {
+                                page.list_move(index, true, cx);
+                            },
+                        ))
+                    } else {
+                        icon_button(up_id, "chevron-up", "已经在最上面").opacity(0.3)
+                    });
+                    let down_id = gpui::SharedString::from(format!("env-list-down-{index}"));
+                    actions = actions.child(if index + 1 < count {
+                        icon_button(down_id, "chevron-down", "下移").on_click(cx.listener(
+                            move |page, _, _, cx| {
+                                page.list_move(index, false, cx);
+                            },
+                        ))
+                    } else {
+                        icon_button(down_id, "chevron-down", "已经在最下面").opacity(0.3)
+                    });
+                    actions = actions
+                        .child(
+                            icon_button(
+                                gpui::SharedString::from(format!("env-list-edit-{index}")),
+                                "edit",
+                                "编辑条目",
+                            )
+                            .on_click(cx.listener(
+                                move |page, _, window, cx| {
+                                    page.list_edit(index, window, cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            icon_button(
+                                gpui::SharedString::from(format!("env-list-delete-{index}")),
+                                "delete",
+                                "删除条目",
+                            )
+                            .on_click(cx.listener(
+                                move |page, _, _, cx| {
+                                    page.list_delete(index, cx);
+                                },
+                            )),
+                        );
+                    row = row.child(actions);
+                }
+                row
+            })
+            .collect::<Vec<_>>();
+        let hint = if !editable {
+            "系统变量只读：可以查看条目；以管理员身份运行 Bosun 后可编辑。".into()
+        } else if let Some(index) = editing {
+            format!(
+                "正在编辑第 {} 项：修改后点「更新」替换，或点「取消编辑」保留原值。",
+                index + 1
+            )
+        } else {
+            "每行一个条目；用右侧按钮上移、下移或删除。保存时用分号连接并写回注册表，%VAR% 保持原始文本。".into()
+        };
+        let add_label = if editing.is_some() {
+            "更新"
+        } else {
+            "添加"
+        };
+        let add_glyph = if editing.is_some() { "check" } else { "add" };
+        div()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        ghost_button("env-list-back", "chevron-left", "返回")
+                            .on_click(cx.listener(|page, _, _, cx| page.close_list_editor(cx))),
+                    )
+                    .child(icon("sort", 17., theme::accent()))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_primary())
+                            .child(format!("编辑 {name} 列表")),
+                    )
+                    .child(
+                        div()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(theme::view_mode_active_background())
+                            .text_size(px(10.))
+                            .text_color(theme::accent())
+                            .child(scope.label()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(theme::text_tertiary())
+                            .child(format!("{count} 个条目")),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        custom_button(
+                            "env-list-sort",
+                            "sort",
+                            "按名称排序",
+                            editable && count > 1,
+                            false,
+                        )
+                        .tooltip(toolbar_tip(
+                            "按条目不区分大小写排序；会改变 PATH 一类变量的查找优先级",
+                        ))
+                        .on_click(cx.listener(|page, _, window, cx| page.list_sort(window, cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(theme::text_tertiary())
+                    .child(hint),
+            )
+            .when(!editable, |stack| {
+                stack.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(5.))
+                        .bg(theme::danger_background())
+                        .text_size(px(11.))
+                        .text_color(theme::danger())
+                        .child(icon("shield", 13., theme::danger()))
+                        .child("系统变量需要管理员权限；当前只读"),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().flex_1().child(input_field(
+                        "env-list-entry",
+                        &editor.entry,
+                        &editor.entry_focus,
+                        "输入目录或条目，例如 C:\\Tools\\bin",
+                        !editable,
+                        window,
+                        cx,
+                    )))
+                    .child(
+                        custom_button("env-list-add", add_glyph, add_label, editable, true)
+                            .on_click(cx.listener(|page, _, window, cx| {
+                                page.list_add_or_update(window, cx);
+                            })),
+                    )
+                    .when(editing.is_some(), |row| {
+                        row.child(
+                            ghost_button("env-list-cancel-edit", "close", "取消编辑").on_click(
+                                cx.listener(|page, _, window, cx| {
+                                    page.clear_list_entry(window, cx)
+                                }),
+                            ),
+                        )
+                    }),
+            )
+            .children(error.map(|error| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .text_size(px(11.))
+                    .text_color(theme::danger())
+                    .child(icon("warning", 12., theme::danger()))
+                    .child(error)
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .flex()
+                    .flex_col()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(theme::divider())
+                    .bg(theme::settings_column(true))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h(px(32.))
+                            .flex_shrink_0()
+                            .px(px(12.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .bg(theme::header_control_background())
+                            .border_b_1()
+                            .border_color(theme::divider())
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text_secondary())
+                            .child(div().w(px(28.)).flex_shrink_0().child("#"))
+                            .child(div().flex_1().child("条目（从上到下按顺序生效）"))
+                            .when(editable, |header| {
+                                header.child(
+                                    div()
+                                        .w(px(104.))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .justify_end()
+                                        .child("操作"),
+                                )
+                            }),
+                    )
+                    .when(items.is_empty(), |table| {
+                        table.child(
+                            div()
+                                .flex_1()
+                                .min_h(px(0.))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(6.))
+                                .text_size(px(12.))
+                                .text_color(theme::text_secondary())
+                                .child(icon("sort", 22., theme::text_tertiary()))
+                                .child("列表为空")
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(theme::text_tertiary())
+                                        .child(if editable {
+                                            "在上方输入条目并点「添加」"
+                                        } else {
+                                            "这个变量没有条目"
+                                        }),
+                                ),
+                        )
+                    })
+                    .when(!items.is_empty(), |table| {
+                        table.child(
+                            div()
+                                .id("env-list-scroll")
+                                .flex_1()
+                                .min_h(px(0.))
+                                .overflow_y_scroll()
+                                .child(div().flex().flex_col().children(rows)),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(if dirty {
+                                theme::accent()
+                            } else {
+                                theme::text_tertiary()
+                            })
+                            .child(if dirty {
+                                "有未保存的修改"
+                            } else {
+                                "尚未修改"
+                            }),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        ghost_button("env-list-cancel", "close", "取消")
+                            .on_click(cx.listener(|page, _, _, cx| page.close_list_editor(cx))),
+                    )
+                    .when(editable, |row| {
+                        row.child(
+                            custom_button("env-list-save", "check", "保存更改", dirty, true)
+                                .tooltip(toolbar_tip("保存列表（Ctrl+S）"))
+                                .on_click(cx.listener(|page, _, window, cx| {
+                                    page.save_list_editor(window, cx)
+                                })),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
     fn is_path_like(&self, cx: &gpui::App) -> bool {
         self.name
             .read(cx)
@@ -1168,15 +1926,29 @@ impl Page {
 
 impl Render for Page {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let wide = self.wide();
-        let body = div()
-            .flex_1()
-            .min_h(px(0.))
-            .flex()
-            .gap(px(10.))
-            .when(!wide, |body| body.flex_col())
-            .child(self.list(cx))
-            .child(self.editor_panel(window, cx));
+        let content = if self.list_editor.is_some() {
+            self.list_editor_view(window, cx).into_any_element()
+        } else {
+            let wide = self.wide();
+            let body = div()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .gap(px(10.))
+                .when(!wide, |body| body.flex_col())
+                .child(self.list(cx))
+                .child(self.editor_panel(window, cx));
+            div()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(self.header(cx))
+                .child(self.scope_bar(cx))
+                .child(body)
+                .into_any_element()
+        };
         div()
             .id("env-vars-page")
             .track_focus(&self.focus)
@@ -1188,6 +1960,14 @@ impl Render for Page {
             .gap(px(10.))
             .on_key_down(cx.listener(|page, event: &KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
+                if page.list_editor.is_some() {
+                    if key.modifiers.control && key.key == "s" {
+                        page.save_list_editor(window, cx);
+                    } else if key.key == "escape" {
+                        page.close_list_editor(cx);
+                    }
+                    return;
+                }
                 if key.modifiers.control && key.key == "s" {
                     page.save(window, cx);
                 } else if key.modifiers.control && key.key == "n" {
@@ -1202,9 +1982,7 @@ impl Render for Page {
                     }
                 }
             }))
-            .child(self.header(cx))
-            .child(self.scope_bar(cx))
-            .child(body)
+            .child(content)
     }
 }
 
@@ -1323,10 +2101,9 @@ impl Render for ConfirmView {
                     .justify_end()
                     .gap(px(6.))
                     .child(
-                        ghost_button("env-confirm-cancel", "close", "取消")
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.finish(false, window, cx)
-                            })),
+                        ghost_button("env-confirm-cancel", "close", "取消").on_click(
+                            cx.listener(|view, _, window, cx| view.finish(false, window, cx)),
+                        ),
                     )
                     .child(
                         div()
@@ -1344,9 +2121,9 @@ impl Render for ConfirmView {
                             .hover(|style| style.opacity(0.9))
                             .child(text_icon("delete", 13.))
                             .child("删除")
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.finish(true, window, cx)
-                            })),
+                            .on_click(
+                                cx.listener(|view, _, window, cx| view.finish(true, window, cx)),
+                            ),
                     ),
             )
     }

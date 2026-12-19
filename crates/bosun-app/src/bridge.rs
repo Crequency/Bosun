@@ -336,6 +336,14 @@ pub enum UiCommand {
         name: String,
         respond: Responder,
     },
+    /// 列表变量（PATH 等）专用编辑页的自动化入口。
+    EnvList {
+        action: String,
+        name: Option<String>,
+        index: Option<usize>,
+        value: Option<String>,
+        respond: Responder,
+    },
     /// 走页面按钮同一路径打开删除确认（自动化用）。
     EnvAskDelete {
         name: String,
@@ -667,6 +675,18 @@ pub enum Request {
     EnvConfirmDelete {
         #[serde(default)]
         name: String,
+    },
+    /// 列表变量（PATH 等）专用编辑页的自动化入口。
+    #[serde(rename = "envList")]
+    EnvList {
+        #[serde(default)]
+        action: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        index: Option<usize>,
+        #[serde(default)]
+        value: Option<String>,
     },
     /// 走页面按钮同一路径打开删除确认（自动化用）。
     #[serde(rename = "envAskDelete")]
@@ -1464,6 +1484,12 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
         Request::EnvSave => dispatch(|respond| UiCommand::EnvSave { respond }, commands),
         Request::EnvConfirmDelete { name } => {
             dispatch(|respond| UiCommand::EnvConfirmDelete { name, respond }, commands)
+        }
+        Request::EnvList { action, name, index, value } => {
+            dispatch(
+                |respond| UiCommand::EnvList { action, name, index, value, respond },
+                commands,
+            )
         }
         Request::EnvAskDelete { name } => {
             dispatch(|respond| UiCommand::EnvAskDelete { name, respond }, commands)
@@ -2456,6 +2482,22 @@ pub async fn pump(
             }
             UiCommand::EnvSave { respond } => {
                 let reply = match run_root(cx, window, |root, window, cx| root.probe_env_save(window, cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::EnvList { action, name, index, value, respond } => {
+                let reply = match run_root(cx, window, |root, window, cx| {
+                    root.probe_env_list(
+                        &action,
+                        name.as_deref(),
+                        index,
+                        value.as_deref(),
+                        window,
+                        cx,
+                    )
+                }) {
                     Ok(Ok(value)) => result_json(value),
                     Ok(Err(err)) | Err(err) => error_json(err),
                 };

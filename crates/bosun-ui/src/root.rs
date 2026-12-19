@@ -1142,6 +1142,29 @@ impl RootView {
         Ok(serde_json::json!({ "sandbox": enabled }))
     }
 
+    pub fn probe_env_list(
+        &mut self,
+        action: &str,
+        name: Option<&str>,
+        index: Option<usize>,
+        value: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        if action == "save" && !bosun_win::env_vars::is_test_scope() {
+            return Err("仅沙盒测试键允许调试保存".into());
+        }
+        let Some(page) = self.env_vars.clone() else {
+            return Err("环境变量页尚未打开".into());
+        };
+        let mut result = Ok(());
+        page.update(cx, |page, cx| {
+            result = page.probe_list(action, name, index, value, window, cx);
+        });
+        result?;
+        Ok(serde_json::json!({ "ok": true }))
+    }
+
     pub fn probe_env_ask_delete(
         &mut self,
         name: &str,
