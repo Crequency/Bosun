@@ -25,6 +25,11 @@
 //!                                                 -> {"ok":true,"result":{shown,command,ms}}
 //!   {"cmd":"contextMenu","action":"invoke","id":3}-> {"ok":true,"result":{invoked,ms}}
 //!   {"cmd":"contextMenu","action":"verb","id":3}  -> {"ok":true,"result":{id,verb}}（核对 id→verb）
+//!   {"cmd":"batchRename","paths":[...]}            -> {"ok":true,"result":{opened}}（省略 paths 用当前选中集；复用真实打开路径）
+//!   {"cmd":"batchInput","find":"...","replace":"..."} -> 直接写两个输入框（自动化用；绕过 IME）
+//!   {"cmd":"batchOptions","regex":true,"all":false,"sensitive":false,"scope":"full|stem|extension","case":"original|lower|upper|sentence|words"}
+//!   {"cmd":"batchRules","open":false}              -> 窄分栏规则区展开/折叠
+//!   {"cmd":"batchApply"}                           -> 走页脚按钮的 apply 路径
 //!   {"cmd":"dragSourceProbe","selected":[0,1]}    -> {"ok":true,"result":{paths,preferredDropEffect,...}}
 //!   {"cmd":"dropTargetProbe","paths":[...],"target":"D:/Temp/x","effect":"copy|move"}
 //!                                                 -> {"ok":true,"result":{copied,moved,renamed,...}}
@@ -257,6 +262,37 @@ pub enum UiCommand {
         respond: Responder,
     },
     Paste {
+        respond: Responder,
+    },
+    /// 打开批量重命名标签页（供自动化验收复用真实入口）。
+    BatchRename {
+        paths: Vec<String>,
+        find: Option<String>,
+        replace: Option<String>,
+        respond: Responder,
+    },
+    /// 触发批量重命名的 apply（供自动化验收复用真实入口）。
+    BatchApply {
+        respond: Responder,
+    },
+    /// 设置批量重命名规则区的展开状态（供自动化验收复用真实状态）。
+    BatchRules {
+        open: bool,
+        respond: Responder,
+    },
+    /// 直接写入批量重命名的输入框（供自动化验收）。
+    BatchInput {
+        find: Option<String>,
+        replace: Option<String>,
+        respond: Responder,
+    },
+    /// 设置批量重命名的匹配选项（供自动化验收）。
+    BatchOptions {
+        regex: Option<bool>,
+        all: Option<bool>,
+        sensitive: Option<bool>,
+        scope: Option<String>,
+        case: Option<String>,
         respond: Responder,
     },
     /// M3a：外壳布局（左右栏/下栏的开合与尺寸）。
@@ -502,6 +538,45 @@ pub enum Request {
         shift: bool,
         #[serde(default)]
         id: Option<u32>,
+    },
+    /// 打开批量重命名标签页；省略 paths 时使用当前选中集。
+    #[serde(rename = "batchRename")]
+    BatchRename {
+        #[serde(default)]
+        paths: Vec<String>,
+        /// 可选：打开后直接写入查找/替换文本（绕过 IME 通道，自动化用）。
+        #[serde(default)]
+        find: Option<String>,
+        #[serde(default)]
+        replace: Option<String>,
+    },
+    /// 走页脚按钮的 apply 路径（自动化用）。
+    #[serde(rename = "batchApply")]
+    BatchApply,
+    /// 展开/折叠窄分栏的规则区（自动化用）。
+    #[serde(rename = "batchRules")]
+    BatchRules { open: bool },
+    /// 直接写入查找/替换文本（自动化用）。
+    #[serde(rename = "batchInput")]
+    BatchInput {
+        #[serde(default)]
+        find: Option<String>,
+        #[serde(default)]
+        replace: Option<String>,
+    },
+    /// 设置正则/匹配全部/大小写/范围/文本格式（自动化用）。
+    #[serde(rename = "batchOptions")]
+    BatchOptions {
+        #[serde(default)]
+        regex: Option<bool>,
+        #[serde(default)]
+        all: Option<bool>,
+        #[serde(default)]
+        sensitive: Option<bool>,
+        #[serde(default)]
+        scope: Option<String>,
+        #[serde(default)]
+        case: Option<String>,
     },
     /// 构造 CF_HDROP 数据对象并读回，**不调用 DoDragDrop**（探针不能真拖）。
     #[serde(rename = "dragSourceProbe")]
@@ -1247,6 +1322,23 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
             other => error_json(format!("clipboard action must be set|get, got {other}")),
         },
         Request::Paste => dispatch(|respond| UiCommand::Paste { respond }, commands),
+        Request::BatchRename { paths, find, replace } => {
+            dispatch(
+                |respond| UiCommand::BatchRename { paths, find, replace, respond },
+                commands,
+            )
+        }
+        Request::BatchApply => dispatch(|respond| UiCommand::BatchApply { respond }, commands),
+        Request::BatchRules { open } => {
+            dispatch(|respond| UiCommand::BatchRules { open, respond }, commands)
+        }
+        Request::BatchInput { find, replace } => {
+            dispatch(|respond| UiCommand::BatchInput { find, replace, respond }, commands)
+        }
+        Request::BatchOptions { regex, all, sensitive, scope, case } => dispatch(
+            |respond| UiCommand::BatchOptions { regex, all, sensitive, scope, case, respond },
+            commands,
+        ),
         Request::Layout {
             action,
             target,
@@ -1745,8 +1837,9 @@ pub async fn pump(
                     runtime.set_toast(toast);
                 }
                 // P3 的侧栏/窗口观感快照：state.sidebar / widthReady / captionHover 走这里。
-                if let Ok(shell) = run_root(cx, window, |root, _window, cx| {
+                if let Ok(shell) = run_root(cx, window, |root, window, cx| {
                     let mut shell = root.shell_state();
+                    shell["batchRename"] = root.batch_rename_probe(window, cx);
                     if let Some(menu) = shell["fileMenu"].as_object_mut() {
                         menu.insert("nativeMicaState".into(), json!(root.file_menu_mica_state(cx)));
                     }
@@ -2147,6 +2240,60 @@ pub async fn pump(
                 let reply = match run_root(cx, window, |root, _window, cx| {
                     root.probe_recycle(&action, index, cx)
                 }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::BatchRename { paths, find, replace, respond } => {
+                let reply = match run_root(cx, window, |root, window, cx| {
+                    let paths = if paths.is_empty() {
+                        match root.probe_menu_request("selection", false)?.target {
+                            MenuTarget::Selection(paths) => paths,
+                            MenuTarget::Background(_) => {
+                                return Err("请先选中两个以上项目".to_string())
+                            }
+                        }
+                    } else {
+                        paths.clone()
+                    };
+                    let count = paths.len();
+                    root.open_batch_rename(paths, window, cx)?;
+                    root.probe_batch_inputs(find.as_deref(), replace.as_deref(), cx)?;
+                    Ok::<_, String>(json!({ "opened": true, "count": count }))
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::BatchApply { respond } => {
+                let reply = match run_root(cx, window, |root, _, cx| root.probe_batch_apply(cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::BatchInput { find, replace, respond } => {
+                let reply = match run_root(cx, window, |root, _, cx| {
+                    root.probe_batch_inputs(find.as_deref(), replace.as_deref(), cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::BatchOptions { regex, all, sensitive, scope, case, respond } => {
+                let reply = match run_root(cx, window, |root, _, cx| {
+                    root.probe_batch_options(regex, all, sensitive, scope.as_deref(), case.as_deref(), cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::BatchRules { open, respond } => {
+                let reply = match run_root(cx, window, |root, _, cx| root.probe_batch_rules(open, cx)) {
                     Ok(Ok(value)) => result_json(value),
                     Ok(Err(err)) | Err(err) => error_json(err),
                 };

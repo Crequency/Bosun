@@ -169,14 +169,18 @@ pub fn caption_glyph(slot: &str, maximized: bool) -> &'static str {
 }
 
 pub fn icon(name: &str, size: f32, color: Rgba) -> AnyElement {
-    icon_inner(name, size, color, false)
+    icon_inner(name, size, Some(color), false)
 }
 
 pub fn icon_filled(name: &str, size: f32, color: Rgba) -> AnyElement {
-    icon_inner(name, size, color, true)
+    icon_inner(name, size, Some(color), true)
 }
 
-fn icon_inner(name: &str, size: f32, color: Rgba, filled: bool) -> AnyElement {
+pub(crate) fn text_icon(name: &str, size: f32) -> AnyElement {
+    icon_inner(name, size, None, false)
+}
+
+fn icon_inner(name: &str, size: f32, color: Option<Rgba>, filled: bool) -> AnyElement {
     let Some(shape) = lookup(name, filled) else {
         return div().size(px(size)).flex_shrink_0().into_any_element();
     };
@@ -185,12 +189,13 @@ fn icon_inner(name: &str, size: f32, color: Rgba, filled: bool) -> AnyElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, cx| {
+            let color = color.map_or_else(|| window.text_style().color, Into::into);
             let _ = window.paint_svg(
                 bounds,
                 shape.key.into(),
                 Some(shape.data.as_bytes()),
                 Default::default(),
-                color.into(),
+                color,
                 cx,
             );
         },

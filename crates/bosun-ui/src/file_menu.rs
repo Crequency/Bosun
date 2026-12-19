@@ -28,6 +28,7 @@ enum Action {
     Cut,
     Copy,
     Rename,
+    BatchRename,
     Share,
     Delete,
     Open,
@@ -78,6 +79,7 @@ impl Action {
             Cut => "cut",
             Copy => "copy",
             Rename => "rename",
+            BatchRename => "batchRename",
             Share => "share",
             Delete => "delete",
             Open => "open",
@@ -791,7 +793,13 @@ impl RootView {
     ) {
         let (key, commands) = match (&drive, &request.target) {
             (Some(drive), _) => (DRIVE_MENU_PINS, drive_commands(drive.kind)),
-            (None, MenuTarget::Selection(_)) => (ITEM_MENU_PINS, FILE.to_vec()),
+            (None, MenuTarget::Selection(paths)) => {
+                let mut commands = FILE.to_vec();
+                if paths.len() > 1 {
+                    commands.insert(7, (BatchRename, "rename", "批量重命名…", ""));
+                }
+                (ITEM_MENU_PINS, commands)
+            }
             (None, MenuTarget::Background(_)) => (BACKGROUND_MENU_PINS, BACKGROUND.to_vec()),
         };
         let (commands, pinned) = configured_commands(self.settings(), key, commands);
@@ -1068,6 +1076,14 @@ impl RootView {
             return;
         }
         window.focus(&panel.list_focus, cx);
+        if action == BatchRename {
+            if let MenuTarget::Selection(paths) = request.target {
+                if let Err(error) = self.open_batch_rename(paths, window, cx) {
+                    self.show_toast(error, crate::status_bar::ToastKind::Error, cx);
+                }
+            }
+            return;
+        }
         let result: Result<(), String> = match action {
             More => {
                 panel.request_menu(request, menu.screen, cx);

@@ -67,6 +67,7 @@ struct FileDragSources {
 }
 
 pub struct RootView {
+    pub(crate) batch_renames: std::collections::HashMap<u64, gpui::Entity<crate::batch_rename::Page>>,
     pub(crate) scroll_drag: Option<ScrollDrag>,
     hovered_file_pane: Option<String>,
     file_drag_sources: Option<FileDragSources>,
@@ -373,6 +374,7 @@ impl RootView {
             applied_theme: None,
             last_status: BTreeMap::new(),
             io_results: bosun_win::file_ops::subscribe_results(),
+            batch_renames: Default::default(),
             pending_undo: Vec::new(),
             shell_drag: None,
             pane_drag: None,
@@ -1597,6 +1599,11 @@ impl RootView {
         let (version, progress) = bosun_win::file_ops::progress();
         let mut results: Vec<_> = self.io_results.try_iter().collect();
         results.sort_unstable_by_key(|result| result.op_id);
+        for page in self.batch_renames.values() {
+            if page.read(cx).pending.is_some_and(|id| results.iter().any(|result| result.op_id == id)) {
+                page.update(cx, |page, cx| page.complete(&results, cx));
+            }
+        }
         for (id, panel) in self.panes.iter_mut() {
             panel.poll_loader(self.workspace_band.is_some(), cx);
             panel.poll_icons(cx);
@@ -2191,6 +2198,7 @@ impl RootView {
             self.departing_last_tab = title.map(|title| (title, Instant::now()));
             self.active_panel_mut().reset_for_empty_workspace(cx);
             self.workspace_empty = true;
+            self.prune_batch_rename_pages();
             self.left.cancel_scroll_restore("tree");
             self.persist_after_action();
             cx.notify();
@@ -2198,10 +2206,29 @@ impl RootView {
         }
         let closed = self.panel_mut_for(pid).close_tab(index, cx);
         if closed {
+            self.prune_batch_rename_pages();
             self.dirty = true;
             cx.notify();
         }
         closed
+    }
+
+    fn prune_batch_rename_pages(&mut self) {
+        if self.batch_renames.is_empty() { return; }
+        let mut open = std::collections::HashSet::new();
+        let mut keep = |location: &str| {
+            if let Ok(Location::BatchRename(id)) = Location::parse(location) { open.insert(id); }
+        };
+        for panel in self.panes.values() {
+            for index in 0..panel.tab_count() {
+                if let Some(location) = panel.tab_location(index) { keep(location); }
+            }
+        }
+        for (index, workspace) in self.workspaces.entries.iter().enumerate() {
+            if index == self.workspaces.active { continue; }
+            for tab in workspace.session.panes.iter().flat_map(|pane| &pane.tabs) { keep(&tab.location); }
+        }
+        self.batch_renames.retain(|id, _| open.contains(id));
     }
 
     pub(crate) fn new_tab(&mut self, pid: &str, cx: &mut Context<Self>) {
@@ -2302,6 +2329,9 @@ impl RootView {
         self.layout.split(pid, direction, &new_id)?;
         self.pane_drag = None;
         let mut init = PanelInit::from_pane(&source);
+        if source.location.starts_with("batch-rename:") {
+            init.location = self.panel_for(pid).batch_rename_source_location();
+        }
         init.folder_views = self.folder_views.clone();
         init.remember_folder_zoom = self.settings.bool_value("view.rememberZoomPerFolder");
         init.tabs = Vec::new();
@@ -2348,6 +2378,7 @@ impl RootView {
                 self.departing_pane_titles.insert(pid.to_owned(), title);
             }
         }
+        self.prune_batch_rename_pages();
         if self.active_pane == pid {
             self.active_pane = neighbor;
         }
@@ -4360,6 +4391,9 @@ impl RootView {
         let normalized = normalize_probe_key(key);
         let text = if normalized == "space" { " " } else { key };
         let typed = (text.chars().count() == 1).then_some(text);
+        if self.probe_batch_key(&normalized, modifiers, typed, window, cx) {
+            return Ok(json!({"handled": true}));
+        }
         if self.git_workspace.message_key(git_source, &normalized, modifiers, typed, window, cx) {
             return Ok(json!({"handled": true}));
         }
@@ -4753,6 +4787,7 @@ impl RootView {
             "fs" => location.strip_prefix("fs:").unwrap_or(location).to_string(),
             "thispc" => "此电脑".to_string(),
             "recycle" => "回收站".to_string(),
+            "batch-rename" => "批量重命名".to_string(),
             "preview" => location.strip_prefix("preview:").unwrap_or(location).to_string(),
             "git-diff" => match Location::parse(location) {
                 Ok(Location::GitDiff(diff)) => diff.root.join(diff.path).display().to_string(),
@@ -5328,6 +5363,10 @@ impl RootView {
             root.toggle_shell(target, cx);
         };
         match (key.as_str(), modifiers.control, modifiers.shift, modifiers.alt) {
+            ("z", true, false, false) if self.active_panel().location().starts_with("batch-rename:")
+                && self.active_panel().list_focus.is_focused(window) => {
+                self.active_panel_mut().handle_key("z", modifiers, cx);
+            }
             ("enter", false, shift, false) if self.active_panel().everything.active()
                 && self.active_panel().list_focus.is_focused(window) => {
                 if let Some((path, folder)) = self.active_panel().everything.selected() {
@@ -5544,6 +5583,7 @@ pub fn location_kind(location: &str) -> &'static str {
         Ok(Location::Search(_)) => "search",
         Ok(Location::Preview(_)) => "preview",
         Ok(Location::GitDiff(_)) => "git-diff",
+        Ok(Location::BatchRename(_)) => "batch-rename",
         Err(_) => "unknown",
     }
 }

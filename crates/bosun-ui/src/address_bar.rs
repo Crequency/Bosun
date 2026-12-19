@@ -770,6 +770,22 @@ impl Editor {
         self.buffer.marked.is_some()
     }
 
+    pub(crate) fn insert_text(&mut self, text: &str) -> bool {
+        if self.has_composition() {
+            return false;
+        }
+        self.buffer.replace(self.buffer.range(), text);
+        true
+    }
+
+    pub(crate) fn completion_input(&self) -> Option<(&str, Range<usize>)> {
+        Some((self.committed_search_text()?, self.buffer.range()))
+    }
+
+    pub(crate) fn replace_completion(&mut self, range: Range<usize>, text: &str) {
+        self.buffer.replace(range, text);
+    }
+
     pub(crate) fn committed_search_text(&self) -> Option<&str> {
         (!self.has_composition()).then_some(self.buffer.text.as_str())
     }

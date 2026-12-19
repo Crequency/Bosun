@@ -219,7 +219,16 @@ impl Workspaces {
             std::fs::create_dir_all(parent)?;
         }
         let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::write(&temp, serde_json::to_vec_pretty(self)?)?;
+        let bytes = if self.entries.iter().any(|entry| entry.session.has_batch_rename_drafts()) {
+            let mut persistent = self.clone();
+            for entry in &mut persistent.entries {
+                entry.session.drop_batch_rename_drafts();
+            }
+            serde_json::to_vec_pretty(&persistent)?
+        } else {
+            serde_json::to_vec_pretty(self)?
+        };
+        std::fs::write(&temp, bytes)?;
         std::fs::rename(&temp, &path).inspect_err(|_| {
             let _ = std::fs::remove_file(&temp);
         })
