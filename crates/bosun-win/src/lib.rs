@@ -22,6 +22,8 @@ pub mod drag_drop;
 pub mod drop_feedback;
 // M3b：卷枚举（左侧栏"此电脑"的数据源：快速层 + 后台卷层）。
 pub mod drives;
+// 环境变量：HKCU\Environment / HKLM\...\Environment 的注册表读写、校验与变更通知。
+pub mod env_vars;
 pub mod file_ops;
 pub mod gdi;
 // M4 spike：WebView2 的父窗口句柄（GPUI 顶层 HWND 的唯一转换点）。
