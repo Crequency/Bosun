@@ -6232,6 +6232,9 @@ impl Render for RootView {
             }))
             .on_modifiers_changed(cx.listener(|root, event: &gpui::ModifiersChangedEvent, _, cx| {
                 root.update_band_alt(event.modifiers.alt, cx);
+                if root.hash.panel_open {
+                    root.update_hash_shift(event.modifiers.shift, cx);
+                }
             }))
             .capture_key_down(cx.listener(|root, event: &KeyDownEvent, window, cx| {
                 if root.file_menu.is_some() {

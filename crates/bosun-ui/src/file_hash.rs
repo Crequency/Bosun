@@ -71,6 +71,7 @@ pub(crate) struct HashController {
     results: [Option<Result<String, String>>; HASH_TOTAL],
     completed: usize,
     pub(crate) panel_open: bool,
+    shift: bool,
     panel_window: Option<AnyWindowHandle>,
     panel_material: Option<&'static str>,
     pub(crate) anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -90,6 +91,7 @@ impl Default for HashController {
             results: std::array::from_fn(|_| None),
             completed: 0,
             panel_open: false,
+            shift: false,
             panel_window: None,
             panel_material: None,
             anchor: Rc::new(Cell::new(None)),
@@ -130,6 +132,7 @@ impl HashController {
         self.results = std::array::from_fn(|_| None);
         self.completed = 0;
         self.panel_open = false;
+        self.shift = false;
         self.error = None;
     }
 
@@ -307,6 +310,7 @@ impl RootView {
             "completed": self.hash.completed,
             "total": HASH_TOTAL,
             "panelOpen": self.hash.panel_open,
+            "shift": self.hash.shift,
             "panelMaterial": self.hash.panel_material,
             "concurrency": self.hash.concurrency,
             "autoLimitMb": self.hash.auto_limit_mb,
@@ -423,7 +427,7 @@ impl RootView {
             return;
         };
         const PANEL_W: f32 = 500.;
-        const PANEL_H: f32 = 430.;
+        const PANEL_H: f32 = 560.;
         let bounds = window.bounds();
         let work = window.display(cx).map(|display| display.visible_bounds());
         let display_id = window.display(cx).map(|display| display.id());
@@ -562,6 +566,7 @@ impl RootView {
         }
         self.hash.panel_open = false;
         self.hash.panel_material = None;
+        self.hash.shift = false;
         cx.notify();
     }
 
@@ -576,6 +581,25 @@ impl RootView {
                 cx,
             ),
             Err(error) => self.show_toast(error, ToastKind::Error, cx),
+        }
+    }
+
+    pub fn probe_hash_shift(
+        &mut self,
+        shift: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        self.update_hash_shift(shift, cx);
+        Ok(serde_json::json!({ "shift": self.hash.shift }))
+    }
+
+    pub(crate) fn update_hash_shift(&mut self, shift: bool, cx: &mut Context<Self>) {
+        if self.hash.shift == shift {
+            return;
+        }
+        self.hash.shift = shift;
+        if self.hash.panel_open {
+            cx.notify();
         }
     }
 
@@ -741,6 +765,7 @@ impl Render for HashPanelView {
         let phase = view.hash.phase;
         let completed = view.hash.completed;
         let concurrency = view.hash.concurrency;
+        let shift = view.hash.shift;
         let results = HashAlgorithm::ALL
             .iter()
             .map(|algorithm| (*algorithm, view.hash.result(*algorithm).cloned()))
@@ -764,17 +789,23 @@ impl Render for HashPanelView {
                 Some(Err(_)) => theme::danger(),
                 None => theme::text_tertiary(),
             };
-            let display =
-                if value.len() > 32 && result.as_ref().is_some_and(|result| result.is_ok()) {
-                    value
-                        .as_bytes()
-                        .chunks(32)
-                        .map(|chunk| std::str::from_utf8(chunk).unwrap_or_default())
-                        .collect::<Vec<_>>()
-                        .join("\u{200b}")
-                } else {
-                    value.clone()
-                };
+            let ok = result.as_ref().is_some_and(|result| result.is_ok());
+            let display = if shift && ok && value.len() > 12 {
+                format!(
+                    "{}..........{}",
+                    &value[..6],
+                    &value[value.len() - 6..]
+                )
+            } else if value.len() > 32 && ok {
+                value
+                    .as_bytes()
+                    .chunks(32)
+                    .map(|chunk| std::str::from_utf8(chunk).unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join("\u{200b}")
+            } else {
+                value.clone()
+            };
             let copy = result.as_ref().is_some_and(|result| result.is_ok()).then(|| {
                 div()
                     .id(("hash-copy", algorithm.index()))
@@ -811,7 +842,8 @@ impl Render for HashPanelView {
                             .flex_1()
                             .min_w(px(0.))
                             .whitespace_normal()
-                            .text_size(px(10.5))
+                            .font_family("Consolas")
+                            .text_size(px(11.))
                             .text_color(value_color)
                             .tooltip(toolbar_tip(value.clone()))
                             .child(display),

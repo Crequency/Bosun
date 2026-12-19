@@ -344,6 +344,10 @@ pub enum UiCommand {
     HashClose {
         respond: Responder,
     },
+    HashShift {
+        value: bool,
+        respond: Responder,
+    },
     /// 列表变量（PATH 等）专用编辑页的自动化入口。
     EnvList {
         action: String,
@@ -691,6 +695,10 @@ pub enum Request {
     HashOpen,
     #[serde(rename = "hashClose")]
     HashClose,
+    #[serde(rename = "hashShift")]
+    HashShift {
+        value: bool,
+    },
     /// 列表变量（PATH 等）专用编辑页的自动化入口。
     #[serde(rename = "envList")]
     EnvList {
@@ -1503,6 +1511,9 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
         }
         Request::HashOpen => dispatch(|respond| UiCommand::HashOpen { respond }, commands),
         Request::HashClose => dispatch(|respond| UiCommand::HashClose { respond }, commands),
+        Request::HashShift { value } => {
+            dispatch(|respond| UiCommand::HashShift { value, respond }, commands)
+        }
         Request::EnvList { action, name, index, value } => {
             dispatch(
                 |respond| UiCommand::EnvList { action, name, index, value, respond },
@@ -2524,6 +2535,13 @@ pub async fn pump(
             }
             UiCommand::HashClose { respond } => {
                 let reply = match run_root(cx, window, |root, _, cx| root.probe_hash_close(cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::HashShift { value, respond } => {
+                let reply = match run_root(cx, window, |root, _, cx| root.probe_hash_shift(value, cx)) {
                     Ok(Ok(value)) => result_json(value),
                     Ok(Err(err)) | Err(err) => error_json(err),
                 };

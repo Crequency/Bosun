@@ -3,17 +3,18 @@
 状态栏的哈希 part 只在文件面板单选一个文件时出现，保持直角，不参与圆角。
 点击它打开的是一个独立 PopUp 窗口（不是窗口内的半透明卡片）。浮层复用右键菜单的
 `PopupMica` 材质路径，但**不做** shadow_inset / padding / 额外外框：材质 HWND 和内容区都
-严格等于浮层客户区（实测均 500×430），因此不会出现材质层比内容大一圈或小一圈。内容层叠
+严格等于浮层客户区（实测均 500×560），因此不会出现材质层比内容大一圈或小一圈。内容层叠
 `theme::popup_background(Backdrop::Mica, …)`，圆角由内容卡和 PopupMica 的系统圆角共同呈现。
 浮层使用与右键菜单相同的非激活弹窗路径：`attach_popup(..., activate = false)`，不抢主窗口
 焦点。因此主窗口保持 active 且继续显示 Mica，浮层本身也显示 Mica——主窗体和浮层同时有材质。
 位置按该 part 的屏幕 bounds 计算，且在窗口与材质 HWND 创建完成后才 `position_popup`。
 浮层先用 `PopupFrame::remove` 去掉 GPUI PopUp 的非客户区描边（顶部那条 1px 亮线来自它），
-然后再次 `prepare_popup` 恢复 500×430 客户区，再定位材质层；实测材质 HWND 与内容区同为
-750×645 物理像素、同 origin，不做额外 inset。水平居中悬在状态栏上方；点击主窗体任意
-位置或在主窗体失焦时收起。
+然后再次 `prepare_popup` 恢复 500×560 客户区，再定位材质层；实测材质 HWND 与内容区同为
+750×840 物理像素、同 origin，不做额外 inset。水平居中悬在状态栏上方；点击主窗体任意
+位置或在主窗体失焦时收起。十六进制列使用 Consolas 等宽字体；按住 Shift 时超过 12 位的值显示为
+前 6 位 + 10 个点 + 后 6 位，松开恢复完整值（CRC-8/16/32 等短值保持完整）。
 
-七种算法：
+十种算法：
 
 | 算法 | 实现 | 加速 |
 | --- | --- | --- |
@@ -22,8 +23,11 @@
 | SHA-256 | ring | 汇编 / SHA-NI 路径 |
 | SHA-384 | ring | 汇编 |
 | SHA-512 | ring | 汇编 |
+| SM3 | 自带流式实现 | 纯 Rust |
 | XXH3-64 | xxhash-rust 流式实现 | SIMD 路径 |
-| CRC32 | crc32fast | SSE4.2 / PCLMUL 路径 |
+| CRC-8 | 自带位实现 | 纯 Rust |
+| CRC-16 | 自带位实现 | 纯 Rust |
+| CRC-32 | crc32fast | SSE4.2 / PCLMUL 路径 |
 
 每个算法都在自己的工作线程里流式读取文件（1 MiB 缓冲），不会把文件整体读进内存。
 调度线程按设置里的并发数开固定数量的 worker；UI 线程只通过 futures channel
@@ -50,7 +54,7 @@ cargo run --release -p bosun-core --example hash_bench -- 256 7
 | XXH3-64 | ~5627 MiB/s |
 | CRC32 | ~6321 MiB/s |
 
-七算法并行（同一文件、pool 并发 4）的 release 结果：
+原七算法并行（同一文件、pool 并发 4）的 release 结果（新增 SM3/CRC-8/CRC-16 后总耗时会略增）：
 
 - wall **0.499 s**，进程 CPU 时间 **1.766 s**（约 3.54 核）
 - 整体吞吐 **513 MiB/s**
