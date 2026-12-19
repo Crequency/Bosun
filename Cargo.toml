@@ -98,7 +98,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # （VARIANT: From<f64>），Into 推断直接失败 —— 编译期就炸，且 bosun-core
 # 不在 M4 的改动范围里。0.38.2 用 windows 0.61（依赖树里本来就有，
 # gpui 的 accesskit 在用），两套 windows 各自独立，特性不会外溢。
-webview2-com = "=0.38.2"
+webview2-com = "=0.39.1"
 
 bosun-core = { path = "crates/bosun-core" }
 bosun-win = { path = "crates/bosun-win" }
