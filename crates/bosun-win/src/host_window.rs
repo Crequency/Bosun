@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Gdi::{
     RGN_ERROR, RGN_OR, SetRectRgn, SetWindowRgn,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetFocus, SetActiveWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetActiveWindow, GetFocus, SetActiveWindow, SetFocus};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT,
@@ -44,6 +44,16 @@ pub fn is_minimized(hwnd: isize) -> bool {
         return false;
     }
     unsafe { IsIconic(HWND(hwnd as *mut core::ffi::c_void)).as_bool() }
+}
+
+/// 模态弹窗期间临时禁用宿主窗口（EnableWindow）；关闭时恢复。
+pub fn set_enabled(raw: isize, enabled: bool) {
+    if raw == 0 {
+        return;
+    }
+    unsafe {
+        let _ = EnableWindow(HWND(raw as *mut _), enabled);
+    }
 }
 
 /// 把系统键盘焦点还给宿主窗口（Esc 从 WebView2 回列表时用）。

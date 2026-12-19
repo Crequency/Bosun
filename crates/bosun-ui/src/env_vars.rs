@@ -10,9 +10,12 @@
 
 use bosun_win::env_vars::{self, Scope, Variable};
 use gpui::{
-    div, prelude::*, px, Context, FocusHandle, FontWeight, KeyDownEvent, MouseButton, Subscription,
-    Task, Window,
+    div, prelude::*, px, AppContext, Context, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
+    Render, Subscription, Task, WeakEntity, Window,
 };
+
+use crate::backdrop::Backdrop;
+use crate::root::RootView;
 
 use crate::file_panel::address_bar::Editor;
 use crate::icon_font::{icon, text_icon};
@@ -21,6 +24,7 @@ use crate::{file_panel::toolbar_tip, theme};
 const EDITOR_WIDTH: f32 = 350.;
 
 pub(crate) struct Page {
+    root: WeakEntity<RootView>,
     scope: Scope,
     variables: Vec<Variable>,
     loading: bool,
@@ -35,7 +39,7 @@ pub(crate) struct Page {
     name_focus: FocusHandle,
     value_focus: FocusHandle,
     focus: FocusHandle,
-    confirm: Option<String>,
+    pub(crate) confirm: Option<String>,
     viewport: (f32, f32),
     load_id: u64,
     task: Option<Task<()>>,
@@ -72,7 +76,7 @@ impl ScopeExt for Scope {
 }
 
 impl Page {
-    pub(crate) fn new(scope: Scope, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(scope: Scope, root: WeakEntity<RootView>, cx: &mut Context<Self>) -> Self {
         let name_focus = cx.focus_handle();
         let value_focus = cx.focus_handle();
         let focus = cx.focus_handle();
@@ -83,6 +87,7 @@ impl Page {
             cx.observe(&value, |page, _, cx| page.draft_changed(cx)),
         ];
         let mut page = Self {
+            root,
             scope,
             variables: Vec::new(),
             loading: true,
@@ -359,14 +364,23 @@ impl Page {
             cx.notify();
             return;
         }
-        // 把焦点收到页面本身：编辑器若仍持有焦点，Esc 会被文本框先吃掉，
-        // 确认框就关不掉。删除确认期间页面级键盘处理负责 Esc。
-        window.focus(&self.focus, cx);
-        self.confirm = Some(name);
+        self.confirm = Some(name.clone());
+        // 不要在按钮的点击监听里同步更新 RootView：RootView 正在绘制/更新
+        // 这个子页面时再 update 根视图会触发 GPUI 的借用 panic。把打开弹窗
+        // 推迟到本次 effect 之后，和文件菜单里 defer 到 owner 窗口的做法一致。
+        let root = self.root.clone();
+        let scope_label = self.scope.label();
+        cx.defer_in(window, move |_page, window, cx| {
+            if let Some(root) = root.upgrade() {
+                root.update(cx, |root, cx| {
+                    root.open_env_confirm(name, scope_label, window, cx)
+                });
+            }
+        });
         cx.notify();
     }
 
-    fn confirm_delete(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn confirm_delete(&mut self, cx: &mut Context<Self>) {
         let Some(name) = self.confirm.take() else {
             return;
         };
@@ -395,18 +409,26 @@ impl Page {
         self.focus.clone()
     }
 
+    pub(crate) fn scope_label(&self) -> &'static str {
+        self.scope.label()
+    }
+
     pub(crate) fn probe_reload(&mut self, cx: &mut Context<Self>) {
         self.reload_current(cx);
+    }
+
+    pub(crate) fn probe_ask_delete(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ask_delete(name.to_owned(), window, cx);
     }
 
     pub(crate) fn probe_confirm_delete(&mut self, name: &str, cx: &mut Context<Self>) {
         self.confirm = Some(name.to_owned());
         self.confirm_delete(cx);
-    }
-
-    pub(crate) fn probe_confirm(&mut self, name: &str, cx: &mut Context<Self>) {
-        self.confirm = Some(name.to_owned());
-        cx.notify();
     }
 
     pub(crate) fn probe_select(&mut self, name: &str, cx: &mut Context<Self>) {
@@ -491,33 +513,42 @@ impl Page {
         let active = self.scope == scope;
         div()
             .id(scope.key())
-            .flex_1()
-            .h(px(30.))
+            .h(px(28.))
+            .min_w(px(106.))
+            .px(px(14.))
             .flex()
             .items_center()
             .justify_center()
-            .gap_1()
-            .rounded(px(5.))
-            .border_1()
-            .border_color(if active {
-                theme::selection_border()
-            } else {
-                theme::divider()
-            })
+            .gap(px(6.))
+            .rounded(px(6.))
             .bg(if active {
-                theme::view_mode_active_background()
+                theme::accent()
             } else {
-                theme::header_control_background()
+                gpui::rgba(0)
             })
             .text_color(if active {
-                theme::accent()
+                theme::on_accent()
             } else {
                 theme::text_secondary()
             })
-            .text_size(px(12.))
+            .text_size(px(12.5))
+            .font_weight(if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::NORMAL
+            })
+            .when(active, |button| {
+                button.hover(|style| style.bg(theme::accent_hover()))
+            })
+            .when(!active, |button| {
+                button.hover(|style| {
+                    style
+                        .bg(theme::row_hover_background())
+                        .text_color(theme::text_primary())
+                })
+            })
             .cursor_pointer()
-            .hover(|style| style.bg(theme::row_hover_background()))
-            .child(text_icon(scope.glyph(), 13.))
+            .child(text_icon(scope.glyph(), 14.))
             .child(scope.label())
             .on_click(cx.listener(move |page, _, window, cx| {
                 page.set_scope(scope, cx);
@@ -637,9 +668,10 @@ impl Page {
             .child(
                 div()
                     .flex()
-                    .gap(px(3.))
-                    .p(px(2.))
-                    .rounded(px(6.))
+                    .gap(px(2.))
+                    .p(px(3.))
+                    .rounded(px(8.))
+                    .bg(theme::header_control_background())
                     .border_1()
                     .border_color(theme::divider())
                     .child(self.scope_button(Scope::User, cx))
@@ -1132,97 +1164,6 @@ impl Page {
             .committed_search_text()
             .is_some_and(env_vars::is_list_variable)
     }
-
-    fn confirm_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let name = self.confirm.clone().unwrap_or_default();
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(gpui::rgba(0x00000066))
-            .occlude()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|page, _, _, cx| {
-                    page.confirm = None;
-                    cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .w(px(330.))
-                    .p(px(16.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(theme::divider())
-                    .bg(theme::settings_card())
-                    .shadow_lg()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.))
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::text_primary())
-                            .child(icon("warning", 16., theme::danger()))
-                            .child("删除环境变量？"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(theme::text_secondary())
-                            .child(format!(
-                                "将从{}中删除 {name}，此操作直接写入注册表。",
-                                self.scope.label()
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(6.))
-                            .child(
-                                ghost_button("env-confirm-cancel", "close", "取消").on_click(
-                                    cx.listener(|page, _, _, cx| {
-                                        page.confirm = None;
-                                        cx.notify();
-                                    }),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .id("env-confirm-delete")
-                                    .h(px(28.))
-                                    .px(px(10.))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .rounded(px(5.))
-                                    .bg(theme::danger())
-                                    .text_color(theme::on_accent())
-                                    .text_size(px(12.))
-                                    .cursor_pointer()
-                                    .hover(|style| style.opacity(0.9))
-                                    .child(text_icon("delete", 13.))
-                                    .child("删除")
-                                    .on_click(
-                                        cx.listener(|page, _, _, cx| page.confirm_delete(cx)),
-                                    ),
-                            ),
-                    ),
-            )
-    }
 }
 
 impl Render for Page {
@@ -1247,13 +1188,6 @@ impl Render for Page {
             .gap(px(10.))
             .on_key_down(cx.listener(|page, event: &KeyDownEvent, window, cx| {
                 let key = &event.keystroke;
-                if page.confirm.is_some() {
-                    if key.key == "escape" {
-                        page.confirm = None;
-                        cx.notify();
-                    }
-                    return;
-                }
                 if key.modifiers.control && key.key == "s" {
                     page.save(window, cx);
                 } else if key.modifiers.control && key.key == "n" {
@@ -1271,12 +1205,131 @@ impl Render for Page {
             .child(self.header(cx))
             .child(self.scope_bar(cx))
             .child(body)
-            .when(self.confirm.is_some(), |page| {
-                page.child(self.confirm_dialog(cx))
-            })
     }
 }
 
+pub(crate) struct ConfirmView {
+    root: WeakEntity<RootView>,
+    focus: FocusHandle,
+    name: String,
+    scope_label: &'static str,
+    acrylic: bool,
+}
+
+impl ConfirmView {
+    pub(crate) fn new(
+        root: WeakEntity<RootView>,
+        name: String,
+        scope_label: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            root,
+            focus: cx.focus_handle(),
+            name,
+            scope_label,
+            acrylic: false,
+        }
+    }
+
+    pub(crate) fn set_acrylic(&mut self, acrylic: bool) {
+        self.acrylic = acrylic;
+    }
+
+    pub(crate) fn focus_handle(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
+    fn finish(&mut self, confirmed: bool, cx: &mut Context<Self>) {
+        if let Some(root) = self.root.upgrade() {
+            root.update(cx, |root, cx| root.close_env_confirm(confirmed, cx));
+        }
+    }
+}
+
+impl Render for ConfirmView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.focus.is_focused(window) {
+            window.focus(&self.focus, cx);
+        }
+        let background = if self.acrylic {
+            self.root
+                .upgrade()
+                .map(|root| theme::popup_background(Backdrop::Acrylic, root.read(cx).settings()))
+                .unwrap_or_else(|| theme::settings_column(true))
+        } else {
+            theme::settings_card()
+        };
+        div()
+            .id("env-confirm-modal")
+            .size_full()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    view.finish(false, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(theme::divider())
+            .bg(background)
+            .p(px(16.))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text_primary())
+                    .child(icon("warning", 16., theme::danger()))
+                    .child("删除环境变量？"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(theme::text_secondary())
+                    .child(format!(
+                        "将从{}中删除 {}，此操作直接写入注册表。",
+                        self.scope_label, self.name
+                    )),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(6.))
+                    .child(
+                        ghost_button("env-confirm-cancel", "close", "取消")
+                            .on_click(cx.listener(|view, _, _, cx| view.finish(false, cx))),
+                    )
+                    .child(
+                        div()
+                            .id("env-confirm-delete")
+                            .h(px(28.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .rounded(px(5.))
+                            .bg(theme::danger())
+                            .text_color(theme::on_accent())
+                            .text_size(px(12.))
+                            .cursor_pointer()
+                            .hover(|style| style.opacity(0.9))
+                            .child(text_icon("delete", 13.))
+                            .child("删除")
+                            .on_click(cx.listener(|view, _, _, cx| view.finish(true, cx))),
+                    ),
+            )
+    }
+}
 fn field_label(text: &'static str) -> gpui::Div {
     div()
         .text_size(px(11.5))

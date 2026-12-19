@@ -174,6 +174,7 @@ pub enum UiCommand {
         settings_window: bool,
         file_menu: bool,
         menu_material: bool,
+        env_confirm: bool,
         respond: Responder,
     },
     Navigate {
@@ -335,6 +336,19 @@ pub enum UiCommand {
         name: String,
         respond: Responder,
     },
+    /// 走页面按钮同一路径打开删除确认（自动化用）。
+    EnvAskDelete {
+        name: String,
+        respond: Responder,
+    },
+    /// 关闭环境变量确认弹窗（取消）。
+    EnvConfirmCancel {
+        respond: Responder,
+    },
+    /// 仅沙盒：确认弹窗的删除路径。
+    EnvConfirmAccept {
+        respond: Responder,
+    },
     /// M3a：外壳布局（左右栏/下栏的开合与尺寸）。
     Layout {
         action: String,
@@ -493,6 +507,8 @@ pub enum Request {
         file_menu: bool,
         #[serde(default, rename = "menuMaterial")]
         menu_material: bool,
+        #[serde(default, rename = "envConfirm")]
+        env_confirm: bool,
     },
     Navigate {
         target: String,
@@ -647,6 +663,18 @@ pub enum Request {
         #[serde(default)]
         name: String,
     },
+    /// 走页面按钮同一路径打开删除确认（自动化用）。
+    #[serde(rename = "envAskDelete")]
+    EnvAskDelete {
+        #[serde(default)]
+        name: String,
+    },
+    /// 关闭环境变量确认弹窗（取消）。
+    #[serde(rename = "envConfirmCancel")]
+    EnvConfirmCancel,
+    /// 仅沙盒：确认弹窗的删除路径。
+    #[serde(rename = "envConfirmAccept")]
+    EnvConfirmAccept,
     /// 设置正则/匹配全部/大小写/范围/文本格式（自动化用）。
     #[serde(rename = "batchOptions")]
     BatchOptions {
@@ -1032,7 +1060,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 commands,
             )
         }
-        Request::Shot { path, alpha, settings_window, file_menu, menu_material } => {
+        Request::Shot { path, alpha, settings_window, file_menu, menu_material, env_confirm } => {
             let path = PathBuf::from(path);
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -1044,6 +1072,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                     settings_window,
                     file_menu,
                     menu_material,
+                    env_confirm,
                     respond,
                 },
                 commands,
@@ -1424,6 +1453,15 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
         Request::EnvSave => dispatch(|respond| UiCommand::EnvSave { respond }, commands),
         Request::EnvConfirmDelete { name } => {
             dispatch(|respond| UiCommand::EnvConfirmDelete { name, respond }, commands)
+        }
+        Request::EnvAskDelete { name } => {
+            dispatch(|respond| UiCommand::EnvAskDelete { name, respond }, commands)
+        }
+        Request::EnvConfirmCancel => {
+            dispatch(|respond| UiCommand::EnvConfirmCancel { respond }, commands)
+        }
+        Request::EnvConfirmAccept => {
+            dispatch(|respond| UiCommand::EnvConfirmAccept { respond }, commands)
         }
         Request::EnvConfirm { name } => {
             dispatch(|respond| UiCommand::EnvConfirm { name, respond }, commands)
@@ -1943,6 +1981,7 @@ pub async fn pump(
                     let mut shell = root.shell_state();
                     shell["batchRename"] = root.batch_rename_probe(window, cx);
                     shell["envVars"] = root.env_vars_probe(cx);
+                shell["envConfirm"] = root.env_confirm_probe();
                     if let Some(menu) = shell["fileMenu"].as_object_mut() {
                         menu.insert("nativeMicaState".into(), json!(root.file_menu_mica_state(cx)));
                     }
@@ -1978,8 +2017,17 @@ pub async fn pump(
                 settings_window,
                 file_menu,
                 menu_material,
+                env_confirm,
                 respond,
             } => {
+                if env_confirm {
+                    let reply = match run_root(cx, window, |root, _, cx| root.env_confirm_hwnd(cx)) {
+                        Ok(Some(hwnd)) => capture_result(bosun_win::capture::capture_window_png(hwnd, &path, alpha), &path),
+                        _ => error_json("环境变量确认弹窗未打开"),
+                    };
+                    let _ = respond.send(reply);
+                    continue;
+                }
                 if menu_material {
                     let reply = match run_root(cx, window, |root, _, cx| root.file_menu_material_window(cx)) {
                         Ok(Some(hwnd)) => capture_result(bosun_win::capture::capture_window_png(hwnd, &path, alpha), &path),
@@ -2399,6 +2447,27 @@ pub async fn pump(
                 };
                 let _ = respond.send(reply);
             }
+            UiCommand::EnvAskDelete { name, respond } => {
+                let reply = match run_root(cx, window, |root, window, cx| root.probe_env_ask_delete(&name, window, cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::EnvConfirmCancel { respond } => {
+                let reply = match run_root(cx, window, |root, _, cx| root.probe_env_confirm_cancel(cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::EnvConfirmAccept { respond } => {
+                let reply = match run_root(cx, window, |root, _, cx| root.probe_env_confirm_accept(cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
             UiCommand::EnvConfirmDelete { name, respond } => {
                 let reply = match run_root(cx, window, |root, _, cx| root.probe_env_confirm_delete(&name, cx)) {
                     Ok(Ok(value)) => result_json(value),
@@ -2414,7 +2483,7 @@ pub async fn pump(
                 let _ = respond.send(reply);
             }
             UiCommand::EnvConfirm { name, respond } => {
-                let reply = match run_root(cx, window, |root, _, cx| root.probe_env_confirm(&name, cx)) {
+                let reply = match run_root(cx, window, |root, window, cx| root.probe_env_confirm(&name, window, cx)) {
                     Ok(Ok(value)) => result_json(value),
                     Ok(Err(err)) | Err(err) => error_json(err),
                 };

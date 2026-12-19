@@ -653,7 +653,7 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
 fn environment_footer(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
     let expanded = root.left.env_expanded;
     let header = div()
-        .id("left-env-toggle")
+        .id("left-tools-toggle")
         .h(px(28.))
         .flex_shrink_0()
         .px(px(6.))
@@ -670,7 +670,7 @@ fn environment_footer(root: &mut RootView, cx: &mut Context<RootView>) -> AnyEle
             cx.notify();
         }))
         .child(icon_font::icon("terminal", 15., theme::icon_color()))
-        .child("环境变量")
+        .child("工具")
         .child(div().flex_1())
         .child(icon_font::icon(
             if expanded { "chevron-down" } else { "chevron-right" },
@@ -687,32 +687,25 @@ fn environment_footer(root: &mut RootView, cx: &mut Context<RootView>) -> AnyEle
         .border_color(theme::divider())
         .child(header);
     if expanded {
-        for (scope, label, glyph) in [
-            (bosun_win::env_vars::Scope::User, "用户变量", "settings"),
-            (bosun_win::env_vars::Scope::System, "系统变量", "shield"),
-        ] {
-            footer = footer.child(
-                div()
-                    .id(SharedString::from(format!("left-env-{}", label)))
-                    .h(px(26.))
-                    .flex_shrink_0()
-                    .pl(px(22.))
-                    .pr(px(6.))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .rounded(px(5.))
-                    .text_size(px(12.))
-                    .text_color(theme::text_secondary())
-                    .cursor_pointer()
-                    .hover(|style| style.bg(theme::row_hover_background()).text_color(theme::text_primary()))
-                    .on_click(cx.listener(move |root, _, window, cx| {
-                        root.open_env_vars(scope, window, cx);
-                    }))
-                    .child(icon_font::icon(glyph, 14., theme::icon_color()))
-                    .child(label),
-            );
-        }
+        footer = footer.child(
+            div()
+                .id("left-env-editor")
+                .h(px(26.))
+                .flex_shrink_0()
+                .pl(px(22.))
+                .pr(px(6.))
+                .flex()
+                .items_center()
+                .gap_1()
+                .rounded(px(5.))
+                .text_size(px(12.))
+                .text_color(theme::text_secondary())
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::row_hover_background()).text_color(theme::text_primary()))
+                .on_click(cx.listener(|root, _, window, cx| root.open_env_editor(window, cx)))
+                .child(icon_font::icon("settings", 14., theme::icon_color()))
+                .child("环境变量编辑器"),
+        );
     }
     footer.into_any_element()
 }

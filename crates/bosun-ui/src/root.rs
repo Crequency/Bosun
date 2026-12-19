@@ -69,6 +69,10 @@ struct FileDragSources {
 pub struct RootView {
     pub(crate) batch_renames: std::collections::HashMap<u64, gpui::Entity<crate::batch_rename::Page>>,
     pub(crate) env_vars: Option<gpui::Entity<crate::env_vars::Page>>,
+    /// 环境变量删除确认的模态弹窗（独立 HWND，亚克力材质位于其后）。
+    pub(crate) env_confirm_window: Option<gpui::AnyWindowHandle>,
+    pub(crate) env_confirm_owner: Option<isize>,
+    pub(crate) env_confirm_acrylic: Option<bool>,
     pub(crate) scroll_drag: Option<ScrollDrag>,
     hovered_file_pane: Option<String>,
     file_drag_sources: Option<FileDragSources>,
@@ -377,6 +381,9 @@ impl RootView {
             io_results: bosun_win::file_ops::subscribe_results(),
             batch_renames: Default::default(),
             env_vars: None,
+            env_confirm_window: None,
+            env_confirm_owner: None,
+            env_confirm_acrylic: None,
             pending_undo: Vec::new(),
             shell_drag: None,
             pane_drag: None,
@@ -875,12 +882,22 @@ impl RootView {
         if let Some(page) = &self.env_vars {
             return page.clone();
         }
-        let page = cx.new(|cx| crate::env_vars::Page::new(bosun_win::env_vars::Scope::User, cx));
+        let root = cx.entity().downgrade();
+        let page = cx.new(|cx| crate::env_vars::Page::new(bosun_win::env_vars::Scope::User, root, cx));
         self.env_vars = Some(page.clone());
         page
     }
 
-    /// 左栏「环境变量」expander 的入口：打开/切到 env: 页签并切到指定作用域。
+    /// 左栏「工具 → 环境变量编辑器」入口：打开/切到 env: 页签并保留当前作用域。
+    pub(crate) fn open_env_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let page = self.env_vars_page(cx);
+        self.open_viewer(Location::Environment, cx);
+        let handle = page.read(cx).focus_handle();
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    /// 打开/切到 env: 页签并切到指定作用域（调试与 scope 入口）。
     pub fn open_env_vars(
         &mut self,
         scope: bosun_win::env_vars::Scope,
@@ -892,6 +909,162 @@ impl RootView {
         self.open_viewer(Location::Environment, cx);
         let handle = page.read(cx).focus_handle();
         window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    /// 环境变量删除确认：独立模态弹窗（亚克力/纯色回退），不画页面内遮罩。
+    pub(crate) fn open_env_confirm(
+        &mut self,
+        name: String,
+        scope_label: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.env_confirm_window.is_some() {
+            self.close_env_confirm(false, cx);
+        }
+        let Some(owner_hwnd) = bosun_win::host_window::hwnd_of(window) else {
+            if let Some(page) = self.env_vars.clone() {
+                page.update(cx, |page, cx| {
+                    page.confirm = None;
+                    cx.notify();
+                });
+            }
+            return;
+        };
+        let size = gpui::size(px(360.), px(194.));
+        let display = window.display(cx);
+        let mut bounds = gpui::Bounds::centered_at(window.bounds().center(), size);
+        if let Some(display) = display.as_ref() {
+            let work = display.visible_bounds();
+            bounds.origin.x = bounds
+                .origin
+                .x
+                .clamp(work.left(), (work.right() - bounds.size.width).max(work.left()));
+            bounds.origin.y = bounds
+                .origin
+                .y
+                .clamp(work.top(), (work.bottom() - bounds.size.height).max(work.top()));
+        }
+        let root = cx.weak_entity();
+        let view_name = name.clone();
+        let material_enabled = self.settings().bool_value("appearance.mica");
+        let task = cx.open_window(
+            gpui::WindowOptions {
+                window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                display_id: display.map(|display| display.id()),
+                titlebar: None,
+                kind: gpui::WindowKind::PopUp,
+                focus: true,
+                show: false,
+                is_resizable: false,
+                is_minimizable: false,
+                ..Default::default()
+            },
+            move |window, cx| {
+                window.set_background_appearance(gpui::WindowBackgroundAppearance::Opaque);
+                cx.new(|cx| crate::env_vars::ConfirmView::new(root, view_name, scope_label, cx))
+            },
+        );
+        cx.spawn(async move |this, cx| match task.await {
+            Ok(handle) => {
+                let dark = crate::theme::is_dark();
+                let acrylic = handle.update(cx, |view, window, cx| {
+                    let hwnd = bosun_win::host_window::hwnd_of(window).unwrap_or(0);
+                    let mut acrylic = false;
+                    if material_enabled && hwnd != 0 && bosun_win::mica::popup_materials_enabled() {
+                        window.set_background_appearance(gpui::WindowBackgroundAppearance::Transparent);
+                        bosun_win::mica::set_dark(hwnd, dark);
+                        bosun_win::mica::set_popup_system_corners(hwnd, true);
+                        acrylic = bosun_win::mica::enable_popup_blur(hwnd);
+                        if !acrylic {
+                            window.set_background_appearance(gpui::WindowBackgroundAppearance::Opaque);
+                        }
+                    } else if hwnd != 0 {
+                        bosun_win::mica::set_dark(hwnd, dark);
+                    }
+                    view.set_acrylic(acrylic);
+                    if hwnd != 0 {
+                        bosun_win::host_window::attach_popup(hwnd, owner_hwnd, true);
+                    }
+                    bosun_win::host_window::set_enabled(owner_hwnd, false);
+                    window.activate_window();
+                    window.focus(&view.focus_handle(), cx);
+                    acrylic
+                }).unwrap_or(false);
+                let _ = this.update(cx, |root, cx| {
+                    root.env_confirm_window = Some(handle.into());
+                    root.env_confirm_owner = Some(owner_hwnd);
+                    root.env_confirm_acrylic = Some(acrylic);
+                    cx.notify();
+                });
+            }
+            Err(error) => {
+                let _ = this.update(cx, |root, cx| {
+                    if let Some(page) = root.env_vars.clone() {
+                        page.update(cx, |page, cx| {
+                            page.confirm = None;
+                            cx.notify();
+                        });
+                    }
+                    root.show_toast(
+                        error.to_string(),
+                        crate::status_bar::ToastKind::Error,
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn env_confirm_hwnd(&self, cx: &mut Context<Self>) -> Option<isize> {
+        self.env_confirm_window?
+            .update(cx, |_, window, _| bosun_win::host_window::hwnd_of(window))
+            .ok()
+            .flatten()
+    }
+
+    pub fn env_confirm_probe(&self) -> serde_json::Value {
+        serde_json::json!({
+            "open": self.env_confirm_window.is_some(),
+            "acrylic": self.env_confirm_acrylic,
+        })
+    }
+
+    pub fn probe_env_confirm_cancel(&mut self, cx: &mut Context<Self>) -> Result<serde_json::Value, String> {
+        self.close_env_confirm(false, cx);
+        Ok(serde_json::json!({ "ok": true }))
+    }
+
+    pub fn probe_env_confirm_accept(&mut self, cx: &mut Context<Self>) -> Result<serde_json::Value, String> {
+        if !bosun_win::env_vars::is_test_scope() {
+            return Err("仅沙盒测试键允许调试确认删除".into());
+        }
+        self.close_env_confirm(true, cx);
+        Ok(serde_json::json!({ "ok": true }))
+    }
+
+    pub(crate) fn close_env_confirm(&mut self, confirmed: bool, cx: &mut Context<Self>) {
+        self.env_confirm_acrylic = None;
+        if let Some(handle) = self.env_confirm_window.take() {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
+        }
+        if let Some(owner) = self.env_confirm_owner.take() {
+            bosun_win::host_window::set_enabled(owner, true);
+            bosun_win::host_window::focus_window(owner);
+        }
+        if let Some(page) = self.env_vars.clone() {
+            page.update(cx, |page, cx| {
+                if confirmed {
+                    page.confirm_delete(cx);
+                } else {
+                    page.confirm = None;
+                    cx.notify();
+                }
+            });
+        }
         cx.notify();
     }
 
@@ -950,15 +1123,34 @@ impl RootView {
         Ok(serde_json::json!({ "sandbox": enabled }))
     }
 
-    pub fn probe_env_confirm(
+    pub fn probe_env_ask_delete(
         &mut self,
         name: &str,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<serde_json::Value, String> {
         let Some(page) = self.env_vars.clone() else {
             return Err("环境变量页尚未打开".into());
         };
-        page.update(cx, |page, cx| page.probe_confirm(name, cx));
+        page.update(cx, |page, cx| page.probe_ask_delete(name, window, cx));
+        Ok(serde_json::json!({ "ok": true }))
+    }
+
+    pub fn probe_env_confirm(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        let Some(page) = self.env_vars.clone() else {
+            return Err("环境变量页尚未打开".into());
+        };
+        let scope_label = page.read(cx).scope_label();
+        page.update(cx, |page, cx| {
+            page.confirm = Some(name.to_owned());
+            cx.notify();
+        });
+        self.open_env_confirm(name.to_owned(), scope_label, window, cx);
         Ok(serde_json::json!({ "ok": true }))
     }
 
