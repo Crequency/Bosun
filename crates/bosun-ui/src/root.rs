@@ -6039,8 +6039,7 @@ impl Render for RootView {
                         root.dismiss_crumb_menu(cx);
                     }
                     if root.hash.panel_open {
-                        root.hash.panel_open = false;
-                        cx.notify();
+                        root.close_hash_panel(cx);
                     }
                 }
             }).detach();
@@ -6263,8 +6262,23 @@ impl Render for RootView {
                 MouseButton::Left,
                 cx.listener(|root, _event: &gpui::MouseDownEvent, _window, cx| {
                     if root.hash.panel_open {
-                        root.hash.panel_open = false;
-                        cx.notify();
+                        root.close_hash_panel(cx);
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|root, _event: &gpui::MouseDownEvent, _window, cx| {
+                    if root.hash.panel_open {
+                        root.close_hash_panel(cx);
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|root, _event: &gpui::MouseDownEvent, _window, cx| {
+                    if root.hash.panel_open {
+                        root.close_hash_panel(cx);
                     }
                 }),
             )
@@ -6282,7 +6296,6 @@ impl Render for RootView {
                 self.shell.tab_order.status,
                 cx,
             ))
-            .child(self.hash_panel_layer(cx))
             .child(Self::scroll_drag_layer(cx));
         // toast 浮在状态栏上方：绝对定位，不占布局高度（状态栏 therefore 不会被顶上去）。
         let toast_layer = self.toast_layer();

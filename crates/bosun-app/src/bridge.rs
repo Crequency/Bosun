@@ -175,6 +175,7 @@ pub enum UiCommand {
         file_menu: bool,
         menu_material: bool,
         env_confirm: bool,
+        hash_panel: bool,
         respond: Responder,
     },
     Navigate {
@@ -529,6 +530,8 @@ pub enum Request {
         menu_material: bool,
         #[serde(default, rename = "envConfirm")]
         env_confirm: bool,
+        #[serde(default, rename = "hashPanel")]
+        hash_panel: bool,
     },
     Navigate {
         target: String,
@@ -1103,7 +1106,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 commands,
             )
         }
-        Request::Shot { path, alpha, settings_window, file_menu, menu_material, env_confirm } => {
+        Request::Shot { path, alpha, settings_window, file_menu, menu_material, env_confirm, hash_panel } => {
             let path = PathBuf::from(path);
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -1116,6 +1119,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                     file_menu,
                     menu_material,
                     env_confirm,
+                    hash_panel,
                     respond,
                 },
                 commands,
@@ -2073,8 +2077,17 @@ pub async fn pump(
                 file_menu,
                 menu_material,
                 env_confirm,
+                hash_panel,
                 respond,
             } => {
+                if hash_panel {
+                    let reply = match run_root(cx, window, |root, _, cx| root.hash_panel_hwnd(cx)) {
+                        Ok(Some(hwnd)) => capture_result(bosun_win::capture::capture_window_png(hwnd, &path, alpha), &path),
+                        _ => error_json("哈希面板未打开"),
+                    };
+                    let _ = respond.send(reply);
+                    continue;
+                }
                 if env_confirm {
                     let reply = match run_root(cx, window, |root, _, cx| root.env_confirm_hwnd(cx)) {
                         Ok(Some(hwnd)) => capture_result(bosun_win::capture::capture_window_png(hwnd, &path, alpha), &path),
@@ -2503,7 +2516,7 @@ pub async fn pump(
                 let _ = respond.send(reply);
             }
             UiCommand::HashOpen { respond } => {
-                let reply = match run_root(cx, window, |root, _, cx| root.probe_hash_open(cx)) {
+                let reply = match run_root(cx, window, |root, window, cx| root.probe_hash_open(window, cx)) {
                     Ok(Ok(value)) => result_json(value),
                     Ok(Err(err)) | Err(err) => error_json(err),
                 };

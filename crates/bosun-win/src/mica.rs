@@ -6,7 +6,8 @@ pub use popup::PopupMica;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
     DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
+    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWA_TRANSITIONS_FORCEDISABLED, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
     DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -30,6 +31,11 @@ pub fn backdrop_type(raw: isize) -> Option<i32> {
 
 pub fn set_dark(raw: isize, dark: bool) {
     let _ = attribute(HWND(raw as *mut _), DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(dark));
+}
+
+/// 去掉 DWM 默认的 1px 窗口描边；浮层顶部那条亮线来自它。
+pub fn set_border_none(raw: isize) {
+    let _ = attribute(HWND(raw as *mut _), DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE as i32);
 }
 
 pub fn reset(raw: isize) {

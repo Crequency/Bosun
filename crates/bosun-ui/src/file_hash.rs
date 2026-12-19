@@ -15,12 +15,14 @@ use bosun_core::file_hash::{self, HashAlgorithm};
 use bosun_core::settings::{HASH_AUTO_LIMIT, HASH_CONCURRENCY};
 use futures::StreamExt;
 use gpui::{
-    anchored, div, point, prelude::*, px, Anchor, Animation, AnimationExt, AnyElement, Bounds,
-    Context, IntoElement, MouseButton, Pixels, Styled, Task,
+    div, point, prelude::*, px, Animation, AnimationExt, AnyElement, AnyWindowHandle, AppContext,
+    Bounds, Context, IntoElement, MouseButton, Pixels, Render, Subscription, Styled, Task,
+    WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
 };
 
+use crate::backdrop::Backdrop;
 use crate::file_panel::toolbar_tip;
-use crate::icon_font::{icon, text_icon};
+use crate::icon_font::icon;
 use crate::root::RootView;
 use crate::status_bar::ToastKind;
 use crate::theme;
@@ -69,6 +71,8 @@ pub(crate) struct HashController {
     results: [Option<Result<String, String>>; HASH_TOTAL],
     completed: usize,
     pub(crate) panel_open: bool,
+    panel_window: Option<AnyWindowHandle>,
+    panel_material: Option<&'static str>,
     pub(crate) anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
     generation: u64,
     cancel: Option<Arc<AtomicBool>>,
@@ -86,6 +90,8 @@ impl Default for HashController {
             results: std::array::from_fn(|_| None),
             completed: 0,
             panel_open: false,
+            panel_window: None,
+            panel_material: None,
             anchor: Rc::new(Cell::new(None)),
             generation: 0,
             cancel: None,
@@ -301,6 +307,7 @@ impl RootView {
             "completed": self.hash.completed,
             "total": HASH_TOTAL,
             "panelOpen": self.hash.panel_open,
+            "panelMaterial": self.hash.panel_material,
             "concurrency": self.hash.concurrency,
             "autoLimitMb": self.hash.auto_limit_mb,
             "anchor": self.hash.anchor.get().map(|bounds| serde_json::json!({
@@ -317,12 +324,16 @@ impl RootView {
         })
     }
 
-    pub fn probe_hash_open(&mut self, cx: &mut Context<Self>) -> Result<serde_json::Value, String> {
+    pub fn probe_hash_open(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
         if self.hash.target.is_none() {
             return Err("当前没有单选文件".into());
         }
         if !self.hash.panel_open {
-            self.hash_clicked(cx);
+            self.hash_clicked(window, cx);
         }
         Ok(serde_json::json!({ "ok": true }))
     }
@@ -331,10 +342,7 @@ impl RootView {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Result<serde_json::Value, String> {
-        if self.hash.panel_open {
-            self.hash.panel_open = false;
-            cx.notify();
-        }
+        self.close_hash_panel(cx);
         Ok(serde_json::json!({ "ok": true }))
     }
 
@@ -370,6 +378,7 @@ impl RootView {
         let config_changed = self.hash.configure(auto_limit_mb, concurrency);
         let target_changed = self.hash.target.as_ref() != target.as_ref();
         if target_changed {
+            self.close_hash_panel(cx);
             self.hash.reset(target.clone());
         }
         if target_changed || config_changed {
@@ -388,15 +397,171 @@ impl RootView {
         }
     }
 
-    pub(crate) fn hash_clicked(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn hash_clicked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hash.panel_open {
+            self.close_hash_panel(cx);
+            return;
+        }
         if self.hash.target.is_none() {
             return;
         }
-        self.hash.panel_open = !self.hash.panel_open;
-        if self.hash.panel_open && matches!(self.hash.phase, HashPhase::Deferred | HashPhase::Idle)
-        {
+        if matches!(self.hash.phase, HashPhase::Deferred | HashPhase::Idle) {
             self.hash.start(cx);
         }
+        self.open_hash_panel(window, cx);
+    }
+
+    pub(crate) fn open_hash_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(handle) = self.hash.panel_window {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+            return;
+        }
+        let Some(anchor) = self.hash.anchor.get() else {
+            return;
+        };
+        let Some(owner_hwnd) = bosun_win::host_window::hwnd_of(window) else {
+            return;
+        };
+        const PANEL_W: f32 = 500.;
+        const PANEL_H: f32 = 430.;
+        let bounds = window.bounds();
+        let work = window.display(cx).map(|display| display.visible_bounds());
+        let display_id = window.display(cx).map(|display| display.id());
+        let anchor_x = f32::from(bounds.origin.x + anchor.origin.x + anchor.size.width / 2.0);
+        let anchor_top = f32::from(bounds.origin.y + anchor.origin.y);
+        let mut x = anchor_x - PANEL_W / 2.0;
+        let mut y = anchor_top - PANEL_H - 6.0;
+        if let Some(work) = work {
+            let left = f32::from(work.left()) + 6.0;
+            let right = f32::from(work.right()) - PANEL_W - 6.0;
+            x = if right >= left { x.clamp(left, right) } else { left };
+            let top = f32::from(work.top()) + 6.0;
+            if y < top {
+                y = anchor_top + f32::from(anchor.size.height) + 6.0;
+            }
+            let bottom = f32::from(work.bottom()) - PANEL_H - 6.0;
+            if bottom >= top {
+                y = y.clamp(top, bottom);
+            }
+        }
+        let material_enabled = self.settings().bool_value("appearance.mica");
+        let popup_x = x;
+        let popup_y = y;
+        let root = cx.weak_entity();
+        let task = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(x), px(y)),
+                    size: gpui::size(px(PANEL_W), px(PANEL_H)),
+                })),
+                display_id,
+                titlebar: None,
+                kind: WindowKind::PopUp,
+                focus: false,
+                show: false,
+                is_resizable: false,
+                is_minimizable: false,
+                ..Default::default()
+            },
+            move |window, cx| {
+                window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+                cx.new(|cx| HashPanelView::new(root, window, cx))
+            },
+        );
+        cx.spawn(async move |this, cx| match task.await {
+            Ok(handle) => {
+                let dark = theme::is_dark();
+                let material = handle
+                    .update(cx, |view, window, cx| {
+                        let hwnd = bosun_win::host_window::hwnd_of(window).unwrap_or(0);
+                        let mut material = "solid";
+                        if hwnd != 0 {
+                            let scale = window.scale_factor();
+                            let physical = |value: f32| (value * scale).round() as i32;
+                            let prepared = bosun_win::host_window::prepare_popup(
+                                hwnd,
+                                physical(popup_x),
+                                physical(popup_y),
+                                physical(PANEL_W),
+                                physical(PANEL_H),
+                            )
+                            .is_ok();
+                            bosun_win::mica::set_border_none(hwnd);
+                            let use_mica = material_enabled
+                                && bosun_win::mica::popup_materials_enabled()
+                                && prepared;
+                            let actual = if use_mica {
+                                bosun_win::mica::set_dark(hwnd, dark);
+                                Backdrop::Mica.apply(window, hwnd)
+                            } else {
+                                Backdrop::Solid.apply(window, hwnd)
+                            };
+                            // 与右键菜单完全一致：非激活弹窗，主窗口不失去 Mica。
+                            bosun_win::host_window::attach_popup(hwnd, owner_hwnd, false);
+                            view.set_material(actual == Backdrop::Mica);
+                            // 去掉 GPUI PopUp 自带的非客户区描边；上面那条 1px
+                            // 亮线是窗口边缘，不是材质层。
+                            let _ = bosun_win::host_window::PopupFrame::remove(hwnd, scale);
+                            // 去框会改变客户区尺寸，重新按目标内容区落一次，避免面板被撑大。
+                            let _ = bosun_win::host_window::prepare_popup(
+                                hwnd,
+                                physical(popup_x),
+                                physical(popup_y),
+                                physical(PANEL_W),
+                                physical(PANEL_H),
+                            );
+                            if actual == Backdrop::Mica {
+                                if let Ok(mica) = bosun_win::mica::PopupMica::new(owner_hwnd, dark) {
+                                    window.set_background_appearance(
+                                        WindowBackgroundAppearance::Transparent,
+                                    );
+                                    bosun_win::mica::clear_accent(hwnd);
+                                    bosun_win::mica::reset(hwnd);
+                                    view.set_native_mica(mica);
+                                }
+                            }
+                            // 右键菜单是在窗口句柄创建、外框处理之后再 position_popup；
+                            // 提前 position 会留下材质层和内容层对不齐的尺寸。
+                            view.position(window, cx);
+                            material = actual.name();
+                        }
+                        material
+                    })
+                    .unwrap_or("solid");
+                let _ = this.update(cx, |root, cx| {
+                    root.hash.panel_window = Some(handle.into());
+                    root.hash.panel_material = Some(material);
+                    root.hash.panel_open = true;
+                    cx.notify();
+                });
+            }
+            Err(error) => {
+                let _ = this.update(cx, |root, cx| {
+                    root.hash.panel_open = false;
+                    root.show_toast(error.to_string(), ToastKind::Error, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn hash_panel_hwnd(&self, cx: &mut Context<Self>) -> Option<isize> {
+        self.hash
+            .panel_window?
+            .update(cx, |_, window, _| bosun_win::host_window::hwnd_of(window))
+            .ok()
+            .flatten()
+    }
+
+    pub(crate) fn close_hash_panel(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.hash.panel_window.take() {
+            let _ = handle.update(cx, |_, window, _| {
+                window.remove_window();
+                window.refresh();
+            });
+        }
+        self.hash.panel_open = false;
+        self.hash.panel_material = None;
         cx.notify();
     }
 
@@ -455,7 +620,6 @@ impl RootView {
             .flex_shrink_0()
             .flex()
             .items_center()
-            .rounded(px(4.))
             .cursor_pointer()
             .tooltip(toolbar_tip(format!(
                 "{} · {}",
@@ -463,10 +627,10 @@ impl RootView {
                 format_size(target.size)
             )))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|root, _, _, cx| root.hash_clicked(cx)));
+            .on_click(cx.listener(|root, _, window, cx| root.hash_clicked(window, cx)));
         if computing {
             part = part.child(
-                div().absolute().inset_0().rounded(px(4.)).with_animation(
+                div().absolute().inset_0().with_animation(
                     ("hash-shimmer", generation),
                     Animation::new(Duration::from_millis(1100))
                         .repeat()
@@ -499,32 +663,119 @@ impl RootView {
         )
     }
 
-    pub(crate) fn hash_panel_layer(&self, cx: &mut Context<Self>) -> AnyElement {
-        if !self.hash.panel_open {
-            return div().into_any_element();
+
+}
+
+pub(crate) struct HashPanelView {
+    root: WeakEntity<RootView>,
+    native_mica: Option<bosun_win::mica::PopupMica>,
+    material: bool,
+    _observation: Option<Subscription>,
+}
+
+impl HashPanelView {
+    pub(crate) fn new(
+        root: WeakEntity<RootView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let observation = root
+            .upgrade()
+            .map(|entity| cx.observe_in(&entity, window, |_, _, _, cx| cx.notify()));
+        Self {
+            root,
+            native_mica: None,
+            material: false,
+            _observation: observation,
         }
-        let Some(target) = self.hash.target.as_ref() else {
+    }
+
+    pub(crate) fn set_material(&mut self, material: bool) {
+        self.material = material;
+    }
+
+    pub(crate) fn set_native_mica(&mut self, mica: bosun_win::mica::PopupMica) {
+        self.native_mica = Some(mica);
+    }
+
+    pub(crate) fn position(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hwnd) = bosun_win::host_window::hwnd_of(window) else {
+            return;
+        };
+        let scale = window.scale_factor();
+        let height = (f32::from(window.bounds().size.height) * scale).round() as i32;
+        if bosun_win::host_window::position_popup(
+            hwnd,
+            self.native_mica.as_ref(),
+            None,
+            height,
+            false,
+            0,
+        )
+        .is_ok()
+        {
+            window.bounds_changed(cx);
+        }
+    }
+
+    fn copy(&mut self, algorithm: HashAlgorithm, cx: &mut Context<Self>) {
+        if let Some(root) = self.root.upgrade() {
+            let _ = root.update(cx, |root, cx| root.copy_hash(algorithm, cx));
+        }
+    }
+}
+
+impl Render for HashPanelView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(root) = self.root.upgrade() else {
+            window.remove_window();
             return div().into_any_element();
         };
-        let Some(anchor) = self.hash.anchor.get() else {
+        let view = root.read(cx);
+        let Some(target) = view.hash.target.as_ref() else {
+            window.remove_window();
             return div().into_any_element();
+        };
+        let path = target.path.display().to_string();
+        let size = target.size;
+        let phase = view.hash.phase;
+        let completed = view.hash.completed;
+        let concurrency = view.hash.concurrency;
+        let results = HashAlgorithm::ALL
+            .iter()
+            .map(|algorithm| (*algorithm, view.hash.result(*algorithm).cloned()))
+            .collect::<Vec<_>>();
+        let background = if self.material {
+            theme::popup_background(Backdrop::Mica, view.settings())
+        } else {
+            theme::settings_card()
         };
         let mut rows = Vec::with_capacity(HASH_TOTAL);
-        for algorithm in HashAlgorithm::ALL {
-            let result = self.hash.result(algorithm);
-            let value = match result {
+        for (algorithm, result) in results {
+            let value = match &result {
                 Some(Ok(digest)) => digest.clone(),
                 Some(Err(error)) => format!("失败：{error}"),
-                None if self.hash.phase == HashPhase::Running => "计算中…".into(),
-                None if self.hash.phase == HashPhase::Deferred => "等待开始".into(),
+                None if phase == HashPhase::Running => "计算中…".into(),
+                None if phase == HashPhase::Deferred => "等待开始".into(),
                 None => "未计算".into(),
             };
-            let value_color = match result {
+            let value_color = match &result {
                 Some(Ok(_)) => theme::text_primary(),
                 Some(Err(_)) => theme::danger(),
                 None => theme::text_tertiary(),
             };
-            let copy = result.is_some_and(|result| result.is_ok()).then(|| {
+            let display =
+                if value.len() > 32 && result.as_ref().is_some_and(|result| result.is_ok()) {
+                    value
+                        .as_bytes()
+                        .chunks(32)
+                        .map(|chunk| std::str::from_utf8(chunk).unwrap_or_default())
+                        .collect::<Vec<_>>()
+                        .join("\u{200b}")
+                } else {
+                    value.clone()
+                };
+            let copy = result.as_ref().is_some_and(|result| result.is_ok()).then(|| {
                 div()
                     .id(("hash-copy", algorithm.index()))
                     .size(px(24.))
@@ -536,19 +787,9 @@ impl RootView {
                     .cursor_pointer()
                     .hover(|style| style.bg(theme::row_hover_background()))
                     .tooltip(toolbar_tip("复制哈希值"))
-                    .child(text_icon("copy", 13.))
-                    .on_click(cx.listener(move |root, _, _, cx| root.copy_hash(algorithm, cx)))
+                    .child(icon("copy", 13., theme::text_secondary()))
+                    .on_click(cx.listener(move |view, _, _, cx| view.copy(algorithm, cx)))
             });
-            let display_value = if value.len() > 32 && result.is_some_and(|result| result.is_ok()) {
-                value
-                    .as_bytes()
-                    .chunks(32)
-                    .map(|chunk| std::str::from_utf8(chunk).unwrap_or_default())
-                    .collect::<Vec<_>>()
-                    .join("\u{200b}")
-            } else {
-                value.clone()
-            };
             rows.push(
                 div()
                     .flex()
@@ -566,20 +807,20 @@ impl RootView {
                     )
                     .child(
                         div()
-                            .id(("hash-value", algorithm.index()))
+                            .id(("hash-panel-value", algorithm.index()))
                             .flex_1()
                             .min_w(px(0.))
                             .whitespace_normal()
                             .text_size(px(10.5))
                             .text_color(value_color)
                             .tooltip(toolbar_tip(value.clone()))
-                            .child(display_value),
+                            .child(display),
                     )
                     .children(copy),
             );
         }
-        let status = match self.hash.phase {
-            HashPhase::Running => format!("计算中 · {}/{}", self.hash.completed, HASH_TOTAL),
+        let status = match phase {
+            HashPhase::Running => format!("计算中 · {completed}/{HASH_TOTAL}"),
             HashPhase::Done => format!("全部完成 · {HASH_TOTAL} 种算法"),
             HashPhase::Deferred => "等待开始（点击状态栏时开始）".into(),
             HashPhase::Failed => "计算失败".into(),
@@ -587,23 +828,18 @@ impl RootView {
         };
         let panel = div()
             .id("hash-panel")
-            .w(px(500.))
+            .size_full()
+            .rounded(px(9.))
+            .bg(background)
+            .p(px(12.))
             .flex()
             .flex_col()
             .gap(px(6.))
-            .p(px(12.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(theme::divider())
-            .bg(theme::settings_column(true))
-            .shadow_lg()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(7.))
-                    .child(div().flex_1().min_w(px(0.)))
                     .child(icon("shield", 16., theme::accent()))
                     .child(
                         div()
@@ -616,8 +852,9 @@ impl RootView {
                         div()
                             .text_size(px(10.5))
                             .text_color(theme::text_tertiary())
-                            .child(format_size(target.size)),
-                    ),
+                            .child(format_size(size)),
+                    )
+                    .child(div().flex_1()),
             )
             .child(
                 div()
@@ -627,9 +864,16 @@ impl RootView {
                     .text_ellipsis()
                     .text_size(px(11.))
                     .text_color(theme::text_secondary())
-                    .child(target.path.display().to_string()),
+                    .child(path),
             )
-            .children(rows)
+            .child(
+                div()
+                    .id("hash-panel-rows")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .child(div().flex().flex_col().children(rows)),
+            )
             .child(
                 div()
                     .flex()
@@ -641,14 +885,8 @@ impl RootView {
                     .text_color(theme::text_tertiary())
                     .child(status)
                     .child(div().flex_1())
-                    .child(format!("{} 并发", self.hash.concurrency)),
+                    .child(format!("{concurrency} 并发")),
             );
-        anchored()
-            .anchor(Anchor::BottomCenter)
-            .attach(anchor, Anchor::TopCenter)
-            .snap_to_window_with_margin(gpui::Edges::all(px(6.)))
-            .offset(point(px(0.), px(-6.)))
-            .child(panel)
-            .into_any_element()
+        panel.into_any_element()
     }
 }

@@ -2,7 +2,7 @@ use std::{cell::RefCell, ffi::c_void, sync::OnceLock};
 use windows::core::{s, w, Error, IInspectable_Vtbl, Interface, HRESULT, HSTRING, PCWSTR, PWSTR};
 use windows::Foundation::IClosable;
 use windows::System::{DispatcherQueue, DispatcherQueueController};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
@@ -18,7 +18,8 @@ use windows::Win32::System::WinRT::{
     DQTYPE_THREAD_CURRENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    CreateWindowExW, DestroyWindow, GetWindowRect, SetWindowPos, SWP_NOACTIVATE,
+    SWP_NOOWNERZORDER, SWP_NOZORDER, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::UI::Composition::{
@@ -290,6 +291,31 @@ impl PopupMica {
 
     pub fn raw_window(&self) -> isize {
         self.window.0 .0 as isize
+    }
+
+    /// 把材质层顶边向下收 physical 物理像素，底边保持不变。
+    ///
+    /// 弹窗客户区在 DPI 小数缩放下和 DWM 可见外框有亚像素差；不收这 1px
+    /// 时，顶边会露出一条材质高光。
+    pub fn inset_top(&self, physical: i32) -> windows::core::Result<()> {
+        if physical <= 0 {
+            return Ok(());
+        }
+        let mut rect = RECT::default();
+        unsafe {
+            GetWindowRect(self.window.0, &mut rect)?;
+            let height = (rect.bottom - rect.top - physical).max(0);
+            SetWindowPos(
+                self.window.0,
+                None,
+                rect.left,
+                rect.top + physical,
+                rect.right - rect.left,
+                height,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+            )?;
+        }
+        Ok(())
     }
 
     /// 在系统材质的视觉树上裁切，保留圆弧边缘像素的部分覆盖率。

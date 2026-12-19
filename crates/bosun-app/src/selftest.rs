@@ -227,8 +227,8 @@ fn collect(data_dir: &str, skip_clipboard_test: bool) -> Vec<Check> {
         "protocol: M0/M1 命令解析",
         matches!(ping, Ok(Request::Ping))
             && matches!(&resize, Ok(Request::Resize { width, height }) if *width == 1400.0 && *height == 900.0)
-            && matches!(&shot, Ok(Request::Shot { path, alpha: false, settings_window: false, file_menu: false, menu_material: false, env_confirm: false }) if path.ends_with("Bosun-Test/x.png"))
-            && matches!(&shot_alpha, Ok(Request::Shot { path, alpha: true, settings_window: true, file_menu: false, menu_material: false, env_confirm: false }) if path.ends_with("Bosun-Test/x.png"))
+            && matches!(&shot, Ok(Request::Shot { path, alpha: false, settings_window: false, file_menu: false, menu_material: false, env_confirm: false, hash_panel: false }) if path.ends_with("Bosun-Test/x.png"))
+            && matches!(&shot_alpha, Ok(Request::Shot { path, alpha: true, settings_window: true, file_menu: false, menu_material: false, env_confirm: false, hash_panel: false }) if path.ends_with("Bosun-Test/x.png"))
             && matches!(decode_request(r#"{"cmd":"shot","path":"D:/Temp/Bosun-Test/mica.png","menuMaterial":true}"#), Ok(Request::Shot { menu_material: true, .. }))
             && matches!(&navigate, Ok(Request::Navigate { target }) if target == "fs:D:/Temp/Bosun-Test/big10w")
             && matches!(&select, Ok(Request::Select { index }) if *index == 0)
