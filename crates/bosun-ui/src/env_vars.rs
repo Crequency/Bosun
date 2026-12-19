@@ -1214,6 +1214,7 @@ pub(crate) struct ConfirmView {
     name: String,
     scope_label: &'static str,
     acrylic: bool,
+    closing: bool,
 }
 
 impl ConfirmView {
@@ -1229,6 +1230,7 @@ impl ConfirmView {
             name,
             scope_label,
             acrylic: false,
+            closing: false,
         }
     }
 
@@ -1240,10 +1242,25 @@ impl ConfirmView {
         self.focus.clone()
     }
 
-    fn finish(&mut self, confirmed: bool, cx: &mut Context<Self>) {
-        if let Some(root) = self.root.upgrade() {
-            root.update(cx, |root, cx| root.close_env_confirm(confirmed, cx));
+    pub(crate) fn finish(&mut self, confirmed: bool, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
         }
+        // 不能在同一次 mouse-up 的 click 监听里同步销毁弹窗并重新启用主窗口：
+        // 消息循环还没结束，指针下移时后面的控件会收到这次点击（点击穿透）。
+        // 等当前事件和 effect 都结束，再由主线程任务移除弹窗、恢复主窗口。
+        self.closing = true;
+        let root = self.root.clone();
+        cx.spawn(async move |_view, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(0))
+                .await;
+            if let Some(root) = root.upgrade() {
+                let _ = root.update(cx, |root, cx| root.close_env_confirm(confirmed, cx));
+            }
+        })
+        .detach();
+        cx.notify();
     }
 }
 
@@ -1264,9 +1281,9 @@ impl Render for ConfirmView {
             .id("env-confirm-modal")
             .size_full()
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
-                    view.finish(false, cx);
+                    view.finish(false, window, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -1307,7 +1324,9 @@ impl Render for ConfirmView {
                     .gap(px(6.))
                     .child(
                         ghost_button("env-confirm-cancel", "close", "取消")
-                            .on_click(cx.listener(|view, _, _, cx| view.finish(false, cx))),
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.finish(false, window, cx)
+                            })),
                     )
                     .child(
                         div()
@@ -1325,7 +1344,9 @@ impl Render for ConfirmView {
                             .hover(|style| style.opacity(0.9))
                             .child(text_icon("delete", 13.))
                             .child("删除")
-                            .on_click(cx.listener(|view, _, _, cx| view.finish(true, cx))),
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.finish(true, window, cx)
+                            })),
                     ),
             )
     }

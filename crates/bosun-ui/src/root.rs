@@ -1033,6 +1033,25 @@ impl RootView {
         })
     }
 
+    pub fn probe_env_confirm_finish(
+        &mut self,
+        confirmed: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<serde_json::Value, String> {
+        if confirmed && !bosun_win::env_vars::is_test_scope() {
+            return Err("仅沙盒测试键允许调试确认删除".into());
+        }
+        let Some(handle) = self.env_confirm_window else {
+            return Err("环境变量确认弹窗未打开".into());
+        };
+        let Some(view) = handle.downcast::<crate::env_vars::ConfirmView>() else {
+            return Err("环境变量确认弹窗类型不匹配".into());
+        };
+        view.update(cx, |view, window, cx| view.finish(confirmed, window, cx))
+            .map_err(|error| error.to_string())?;
+        Ok(serde_json::json!({ "ok": true }))
+    }
+
     pub fn probe_env_confirm_cancel(&mut self, cx: &mut Context<Self>) -> Result<serde_json::Value, String> {
         self.close_env_confirm(false, cx);
         Ok(serde_json::json!({ "ok": true }))

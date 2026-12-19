@@ -341,6 +341,11 @@ pub enum UiCommand {
         name: String,
         respond: Responder,
     },
+    /// 走确认弹窗按钮同一 finish 路径（自动化用）。
+    EnvConfirmFinish {
+        confirmed: bool,
+        respond: Responder,
+    },
     /// 关闭环境变量确认弹窗（取消）。
     EnvConfirmCancel {
         respond: Responder,
@@ -668,6 +673,12 @@ pub enum Request {
     EnvAskDelete {
         #[serde(default)]
         name: String,
+    },
+    /// 走确认弹窗按钮同一 finish 路径（自动化用）。
+    #[serde(rename = "envConfirmFinish")]
+    EnvConfirmFinish {
+        #[serde(default)]
+        confirmed: bool,
     },
     /// 关闭环境变量确认弹窗（取消）。
     #[serde(rename = "envConfirmCancel")]
@@ -1456,6 +1467,9 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
         }
         Request::EnvAskDelete { name } => {
             dispatch(|respond| UiCommand::EnvAskDelete { name, respond }, commands)
+        }
+        Request::EnvConfirmFinish { confirmed } => {
+            dispatch(|respond| UiCommand::EnvConfirmFinish { confirmed, respond }, commands)
         }
         Request::EnvConfirmCancel => {
             dispatch(|respond| UiCommand::EnvConfirmCancel { respond }, commands)
@@ -2449,6 +2463,13 @@ pub async fn pump(
             }
             UiCommand::EnvAskDelete { name, respond } => {
                 let reply = match run_root(cx, window, |root, window, cx| root.probe_env_ask_delete(&name, window, cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::EnvConfirmFinish { confirmed, respond } => {
+                let reply = match run_root(cx, window, |root, _, cx| root.probe_env_confirm_finish(confirmed, cx)) {
                     Ok(Ok(value)) => result_json(value),
                     Ok(Err(err)) | Err(err) => error_json(err),
                 };
