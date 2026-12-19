@@ -35,7 +35,7 @@ webview2-com = { workspace = true }
 windows-core = "0.61"
 serde_json = { workspace = true }
 flate2 = "1"
-zip = { version = "4", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 encoding_rs = "0.8"
 bosun-core = { workspace = true }
 bosun-win = { workspace = true }
