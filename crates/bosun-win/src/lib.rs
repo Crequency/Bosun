@@ -45,3 +45,4 @@ pub mod share;
 
 pub mod everything;
 pub mod git_workspace;
+pub mod batch_rename;

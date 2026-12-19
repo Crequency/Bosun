@@ -519,6 +519,11 @@ impl Shared {
 /// 借好了那条 STA（见模块头）。另起一条 STA 只为还原几项，会把两条 IFileOperation
 /// 同时活在同一进程里，却换不来任何好处 —— 串行仍然是唯一正确的语义。
 enum Job {
+    BatchRename {
+        op_id: u64,
+        items: Vec<bosun_core::undo::BatchRenameItem>,
+        record: bool,
+    },
     Op {
         op_id: u64,
         op: Op,
@@ -590,6 +595,18 @@ fn queue() -> &'static FileOpQueue {
 /// 提一个操作，返回 `opId`。队列串行执行，后进排队。
 pub fn submit(op: Op) -> Result<u64, String> {
     queue().submit(op, true, Vec::new())
+}
+
+pub fn submit_batch_rename(items: Vec<bosun_core::undo::BatchRenameItem>, record: bool) -> Result<u64, String> {
+    if items.is_empty() { return Err("没有可重命名的项目".into()); }
+    let queue = queue();
+    let op_id = queue.next_id.fetch_add(1, Ordering::SeqCst);
+    queue.shared.enqueue();
+    if queue.tx.send(Job::BatchRename { op_id, items, record }).is_err() {
+        queue.shared.dequeue();
+        return Err("文件操作队列已关闭".into());
+    }
+    Ok(op_id)
 }
 
 /// 提一个**不记逆操作**的操作。
@@ -700,6 +717,7 @@ fn worker_loop(rx: Receiver<Job>, shared: Arc<Shared>) {
         match rx.recv_timeout(PUMP_INTERVAL) {
             Ok(job) => {
                 let result = match job {
+                    Job::BatchRename { op_id, items, record } => run_batch_rename(&shared, op_id, items, record),
                     Job::Op { op_id, op, record, copies } => run_op(&shared, op_id, op, record, copies),
                     Job::Restore { op_id, items } => run_restore(&shared, op_id, items),
                 };
@@ -711,6 +729,40 @@ fn worker_loop(rx: Receiver<Job>, shared: Arc<Shared>) {
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => break,
         }
+    }
+}
+
+fn run_batch_rename(shared: &Shared, op_id: u64, items: Vec<bosun_core::undo::BatchRenameItem>, record: bool) -> OpResult {
+    let started = Instant::now();
+    let total = items.len() as u32;
+    let paths: Vec<_> = items.iter().map(|item| crate::batch_rename::display_path(&item.path)).collect();
+    let folders = parent_folders(paths.iter(), None);
+    shared.begin(Progress {
+        op_id, kind: "rename".into(), current_name: "批量重命名".into(), current_index: 0,
+        total_items: total, bytes_done: 0, bytes_total: 0, failed: 0, phase: "start".into(),
+    });
+    shared.dequeue();
+    let result = crate::batch_rename::execute(&items, || shared.abort_requests.load(Ordering::SeqCst) > 0);
+    let (error, created) = match result {
+        Ok(reverse) => {
+            let paths = reverse.iter().map(|item| crate::batch_rename::display_path(&item.path)).collect();
+            if record {
+                bosun_core::undo::push(bosun_core::undo::UndoEntry::new(
+                    format!("批量重命名 {total} 项"),
+                    bosun_core::undo::UndoAction::BatchRenameBack { items: reverse }, op_id,
+                ));
+            }
+            (None, paths)
+        }
+        Err(error) => (Some(error), Vec::new()),
+    };
+    let ok = error.is_none();
+    let cancelled = error.as_deref() == Some("已取消");
+    OpResult {
+        op_id, kind: "rename".into(), ok, cancelled, completed: if ok { total } else { 0 },
+        failed: if ok || cancelled { 0 } else { total }, elapsed_ms: started.elapsed().as_millis() as u64,
+        error, folder: folders.first().cloned().unwrap_or_default(), affected_folders: folders,
+        items: total, created, ..Default::default()
     }
 }
 

@@ -8,6 +8,14 @@ description = "Bosun 的 Win32/COM 层：DPI、DWM/Mica、窗口截屏（M0 最�
 publish = false
 
 [dependencies]
+regex = "1"
+uuid = { version = "1", features = ["v4"] }
+# The workspace's 0.62 binding keeps Variant disabled. Photo property handlers use the
+# same 0.61 binding family as WebView2 to avoid unifying Variant into 0.62.
+windows-photo = { package = "windows", version = "0.61", features = [
+    "Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem",
+] }
 windows = { workspace = true, features = ["ApplicationModel_DataTransfer", "Storage_Streams", "Storage_Search", "Foundation", "Win32_NetworkManagement_WNet", "Win32_Storage_Packaging_Appx", "Win32_System_Registry", "Win32_System_WinRT_Composition", "UI_Composition_Desktop", "System"] }
 windows-collections = "0.3"
 winreg = "0.56"
@@ -20,3 +28,6 @@ image = { workspace = true }
 # M2c：撤销栈的数据结构与描述文案放在纯逻辑层（能否被 cargo test 覆盖是关键），
 # 这里只负责把逆操作变成 IFileOperation 调用。bosun-core 不回头依赖本 crate，无环。
 bosun-core = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

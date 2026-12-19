@@ -185,6 +185,12 @@ pub fn undo_submit() -> UndoOutcome {
                 submit(&mut outcome, &mut note, Op::rename(current, name));
             }
         }
+        UndoAction::BatchRenameBack { items } => {
+            match file_ops::submit_batch_rename(items, false) {
+                Ok(op_id) => outcome.op_ids.push(op_id),
+                Err(error) => note = Some(error),
+            }
+        }
         UndoAction::RestoreRecycled { items } => {
             let pairs: Vec<(String, String)> = items
                 .into_iter()
