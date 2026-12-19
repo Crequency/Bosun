@@ -522,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "bosun-app"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "anyhow",
  "bosun-core",
@@ -542,7 +542,7 @@ dependencies = [
 
 [[package]]
 name = "bosun-core"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "regex",
  "serde",
@@ -552,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "bosun-preview"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "bosun-core",
  "bosun-win",
@@ -568,7 +568,7 @@ dependencies = [
 
 [[package]]
 name = "bosun-ui"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "bosun-core",
  "bosun-preview",
@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "bosun-update"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "async-trait",
  "futures",
@@ -603,7 +603,7 @@ dependencies = [
 
 [[package]]
 name = "bosun-win"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "bosun-core",
  "image",

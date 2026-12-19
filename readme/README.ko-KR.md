@@ -17,7 +17,7 @@
 
 <p>Bosun은 Windows 11용 네이티브 파일 관리자입니다. 이름이 있는 작업 공간에서 파일, 미리 보기, 검색, Git을 관리할 수 있습니다.</p>
 
-<p><a href="https://github.com/Crequency/Bosun/releases/tag/v1.1.2"><strong>Windows 다운로드 · v1.1.2</strong></a> · <a href="../docs/getting-started.md">설치 및 검증</a> · <a href="https://github.com/Crequency/Bosun/issues/new?template=bug_report.yml">버그 신고</a></p>
+<p><a href="https://github.com/Crequency/Bosun/releases/tag/v1.1.3"><strong>Windows 다운로드 · v1.1.3</strong></a> · <a href="../docs/getting-started.md">설치 및 검증</a> · <a href="https://github.com/Crequency/Bosun/issues/new?template=bug_report.yml">버그 신고</a></p>
 
 [![CI](https://github.com/Crequency/Bosun/actions/workflows/ci.yml/badge.svg)](https://github.com/Crequency/Bosun/actions/workflows/ci.yml)
 [![GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](../LICENSE)

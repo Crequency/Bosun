@@ -3,6 +3,7 @@
 - [Install and start using Bosun](getting-started.md)
 - [Build, test and package the current Rust app](development.md)
 - [Bosun Windows self-update design and deployment (中文)](plan-self-update.md)
+- [Release notes for Bosun 1.1.3](releases/v1.1.3.md)
 - [Release notes for Bosun 1.1.2](releases/v1.1.2.md)
 - [Release notes for Bosun 1.1.1](releases/v1.1.1.md)
 - [Release notes for Bosun 1.1.0](releases/v1.1.0.md)
