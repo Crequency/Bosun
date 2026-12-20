@@ -541,6 +541,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bosun-compare"
+version = "1.1.4"
+dependencies = [
+ "image",
+]
+
+[[package]]
 name = "bosun-core"
 version = "1.1.4"
 dependencies = [
@@ -574,6 +581,7 @@ dependencies = [
 name = "bosun-ui"
 version = "1.1.4"
 dependencies = [
+ "bosun-compare",
  "bosun-core",
  "bosun-preview",
  "bosun-update",

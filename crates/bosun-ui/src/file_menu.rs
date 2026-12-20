@@ -29,6 +29,7 @@ enum Action {
     Copy,
     Rename,
     BatchRename,
+    Compare,
     Share,
     Delete,
     Open,
@@ -80,6 +81,7 @@ impl Action {
             Copy => "copy",
             Rename => "rename",
             BatchRename => "batchRename",
+            Compare => "compare",
             Share => "share",
             Delete => "delete",
             Open => "open",
@@ -156,6 +158,7 @@ const FILE: &[Command] = &[
 const BACKGROUND: &[Command] = &[
     (Paste, "paste", "粘贴", "Ctrl+V"),
     (NewFolder, "add", "新建文件夹", ""),
+    (Compare, "view-details", "比较…", ""),
     (Refresh, "refresh", "刷新", ""),
     (SelectAll, "view-details", "全选", "Ctrl+A"),
     (Path, "document", "复制当前路径", "Ctrl+Shift+C"),
@@ -797,6 +800,9 @@ impl RootView {
                 let mut commands = FILE.to_vec();
                 if paths.len() > 1 {
                     commands.insert(7, (BatchRename, "rename", "批量重命名…", ""));
+                    commands.insert(9, (Compare, "view-details", "比较…", ""));
+                } else {
+                    commands.insert(8, (Compare, "view-details", "比较…", ""));
                 }
                 (ITEM_MENU_PINS, commands)
             }
@@ -1081,6 +1087,19 @@ impl RootView {
                 if let Err(error) = self.open_batch_rename(paths, window, cx) {
                     self.show_toast(error, crate::status_bar::ToastKind::Error, cx);
                 }
+            }
+            return;
+        }
+        if action == Compare {
+            let paths = match request.target {
+                MenuTarget::Selection(paths) => paths,
+                MenuTarget::Background(_) => {
+                    let location = self.active_panel().location();
+                    location.strip_prefix("fs:").map(|path| vec![path.replace('/', "\\")]).unwrap_or_default()
+                }
+            };
+            if let Err(error) = self.open_compare(paths, window, cx) {
+                self.show_toast(error, crate::status_bar::ToastKind::Error, cx);
             }
             return;
         }

@@ -277,6 +277,11 @@ pub enum UiCommand {
         replace: Option<String>,
         respond: Responder,
     },
+    /// 打开比较工具标签页（自动化验证复用真实入口）。
+    CompareOpen {
+        paths: Vec<String>,
+        respond: Responder,
+    },
     /// 触发批量重命名的 apply（供自动化验收复用真实入口）。
     BatchApply {
         respond: Responder,
@@ -632,6 +637,12 @@ pub enum Request {
         find: Option<String>,
         #[serde(default)]
         replace: Option<String>,
+    },
+    /// 打开比较工具标签页；paths 省略或为空时使用当前选中集。
+    #[serde(rename = "compareOpen")]
+    CompareOpen {
+        #[serde(default)]
+        paths: Vec<String>,
     },
     /// 走页脚按钮的 apply 路径（自动化用）。
     #[serde(rename = "batchApply")]
@@ -1495,6 +1506,9 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 commands,
             )
         }
+        Request::CompareOpen { paths } => {
+            dispatch(|respond| UiCommand::CompareOpen { paths, respond }, commands)
+        }
         Request::BatchApply => dispatch(|respond| UiCommand::BatchApply { respond }, commands),
         Request::EnvOpen { scope } => {
             dispatch(|respond| UiCommand::EnvOpen { scope, respond }, commands)
@@ -1651,10 +1665,10 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
             if !matches!(
                 action.as_str(),
                 "activateview" | "view" | "opentab" | "expand" | "collapse" | "navigate" | "pin"
-                    | "togglelink" | "togglemagnet"
+                    | "togglelink" | "togglemagnet" | "togglecompare"
             ) {
                 return error_json(format!(
-                    "nav action must be activateView|openTab|expand|collapse|navigate|pin|toggleLink|toggleMagnet, got {action}"
+                    "nav action must be activateView|openTab|expand|collapse|navigate|pin|toggleLink|toggleMagnet|toggleCompare, got {action}"
                 ));
             }
             dispatch(
@@ -2490,6 +2504,27 @@ pub async fn pump(
                     let count = paths.len();
                     root.open_batch_rename(paths, window, cx)?;
                     root.probe_batch_inputs(find.as_deref(), replace.as_deref(), cx)?;
+                    Ok::<_, String>(json!({ "opened": true, "count": count }))
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::CompareOpen { paths, respond } => {
+                let reply = match run_root(cx, window, |root, window, cx| {
+                    let paths = if paths.is_empty() {
+                        match root.probe_menu_request("selection", false)?.target {
+                            MenuTarget::Selection(paths) => paths,
+                            MenuTarget::Background(_) => {
+                                return Err("请先选中要比较的项目".to_string())
+                            }
+                        }
+                    } else {
+                        paths.clone()
+                    };
+                    let count = paths.len();
+                    root.open_compare(paths, window, cx)?;
                     Ok::<_, String>(json!({ "opened": true, "count": count }))
                 }) {
                     Ok(Ok(value)) => result_json(value),

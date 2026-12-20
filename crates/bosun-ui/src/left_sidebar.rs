@@ -56,6 +56,8 @@ pub struct LeftSidebar {
     pub link_tree: bool,
     /// 快速访问底栏的固定 expander：默认展开，固定常驻。
     pub env_expanded: bool,
+    /// 快速访问底栏「比较工具」子树的展开状态。
+    pub compare_expanded: bool,
     pub drives: Vec<DriveInfo>,
     /// 左栏的 Material 图标缓存（目录树的 folder/folder-open）。
     ///
@@ -108,6 +110,7 @@ impl LeftSidebar {
             branch_motion: None,
             link_tree: sidecar.link_tree,
             env_expanded: true,
+            compare_expanded: false,
             drives: Vec::new(),
             shell_nav_icons: crate::icons::IconState::new(),
             nav_icons: crate::file_icons::MaterialIcons::new(),

@@ -644,13 +644,14 @@ impl Session {
     }
 
     pub fn has_batch_rename_drafts(&self) -> bool {
-        self.panes.iter().any(|pane| pane.location.starts_with("batch-rename:") || pane.tabs.iter().any(|tab| {
-            tab.location.starts_with("batch-rename:") || tab.history.iter().any(|uri| uri.starts_with("batch-rename:"))
+        let draft = |uri: &str| uri.starts_with("batch-rename:") || uri.starts_with("compare:");
+        self.panes.iter().any(|pane| draft(&pane.location) || pane.tabs.iter().any(|tab| {
+            draft(&tab.location) || tab.history.iter().any(|uri| draft(uri))
         }))
     }
 
     pub fn drop_batch_rename_drafts(&mut self) {
-        let draft = |uri: &str| uri.starts_with("batch-rename:");
+        let draft = |uri: &str| uri.starts_with("batch-rename:") || uri.starts_with("compare:");
         for pane in &mut self.panes {
             let active = pane.active_tab;
             pane.active_tab = pane.tabs.iter().take(active).filter(|tab| !draft(&tab.location)).count();

@@ -30,6 +30,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver};
 
+use bosun_compare::Mode;
 use bosun_core::Location;
 use bosun_win::drives::DriveInfo;
 use bosun_win::places::Place;
@@ -706,6 +707,76 @@ fn environment_footer(root: &mut RootView, cx: &mut Context<RootView>) -> AnyEle
                 .child(icon_font::icon("settings", 14., theme::icon_color()))
                 .child("环境变量编辑器"),
         );
+        let compare_expanded = root.left.compare_expanded;
+        footer = footer.child(
+            div()
+                .id("left-compare-toggle")
+                .h(px(26.))
+                .flex_shrink_0()
+                .pl(px(22.))
+                .pr(px(6.))
+                .flex()
+                .items_center()
+                .gap_1()
+                .rounded(px(5.))
+                .text_size(px(12.))
+                .text_color(theme::text_secondary())
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::row_hover_background()).text_color(theme::text_primary()))
+                .on_click(cx.listener(|root, _, _, cx| {
+                    root.left.compare_expanded = !root.left.compare_expanded;
+                    cx.notify();
+                }))
+                .child(icon_font::icon("view-details", 14., theme::icon_color()))
+                .child("比较工具")
+                .child(div().flex_1())
+                .child(icon_font::icon(
+                    if compare_expanded { "chevron-down" } else { "chevron-right" },
+                    14.,
+                    theme::icon_color(),
+                )),
+        );
+        if compare_expanded {
+            let mut tree = div()
+                .id("left-compare-tree")
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .ml(px(22.))
+                .pl(px(10.))
+                .border_l_1()
+                .border_color(theme::divider())
+                .max_h(px(286.))
+                .overflow_y_scroll();
+            for mode in Mode::ALL {
+                tree = tree.child(
+                    div()
+                        .id(SharedString::from(format!("left-compare-mode-{}", mode.key())))
+                        .h(px(24.))
+                        .px(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .text_color(theme::text_secondary())
+                        .hover(|style| style.bg(theme::row_hover_background()).text_color(theme::text_primary()))
+                        .on_click(cx.listener(move |root, _, window, cx| {
+                            if let Err(error) = root.open_compare_mode(mode, window, cx) {
+                                root.show_toast(
+                                    format!("无法打开比较工具：{error}"),
+                                    crate::status_bar::ToastKind::Error,
+                                    cx,
+                                );
+                            }
+                        }))
+                        .child(div().w(px(4.)).h(px(4.)).flex_shrink_0().rounded_full().bg(theme::text_hidden()))
+                        .child(mode.label()),
+                );
+            }
+            footer = footer.child(tree);
+        }
     }
     footer.into_any_element()
 }
