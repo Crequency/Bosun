@@ -213,7 +213,17 @@ fn update_card(root: &RootView, cx: &mut Context<RootView>) -> AnyElement {
     } else if !updates.available() {
         "此构建未配置可信更新源。".into()
     } else if updates.checking {
-        "正在检查并验证更新…".into()
+        "正在检查更新…".into()
+    } else if updates.downloading {
+        "正在下载更新安装包…".into()
+    } else if let Some(downloaded) = &updates.downloaded {
+        match downloaded {
+            Ok(downloaded) => format!(
+                "Bosun {} 已下载并通过 SHA-256 校验。",
+                downloaded.version
+            ),
+            Err(error) => format!("下载失败：{error}"),
+        }
     } else {
         match &updates.result {
             None => "尚未检查更新。".into(),
@@ -227,10 +237,22 @@ fn update_card(root: &RootView, cx: &mut Context<RootView>) -> AnyElement {
             Some(Err(error)) => format!("检查失败：{error}"),
         }
     };
+    let downloaded_ready = updates.downloaded.as_ref().is_some_and(|item| item.is_ok());
+    let has_update = matches!(updates.result, Some(Ok(Outcome::Available(_))));
+    let idle = updates.available() && !updates.checking && !updates.downloading && !downloaded_ready;
     let actions = div().flex().justify_center().gap(px(8.))
-        .children((updates.available() && !updates.checking).then(|| {
+        .children((idle && !downloaded_ready).then(|| {
             button("about-check-updates", "检查更新").bg(theme::settings_card())
                 .on_click(cx.listener(|root, _, _, cx| root.check_for_updates(false, cx)))
+        }))
+        .children((idle && has_update).then(|| {
+            button("about-download-github-update", "下载更新").bg(theme::settings_card())
+                .on_click(cx.listener(|root, _, _, cx| root.download_github_update(cx)))
+        }))
+        .children((downloaded_ready && !updates.installing).then(|| {
+            button("about-install-github-update", "退出并安装")
+                .bg(theme::settings_card())
+                .on_click(cx.listener(|root, _, _, cx| root.install_github_update(cx)))
         }))
         .child(button("about-release-notes", "GitHub 发布页").bg(theme::settings_card())
             .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&notes))));

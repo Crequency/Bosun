@@ -19,7 +19,7 @@ required-features = ["update-lab"]
 async-trait = "0.1"
 futures.workspace = true
 hex = "0.4"
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "system-proxy"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "system-proxy"] }
 semver = { version = "1", features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true

@@ -18,6 +18,7 @@ pub(crate) struct Updates {
     pub(crate) downloading: bool,
     pub(crate) managed_status: Option<Result<Option<Status>, String>>,
     pub(crate) health: Option<Health>,
+    pub(crate) downloaded: Option<Result<bosun_update::github::DownloadedUpdate, String>>,
 }
 
 impl Updates {
@@ -33,11 +34,12 @@ impl Updates {
             downloading: false,
             managed_status: None,
             health: None,
+            downloaded: None,
         }
     }
 
     pub(crate) fn available(&self) -> bool {
-        self.allowed && bosun_update::configured()
+        self.allowed
     }
 }
 
@@ -72,6 +74,35 @@ impl RootView {
         cx.notify();
     }
 
+    pub(crate) fn download_github_update(&mut self, cx: &mut Context<Self>) {
+        if self.updates.downloading || self.updates.installing {
+            return;
+        }
+        let Some(Ok(Outcome::Available(release))) = self.updates.result.as_ref() else {
+            return;
+        };
+        let release = release.clone();
+        let directory = Path::new(self.data_dir().as_ref())
+            .join("updates")
+            .join("downloads");
+        self.updates.downloading = true;
+        self.updates.downloaded = None;
+        let task = cx.background_executor().spawn(async move {
+            bosun_update::github::download(&release, &directory)
+        });
+        cx.spawn(async move |root, cx| {
+            let result = task.await;
+            let _ = root.update(cx, |root, cx| {
+                root.updates.downloading = false;
+                root.updates.downloaded = Some(result);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+
     pub(crate) fn update_channel(&self) -> Channel {
         match self.settings().text_value(UPDATE_CHANNEL).as_str() {
             "preview" => Channel::Preview,
@@ -104,11 +135,16 @@ impl RootView {
         self.updates.timer = None;
         self.updates.checking = true;
         let channel = self.update_channel();
+        let managed = self.updates.managed.is_some();
         let cache = Path::new(self.data_dir().as_ref())
             .join("updates")
             .join("tuf");
         let request = cx.background_executor().spawn(async move {
-            bosun_update::check(&cache, env!("CARGO_PKG_VERSION"), channel, automatic)
+            if managed {
+                bosun_update::check(&cache, env!("CARGO_PKG_VERSION"), channel, automatic)
+            } else {
+                bosun_update::github::check(env!("CARGO_PKG_VERSION"), channel).map(Some)
+            }
         });
         cx.spawn(async move |root, cx| {
             let result = request.await;
@@ -122,6 +158,15 @@ impl RootView {
                     };
                     if let Ok(Some(Outcome::Available(release))) = &result {
                         let version = release.version.to_string();
+                        let already = root
+                            .updates
+                            .downloaded
+                            .as_ref()
+                            .and_then(|item| item.as_ref().ok())
+                            .is_some_and(|item| item.version == release.version);
+                        if !already {
+                            root.updates.downloaded = None;
+                        }
                         if automatic && root.updates.announced.as_ref() != Some(&version) {
                             root.show_toast(
                                 format!("Bosun {version} 已发布 · 在「关于 Bosun」查看"),
@@ -130,6 +175,8 @@ impl RootView {
                             );
                         }
                         root.updates.announced = Some(version);
+                    } else {
+                        root.updates.downloaded = None;
                     }
                     match result {
                         Ok(Some(outcome)) => root.updates.result = Some(Ok(outcome)),

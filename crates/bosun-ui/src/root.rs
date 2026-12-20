@@ -3933,6 +3933,49 @@ impl RootView {
         })
     }
 
+    pub(crate) fn install_github_update(&mut self, cx: &mut Context<Self>) {
+        let Some(Ok(downloaded)) = self.updates.downloaded.as_ref() else {
+            return;
+        };
+        if self.updates.downloading || self.updates.installing {
+            return;
+        }
+        let installer = downloaded.installer.clone();
+        if self
+            .viewers
+            .values()
+            .any(bosun_preview::webview::WebViewHost::editor_dirty)
+        {
+            self.warn_unsaved_preview(cx);
+            return;
+        }
+        if self.any_busy() {
+            self.show_toast(
+                "请等待文件操作结束后再安装更新",
+                crate::status_bar::ToastKind::Error,
+                cx,
+            );
+            return;
+        }
+        self.save_session();
+        match std::process::Command::new(&installer).spawn() {
+            Ok(_) => {
+                self.updates.installing = true;
+                self.close_settings_window(cx);
+                bosun_win::context_menu::close();
+                cx.quit();
+            }
+            Err(error) => {
+                self.show_toast(
+                    format!("无法启动更新安装包：{error}"),
+                    crate::status_bar::ToastKind::Error,
+                    cx,
+                );
+                cx.notify();
+            }
+        }
+    }
+
     pub(crate) fn install_managed_update(&mut self, cx: &mut Context<Self>) {
         let Some(policy) = self.updates.managed.clone() else { return };
         if self.updates.downloading || self.updates.installing {

@@ -19,6 +19,7 @@ use tough::{
 pub mod lab;
 #[cfg(not(feature = "update-lab"))]
 mod lab;
+pub mod github;
 pub mod managed;
 #[cfg(test)]
 mod tests;
@@ -43,6 +44,9 @@ pub struct Release {
     pub version: Version,
     pub setup_bytes: u64,
     pub summary: Option<String>,
+    /// GitHub asset URLs used by the simple production updater; TUF targets leave these empty.
+    pub setup_url: Option<String>,
+    pub checksum_url: Option<String>,
 }
 
 impl Release {
@@ -286,6 +290,8 @@ fn select(
                 summary: metadata
                     .summary
                     .map(|text| text.chars().take(320).collect()),
+                setup_url: None,
+                checksum_url: None,
             });
         }
     }
