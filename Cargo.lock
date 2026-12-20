@@ -522,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "bosun-app"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "anyhow",
  "bosun-core",
@@ -542,7 +542,7 @@ dependencies = [
 
 [[package]]
 name = "bosun-compare"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "image",
  "serde_json",
@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "bosun-core"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "crc32fast",
  "md-5",
@@ -567,7 +567,7 @@ dependencies = [
 
 [[package]]
 name = "bosun-preview"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "bosun-core",
  "bosun-win",
@@ -583,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "bosun-ui"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "bosun-compare",
  "bosun-core",
@@ -600,7 +600,7 @@ dependencies = [
 
 [[package]]
 name = "bosun-update"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "async-trait",
  "futures",
@@ -619,7 +619,7 @@ dependencies = [
 
 [[package]]
 name = "bosun-win"
-version = "1.1.4"
+version = "1.1.5"
 dependencies = [
  "bosun-core",
  "image",

@@ -5,6 +5,7 @@
 - [比较工具（首版）](notes-compare.md)
 - [右键菜单管理](notes-context-menu-manager.md)
 - [Bosun Windows self-update design and deployment (中文)](plan-self-update.md)
+- [Release notes for Bosun 1.1.5](releases/v1.1.5.md)
 - [Release notes for Bosun 1.1.4](releases/v1.1.4.md)
 - [Release notes for Bosun 1.1.3](releases/v1.1.3.md)
 - [Release notes for Bosun 1.1.2](releases/v1.1.2.md)
