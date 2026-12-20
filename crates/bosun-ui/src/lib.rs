@@ -41,3 +41,4 @@ pub use settings_window::SettingsWindow;
 mod batch_rename;
 mod compare;
 mod env_vars;
+mod context_menu_manager;

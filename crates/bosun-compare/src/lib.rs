@@ -1,8 +1,7 @@
-//! Local, read-only comparison engines for Bosun's compare workbench.
-//!
-//! UI work stays in bosun-ui; this crate only reads inputs and returns a
-//! display-ready report. Folder sync/merge currently produce plans and never
-//! write to disk.
+//! Local comparison engines for Bosun's workbench. Folder writes are explicit
+//! operations over a reviewed plan; ordinary comparisons stay read-only.
+
+pub mod folder_sync;
 
 use image::GenericImageView;
 use std::{
@@ -77,8 +76,8 @@ impl Mode {
     pub fn hint(self) -> &'static str {
         match self {
             Self::FolderCompare => "递归对齐两个文件夹，列出仅左、仅右、内容不同与相同项。只读。",
-            Self::FolderMerge => "查看两个文件夹的合并计划；当前版本只生成计划，不写入磁盘。",
-            Self::FolderSync => "生成从左到右或从右到左的同步差异计划；当前版本只读预览。",
+            Self::FolderMerge => "将源文件夹合并到目标；先审阅计划，覆盖前保留备份。",
+            Self::FolderSync => "选择源与目标，审阅完整计划后执行同步。",
             Self::TextCompare => "逐行比较两个文本文件，并给出左右行数与差异块。",
             Self::TextMerge => "以基准文件为参照合并左右两个版本，冲突用标记保留。",
             Self::TableCompare => "按 CSV/TSV 行比较，标出发生变化的列。",
@@ -92,6 +91,10 @@ impl Mode {
 
     pub fn is_folder(self) -> bool {
         matches!(self, Self::FolderCompare | Self::FolderMerge | Self::FolderSync)
+    }
+
+    pub fn writes_folders(self) -> bool {
+        matches!(self, Self::FolderMerge | Self::FolderSync)
     }
 
     pub fn needs_three(self) -> bool {
@@ -689,6 +692,56 @@ mod tests {
         assert_eq!(report.rows.iter().filter(|row| row.kind == Kind::Modified).count(), 1);
         assert_eq!(report.rows.iter().filter(|row| row.kind == Kind::LeftOnly).count(), 1);
         assert_eq!(report.rows.iter().filter(|row| row.kind == Kind::RightOnly).count(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn folder_sync_validates_stale_plans_continues_on_locked_files_and_undoes() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use folder_sync::{Action, execute, plan, undo};
+
+        let dir = temp_dir("sync");
+        let source = dir.join("source");
+        let target = dir.join("target");
+        fs::create_dir_all(source.join("sub")).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(source.join("edit.txt"), b"new").unwrap();
+        fs::write(source.join("sub").join("new.txt"), b"created").unwrap();
+        fs::write(target.join("edit.txt"), b"old").unwrap();
+        fs::write(target.join("extra.txt"), b"extra").unwrap();
+
+        let preview = |delete| plan(source.to_str().unwrap(), target.to_str().unwrap(), delete).unwrap();
+        let stale = preview(false);
+        assert!(stale.steps().iter().all(|step| step.action != Action::Delete));
+        fs::write(target.join("edit.txt"), b"user edited").unwrap();
+        assert!(execute(&stale).unwrap_err().contains("预览后"));
+        assert!(!target.join("sub").exists());
+
+        let reviewed = preview(true);
+        let locked = fs::OpenOptions::new().read(true).share_mode(1).open(target.join("edit.txt")).unwrap();
+        let mut partial = execute(&reviewed).unwrap();
+        assert_eq!(partial.failures.len(), 1);
+        assert_eq!(partial.completed, 3);
+        assert!(!target.join("extra.txt").exists());
+        assert!(target.join("sub").join("new.txt").is_file());
+        assert!(partial.backup().join("operations.jsonl").is_file());
+        drop(locked);
+
+        let mut remaining = execute(&preview(true)).unwrap();
+        assert_eq!(remaining.completed, 1);
+        assert_eq!(fs::read(target.join("edit.txt")).unwrap(), b"new");
+        assert!(undo(&mut remaining).unwrap().is_empty());
+        assert_eq!(fs::read(target.join("edit.txt")).unwrap(), b"user edited");
+        assert!(undo(&mut partial).unwrap().is_empty());
+        assert_eq!(partial.undo_remaining(), 0);
+        assert_eq!(fs::read(target.join("extra.txt")).unwrap(), b"extra");
+        assert!(!target.join("sub").exists());
+
+        let mut receipt = execute(&preview(false)).unwrap();
+        fs::write(target.join("edit.txt"), b"edited after sync").unwrap();
+        assert_eq!(undo(&mut receipt).unwrap().len(), 1);
+        assert_eq!(fs::read(target.join("edit.txt")).unwrap(), b"edited after sync");
         let _ = fs::remove_dir_all(dir);
     }
 

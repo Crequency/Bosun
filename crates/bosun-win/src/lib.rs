@@ -17,6 +17,7 @@
 pub mod capture;
 pub mod clipboard;
 pub mod context_menu;
+pub mod context_menu_manager;
 pub mod dpi;
 pub mod drag_drop;
 pub mod drop_feedback;

@@ -545,6 +545,10 @@ name = "bosun-compare"
 version = "1.1.4"
 dependencies = [
  "image",
+ "serde_json",
+ "sha2",
+ "uuid",
+ "windows 0.62.2",
 ]
 
 [[package]]

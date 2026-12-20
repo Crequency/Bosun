@@ -70,6 +70,7 @@ pub struct RootView {
     pub(crate) batch_renames: std::collections::HashMap<u64, gpui::Entity<crate::batch_rename::Page>>,
     pub(crate) compare_pages: std::collections::HashMap<u64, gpui::Entity<crate::compare::Page>>,
     pub(crate) env_vars: Option<gpui::Entity<crate::env_vars::Page>>,
+    pub(crate) context_menu_manager: Option<gpui::Entity<crate::context_menu_manager::Page>>,
     /// 环境变量删除确认的模态弹窗（独立 HWND，亚克力材质位于其后）。
     pub(crate) env_confirm_window: Option<gpui::AnyWindowHandle>,
     pub(crate) env_confirm_owner: Option<isize>,
@@ -384,6 +385,7 @@ impl RootView {
             batch_renames: Default::default(),
             compare_pages: Default::default(),
             env_vars: None,
+            context_menu_manager: None,
             hash: crate::file_hash::HashController::default(),
             env_confirm_window: None,
             env_confirm_owner: None,
@@ -898,6 +900,22 @@ impl RootView {
         self.open_viewer(Location::Environment, cx);
         let handle = page.read(cx).focus_handle();
         window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn context_menu_manager_page(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> gpui::Entity<crate::context_menu_manager::Page> {
+        self.context_menu_manager
+            .get_or_insert_with(|| cx.new(crate::context_menu_manager::Page::new))
+            .clone()
+    }
+
+    pub(crate) fn open_context_menu_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let page = self.context_menu_manager_page(cx);
+        self.open_viewer(Location::ContextMenuManager, cx);
+        window.focus(&page.read(cx).focus_handle(), cx);
         cx.notify();
     }
 
@@ -4796,6 +4814,14 @@ impl RootView {
         let normalized = normalize_probe_key(key);
         let text = if normalized == "space" { " " } else { key };
         let typed = (text.chars().count() == 1).then_some(text);
+        if self.active_panel().location() == "context-menu-manager:" {
+            if let Some(page) = self.context_menu_manager.as_ref()
+                .filter(|page| page.read(cx).focus_handle().is_focused(window))
+            {
+                let handled = page.update(cx, |page, cx| page.search_key(&normalized, modifiers, typed, cx));
+                return Ok(json!({ "handled": handled }));
+            }
+        }
         if self.probe_batch_key(&normalized, modifiers, typed, window, cx) {
             return Ok(json!({"handled": true}));
         }
@@ -5195,6 +5221,7 @@ impl RootView {
             "batch-rename" => "批量重命名".to_string(),
             "compare" => "比较工具".to_string(),
             "env" => "环境变量".to_string(),
+            "context-menu-manager" => "右键菜单管理".to_string(),
             "preview" => location.strip_prefix("preview:").unwrap_or(location).to_string(),
             "git-diff" => match Location::parse(location) {
                 Ok(Location::GitDiff(diff)) => diff.root.join(diff.path).display().to_string(),
@@ -5998,6 +6025,7 @@ pub fn location_kind(location: &str) -> &'static str {
         Ok(Location::BatchRename(_)) => "batch-rename",
         Ok(Location::Compare(_)) => "compare",
         Ok(Location::Environment) => "env",
+        Ok(Location::ContextMenuManager) => "context-menu-manager",
         Err(_) => "unknown",
     }
 }

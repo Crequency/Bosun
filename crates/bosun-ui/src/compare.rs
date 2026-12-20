@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
 
 use bosun_compare::{Kind, Mode, Report};
 use bosun_core::Location;
@@ -8,6 +8,8 @@ use gpui::{
 };
 
 use crate::{file_panel::{address_bar::Editor, MenuTarget}, icon_font::icon, theme, RootView};
+
+mod sync;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -22,6 +24,8 @@ pub(crate) struct Page {
     result: Option<Result<Report, String>>,
     running: bool,
     copied: bool,
+    inputs: [String; 3],
+    sync: sync::State,
     _inputs: Vec<gpui::Subscription>,
 }
 
@@ -42,27 +46,9 @@ impl Page {
         let right_editor = cx.new(|_| Editor::search(right_focus.clone(), &right));
         let base_editor = cx.new(|_| Editor::search(base_focus.clone(), &base));
         let inputs = vec![
-            cx.observe(&left_editor, |page, _, cx| {
-                if page.result.is_some() && !page.running {
-                    page.result = None;
-                    page.copied = false;
-                    cx.notify();
-                }
-            }),
-            cx.observe(&right_editor, |page, _, cx| {
-                if page.result.is_some() && !page.running {
-                    page.result = None;
-                    page.copied = false;
-                    cx.notify();
-                }
-            }),
-            cx.observe(&base_editor, |page, _, cx| {
-                if page.result.is_some() && !page.running {
-                    page.result = None;
-                    page.copied = false;
-                    cx.notify();
-                }
-            }),
+            cx.observe(&left_editor, |page, _, cx| page.inputs_changed(cx)),
+            cx.observe(&right_editor, |page, _, cx| page.inputs_changed(cx)),
+            cx.observe(&base_editor, |page, _, cx| page.inputs_changed(cx)),
         ];
         let mut page = Self {
             mode,
@@ -75,6 +61,8 @@ impl Page {
             result: None,
             running: false,
             copied: false,
+            inputs: [left, right, base],
+            sync: sync::State::default(),
             _inputs: inputs,
         };
         if !page.text(&page.left, cx).trim().is_empty()
@@ -84,6 +72,17 @@ impl Page {
             page.compare(cx);
         }
         page
+    }
+
+    fn inputs_changed(&mut self, cx: &mut Context<Self>) {
+        let next = [self.text(&self.left, cx), self.text(&self.right, cx), self.text(&self.base, cx)];
+        if next != self.inputs {
+            self.inputs = next;
+            self.result = None;
+            self.copied = false;
+            self.sync.invalidate();
+            cx.notify();
+        }
     }
 
     fn text(&self, editor: &Entity<Editor>, cx: &Context<Self>) -> String {
@@ -115,12 +114,37 @@ impl Page {
         self.running = true;
         self.copied = false;
         self.result = None;
+        if mode.writes_folders() {
+            self.sync.invalidate();
+            let (source, target) = if self.sync.reverse { (right, left) } else { (left, right) };
+            let inputs = self.inputs.clone();
+            let delete = self.sync.delete_extras;
+            let pending = cx.background_spawn(async move { bosun_compare::folder_sync::plan(&source, &target, delete) });
+            cx.spawn(async move |page, cx| {
+                let result = pending.await;
+                let _ = page.update(cx, |page, cx| {
+                    page.running = false;
+                    if page.inputs == inputs {
+                        match result {
+                            Ok(plan) => page.sync.plan = Some(Arc::new(plan)),
+                            Err(error) => page.result = Some(Err(error)),
+                        }
+                    }
+                    cx.notify();
+                });
+            }).detach();
+            cx.notify();
+            return;
+        }
+        let inputs = self.inputs.clone();
         let task = cx.background_spawn(async move { bosun_compare::run(mode, &left, &right, &base) });
         cx.spawn(async move |page, cx| {
             let result = task.await;
             let _ = page.update(cx, |page, cx| {
                 page.running = false;
-                page.result = Some(result);
+                if page.inputs == inputs {
+                    page.result = Some(result);
+                }
                 cx.notify();
             });
         })
@@ -129,12 +153,14 @@ impl Page {
     }
 
     fn choose_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
-        if self.mode == mode {
+        if self.mode == mode || self.running {
             return;
         }
         self.mode = mode;
         self.result = None;
         self.copied = false;
+        self.sync.invalidate();
+        self.sync.delete_extras = false;
         self.compare(cx);
     }
 
@@ -333,7 +359,7 @@ impl Render for Page {
                     .pt(px(16.))
                     .pb(px(10.))
                     .child(div().text_size(px(18.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme::text_primary()).child("比较工具"))
-                    .child(div().mt(px(3.)).text_size(px(11.)).text_color(theme::text_tertiary()).child("本地只读比较 · MVP")),
+                    .child(div().mt(px(3.)).text_size(px(11.)).text_color(theme::text_tertiary()).child("本地比较与合并")),
             )
             .children(Mode::ALL.iter().map(|mode| {
                 let selected = *mode == self.mode;
@@ -373,12 +399,19 @@ impl Render for Page {
                     .opacity(if self.running { 0.55 } else { 1.0 })
                     .on_click(cx.listener(|page, _, _, cx| page.compare(cx)))
                     .child(icon("search", 13., theme::on_accent()))
-                    .child(if self.running { "正在比较…" } else { "比较" }),
+                    .child(if self.running { "正在处理…" } else if mode.writes_folders() { "生成计划" } else { "比较" }),
             )
             .child(div().text_size(px(11.)).text_color(theme::text_tertiary()).child(mode.hint()));
 
         let mut result_view = div().flex_1().min_h(px(0.)).flex().flex_col();
         match &self.result {
+            _ if mode.writes_folders() => {
+                if let Some(Err(error)) = &self.result {
+                    result_view = result_view.child(div().px(px(14.)).pt(px(9.))
+                        .text_color(theme::danger()).text_size(px(12.5)).child(error.clone()));
+                }
+                result_view = result_view.child(self.sync_result(cx));
+            }
             None if self.running => {
                 result_view = result_view.items_center().justify_center().text_color(theme::text_tertiary()).child("正在读取并比较…");
             }
@@ -441,7 +474,8 @@ impl Render for Page {
                             .border_b_1().border_color(theme::divider())
                             .child(div().text_size(px(16.)).font_weight(gpui::FontWeight::SEMIBOLD).child(mode.label()))
                             .child(controls)
-                            .child(actions),
+                            .child(actions)
+                            .children(mode.writes_folders().then(|| self.sync_controls(cx))),
                     )
                     .child(result_view),
             )

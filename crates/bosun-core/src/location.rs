@@ -40,6 +40,7 @@ pub enum Location {
     BatchRename(u64),
     Compare(u64),
     Environment,
+    ContextMenuManager,
 }
 
 /// 解析失败的原因。
@@ -107,6 +108,7 @@ impl Location {
             "compare" => rest.parse().map(Location::Compare)
                 .map_err(|_| LocationError::MissingPath(text.to_string())),
             "env" => Ok(Location::Environment),
+            "context-menu-manager" => Ok(Location::ContextMenuManager),
             "thispc" => Ok(Location::ThisPc),
             "recycle" => Ok(Location::RecycleBin),
             "search" => {
@@ -138,6 +140,7 @@ impl Location {
             Location::BatchRename(id) => format!("batch-rename:{id}"),
             Location::Compare(id) => format!("compare:{id}"),
             Location::Environment => "env:".to_string(),
+            Location::ContextMenuManager => "context-menu-manager:".to_string(),
             Location::ThisPc => "thispc:".to_string(),
             Location::RecycleBin => "recycle:".to_string(),
             Location::Search(keyword) => format!("search:{keyword}"),
@@ -156,6 +159,7 @@ impl Location {
             Location::BatchRename(_) => "batch-rename",
             Location::Compare(_) => "compare",
             Location::Environment => "env",
+            Location::ContextMenuManager => "context-menu-manager",
         }
     }
 }
