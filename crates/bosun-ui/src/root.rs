@@ -88,6 +88,7 @@ pub struct RootView {
     data_dir: SharedString,
     /// Mica 是否真的被 DWM 接受（不是"设置里开着"）。
     pub(crate) backdrop: crate::backdrop::Backdrop,
+    glow_inactive: crate::motion::Reveal,
     /// 每个窗格一份文件列表状态。按 pane id 索引，布局树里只存 id。
     pub(crate) panes: BTreeMap<String, FilePanel>,
     pub(crate) workspace_band: Option<file_panel::split_band::WorkspaceBand>,
@@ -350,6 +351,7 @@ impl RootView {
             title,
             data_dir,
             backdrop: Default::default(),
+            glow_inactive: Default::default(),
             scroll_drag: None,
             hovered_file_pane: None,
             file_drag_sources: None,
@@ -6136,6 +6138,9 @@ impl Render for RootView {
             }
             self.schedule_update_check(cx);
             cx.observe_window_activation(window, |root, window, cx| {
+                if root.backdrop == crate::backdrop::Backdrop::Glow {
+                    cx.notify();
+                }
                 if !window.is_window_active() {
                     if !root.file_menu_is_active() {
                         root.dismiss_file_menu(cx);
@@ -6327,7 +6332,8 @@ impl Render for RootView {
             .size_full()
             .flex()
             .flex_col()
-            .material_surface(self.backdrop, theme::window_background(self.backdrop, &self.settings), 0., &self.settings)
+            .window_material(self.backdrop, theme::window_background(self.backdrop, &self.settings),
+                &self.settings, &mut self.glow_inactive, window, cx)
             .on_drag_move::<gpui::ExternalPaths>(cx.listener(|root, event, _, cx| root.move_file_drag(event, cx)))
             .on_file_drop_exit(cx.listener(|root, _, _, cx| {
                 root.clear_file_drag_hover(cx);

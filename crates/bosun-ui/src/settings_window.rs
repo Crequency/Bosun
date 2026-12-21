@@ -84,6 +84,7 @@ pub struct SettingsWindow {
     main: WeakEntity<RootView>,
     caption_dark: Option<bool>,
     applied_backdrop: Option<(Backdrop, Backdrop)>,
+    glow_inactive: crate::motion::Reveal,
     /// 当前分类。
     page: SettingPage,
     section: Option<Section>,
@@ -105,6 +106,9 @@ impl SettingsWindow {
 
     pub fn new(main: WeakEntity<RootView>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe_window_activation(window, |settings: &mut Self, window, cx| {
+            if matches!(settings.applied_backdrop, Some((_, Backdrop::Glow))) {
+                cx.notify();
+            }
             if !window.is_window_active() {
                 settings.finish_value_edit(true, window, cx);
                 settings.slider_drag = None;
@@ -114,6 +118,7 @@ impl SettingsWindow {
             main,
             caption_dark: None,
             applied_backdrop: None,
+            glow_inactive: Default::default(),
             page: SettingPage::Appearance,
             section: None,
             focus: cx.focus_handle(),
@@ -1140,7 +1145,8 @@ impl Render for SettingsWindow {
             .relative()
             .flex()
             .font_family("Segoe UI")
-            .material_surface(actual, theme::settings_background(actual, &settings), 0., &settings)
+            .window_material(actual, theme::settings_background(actual, &settings),
+                &settings, &mut self.glow_inactive, window, cx)
             .track_focus(&focus)
             .on_mouse_move(cx.listener(|root, event: &gpui::MouseMoveEvent, _, cx| {
                 if event.pressed_button == Some(MouseButton::Left) {

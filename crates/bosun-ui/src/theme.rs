@@ -329,6 +329,30 @@ fn glow_texture(dark: bool, colors: [u32; 2]) -> std::sync::Arc<gpui::RenderImag
 }
 
 pub(crate) trait MaterialSurface: gpui::Styled + gpui::ParentElement + Sized {
+    // 只对独立工作窗口跟踪激活状态。右键菜单、哈希浮窗本身可以不激活，
+    // 不能把它们的 WS_EX_NOACTIVATE 当成用户已经切走。
+    fn window_material(
+        self, material: crate::backdrop::Backdrop, base: Rgba, settings: &bosun_core::Settings,
+        inactive: &mut crate::motion::Reveal, window: &gpui::Window, cx: &gpui::App,
+    ) -> Self {
+        use crate::motion::Pace;
+        use gpui::Styled;
+        if material != crate::backdrop::Backdrop::Glow {
+            *inactive = Default::default();
+            return self.bg(base);
+        }
+        let pace = if cx.reduce_motion() { Pace::Off } else { Pace::from_settings(settings) };
+        inactive.update(!window.is_window_active(), pace, std::time::Instant::now(), window);
+        let surface = self.material_surface(material, base, 0., settings);
+        if inactive.value <= 0. {
+            return surface;
+        }
+        // 在材质与内容之间混入中性底色，保留少量原色。过渡只改变混合量，
+        // 不重新生成纹理，也不改变文字、图标或选中项的不透明度。
+        let tint = translucent(tone(0x161719, 0xdadce0), 0.80 * inactive.value);
+        surface.child(gpui::div().absolute().inset_0().bg(tint))
+    }
+
     fn material_surface(self, material: crate::backdrop::Backdrop, base: Rgba, radius: f32, settings: &bosun_core::Settings) -> Self {
         use gpui::Styled;
         if material != crate::backdrop::Backdrop::Glow {
