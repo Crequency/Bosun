@@ -281,17 +281,24 @@ fn material_overlay(
 
 // 纹理按主题复用。光晕覆盖整个窗口，圆角则交给 GPU 在目标分辨率下采样，
 // 避免尺寸或 DPI 改变时拉伸已经栅格化的圆弧。
-fn glow_texture(dark: bool) -> std::sync::Arc<gpui::RenderImage> {
-    use std::sync::{Arc, OnceLock};
-    static DARK_MAP: OnceLock<Arc<gpui::RenderImage>> = OnceLock::new();
-    static LIGHT_MAP: OnceLock<Arc<gpui::RenderImage>> = OnceLock::new();
-    let cache = if dark { &DARK_MAP } else { &LIGHT_MAP };
-    cache.get_or_init(|| {
-        let (base, lights) = if dark {
-            ([30., 31., 36.], [[7., 19., 26.], [23., 14., 29.], [5., 13., 21.], [16., 9., 8.]])
-        } else {
-            ([246., 247., 250.], [[-26., -9., 2.], [-9., -18., 4.], [-17., -6., 3.], [7., -6., -11.]])
-        };
+fn glow_texture(dark: bool, colors: [u32; 2]) -> std::sync::Arc<gpui::RenderImage> {
+    use std::{cell::RefCell, sync::Arc};
+    // 每个主题只保留最近使用的一组颜色，避免连续试色时积累纹理。
+    type Cached = Option<([u32; 2], Arc<gpui::RenderImage>)>;
+    thread_local! {
+        static MAPS: RefCell<[Cached; 2]> = const { RefCell::new([None, None]) };
+    }
+    MAPS.with_borrow_mut(|maps| {
+        let slot = &mut maps[dark as usize];
+        if let Some((_, texture)) = slot.as_ref().filter(|(palette, _)| *palette == colors) {
+            return texture.clone();
+        }
+        let base = if dark { [26., 29., 35.] } else { [247., 248., 251.] };
+        // 色值作为光源而非底色，在极亮、极暗的自选色下也保持文字对比度。
+        let [primary, secondary] = colors.map(|color| {
+            let rgb = rgb(color);
+            [rgb.r, rgb.g, rgb.b].map(|c| if dark { c * 34. } else { (c - 1.) * 36. })
+        });
         let mut seed = 0x7241_50a3u32;
         let pixels = image::RgbaImage::from_fn(768, 512, |x, y| {
             let u = x as f32 / 768.;
@@ -309,22 +316,25 @@ fn glow_texture(dark: bool) -> std::sync::Arc<gpui::RenderImage> {
             seed ^= seed << 5;
             let grain = (seed >> 24) as f32 / 85. - 1.5;
             let channel = |i: usize| {
-                let c = (0..4).fold(base[i], |c, j| c + lights[j][i] * weights[j]);
+                let c = base[i] + primary[i] * (weights[0] + 0.60 * weights[2])
+                    + secondary[i] * (weights[1] + 0.48 * weights[3]);
                 (c + grain).round() as u8
             };
             image::Rgba([channel(2), channel(1), channel(0), 255])
         });
-        Arc::new(gpui::RenderImage::new(vec![image::Frame::new(pixels)]))
-    }).clone()
+        let texture = Arc::new(gpui::RenderImage::new(vec![image::Frame::new(pixels)]));
+        *slot = Some((colors, texture.clone()));
+        texture
+    })
 }
 
 pub(crate) trait MaterialSurface: gpui::Styled + gpui::ParentElement + Sized {
-    fn material_surface(self, material: crate::backdrop::Backdrop, base: Rgba, radius: f32) -> Self {
+    fn material_surface(self, material: crate::backdrop::Backdrop, base: Rgba, radius: f32, settings: &bosun_core::Settings) -> Self {
         use gpui::Styled;
         if material != crate::backdrop::Backdrop::Glow {
             return self.bg(base);
         }
-        let texture = glow_texture(is_dark());
+        let texture = glow_texture(is_dark(), settings.glow_colors());
         self.relative().child(gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
             let _ = window.paint_image(bounds, bounds, px(radius).into(), texture, 0, false);
         }).absolute().inset_0())

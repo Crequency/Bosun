@@ -2312,7 +2312,7 @@ fn render(
             |menu| menu.p(px(7.)),
             |menu| menu.p(px(6.)).border_1().border_color(theme::settings_panel_border()),
         )
-        .material_surface(material, background, FILE_MENU_CORNER_RADIUS)
+        .material_surface(material, background, FILE_MENU_CORNER_RADIUS, root.settings())
         .flex()
         .flex_col()
         .font_family("Segoe UI")

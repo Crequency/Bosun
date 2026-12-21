@@ -880,7 +880,7 @@ impl Render for HashPanelView {
             .id("hash-panel")
             .size_full()
             .rounded(px(9.))
-            .material_surface(self.material, background, 9.)
+            .material_surface(self.material, background, 9., view.settings())
             .when_some(self.focus.as_ref(), |panel, focus| {
                 panel.track_focus(focus)
                     .on_key_down(cx.listener(|panel, event: &gpui::KeyDownEvent, window, cx| {

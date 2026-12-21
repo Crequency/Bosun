@@ -6327,7 +6327,7 @@ impl Render for RootView {
             .size_full()
             .flex()
             .flex_col()
-            .material_surface(self.backdrop, theme::window_background(self.backdrop, &self.settings), 0.)
+            .material_surface(self.backdrop, theme::window_background(self.backdrop, &self.settings), 0., &self.settings)
             .on_drag_move::<gpui::ExternalPaths>(cx.listener(|root, event, _, cx| root.move_file_drag(event, cx)))
             .on_file_drop_exit(cx.listener(|root, _, _, cx| {
                 root.clear_file_drag_hover(cx);

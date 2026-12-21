@@ -109,6 +109,7 @@ impl SettingPage {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SettingKind {
     Bool,
+    Color { default: &'static str },
     /// min..max 闭区间，step 是步进粒度，decimals=0 时按整数存（旧文件里是 int）。
     Number {
         min: f64,
@@ -195,6 +196,19 @@ pub const MOTION_PACE: &str = "appearance.motionPace";
 pub const WORKSPACE_LAYOUT: &str = "appearance.workspaceLayout";
 pub const MICA_MENU_FOCUS: &str = "appearance.micaMenuFocus";
 pub const MICA_MENU_SHADOW: &str = "appearance.micaMenuShadow";
+pub const GLOW_PRIMARY: &str = "appearance.glowPrimary";
+pub const GLOW_SECONDARY: &str = "appearance.glowSecondary";
+const SKY: &str = "#52B9FF";
+const OCEAN: &str = "#416CF5";
+
+pub fn parse_rgb(text: &str) -> Option<u32> {
+    let text = text.trim();
+    let digits = text.strip_prefix('#').unwrap_or(text);
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(digits, 16).ok()
+}
 
 pub const MICA_PROFILE: BackdropProfile = BackdropProfile {
     strength: "appearance.micaStrength",
@@ -289,7 +303,7 @@ pub const UPDATE_AUTO: &str = "updates.autoCheck";
 pub const UPDATE_CHANNEL: &str = "updates.channel";
 
 /// 设置定义表（顺序即写入顺序，与旧线 `definitions()` 一致）。
-pub const SETTING_DEFS: [SettingDef; 59] = [
+pub const SETTING_DEFS: [SettingDef; 61] = [
     SettingDef {
         key: "appearance.theme",
         page: SettingPage::Appearance,
@@ -365,6 +379,24 @@ pub const SETTING_DEFS: [SettingDef; 59] = [
         label: "右键菜单使用系统阴影",
         hint: "关闭时使用较柔和的 Bosun 阴影，开启时使用 Windows 系统阴影。",
         kind: SettingKind::Bool,
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: GLOW_PRIMARY,
+        page: SettingPage::Appearance,
+        label: "柔光主色",
+        hint: "左上和底部的光晕。选择色块或输入 #RRGGBB。",
+        kind: SettingKind::Color { default: SKY },
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: GLOW_SECONDARY,
+        page: SettingPage::Appearance,
+        label: "柔光辅色",
+        hint: "右侧和左下的光晕。深浅主题会自动调整亮度。",
+        kind: SettingKind::Color { default: OCEAN },
         applied: true,
         risk_when_off: "",
     },
@@ -785,6 +817,9 @@ pub fn snap_number(raw: f64, min: f64, max: f64, step: f64, decimals: u8) -> Set
 /// 把一个外来值校正成该设置项的合法值；类型不对时返回原因（不静默改成默认值）。
 fn coerce(def: &SettingDef, value: &SettingsValue) -> Result<SettingsValue, String> {
     match def.kind {
+        SettingKind::Color { .. } => value.as_str().and_then(parse_rgb)
+            .map(|color| format!("#{color:06X}").into())
+            .ok_or_else(|| "请输入六位十六进制颜色，例如 #52B9FF".to_owned()),
         SettingKind::Bool => match value {
             SettingsValue::Bool(flag) => Ok(SettingsValue::Bool(*flag)),
             SettingsValue::String(text) => match text.trim().to_ascii_lowercase().as_str() {
@@ -863,6 +898,8 @@ impl Settings {
             ("appearance.backdrop", "acrylic".into()),
             (MICA_MENU_FOCUS, "window".into()),
             (MICA_MENU_SHADOW, false.into()),
+            (GLOW_PRIMARY, SKY.into()),
+            (GLOW_SECONDARY, OCEAN.into()),
             (MICA_PROFILE.strength, 100.into()),
             (ACRYLIC_PROFILE.strength, 100.into()),
             (MICA_LIGHT_PROFILE.strength, 100.into()),
@@ -1013,6 +1050,13 @@ impl Settings {
             }
         }
         out
+    }
+
+    pub fn glow_colors(&self) -> [u32; 2] {
+        [(GLOW_PRIMARY, SKY), (GLOW_SECONDARY, OCEAN)].map(|(key, default)| {
+            self.get(key).and_then(SettingsValue::as_str).and_then(parse_rgb)
+                .unwrap_or_else(|| parse_rgb(default).unwrap())
+        })
     }
 
     pub fn backdrop_profile(&self, dark: bool) -> &'static BackdropProfile {

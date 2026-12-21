@@ -12,6 +12,7 @@ use serde_json::json;
 
 use bosun_core::settings::{
     BACKGROUND_MENU_PINS, DRIVE_MENU_PINS, ITEM_MENU_PINS, THIS_PC_MENU_PINS,
+    GLOW_PRIMARY, GLOW_SECONDARY, parse_rgb,
     MICA_MENU_FOCUS, MICA_MENU_SHADOW, SettingDef, SettingKind, SettingPage, Settings, definitions_of, is_backdrop_parameter,
 };
 
@@ -65,7 +66,8 @@ impl Section {
 
     fn for_key(key: &str) -> Option<Self> {
         match key {
-            "appearance.mica" | "appearance.backdrop" | MICA_MENU_FOCUS | MICA_MENU_SHADOW => Some(Self::Backdrop),
+            "appearance.mica" | "appearance.backdrop" | MICA_MENU_FOCUS | MICA_MENU_SHADOW
+                | GLOW_PRIMARY | GLOW_SECONDARY => Some(Self::Backdrop),
             key if is_backdrop_parameter(key) => Some(Self::Backdrop),
             "view.mode" | "view.zoomLevel" | "view.thisPcMode" | "view.rememberZoomPerFolder" => Some(Self::Layout),
             "scroll.wheelStep" | "scroll.adaptive" | "scroll.speedLow" | "scroll.speedHigh"
@@ -91,7 +93,7 @@ pub struct SettingsWindow {
     open_dropdown: Option<&'static str>,
     dropdown_window: Option<AnyWindowHandle>,
     dropdown_generation: u64,
-    number_edit: Option<(&'static str, Entity<Editor>)>,
+    value_edit: Option<(&'static str, Entity<Editor>)>,
     slider_drag: Option<(&'static SettingDef, Bounds<Pixels>)>,
     backdrop_edit_dark: Option<bool>,
 }
@@ -104,7 +106,7 @@ impl SettingsWindow {
     pub fn new(main: WeakEntity<RootView>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe_window_activation(window, |settings: &mut Self, window, cx| {
             if !window.is_window_active() {
-                settings.finish_number_edit(true, window, cx);
+                settings.finish_value_edit(true, window, cx);
                 settings.slider_drag = None;
             }
         }).detach();
@@ -118,7 +120,7 @@ impl SettingsWindow {
             open_dropdown: None,
             dropdown_window: None,
             dropdown_generation: 0,
-            number_edit: None,
+            value_edit: None,
             slider_drag: None,
             backdrop_edit_dark: None,
         }
@@ -143,7 +145,7 @@ impl SettingsWindow {
     fn show_section(&mut self, section: Option<Section>) {
         self.section = section;
         self.open_dropdown = None;
-        self.number_edit = None;
+        self.value_edit = None;
         self.slider_drag = None;
     }
 
@@ -161,13 +163,18 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    fn finish_number_edit(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((key, editor)) = self.number_edit.take() else { return };
+    fn finish_value_edit(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((key, editor)) = self.value_edit.take() else { return };
         if commit {
-            let value = editor.read(cx).committed_search_text()
-                .and_then(|text| text.trim().parse::<i64>().ok());
+            let value = editor.read(cx).committed_search_text().and_then(|text| {
+                if matches!(key, GLOW_PRIMARY | GLOW_SECONDARY) {
+                    parse_rgb(text).map(|_| json!(text))
+                } else {
+                    text.trim().parse::<i64>().ok().map(|v| json!(v))
+                }
+            });
             if let Some(value) = value {
-                self.set_setting(key, json!(value), cx);
+                self.set_setting(key, value, cx);
             }
         }
         window.focus(&self.focus, cx);
@@ -466,7 +473,7 @@ fn material_number(
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, cx.listener(move |root, event: &gpui::MouseDownEvent, window, cx| {
             let bounds = measured.get();
-            root.finish_number_edit(true, window, cx);
+            root.finish_value_edit(true, window, cx);
             root.slider_drag = Some((def, bounds));
             root.set_slider(def, bounds, event.position.x, cx);
         }))
@@ -478,39 +485,79 @@ fn material_number(
         )
         .child(canvas(move |area, _, _| bounds.set(area), |_, (), _, _| {}).absolute().inset_0());
 
+    let field = material_field(def, (value as i64).to_string(), editor, strength, cx);
+    div().flex().items_center().gap_3()
+        .child(track)
+        .child(field)
+        .child(div().w(px(50.)).text_size(px(10.)).text_color(theme::text_secondary()).child(unit.trim()))
+        .into_any_element()
+}
+
+fn material_field(
+    def: &'static SettingDef, value: String, editor: Option<Entity<Editor>>,
+    strength: f32, cx: &mut Context<SettingsWindow>,
+) -> AnyElement {
+    let color = matches!(def.kind, SettingKind::Color { .. });
+    let invalid = color && editor.as_ref().is_some_and(|e| {
+        e.read(cx).committed_search_text().is_some_and(|text| parse_rgb(text).is_none())
+    });
     let field = div()
         .id(SharedString::from(format!("material-input-{}", def.key)))
-        .w(px(51.)).h(px(30.)).px(px(6.))
+        .w(px(if color { 92. } else { 51. })).h(px(30.)).px(px(6.))
         .flex().items_center()
         .rounded(px(4.)).border_1()
-        .border_color(if editor.is_some() { theme::accent() } else { theme::settings_card_border() })
+        .border_color(if invalid { theme::settings_risk() } else if editor.is_some() { theme::accent() } else { theme::settings_card_border() })
         .bg(theme::settings_item(strength))
         .text_size(px(12.))
         .text_color(theme::settings_value());
     let field = if let Some(editor) = editor {
         field.on_mouse_down_out(cx.listener(|root, _, window, cx| {
-            root.finish_number_edit(true, window, cx);
+            root.finish_value_edit(true, window, cx);
         })).child(editor)
     } else {
-        let value = value as i64;
+        let initial = value.clone();
         field.cursor(gpui::CursorStyle::IBeam)
             .on_click(cx.listener(move |root, _, window, cx| {
                 let focus = cx.focus_handle();
                 let editor = cx.new(|_| {
                     let mut editor = Editor::text_field(focus.clone());
-                    editor.set_search_text(&value.to_string());
+                    editor.set_search_text(&initial);
                     let _ = editor.search_key("a", gpui::Modifiers { control: true, ..Default::default() }, None);
                     editor
                 });
-                root.number_edit = Some((def.key, editor));
+                root.value_edit = Some((def.key, editor));
                 window.focus(&focus, cx);
                 cx.notify();
-            })).child(value.to_string())
+            })).child(value)
     };
-    div().flex().items_center().gap_3()
-        .child(track)
-        .child(field)
-        .child(div().w(px(50.)).text_size(px(10.)).text_color(theme::text_secondary()).child(unit.trim()))
+    field.into_any_element()
+}
+
+fn glow_color(
+    def: &'static SettingDef, value: String, default: &'static str,
+    editor: Option<Entity<Editor>>, strength: f32, cx: &mut Context<SettingsWindow>,
+) -> AnyElement {
+    let current = parse_rgb(&value).unwrap_or_default();
+    let swatches = [0x52b9ff, 0x416cf5, 0x9762ed, 0xe66ba3, 0xf6a34b, 0x40c5a2, 0x8996a9];
+    div().flex().items_center().gap_2()
+        .child(div().flex().items_center().gap_1().children(swatches.into_iter().map(|color| {
+            div().id(SharedString::from(format!("{}-{color}", def.key)))
+                .size(px(21.)).rounded_full().border_1().p(px(2.))
+                .border_color(if color == current { theme::text_primary() } else { gpui::rgba(0) })
+                .hover(|s| s.border_color(theme::accent())).cursor_pointer()
+                .child(div().size_full().rounded_full().bg(gpui::rgb(color)))
+                .on_click(cx.listener(move |root, _, _, cx| {
+                    root.set_setting(def.key, json!(format!("#{color:06X}")), cx);
+                }))
+        })))
+        .child(div().w(px(1.)).h(px(18.)).bg(theme::divider()))
+        .child(div().size(px(18.)).rounded(px(4.)).bg(gpui::rgb(current))
+            .border_1().border_color(theme::settings_panel_border()))
+        .child(material_field(def, value, editor, strength, cx))
+        .child(div().id(SharedString::from(format!("reset-{}", def.key)))
+            .text_size(px(12.)).text_color(theme::accent()).cursor_pointer()
+            .hover(|s| s.text_color(theme::accent_hover())).child("恢复默认")
+            .on_click(cx.listener(move |root, _, _, cx| root.set_setting(def.key, json!(default), cx))))
         .into_any_element()
 }
 
@@ -554,9 +601,6 @@ impl Render for ChoicePopup {
             }
         }
         let actual = self.backdrop.map_or(Backdrop::Solid, |(_, actual, _)| actual);
-        let background = root.as_ref().map_or_else(theme::settings_card, |root| {
-            theme::popup_background(actual, root.read(cx).settings())
-        });
         if window.focused(cx).is_none() {
             window.focus(&self.focus, cx);
         }
@@ -567,7 +611,10 @@ impl Render for ChoicePopup {
             .when(actual != Backdrop::Glow, |menu| menu.border_1().border_color(theme::settings_panel_border()))
             .font_family("Segoe UI")
             .track_focus(&self.focus)
-            .material_surface(actual, background, 9.)
+            .when_some(root.as_ref(), |menu, root| {
+                let settings = root.read(cx).settings();
+                menu.material_surface(actual, theme::popup_background(actual, settings), 9., settings)
+            })
             .on_key_down(cx.listener(move |menu, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
                     "escape" => menu.dismiss(None, window, cx),
@@ -669,6 +716,7 @@ fn setting_card(
     );
 
     let control = match def.kind {
+        SettingKind::Color { default } => glow_color(def, text_of(settings, def.key), default, editor, strength, cx),
         SettingKind::Bool => {
             let checked = bool_of(settings, def.key);
             // 风险提示只在这一项**关掉**时出现：它是"后果不可逆"的唯一提示位。
@@ -737,7 +785,8 @@ fn setting_card(
         .bg(theme::settings_item(strength))
         .border_1()
         .border_color(theme::settings_card_border())
-        .child(titles)
+        .when(matches!(def.kind, SettingKind::Color { .. }), |card| card.flex_wrap())
+        .child(titles.when(matches!(def.kind, SettingKind::Color { .. }), |titles| titles.min_w(px(195.))))
         .child(div().flex_shrink_0().child(control))
         .into_any_element()
 }
@@ -918,8 +967,11 @@ impl Render for SettingsWindow {
         let focus = self.focus.clone();
         let editing_theme = self.backdrop_edit_dark;
         let profile = settings.backdrop_profile(editing_theme.unwrap_or(dark));
-        if self.number_edit.as_ref().is_some_and(|(key, _)| !profile.contains(key)) {
-            self.finish_number_edit(false, window, cx);
+        let glow = Backdrop::requested(&settings) == Backdrop::Glow || backdrop == Backdrop::Glow;
+        if self.value_edit.as_ref().is_some_and(|(key, _)| {
+            if glow { !matches!(*key, GLOW_PRIMARY | GLOW_SECONDARY) } else { !profile.contains(key) }
+        }) {
+            self.finish_value_edit(false, window, cx);
         }
         if self.slider_drag.is_some_and(|(def, _)| !profile.contains(def.key)) {
             self.slider_drag = None;
@@ -927,17 +979,17 @@ impl Render for SettingsWindow {
 
         let show_shadow = matches!(backdrop, Backdrop::Mica | Backdrop::Acrylic)
             && matches!(settings.text_value(MICA_MENU_FOCUS).as_str(), "window" | "opposite");
-        let glow = Backdrop::requested(&settings) == Backdrop::Glow;
         let mut rows: Vec<AnyElement> = definitions_of(page)
             .filter(|def| def.applied && Section::for_key(def.key) == section)
             .filter(|def| profile.contains(def.key) || !is_backdrop_parameter(def.key))
             .filter(|def| match def.key {
                 MICA_MENU_SHADOW => show_shadow,
+                GLOW_PRIMARY | GLOW_SECONDARY => glow,
                 key if is_backdrop_parameter(key) => !glow,
                 _ => true,
             })
             .map(|def| {
-                let editor = self.number_edit.as_ref()
+                let editor = self.value_edit.as_ref()
                     .filter(|(key, _)| *key == def.key)
                     .map(|(_, editor)| editor.clone());
                 setting_card(def, &settings, open_dropdown, strength, editor, cx)
@@ -962,7 +1014,7 @@ impl Render for SettingsWindow {
                                 .bg(if editing_theme == choice { theme::settings_page_active() } else { gpui::rgba(0) })
                                 .hover(|style| style.bg(theme::row_hover_background()))
                                 .on_click(cx.listener(move |root, _, window, cx| {
-                                    root.finish_number_edit(true, window, cx);
+                                    root.finish_value_edit(true, window, cx);
                                     root.backdrop_edit_dark = choice;
                                     root.slider_drag = None;
                                     cx.notify();
@@ -1088,7 +1140,7 @@ impl Render for SettingsWindow {
             .relative()
             .flex()
             .font_family("Segoe UI")
-            .material_surface(actual, theme::settings_background(actual, &settings), 0.)
+            .material_surface(actual, theme::settings_background(actual, &settings), 0., &settings)
             .track_focus(&focus)
             .on_mouse_move(cx.listener(|root, event: &gpui::MouseMoveEvent, _, cx| {
                 if event.pressed_button == Some(MouseButton::Left) {
@@ -1103,12 +1155,12 @@ impl Render for SettingsWindow {
                 root.slider_drag = None;
             }))
             .on_key_down(cx.listener(|settings, event: &KeyDownEvent, window, cx| {
-                if let Some((_, editor)) = settings.number_edit.clone() {
+                if let Some((_, editor)) = settings.value_edit.clone() {
                     match event.keystroke.key.as_str() {
                         "enter" | "tab" if !editor.read(cx).has_composition() => {
-                            settings.finish_number_edit(true, window, cx);
+                            settings.finish_value_edit(true, window, cx);
                         }
-                        "escape" => settings.finish_number_edit(false, window, cx),
+                        "escape" => settings.finish_value_edit(false, window, cx),
                         key => {
                             let handled = editor.update(cx, |editor, cx| {
                                 let handled = editor.search_key(key, event.keystroke.modifiers, None).unwrap_or(false);
@@ -1118,6 +1170,7 @@ impl Render for SettingsWindow {
                                 handled
                             });
                             if !handled { return; }
+                            cx.notify();
                         }
                     }
                     cx.stop_propagation();
