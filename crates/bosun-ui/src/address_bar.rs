@@ -106,6 +106,7 @@ impl FilePanel {
             buffer: Buffer::selected(text),
             layout: Default::default(),
             search: false,
+            masked: false,
             search_cancelled: false,
         });
         let focus = editor.read(cx).focus.clone();
@@ -735,6 +736,7 @@ pub(crate) struct Editor {
     buffer: Buffer,
     layout: Rc<RefCell<Option<(ShapedLine, Point<Pixels>)>>>,
     search: bool,
+    masked: bool,
     search_cancelled: bool,
 }
 
@@ -751,9 +753,16 @@ impl Editor {
             buffer: Buffer::default(),
             layout: Default::default(),
             search: true,
+            masked: false,
             search_cancelled: false,
         };
         editor.set_search_text(text);
+        editor
+    }
+
+    pub(crate) fn password(focus: FocusHandle) -> Self {
+        let mut editor = Self::search(focus, "");
+        editor.masked = true;
         editor
     }
 
@@ -797,6 +806,7 @@ impl Editor {
     }
 
     pub(crate) fn search_key(&mut self, key: &str, modifiers: Modifiers, probe: Option<&str>) -> Result<bool, String> {
+        if self.masked && modifiers.control && matches!(key, "c" | "x") { return Ok(true); }
         if key == "l" && modifiers.control { return Ok(false); }
         self.buffer.key(key, modifiers, probe)
     }
@@ -815,8 +825,16 @@ impl Editor {
     fn hit(&self, x: Pixels) -> Option<usize> {
         let layout = self.layout.borrow();
         let (line, origin) = layout.as_ref()?;
-        (line.text.as_ref() == self.buffer.text.as_str())
-            .then(|| line.closest_index_for_x(x - origin.x))
+        let index = line.closest_index_for_x(x - origin.x);
+        if self.masked {
+            return Some(self.buffer.text.char_indices().nth(index / '•'.len_utf8())
+                .map_or(self.buffer.text.len(), |(i, _)| i));
+        }
+        (line.text.as_ref() == self.buffer.text.as_str()).then_some(index)
+    }
+
+    fn display_offset(&self, byte: usize) -> usize {
+        if self.masked { self.buffer.text[..byte].chars().count() * '•'.len_utf8() } else { byte }
     }
 }
 
@@ -824,10 +842,13 @@ impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let editor = cx.entity();
         let focus = self.focus.clone();
-        let text = SharedString::from(self.buffer.text.clone());
-        let cursor = self.buffer.cursor;
-        let selected = self.buffer.range();
-        let marked = self.buffer.marked.clone();
+        let text = SharedString::from(if self.masked {
+            "•".repeat(self.buffer.text.chars().count())
+        } else { self.buffer.text.clone() });
+        let cursor = self.display_offset(self.buffer.cursor);
+        let display = |r: Range<usize>| self.display_offset(r.start)..self.display_offset(r.end);
+        let selected = display(self.buffer.range());
+        let marked = self.buffer.marked.clone().map(display);
         let layout = self.layout.clone();
         div()
             .flex_1()
@@ -929,6 +950,7 @@ impl EntityInputHandler for Editor {
     ) -> Option<String> {
         let r = self.buffer.bytes(requested);
         *actual = Some(self.buffer.utf16(r.start)..self.buffer.utf16(r.end));
+        if self.masked { return Some("*".repeat(self.buffer.text[r].encode_utf16().count())); }
         Some(self.buffer.text[r].to_string())
     }
 
@@ -1023,13 +1045,13 @@ impl EntityInputHandler for Editor {
         let Some((line, origin)) = layout.as_ref() else {
             return self.search.then_some(bounds);
         };
-        if line.text.as_ref() != self.buffer.text.as_str() {
+        if !self.masked && line.text.as_ref() != self.buffer.text.as_str() {
             return None;
         }
         let r = self.buffer.bytes(range);
         Some(Bounds::from_corners(
-            point(origin.x + line.x_for_index(r.start), bounds.top()),
-            point(origin.x + line.x_for_index(r.end), bounds.bottom()),
+            point(origin.x + line.x_for_index(self.display_offset(r.start)), bounds.top()),
+            point(origin.x + line.x_for_index(self.display_offset(r.end)), bounds.bottom()),
         ))
     }
 

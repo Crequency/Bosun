@@ -17,7 +17,14 @@ use anyhow::{ensure, Context, Result};
 use tempfile::{NamedTempFile, TempDir};
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
+mod formats;
 mod seven;
+mod streams;
+#[cfg(windows)]
+mod system;
+pub use formats::{Compression, Format};
+mod volumes;
+pub use volumes::{first_volume, is_volume};
 
 const MAX_ENTRIES: usize = 200_000;
 const MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024;
@@ -47,7 +54,7 @@ impl Job {
     fn copy(
         &self,
         input: &mut (impl Read + ?Sized),
-        output: &mut impl Write,
+        output: &mut (impl Write + ?Sized),
         expected: u64,
     ) -> Result<()> {
         ensure!(
@@ -95,28 +102,6 @@ pub fn is_zip_name(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Format {
-    Zip,
-    SevenZip,
-}
-
-impl Format {
-    pub fn from_path(path: &Path) -> Option<Self> {
-        if is_zip_name(path) {
-            Some(Self::Zip)
-        } else if path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("7z"))
-        {
-            Some(Self::SevenZip)
-        } else {
-            None
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -169,6 +154,7 @@ pub struct Entry {
 #[derive(Debug)]
 pub struct Listing {
     path: PathBuf,
+    joined: Option<(NamedTempFile, u64)>,
     stamp: Stamp,
     entries: Vec<Entry>,
     editable: bool,
@@ -186,12 +172,22 @@ impl Listing {
         self.editable
     }
 
+    pub fn volume_count(&self) -> Option<u64> {
+        self.joined.as_ref().map(|(_, count)| *count)
+    }
+
     pub fn format(&self) -> Format {
         self.format
     }
 
+    fn data_path(&self) -> &Path {
+        self.joined
+            .as_ref()
+            .map_or(&self.path, |(file, _)| file.path())
+    }
+
     fn open<'a>(&self, job: &'a Job) -> Result<ZipArchive<JobReader<'a>>> {
-        let (file, current) = open_zip(&self.path, job)?;
+        let (file, current) = open_zip(self.data_path(), job)?;
         ensure!(current == self.stamp, "压缩包已从外部修改，请重新读取");
         Ok(file)
     }
@@ -257,17 +253,39 @@ fn editable_entry<R: Read>(file: &zip::read::ZipFile<'_, R>) -> bool {
 }
 
 pub fn list(path: &Path, job: &Job) -> Result<Listing> {
+    list_with_password(path, "", job)
+}
+
+pub fn list_with_password(path: &Path, password: &str, job: &Job) -> Result<Listing> {
     ensure!(path.is_absolute(), "请输入压缩包的绝对路径");
     job.check()?;
+    if is_volume(path) {
+        let joined = volumes::join(path, job)?;
+        let mut listing = list_file(joined.0.path(), &path.with_extension(""), password, job)
+            .context("无法读取分卷，请检查末卷是否完整及密码是否正确")?;
+        listing.path = path.to_owned();
+        listing.joined = Some(joined);
+        listing.editable = false;
+        return Ok(listing);
+    }
+    list_file(path, path, password, job)
+}
+
+fn list_file(path: &Path, original: &Path, password: &str, job: &Job) -> Result<Listing> {
     let stamp = file_stamp(path)?;
+    if let Some(format @ (Format::Tar(_) | Format::Stream(_) | Format::System(_))) =
+        Format::from_path(original)
+    {
+        return streams::list(path, original, stamp, format, job);
+    }
     let mut signature = [0; 6];
     File::open(path)?.read_exact(&mut signature)?;
     if signature == seven::SIGNATURE {
-        return seven::list(path, stamp, job);
+        return seven::list(path, stamp, password, job);
     }
     let (mut zip, stamp) = open_zip(path, job)?;
     let mut entries = Vec::with_capacity(zip.len());
-    let mut editable = zip.offset() == 0;
+    let mut editable = is_zip_name(original) && zip.offset() == 0;
     for index in 0..zip.len() {
         job.check()?;
         let file = zip.by_index_raw(index)?;
@@ -286,6 +304,7 @@ pub fn list(path: &Path, job: &Job) -> Result<Listing> {
     editable &= directory_records(zip.into_inner(), offset, entries.len(), job)?;
     Ok(Listing {
         path: path.to_owned(),
+        joined: None,
         stamp,
         entries,
         editable,
@@ -362,6 +381,28 @@ pub struct Preview {
     pub text: String,
 }
 
+fn read_files(
+    list: &Listing,
+    indices: impl IntoIterator<Item = usize>,
+    password: &str,
+    job: &Job,
+    mut visit: impl FnMut(usize, &mut dyn Read) -> Result<()>,
+) -> Result<()> {
+    match list.format {
+        Format::SevenZip => seven::read_files(list, indices, password, job, visit),
+        Format::Zip => {
+            let mut zip = list.open(job)?;
+            for index in indices {
+                job.check()?;
+                visit(index, &mut reader(&mut zip, index, password)?)
+                    .with_context(|| format!("读取失败：{}", list.entries[index].name))?;
+            }
+            Ok(())
+        }
+        _ => streams::read_files(list, indices, job, visit),
+    }
+}
+
 pub fn preview(list: &Listing, index: usize, password: &str, job: &Job) -> Result<Preview> {
     let entry = list.entries.get(index).context("条目不存在")?;
     ensure!(
@@ -369,18 +410,9 @@ pub fn preview(list: &Listing, index: usize, password: &str, job: &Job) -> Resul
         "首版文本预览仅支持不超过 256 KiB 的普通文件"
     );
     let mut data = Vec::new();
-    if list.format == Format::SevenZip {
-        seven::read_files(list, [index], password, job, |_, input| {
-            job.copy(input, &mut data, entry.size)
-        })?;
-    } else {
-        let mut zip = list.open(job)?;
-        job.copy(
-            &mut reader(&mut zip, index, password)?,
-            &mut data,
-            entry.size,
-        )?;
-    }
+    read_files(list, [index], password, job, |_, input| {
+        job.copy(input, &mut data, entry.size)
+    })?;
     let data = data.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&data);
     let text = std::str::from_utf8(data).context("此条目不是 UTF-8 文本")?;
     ensure!(!text.contains('\0'), "此条目不是文本");
@@ -391,31 +423,14 @@ pub fn preview(list: &Listing, index: usize, password: &str, job: &Job) -> Resul
 }
 
 pub fn test(list: &Listing, password: &str, job: &Job) -> Result<usize> {
-    if list.format == Format::SevenZip {
-        let ids = list
-            .entries
-            .iter()
-            .enumerate()
-            .filter_map(|(index, entry)| (!entry.directory).then_some(index));
-        seven::read_files(list, ids, password, job, |index, input| {
-            job.copy(input, &mut io::sink(), list.entries[index].size)
-        })?;
-        return Ok(list.entries.len());
-    }
-    let mut zip = list.open(job)?;
-    for (index, entry) in list.entries.iter().enumerate() {
-        job.check()?;
-        if !entry.directory {
-            let result = (|| {
-                job.copy(
-                    &mut reader(&mut zip, index, password)?,
-                    &mut io::sink(),
-                    entry.size,
-                )
-            })();
-            result.with_context(|| format!("校验失败：{}", entry.name))?;
-        }
-    }
+    let ids = list
+        .entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| (!entry.directory).then_some(index));
+    read_files(list, ids, password, job, |index, input| {
+        job.copy(input, &mut io::sink(), list.entries[index].size)
+    })?;
     Ok(list.entries.len())
 }
 
@@ -500,43 +515,42 @@ pub fn extract(
             files.insert(*index, path);
         }
     }
-    if list.format == Format::SevenZip {
-        seven::read_files(
-            list,
-            files.keys().copied(),
-            password,
-            job,
-            |index, input| {
-                job.copy(
-                    input,
-                    &mut File::create_new(&files[&index])?,
-                    list.entries[index].size,
-                )
-            },
-        )?;
-    } else {
-        let mut zip = list.open(job)?;
-        for (index, path) in files {
-            let entry = &list.entries[index];
-            let copy = (|| {
-                job.copy(
-                    &mut reader(&mut zip, index, password)?,
-                    &mut File::create_new(path)?,
-                    entry.size,
-                )
-            })();
-            copy.with_context(|| format!("解压失败：{}", entry.name))?;
-        }
-    }
+    read_files(
+        list,
+        files.keys().copied(),
+        password,
+        job,
+        |index, input| {
+            job.copy(
+                input,
+                &mut File::create_new(&files[&index])?,
+                list.entries[index].size,
+            )
+        },
+    )?;
     job.check()?;
     move_new_directory(staging.path(), &dest).context("无法提交解压结果；目标必须是新目录")?;
     Ok(wanted.len())
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum Compression {
-    Store,
-    Deflate,
+pub struct CreateOptions<'a> {
+    pub compression: Compression,
+    pub level: u8,
+    pub password: &'a str,
+    pub encrypt_names: bool,
+    pub volume_bytes: Option<u64>,
+}
+
+impl Default for CreateOptions<'_> {
+    fn default() -> Self {
+        Self {
+            compression: Compression::Deflate,
+            level: 6,
+            password: "",
+            encrypt_names: false,
+            volume_bytes: None,
+        }
+    }
 }
 
 struct Source {
@@ -630,12 +644,17 @@ fn write_source(
     zip: &mut ZipWriter<&mut File>,
     src: &Source,
     name: &str,
-    compression: Compression,
+    settings: &CreateOptions<'_>,
     job: &Job,
 ) -> Result<()> {
-    let method = match compression {
+    let method = match settings.compression {
         Compression::Store => CompressionMethod::Stored,
         Compression::Deflate => CompressionMethod::Deflated,
+        Compression::Bzip2 => CompressionMethod::Bzip2,
+        Compression::Ppmd => CompressionMethod::Ppmd,
+        Compression::Zstd => CompressionMethod::Zstd,
+        Compression::Lzma2 => CompressionMethod::Xz,
+        _ => anyhow::bail!("ZIP 不支持该压缩算法"),
     };
     if let Some(expected) = src.file {
         ensure!(
@@ -643,9 +662,18 @@ fn write_source(
             "源文件已变化：{}",
             src.path.display()
         );
-        let options = SimpleFileOptions::default()
+        let mut options = zip::write::FileOptions::<()>::default()
             .compression_method(method)
+            .compression_level(
+                settings
+                    .compression
+                    .has_level()
+                    .then_some(settings.level.into()),
+            )
             .large_file(expected.len >= 0xff00_0000);
+        if !settings.password.is_empty() {
+            options = options.with_aes_encryption(zip::AesMode::Aes256, settings.password);
+        }
         zip.start_file(name, options)?;
         job.copy(&mut File::open(&src.path)?, zip, expected.len)?;
         ensure!(
@@ -660,7 +688,13 @@ fn write_source(
     Ok(())
 }
 
-fn check_output(file: &NamedTempFile, count: usize, verify: &[usize], job: &Job) -> Result<()> {
+fn check_output(
+    file: &NamedTempFile,
+    count: usize,
+    verify: &[usize],
+    password: &str,
+    job: &Job,
+) -> Result<()> {
     file.as_file().sync_all()?;
     let mut zip = ZipArchive::new(file.reopen()?)?;
     ensure!(zip.len() == count, "输出的条目总数不符");
@@ -668,7 +702,7 @@ fn check_output(file: &NamedTempFile, count: usize, verify: &[usize], job: &Job)
     // Re-read changed entries; the rest of an edited archive is raw-copied.
     for index in verify {
         job.check()?;
-        let mut entry = zip.by_index(*index)?;
+        let mut entry = reader(&mut zip, *index, password)?;
         let expected = entry.size();
         let mut checked = 0;
         let mut buffer = [0; 64 * 1024];
@@ -696,7 +730,44 @@ pub fn create(
     compression: Compression,
     job: &Job,
 ) -> Result<usize> {
-    let format = Format::from_path(dest).context("输出文件需要使用 .zip 或 .7z 扩展名")?;
+    create_with_options(
+        paths,
+        dest,
+        &CreateOptions {
+            compression,
+            ..Default::default()
+        },
+        job,
+    )
+}
+
+pub fn create_with_options(
+    paths: &[PathBuf],
+    dest: &Path,
+    options: &CreateOptions<'_>,
+    job: &Job,
+) -> Result<usize> {
+    ensure!((1..=9).contains(&options.level), "压缩等级应为 1 至 9");
+    ensure!(options.volume_bytes != Some(0), "分卷大小必须大于零");
+    let format = Format::output_format(dest).context("请使用新建菜单中的压缩格式扩展名")?;
+    ensure!(
+        format.can_encrypt(options.compression) || options.password.is_empty(),
+        "该格式和算法组合不支持密码加密"
+    );
+    ensure!(
+        format.methods().contains(&options.compression),
+        "该格式不支持所选压缩算法"
+    );
+    if matches!(format, Format::Tar(_) | Format::Stream(_)) {
+        ensure!(
+            format.default_method() == options.compression,
+            "压缩算法与输出扩展名不一致"
+        );
+    }
+    ensure!(
+        !options.encrypt_names || (format == Format::SevenZip && !options.password.is_empty()),
+        "加密文件名需要选择 7z 并填写密码"
+    );
     let (dest, parent) = output_path(dest)?;
     ensure!(!dest.exists(), "目标文件已存在");
     let sources = sources(paths, "", &dest, job)?;
@@ -707,41 +778,48 @@ pub fn create(
     )?;
     let mut staging = NamedTempFile::new_in(parent)?;
     if format == Format::SevenZip {
-        seven::write(&mut staging, &sources, compression, job)?;
-    } else {
+        seven::write(&mut staging, &sources, options, job)?;
+    } else if format == Format::Zip {
         let mut zip = ZipWriter::new(staging.as_file_mut());
         for src in &sources {
-            write_source(&mut zip, src, &src.name, compression, job)?;
+            write_source(&mut zip, src, &src.name, options, job)?;
         }
         zip.finish()?;
+    } else {
+        streams::write(&mut staging, &sources, format, options.level, job)?;
     }
     if format == Format::Zip {
         check_output(
             &staging,
             sources.len(),
             &(0..sources.len()).collect::<Vec<_>>(),
+            options.password,
             job,
         )?;
     } else {
-        let checked = list(staging.path(), job)?;
+        let checked = list_file(staging.path(), &dest, options.password, job)?;
         ensure!(checked.entries.len() == sources.len(), "输出的条目总数不符");
         let verify = Job::default();
-        seven::read_files(
+        read_files(
             &checked,
             checked
                 .entries
                 .iter()
                 .enumerate()
                 .filter_map(|(index, entry)| (!entry.directory).then_some(index)),
-            "",
+            options.password,
             job,
             |index, input| verify.copy(input, &mut io::sink(), checked.entries[index].size),
         )?;
     }
     job.check()?;
-    staging
-        .persist_noclobber(dest)
-        .context("无法提交新压缩包")?;
+    if let Some(size) = options.volume_bytes {
+        volumes::publish(staging, &dest, size, job)?;
+    } else {
+        staging
+            .persist_noclobber(dest)
+            .context("无法提交新压缩包")?;
+    }
     Ok(sources.len())
 }
 
@@ -825,7 +903,7 @@ pub fn edit(list: &Listing, operation: Edit, job: &Job) -> Result<PathBuf> {
             let Some(name) = name else { continue };
             job.check()?;
             if let Some((_, src)) = replace.as_ref().filter(|(i, _)| *i == index) {
-                write_source(&mut writer, src, &name, Compression::Deflate, job)?;
+                write_source(&mut writer, src, &name, &CreateOptions::default(), job)?;
                 verify.push(count);
             } else {
                 let file = input.by_index_raw(index)?;
@@ -839,13 +917,13 @@ pub fn edit(list: &Listing, operation: Edit, job: &Job) -> Result<PathBuf> {
             count += 1;
         }
         for src in &additions {
-            write_source(&mut writer, src, &src.name, Compression::Deflate, job)?;
+            write_source(&mut writer, src, &src.name, &CreateOptions::default(), job)?;
             verify.push(count);
             count += 1;
         }
         writer.finish()?;
     }
-    check_output(&staging, count, &verify, job)?;
+    check_output(&staging, count, &verify, "", job)?;
     ensure!(file_stamp(&dest)? == list.stamp, "原包已变化，未执行修改");
     let backup = tempfile::Builder::new()
         .prefix(".bosun-archive-backup-")
@@ -880,6 +958,183 @@ pub fn edit(list: &Listing, operation: Edit, job: &Job) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tar_volumes_preserve_tree_and_reject_links_and_truncation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let folder = root.join("资料");
+        fs::create_dir_all(folder.join("empty"))?;
+        fs::write(folder.join("readme.txt"), "archive test")?;
+        let archive = root.join("sample.tar.gz");
+        let options = CreateOptions {
+            volume_bytes: Some(64),
+            ..Default::default()
+        };
+        create_with_options(&[folder], &archive, &options, &Job::default())?;
+        let opened = list(&first_volume(&archive), &Job::default())?;
+        assert_eq!(opened.format(), Format::Tar(Compression::Deflate));
+        let dest = root.join("unpacked");
+        extract(&opened, &[], &dest, "", &Job::default())?;
+        assert!(dest.join("资料/empty").is_dir());
+        assert_eq!(fs::read(dest.join("资料/readme.txt"))?, b"archive test");
+        let truncated = root.join("truncated.tgz");
+        let mut bytes = fs::read(opened.data_path())?;
+        bytes.pop();
+        fs::write(&truncated, bytes)?;
+        assert!(list(&truncated, &Job::default()).is_err());
+
+        let linked = root.join("linked.tar");
+        let mut builder = tar::Builder::new(File::create_new(&linked)?);
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        builder.append_link(&mut header, "link", "../unpacked")?;
+        builder.finish()?;
+        let listing = list(&linked, &Job::default())?;
+        let dest = root.join("unsafe");
+        assert!(extract(&listing, &[], &dest, "", &Job::default()).is_err());
+        assert!(!dest.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn format_matrix_roundtrips() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let file = temp.path().join("文档.txt");
+        let text = "Bosun 编码测试\n".repeat(72);
+        fs::write(&file, &text)?;
+        for format in Format::writable() {
+            for &compression in format.methods() {
+                if !format.supports_password() && compression != format.default_method() {
+                    continue;
+                }
+                let output = temp
+                    .path()
+                    .join(format!("文档-{compression:?}.txt.{}", format.extension()));
+                let options = CreateOptions {
+                    compression,
+                    level: 1,
+                    ..Default::default()
+                };
+                create_with_options(
+                    std::slice::from_ref(&file),
+                    &output,
+                    &options,
+                    &Job::default(),
+                )
+                .with_context(|| format!("create {format:?} {compression:?}"))?;
+                let opened = list(&output, &Job::default())?;
+                assert_eq!(opened.format(), format);
+                assert_eq!(preview(&opened, 0, "", &Job::default())?.text, text);
+                if format.supports_password() {
+                    let encrypted = temp
+                        .path()
+                        .join(format!("encrypted-{compression:?}.{}", format.extension()));
+                    let options = CreateOptions {
+                        password: "roundtrip",
+                        encrypt_names: format == Format::SevenZip,
+                        ..options
+                    };
+                    let result = create_with_options(
+                        std::slice::from_ref(&file),
+                        &encrypted,
+                        &options,
+                        &Job::default(),
+                    );
+                    if format == Format::SevenZip && compression == Compression::Brotli {
+                        assert!(result.is_err() && !encrypted.exists());
+                        continue;
+                    }
+                    result.with_context(|| format!("encrypt {format:?} {compression:?}"))?;
+                    let opened = list_with_password(&encrypted, options.password, &Job::default())?;
+                    assert_eq!(
+                        preview(&opened, 0, options.password, &Job::default())?.text,
+                        text
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn encrypted_store_keeps_directory_visible_but_requires_password_for_data() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let folder = temp.path().join("docs");
+        fs::create_dir(&folder)?;
+        fs::write(folder.join("a.txt"), "hello")?;
+        fs::write(folder.join("b.txt"), "world")?;
+        fs::write(folder.join("empty"), [])?;
+        for ext in ["zip", "7z"] {
+            let dest = temp.path().join(format!("stored.{ext}"));
+            let options = CreateOptions {
+                compression: Compression::Store,
+                password: "测试123",
+                ..Default::default()
+            };
+            create_with_options(
+                std::slice::from_ref(&folder),
+                &dest,
+                &options,
+                &Job::default(),
+            )?;
+            let archive = list(&dest, &Job::default())?;
+            assert_eq!(archive.entries.len(), 4);
+            assert!(test(&archive, "", &Job::default()).is_err());
+            assert!(test(&archive, "wrong", &Job::default()).is_err());
+            let output = temp.path().join(ext);
+            extract(&archive, &[], &output, options.password, &Job::default())?;
+            assert_eq!(fs::read(output.join("docs/b.txt"))?, b"world");
+            assert_eq!(fs::metadata(output.join("docs/empty"))?.len(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn encrypted_volumes_require_password_and_all_parts() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let file = temp.path().join("test.txt");
+        let text = "Bosun 压缩测试\n".repeat(128);
+        fs::write(&file, &text)?;
+        for ext in ["zip", "7z"] {
+            let dest = temp.path().join(format!("encrypted.{ext}"));
+            let opts = CreateOptions {
+                password: "测试-123",
+                encrypt_names: ext == "7z",
+                volume_bytes: Some(64),
+                level: 1,
+                ..Default::default()
+            };
+            let create =
+                || create_with_options(std::slice::from_ref(&file), &dest, &opts, &Job::default());
+            create()?;
+            let first = first_volume(&dest);
+            let second = dest.with_extension(format!("{ext}.002"));
+            let original = fs::read(&first)?;
+            assert!(create().is_err());
+            assert_eq!(original, fs::read(&first)?);
+            if opts.encrypt_names {
+                assert!(list(&first, &Job::default()).is_err());
+            }
+            let archive = list_with_password(&second, opts.password, &Job::default())?;
+            assert!(archive.entries[0].encrypted && !archive.can_edit());
+            let output = temp.path().join(ext);
+            assert!(extract(&archive, &[0], &output, "wrong", &Job::default()).is_err());
+            assert!(!output.exists());
+            assert_eq!(
+                preview(&archive, 0, opts.password, &Job::default())?.text,
+                text
+            );
+            fs::remove_file(second)?;
+            assert!(format!(
+                "{:#}",
+                list_with_password(&first, opts.password, &Job::default()).unwrap_err()
+            )
+            .contains("第 2 卷"));
+        }
+        Ok(())
+    }
 
     #[test]
     fn seven_zip_roundtrip_handles_directories_and_empty_files() -> Result<()> {

@@ -5033,7 +5033,10 @@ fn render_virtual_pane(
         })
             .unwrap_or_else(|| div().p(px(16.)).child("比较页面已关闭。").into_any_element())
     } else if let Ok(Location::Archive(id)) = Location::parse(location) {
-        root.archive_pages.get(&id).map(|page| page.clone().into_any_element())
+        root.archive_pages.get(&id).map(|page| {
+            crate::archive::Page::resize(page, rect.width, cx);
+            page.clone().into_any_element()
+        })
             .unwrap_or_else(|| div().p(px(16.)).child("请从「快速访问 → 工具」重新打开压缩工具。").into_any_element())
     } else if location.starts_with("preview:") || location.starts_with("git-diff:") {
         if let Some(text) = root.viewer_initial_text(pid, location) {
