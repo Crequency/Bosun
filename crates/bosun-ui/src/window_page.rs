@@ -422,6 +422,7 @@ fn editor(name: &str, draft: WorkspaceAppearance, cx: &mut Context<RootView>) ->
             (WorkspaceMaterial::Inherit, "跟随全局设置"),
             (WorkspaceMaterial::Mica, "云母"),
             (WorkspaceMaterial::Acrylic, "亚克力"),
+            (WorkspaceMaterial::Glow, "柔光（自绘）"),
             (WorkspaceMaterial::Solid, "纯色"),
         ],
         |appearance, choice| appearance.material = choice,

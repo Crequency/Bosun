@@ -279,6 +279,60 @@ fn material_overlay(
     }
 }
 
+// 纹理按主题复用。光晕覆盖整个窗口，圆角则交给 GPU 在目标分辨率下采样，
+// 避免尺寸或 DPI 改变时拉伸已经栅格化的圆弧。
+fn glow_texture(dark: bool) -> std::sync::Arc<gpui::RenderImage> {
+    use std::sync::{Arc, OnceLock};
+    static DARK_MAP: OnceLock<Arc<gpui::RenderImage>> = OnceLock::new();
+    static LIGHT_MAP: OnceLock<Arc<gpui::RenderImage>> = OnceLock::new();
+    let cache = if dark { &DARK_MAP } else { &LIGHT_MAP };
+    cache.get_or_init(|| {
+        let (base, lights) = if dark {
+            ([30., 31., 36.], [[7., 19., 26.], [23., 14., 29.], [5., 13., 21.], [16., 9., 8.]])
+        } else {
+            ([246., 247., 250.], [[-26., -9., 2.], [-9., -18., 4.], [-17., -6., 3.], [7., -6., -11.]])
+        };
+        let mut seed = 0x7241_50a3u32;
+        let pixels = image::RgbaImage::from_fn(768, 512, |x, y| {
+            let u = x as f32 / 768.;
+            let v = y as f32 / 512.;
+            let bloom = |x: f32, y: f32| (1. - x*x - y*y).max(0.).powi(3);
+            let weights = [
+                bloom((u - 0.14) / 0.83, (v + 0.06) / 1.14),
+                bloom((u - 0.87) / 0.71, (v - 0.29) / 0.96),
+                bloom((u - 0.56) / 0.73, (v - 1.04) / 0.82),
+                bloom((u + 0.08) / 0.62, (v - 0.97) / 0.82),
+            ];
+            // 各通道共享微小抖动，打散低对比度渐变的色带，不引入彩噪或帧间闪动。
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let grain = (seed >> 24) as f32 / 85. - 1.5;
+            let channel = |i: usize| {
+                let c = (0..4).fold(base[i], |c, j| c + lights[j][i] * weights[j]);
+                (c + grain).round() as u8
+            };
+            image::Rgba([channel(2), channel(1), channel(0), 255])
+        });
+        Arc::new(gpui::RenderImage::new(vec![image::Frame::new(pixels)]))
+    }).clone()
+}
+
+pub(crate) trait MaterialSurface: gpui::Styled + gpui::ParentElement + Sized {
+    fn material_surface(self, material: crate::backdrop::Backdrop, base: Rgba, radius: f32) -> Self {
+        use gpui::Styled;
+        if material != crate::backdrop::Backdrop::Glow {
+            return self.bg(base);
+        }
+        let texture = glow_texture(is_dark());
+        self.relative().child(gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
+            let _ = window.paint_image(bounds, bounds, px(radius).into(), texture, 0, false);
+        }).absolute().inset_0())
+    }
+}
+
+impl<T: gpui::Styled + gpui::ParentElement> MaterialSurface for T {}
+
 pub fn window_background(material: crate::backdrop::Backdrop, settings: &bosun_core::Settings) -> Rgba {
     use crate::backdrop::Backdrop;
     if material == Backdrop::Solid { return rgb(tone(0x191919, 0xf1f3f5)); }

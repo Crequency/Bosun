@@ -26,6 +26,7 @@ use crate::icon_font::icon;
 use crate::root::RootView;
 use crate::status_bar::ToastKind;
 use crate::theme;
+use crate::theme::MaterialSurface;
 
 const HASH_TOTAL: usize = HashAlgorithm::ALL.len();
 const MIB: u64 = 1024 * 1024;
@@ -73,6 +74,7 @@ pub(crate) struct HashController {
     pub(crate) panel_open: bool,
     shift: bool,
     panel_window: Option<AnyWindowHandle>,
+    focus_transfer: Option<(isize, isize)>,
     panel_material: Option<&'static str>,
     pub(crate) anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
     generation: u64,
@@ -93,6 +95,7 @@ impl Default for HashController {
             panel_open: false,
             shift: false,
             panel_window: None,
+            focus_transfer: None,
             panel_material: None,
             anchor: Rc::new(Cell::new(None)),
             generation: 0,
@@ -312,6 +315,7 @@ impl RootView {
             "panelOpen": self.hash.panel_open,
             "shift": self.hash.shift,
             "panelMaterial": self.hash.panel_material,
+            "panelActive": self.hash_panel_is_active(),
             "concurrency": self.hash.concurrency,
             "autoLimitMb": self.hash.auto_limit_mb,
             "anchor": self.hash.anchor.get().map(|bounds| serde_json::json!({
@@ -417,7 +421,9 @@ impl RootView {
 
     pub(crate) fn open_hash_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(handle) = self.hash.panel_window {
-            let _ = handle.update(cx, |_, window, _| window.activate_window());
+            if self.hash.focus_transfer.is_some() {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+            }
             return;
         }
         let Some(anchor) = self.hash.anchor.get() else {
@@ -448,7 +454,7 @@ impl RootView {
                 y = y.clamp(top, bottom);
             }
         }
-        let material_enabled = self.settings().bool_value("appearance.mica");
+        let plan = crate::backdrop::PopupPlan::new(self.backdrop, self.settings());
         let popup_x = x;
         let popup_y = y;
         let root = cx.weak_entity();
@@ -475,10 +481,10 @@ impl RootView {
         cx.spawn(async move |this, cx| match task.await {
             Ok(handle) => {
                 let dark = theme::is_dark();
-                let material = handle
+                let (material, focus_transfer) = handle
                     .update(cx, |view, window, cx| {
                         let hwnd = bosun_win::host_window::hwnd_of(window).unwrap_or(0);
-                        let mut material = "solid";
+                        let mut focus_transfer = None;
                         if hwnd != 0 {
                             let scale = window.scale_factor();
                             let physical = |value: f32| (value * scale).round() as i32;
@@ -490,22 +496,32 @@ impl RootView {
                                 physical(PANEL_H),
                             )
                             .is_ok();
-                            bosun_win::mica::set_border_none(hwnd);
-                            let use_mica = material_enabled
-                                && bosun_win::mica::popup_materials_enabled()
-                                && prepared;
-                            let actual = if use_mica {
-                                bosun_win::mica::set_dark(hwnd, dark);
-                                Backdrop::Mica.apply(window, hwnd)
+                            let (actual, layer) = if prepared {
+                                plan.apply(window, hwnd, owner_hwnd, dark)
                             } else {
-                                Backdrop::Solid.apply(window, hwnd)
+                                (Backdrop::Solid.apply_popup(window, hwnd), None)
                             };
-                            // 与右键菜单完全一致：非激活弹窗，主窗口不失去 Mica。
-                            bosun_win::host_window::attach_popup(hwnd, owner_hwnd, false);
-                            view.set_material(actual == Backdrop::Mica);
-                            // 去掉 GPUI PopUp 自带的非客户区描边；上面那条 1px
-                            // 亮线是窗口边缘，不是材质层。
-                            let _ = bosun_win::host_window::PopupFrame::remove(hwnd, scale);
+                            let activate = plan.focus && matches!(actual, Backdrop::Mica | Backdrop::Acrylic);
+                            bosun_win::host_window::attach_popup(hwnd, owner_hwnd, activate);
+                            view.material = actual;
+                            view.native_mica = layer;
+                            if activate {
+                                focus_transfer = Some((owner_hwnd, hwnd));
+                                let focus = cx.focus_handle();
+                                window.focus(&focus, cx);
+                                view.focus = Some(focus);
+                                let mut was_active = false;
+                                cx.observe_window_activation(window, move |panel, window, cx| {
+                                    let active = window.is_window_active();
+                                    if was_active && !active {
+                                        panel.dismiss(window, cx);
+                                    }
+                                    was_active = active;
+                                }).detach();
+                            } else {
+                                // 去框会安装禁止激活的子类过程，焦点模式保留系统窗框。
+                                let _ = bosun_win::host_window::PopupFrame::remove(hwnd, scale);
+                            }
                             // 去框会改变客户区尺寸，重新按目标内容区落一次，避免面板被撑大。
                             let _ = bosun_win::host_window::prepare_popup(
                                 hwnd,
@@ -514,28 +530,21 @@ impl RootView {
                                 physical(PANEL_W),
                                 physical(PANEL_H),
                             );
-                            if actual == Backdrop::Mica {
-                                if let Ok(mica) = bosun_win::mica::PopupMica::new(owner_hwnd, dark) {
-                                    window.set_background_appearance(
-                                        WindowBackgroundAppearance::Transparent,
-                                    );
-                                    bosun_win::mica::clear_accent(hwnd);
-                                    bosun_win::mica::reset(hwnd);
-                                    view.set_native_mica(mica);
-                                }
-                            }
                             // 右键菜单是在窗口句柄创建、外框处理之后再 position_popup；
                             // 提前 position 会留下材质层和内容层对不齐的尺寸。
                             view.position(window, cx);
-                            material = actual.name();
                         }
-                        material
+                        (view.material.name(), focus_transfer)
                     })
-                    .unwrap_or("solid");
+                    .unwrap_or(("solid", None));
                 let _ = this.update(cx, |root, cx| {
                     root.hash.panel_window = Some(handle.into());
+                    root.hash.focus_transfer = focus_transfer;
                     root.hash.panel_material = Some(material);
                     root.hash.panel_open = true;
+                    if let Some((owner, popup)) = focus_transfer {
+                        bosun_win::host_window::transfer_focus(owner, popup);
+                    }
                     cx.notify();
                 });
             }
@@ -557,7 +566,14 @@ impl RootView {
             .flatten()
     }
 
+    pub(crate) fn hash_panel_is_active(&self) -> bool {
+        self.hash.focus_transfer.is_some_and(|(_, popup)| bosun_win::host_window::is_active(popup))
+    }
+
     pub(crate) fn close_hash_panel(&mut self, cx: &mut Context<Self>) {
+        if let Some((owner, popup)) = self.hash.focus_transfer.take() {
+            bosun_win::host_window::transfer_focus(popup, owner);
+        }
         if let Some(handle) = self.hash.panel_window.take() {
             let _ = handle.update(cx, |_, window, _| {
                 window.remove_window();
@@ -693,7 +709,8 @@ impl RootView {
 pub(crate) struct HashPanelView {
     root: WeakEntity<RootView>,
     native_mica: Option<bosun_win::mica::PopupMica>,
-    material: bool,
+    material: Backdrop,
+    focus: Option<gpui::FocusHandle>,
     _observation: Option<Subscription>,
 }
 
@@ -709,17 +726,22 @@ impl HashPanelView {
         Self {
             root,
             native_mica: None,
-            material: false,
+            material: Backdrop::Solid,
+            focus: None,
             _observation: observation,
         }
     }
 
-    pub(crate) fn set_material(&mut self, material: bool) {
-        self.material = material;
-    }
-
-    pub(crate) fn set_native_mica(&mut self, mica: bosun_win::mica::PopupMica) {
-        self.native_mica = Some(mica);
+    fn dismiss(&self, window: &Window, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        let handle = window.window_handle();
+        cx.defer(move |app| {
+            let _ = root.update(app, |root, cx| {
+                if root.hash.panel_window == Some(handle) {
+                    root.close_hash_panel(cx);
+                }
+            });
+        });
     }
 
     pub(crate) fn position(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -770,11 +792,7 @@ impl Render for HashPanelView {
             .iter()
             .map(|algorithm| (*algorithm, view.hash.result(*algorithm).cloned()))
             .collect::<Vec<_>>();
-        let background = if self.material {
-            theme::popup_background(Backdrop::Mica, view.settings())
-        } else {
-            theme::settings_card()
-        };
+        let background = theme::popup_background(self.material, view.settings());
         let mut rows = Vec::with_capacity(HASH_TOTAL);
         for (algorithm, result) in results {
             let value = match &result {
@@ -862,7 +880,18 @@ impl Render for HashPanelView {
             .id("hash-panel")
             .size_full()
             .rounded(px(9.))
-            .bg(background)
+            .material_surface(self.material, background, 9.)
+            .when_some(self.focus.as_ref(), |panel, focus| {
+                panel.track_focus(focus)
+                    .on_key_down(cx.listener(|panel, event: &gpui::KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" {
+                            panel.dismiss(window, cx);
+                        }
+                    }))
+                    .on_modifiers_changed(cx.listener(|panel, event: &gpui::ModifiersChangedEvent, _, cx| {
+                        let _ = panel.root.update(cx, |root, cx| root.update_hash_shift(event.modifiers.shift, cx));
+                    }))
+            })
             .p(px(12.))
             .flex()
             .flex_col()

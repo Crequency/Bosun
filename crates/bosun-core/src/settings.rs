@@ -339,10 +339,10 @@ pub const SETTING_DEFS: [SettingDef; 59] = [
         key: "appearance.backdrop",
         page: SettingPage::Appearance,
         label: "背景材质",
-        hint: "云母由 Windows 合成，不支持时使用纯色。亚克力模糊窗口背后的内容。",
+        hint: "云母和亚克力由 Windows 合成。柔光由 Bosun 自绘，系统材质不可用时也会自动使用。",
         kind: SettingKind::Choice {
-            options: &["acrylic", "mica"],
-            labels: &["亚克力", "云母 (Mica)"],
+            options: &["acrylic", "mica", "glow"],
+            labels: &["亚克力", "云母 (Mica)", "柔光（自绘）"],
         },
         applied: true,
         risk_when_off: "",
@@ -350,11 +350,11 @@ pub const SETTING_DEFS: [SettingDef; 59] = [
     SettingDef {
         key: MICA_MENU_FOCUS,
         page: SettingPage::Appearance,
-        label: "右键菜单的云母效果",
-        hint: "默认保留主窗口焦点，并在系统支持时让两个窗口同时显示云母。优先菜单时，打开菜单会临时转移焦点。",
+        label: "浮窗材质",
+        hint: "适用于右键菜单和哈希值浮窗。相反材质会互换云母与亚克力；焦点模式会临时激活浮窗。柔光始终跟随主窗口。",
         kind: SettingKind::Choice {
-            options: &["window", "menu"],
-            labels: &["优先主窗口", "优先右键菜单"],
+            options: &["window", "opposite", "menu", "off"],
+            labels: &["同时启用材质", "使用相反材质", "焦点启用材质", "不使用材质"],
         },
         applied: true,
         risk_when_off: "",
@@ -362,7 +362,7 @@ pub const SETTING_DEFS: [SettingDef; 59] = [
     SettingDef {
         key: MICA_MENU_SHADOW,
         page: SettingPage::Appearance,
-        label: "云母右键菜单使用系统阴影",
+        label: "右键菜单使用系统阴影",
         hint: "关闭时使用较柔和的 Bosun 阴影，开启时使用 Windows 系统阴影。",
         kind: SettingKind::Bool,
         applied: true,

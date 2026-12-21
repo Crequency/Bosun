@@ -33,6 +33,7 @@ use crate::shell::{self, SidebarSide};
 use crate::window_page::{self, WindowPage};
 use crate::workspaces::{self, Workspace, WorkspaceAppearance, WorkspaceTheme, Workspaces};
 use crate::{status_bar, theme, titlebar};
+use crate::theme::MaterialSurface;
 
 /// 面板可见时"无活动"的销毁阈值（需求：5 分钟）。
 const PREVIEW_VISIBLE_IDLE: Duration = Duration::from_secs(300);
@@ -996,16 +997,12 @@ impl RootView {
                 let acrylic = handle.update(cx, |view, window, cx| {
                     let hwnd = bosun_win::host_window::hwnd_of(window).unwrap_or(0);
                     let mut acrylic = false;
-                    if material_enabled && hwnd != 0 && bosun_win::mica::popup_materials_enabled() {
-                        window.set_background_appearance(gpui::WindowBackgroundAppearance::Transparent);
+                    if hwnd != 0 {
                         bosun_win::mica::set_dark(hwnd, dark);
-                        bosun_win::mica::set_popup_system_corners(hwnd, true);
-                        acrylic = bosun_win::mica::enable_popup_blur(hwnd);
-                        if !acrylic {
-                            window.set_background_appearance(gpui::WindowBackgroundAppearance::Opaque);
-                        }
-                    } else if hwnd != 0 {
-                        bosun_win::mica::set_dark(hwnd, dark);
+                        crate::backdrop::Backdrop::Solid.apply_popup(window, hwnd);
+                        acrylic = material_enabled && bosun_win::mica::popup_materials_enabled()
+                            && bosun_win::mica::supports_transparent_content(hwnd)
+                            && bosun_win::mica::enable_popup_blur(hwnd);
                     }
                     view.set_acrylic(acrylic);
                     if hwnd != 0 {
@@ -3756,6 +3753,12 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
         let applied = self.settings.set_clamped(key, value)?;
+        if matches!(key, "appearance.mica" | "appearance.backdrop" | bosun_core::settings::MICA_MENU_FOCUS) {
+            self.dismiss_file_menu(cx);
+            if self.hash.panel_open {
+                self.close_hash_panel(cx);
+            }
+        }
         match key {
             "appearance.theme" => {
                 theme::set_dark(theme::resolve_dark(self.theme_override(), cx.window_appearance()));
@@ -6138,7 +6141,7 @@ impl Render for RootView {
                         root.dismiss_file_menu(cx);
                         root.dismiss_crumb_menu(cx);
                     }
-                    if root.hash.panel_open {
+                    if root.hash.panel_open && !root.hash_panel_is_active() {
                         root.close_hash_panel(cx);
                     }
                 }
@@ -6324,7 +6327,7 @@ impl Render for RootView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme::window_background(self.backdrop, &self.settings))
+            .material_surface(self.backdrop, theme::window_background(self.backdrop, &self.settings), 0.)
             .on_drag_move::<gpui::ExternalPaths>(cx.listener(|root, event, _, cx| root.move_file_drag(event, cx)))
             .on_file_drop_exit(cx.listener(|root, _, _, cx| {
                 root.clear_file_drag_hover(cx);

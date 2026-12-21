@@ -16,6 +16,8 @@ use bosun_core::settings::{
 };
 
 use crate::backdrop::Backdrop;
+use crate::theme::MaterialSurface;
+use gpui::prelude::FluentBuilder;
 use crate::file_panel::address_bar::Editor;
 use crate::root::RootView;
 use crate::{icon_font, theme};
@@ -53,7 +55,7 @@ impl Section {
 
     fn hint(self) -> &'static str {
         match self {
-            Self::Backdrop => "云母、亚克力的强度与面板不透明度",
+            Self::Backdrop => "窗口背景、浮窗材质与面板不透明度",
             Self::Layout => "当前窗格、缩放和按文件夹记忆",
             Self::Wheel => "单格位移、自适应速度和动画时长",
             Self::Scrollbar => "静置透明度和淡出延迟",
@@ -548,7 +550,7 @@ impl Render for ChoicePopup {
         if !self.backdrop.is_some_and(|(old, _, old_dark)| old == source && old_dark == dark) {
             if let Some(hwnd) = bosun_win::host_window::hwnd_of(window) {
                 bosun_win::mica::set_dark(hwnd, dark);
-                self.backdrop = Some((source, source.apply(window, hwnd), dark));
+                self.backdrop = Some((source, source.apply_popup(window, hwnd), dark));
             }
         }
         let actual = self.backdrop.map_or(Backdrop::Solid, |(_, actual, _)| actual);
@@ -561,10 +563,11 @@ impl Render for ChoicePopup {
         let SettingKind::Choice { options, labels } = self.def.kind else { unreachable!() };
         div().id("settings-choice-popup")
             .size_full().flex().flex_col().p(px(4.))
-            .rounded(px(7.)).border_1().border_color(theme::settings_panel_border())
+            .rounded(px(9.))
+            .when(actual != Backdrop::Glow, |menu| menu.border_1().border_color(theme::settings_panel_border()))
             .font_family("Segoe UI")
             .track_focus(&self.focus)
-            .bg(background)
+            .material_surface(actual, background, 9.)
             .on_key_down(cx.listener(move |menu, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
                     "escape" => menu.dismiss(None, window, cx),
@@ -922,13 +925,15 @@ impl Render for SettingsWindow {
             self.slider_drag = None;
         }
 
+        let show_shadow = matches!(backdrop, Backdrop::Mica | Backdrop::Acrylic)
+            && matches!(settings.text_value(MICA_MENU_FOCUS).as_str(), "window" | "opposite");
+        let glow = Backdrop::requested(&settings) == Backdrop::Glow;
         let mut rows: Vec<AnyElement> = definitions_of(page)
             .filter(|def| def.applied && Section::for_key(def.key) == section)
             .filter(|def| profile.contains(def.key) || !is_backdrop_parameter(def.key))
             .filter(|def| match def.key {
-                MICA_MENU_FOCUS => Backdrop::requested(&settings) == Backdrop::Mica,
-                MICA_MENU_SHADOW => Backdrop::requested(&settings) == Backdrop::Mica
-                    && settings.text_value(MICA_MENU_FOCUS) == "window",
+                MICA_MENU_SHADOW => show_shadow,
+                key if is_backdrop_parameter(key) => !glow,
                 _ => true,
             })
             .map(|def| {
@@ -938,9 +943,9 @@ impl Render for SettingsWindow {
                 setting_card(def, &settings, open_dropdown, strength, editor, cx)
             })
             .collect();
-        if section == Some(Section::Backdrop) {
+        if section == Some(Section::Backdrop) && !glow {
             let current = if dark { "当前（深色）" } else { "当前（浅色）" };
-            rows.insert(2, div()
+            rows.insert(if show_shadow { 4 } else { 3 }, div()
                 .id("backdrop-parameter-theme")
                 .flex().items_center().justify_between().flex_wrap().gap_2()
                 .p(px(14.)).rounded(px(8.)).border_1().border_color(theme::settings_card_border())
@@ -1083,7 +1088,7 @@ impl Render for SettingsWindow {
             .relative()
             .flex()
             .font_family("Segoe UI")
-            .bg(theme::settings_background(actual, &settings))
+            .material_surface(actual, theme::settings_background(actual, &settings), 0.)
             .track_focus(&focus)
             .on_mouse_move(cx.listener(|root, event: &gpui::MouseMoveEvent, _, cx| {
                 if event.pressed_button == Some(MouseButton::Left) {

@@ -1,6 +1,8 @@
 //! 先显示常用命令，再异步补入 Windows Shell 菜单项。
 use super::{MenuRequest, MenuTarget, RootView};
-use bosun_core::settings::{BACKGROUND_MENU_PINS, DRIVE_MENU_PINS, ITEM_MENU_PINS, MICA_MENU_FOCUS, MICA_MENU_SHADOW, THIS_PC_MENU_PINS};
+use bosun_core::settings::{BACKGROUND_MENU_PINS, DRIVE_MENU_PINS, ITEM_MENU_PINS, MICA_MENU_SHADOW, THIS_PC_MENU_PINS};
+use crate::backdrop::PopupPlan;
+use crate::theme::MaterialSurface;
 use bosun_core::Settings;
 use bosun_win::context_menu::{CMD_FIRST, CMD_LAST, MenuItem, MenuSource, MenuWorker, shell_text};
 use bosun_win::drives::{DriveInfo, DriveKind, DriveState};
@@ -478,10 +480,11 @@ impl RootView {
         }).ok().flatten()
     }
 
-    pub fn file_menu_mica_state(&self, cx: &mut Context<Self>) -> Option<&'static str> {
+    pub fn file_menu_material_state(&self, cx: &mut Context<Self>) -> Option<(&'static str, Option<&'static str>)> {
         cx.update_window(self.file_menu_window_handle()?, |view, _, app| {
             let popup = view.downcast::<FileMenuPopup>().ok()?;
-            popup.read(app).native_mica.as_ref()?.state()
+            let popup = popup.read(app);
+            Some((popup.backdrop?.1.name(), popup.native_mica.as_ref().and_then(|layer| layer.state())))
         }).ok().flatten()
     }
 
@@ -535,9 +538,7 @@ impl RootView {
     }
 
     pub(crate) fn sync_file_menu_popup(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let source = self.backdrop;
-        let prefer_menu = source == Backdrop::Mica
-            && self.settings().text_value(MICA_MENU_FOCUS) == "menu";
+        let source = PopupPlan::new(self.backdrop, self.settings());
         let show_shadow = self.settings().bool_value(MICA_MENU_SHADOW);
         let Some(menu) = self.file_menu.as_mut().filter(|menu| !menu.popup_started) else { return };
         let owner_hwnd = bosun_win::host_window::hwnd_of(window);
@@ -589,22 +590,13 @@ impl RootView {
                     popup, physical(bounds.origin.x), physical(bounds.origin.y),
                     physical(bounds.size.width), physical(bounds.size.height),
                 );
-                bosun_win::mica::set_dark(popup, dark);
-                let actual = FileMenuPopup::apply_backdrop(window, popup, source);
+                let (actual, layer) = source.apply(window, popup, owner, dark);
+                native_mica = layer;
                 backdrop = Some((source, actual, dark));
-                let activate = prefer_menu && actual == Backdrop::Mica;
+                let activate = source.focus && matches!(actual, Backdrop::Mica | Backdrop::Acrylic);
                 host_window::attach_popup(popup, owner, activate);
-                if !prefer_menu && actual == Backdrop::Mica {
-                    if let Ok(mica) = bosun_win::mica::PopupMica::new(owner, dark) {
-                        // The system material is drawn by the window below the menu.
-                        window.set_background_appearance(gpui::WindowBackgroundAppearance::Transparent);
-                        bosun_win::mica::clear_accent(popup);
-                        bosun_win::mica::reset(popup);
-                        if !show_shadow {
-                            removed_frame = host_window::PopupFrame::remove(popup, scale).ok();
-                        }
-                        native_mica = Some(mica);
-                    }
+                if native_mica.is_some() && !show_shadow {
+                    removed_frame = host_window::PopupFrame::remove(popup, scale).ok();
                 }
                 activate.then_some((owner, popup))
             });
@@ -648,6 +640,7 @@ impl RootView {
                 }
                 FileMenuPopup {
                     root: root.downgrade(),
+                    owner_hwnd,
                     owner,
                     popup_id,
                     placement,
@@ -1763,7 +1756,8 @@ struct FileMenuPopup {
     focus: Option<FocusHandle>,
     native_mica: Option<bosun_win::mica::PopupMica>,
     removed_frame: Option<host_window::PopupFrame>,
-    backdrop: Option<(Backdrop, Backdrop, bool)>,
+    owner_hwnd: Option<isize>,
+    backdrop: Option<(PopupPlan, Backdrop, bool)>,
 }
 
 impl FileMenuPopup {
@@ -1844,26 +1838,6 @@ impl FileMenuPopup {
         defer_menu_owner(self.root.clone(), self.owner, self.popup_id, cx, action);
     }
 
-    fn apply_backdrop(window: &Window, hwnd: isize, source: Backdrop) -> Backdrop {
-        use bosun_win::mica;
-        use gpui::WindowBackgroundAppearance as Background;
-
-        if !mica::popup_materials_enabled() {
-            return Backdrop::Solid.apply(window, hwnd);
-        }
-        if source != Backdrop::Acrylic {
-            return source.apply(window, hwnd);
-        }
-        Backdrop::Solid.apply(window, hwnd);
-        if mica::supports_transparent_content(hwnd) {
-            window.set_background_appearance(Background::Transparent);
-            if mica::enable_popup_blur(hwnd) {
-                return Backdrop::Acrylic;
-            }
-        }
-        Backdrop::Solid.apply(window, hwnd)
-    }
-
 }
 
 impl Render for FileMenuPopup {
@@ -1878,23 +1852,14 @@ impl Render for FileMenuPopup {
             return div().into_any_element();
         };
         let mut layout = self.placement.layout(menu, Some(menu.opens_above));
-        let source = view.backdrop;
+        let source = PopupPlan::new(view.backdrop, view.settings());
         let dark = theme::is_dark();
         let mut replaced = false;
         if !self.backdrop.is_some_and(|(old, _, old_dark)| old == source && old_dark == dark) {
-            if let Some(hwnd) = bosun_win::host_window::hwnd_of(window) {
-                bosun_win::mica::set_dark(hwnd, dark);
-                let next = self.native_mica.as_ref()
-                    .filter(|_| source == Backdrop::Mica && bosun_win::mica::popup_materials_enabled())
-                    .and_then(|mica| mica.for_theme(dark).ok());
-                let actual = if let Some(mica) = next {
-                    self.native_mica = Some(mica);
-                    replaced = true;
-                    Backdrop::Mica
-                } else {
-                    self.native_mica = None;
-                    Self::apply_backdrop(window, hwnd, source)
-                };
+            if let Some((hwnd, owner)) = host_window::hwnd_of(window).zip(self.owner_hwnd) {
+                let (actual, layer) = source.apply(window, hwnd, owner, dark);
+                replaced = layer.is_some();
+                self.native_mica = layer;
                 self.backdrop = Some((source, actual, dark));
             }
         }
@@ -2343,11 +2308,11 @@ fn render(
         .relative()
         .rounded(px(FILE_MENU_CORNER_RADIUS))
         .when_else(
-            material == Backdrop::Mica,
+            matches!(material, Backdrop::Mica | Backdrop::Glow),
             |menu| menu.p(px(7.)),
             |menu| menu.p(px(6.)).border_1().border_color(theme::settings_panel_border()),
         )
-        .bg(background)
+        .material_surface(material, background, FILE_MENU_CORNER_RADIUS)
         .flex()
         .flex_col()
         .font_family("Segoe UI")

@@ -112,6 +112,7 @@ impl WorkspaceTheme {
 pub(crate) enum WorkspaceMaterial {
     Mica,
     Acrylic,
+    Glow,
     Solid,
     #[default]
     #[serde(other)]
@@ -125,6 +126,7 @@ impl WorkspaceMaterial {
             Self::Inherit => Backdrop::requested(settings),
             Self::Mica => Backdrop::Mica,
             Self::Acrylic => Backdrop::Acrylic,
+            Self::Glow => Backdrop::Glow,
             Self::Solid => Backdrop::Solid,
         }
     }

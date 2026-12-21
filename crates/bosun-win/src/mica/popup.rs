@@ -185,7 +185,6 @@ impl Drop for BackdropWindow {
 /// The popup's bottom composition target belongs to GPUI. Give the system
 /// controller its own transparent, noninteractive HWND immediately below it.
 pub struct PopupMica {
-    owner: isize,
     controller: IClosable,
     policy: ISystemBackdropControllerWithTargets,
     // Keep the target and compositor alive until after Close().
@@ -197,7 +196,7 @@ pub struct PopupMica {
 }
 
 impl PopupMica {
-    pub fn new(owner: isize, dark: bool) -> windows::core::Result<Self> {
+    pub fn new(owner: isize, dark: bool, acrylic: bool) -> windows::core::Result<Self> {
         ensure_runtime()?;
         ensure_dispatcher()?;
         unsafe {
@@ -232,9 +231,11 @@ impl PopupMica {
             target.SetRoot(&root)?;
             let composition_target = target.cast::<ICompositionTarget>()?;
 
-            let instance = RoActivateInstance(&HSTRING::from(
-                "Microsoft.UI.Composition.SystemBackdrops.MicaController",
-            ))?;
+            let instance = RoActivateInstance(&HSTRING::from(if acrylic {
+                "Microsoft.UI.Composition.SystemBackdrops.DesktopAcrylicController"
+            } else {
+                "Microsoft.UI.Composition.SystemBackdrops.MicaController"
+            }))?;
             let controller = instance.cast::<ISystemBackdropController>()?;
             let with_targets = instance.cast::<ISystemBackdropControllerWithTargets>()?;
             let configuration = RoActivateInstance(&HSTRING::from(
@@ -253,7 +254,6 @@ impl PopupMica {
                 return Err(Error::from_hresult(windows::Win32::Foundation::E_NOTIMPL));
             }
             let mica = Self {
-                owner,
                 controller: instance.cast()?,
                 policy: with_targets,
                 target,
@@ -268,12 +268,6 @@ impl PopupMica {
             (mica.policy.vtable().set_configuration)(mica.policy.as_raw(), config.as_raw()).ok()?;
             Ok(mica)
         }
-    }
-
-    pub fn for_theme(&self, dark: bool) -> windows::core::Result<Self> {
-        // 已绑定的控制器切主题时会异步在裁切层下方换刷。直接创建新主题的
-        // 隐藏目标，待画刷和裁切就绪后再与菜单一起显示。
-        Self::new(self.owner, dark)
     }
 
     pub fn state(&self) -> Option<&'static str> {

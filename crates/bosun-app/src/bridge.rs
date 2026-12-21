@@ -172,6 +172,7 @@ pub enum UiCommand {
         path: PathBuf,
         alpha: bool,
         settings_window: bool,
+        dropdown: bool,
         file_menu: bool,
         menu_material: bool,
         env_confirm: bool,
@@ -533,6 +534,8 @@ pub enum Request {
         alpha: bool,
         #[serde(default, rename = "settingsWindow")]
         settings_window: bool,
+        #[serde(default)]
+        dropdown: bool,
         #[serde(default, rename = "fileMenu")]
         file_menu: bool,
         #[serde(default, rename = "menuMaterial")]
@@ -1125,7 +1128,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 commands,
             )
         }
-        Request::Shot { path, alpha, settings_window, file_menu, menu_material, env_confirm, hash_panel } => {
+        Request::Shot { path, alpha, settings_window, dropdown, file_menu, menu_material, env_confirm, hash_panel } => {
             let path = PathBuf::from(path);
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -1135,6 +1138,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                     path,
                     alpha,
                     settings_window,
+                    dropdown,
                     file_menu,
                     menu_material,
                     env_confirm,
@@ -2067,7 +2071,9 @@ pub async fn pump(
                 shell["envConfirm"] = root.env_confirm_probe();
                 shell["hash"] = root.hash_probe();
                     if let Some(menu) = shell["fileMenu"].as_object_mut() {
-                        menu.insert("nativeMicaState".into(), json!(root.file_menu_mica_state(cx)));
+                        let state = root.file_menu_material_state(cx);
+                        menu.insert("material".into(), json!(state.map(|s| s.0)));
+                        menu.insert("nativeMicaState".into(), json!(state.and_then(|s| s.1)));
                     }
                     shell
                 }) {
@@ -2099,6 +2105,7 @@ pub async fn pump(
                 path,
                 alpha,
                 settings_window,
+                dropdown,
                 file_menu,
                 menu_material,
                 env_confirm,
@@ -2129,7 +2136,14 @@ pub async fn pump(
                     let _ = respond.send(reply);
                     continue;
                 }
-                let target = if file_menu {
+                let target = if dropdown {
+                    probe_window(cx, window, true).and_then(|settings| {
+                        cx.update_window(settings, |view, _, app| {
+                            view.downcast::<bosun_ui::SettingsWindow>().ok()
+                                .and_then(|ui| ui.read(app).dropdown_window_handle())
+                        }).map_err(|err| err.to_string())?.ok_or_else(|| "下拉菜单未打开".to_string())
+                    })
+                } else if file_menu {
                     probe_file_menu(cx, window)
                 } else {
                     probe_window(cx, window, settings_window)
@@ -3259,8 +3273,8 @@ fn observe_environment(
                 Backdrop::Solid => settings.backdrop_profile(dark),
                 _ => bosun_core::settings::backdrop_profile(requested == Backdrop::Mica, dark),
             };
-            let tint = settings.bool_value(profile.wallpaper_tint);
-            let opacity_offset = settings.int_value(profile.panel_opacity_offset);
+            let tint = requested != Backdrop::Glow && settings.bool_value(profile.wallpaper_tint);
+            let opacity_offset = if requested == Backdrop::Glow { 0 } else { settings.int_value(profile.panel_opacity_offset) };
             let next = (requested, dark, tint, opacity_offset);
             if previous == Some(next) {
                 return;
