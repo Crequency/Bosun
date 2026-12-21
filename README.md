@@ -17,7 +17,7 @@
 
 <p>Bosun 是一个面向 Windows 11 的原生文件管理器。把文件、预览、搜索和 Git 放在可切换的命名工作区里。</p>
 
-<p><a href="https://github.com/Crequency/Bosun/releases/tag/v1.1.5"><strong>下载 Windows · v1.1.5</strong></a> · <a href="docs/getting-started.md">安装与校验</a> · <a href="https://github.com/Crequency/Bosun/issues/new?template=bug_report.yml">问题反馈</a></p>
+<p><a href="https://github.com/Crequency/Bosun/releases/tag/v1.2.0"><strong>下载 Windows · v1.2.0</strong></a> · <a href="docs/getting-started.md">安装与校验</a> · <a href="https://github.com/Crequency/Bosun/issues/new?template=bug_report.yml">问题反馈</a></p>
 
 [![CI](https://github.com/Crequency/Bosun/actions/workflows/ci.yml/badge.svg)](https://github.com/Crequency/Bosun/actions/workflows/ci.yml)
 [![GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
