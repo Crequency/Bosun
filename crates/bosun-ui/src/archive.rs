@@ -9,6 +9,13 @@ use std::{
 };
 
 use bosun_archive::{self as engine, Compression, Edit, Format, Job, Listing, Preview};
+
+mod quick;
+pub(crate) use quick::Quick;
+
+pub(crate) fn recognized(path: &Path) -> bool {
+    Format::from_path(path).is_some() || engine::is_volume(path) || is_pkzip_part(path)
+}
 use bosun_core::{entry::format_size, Location};
 use gpui::{
     div, prelude::*, px, uniform_list, Context, Div, Entity, FocusHandle, IntoElement,
@@ -250,17 +257,35 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(focus) = self.archive_tab(paths, false, cx) {
+            window.focus(&focus, cx);
+        }
+    }
+
+    pub(crate) fn archive_tab(
+        &mut self,
+        paths: Vec<String>,
+        force_create: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<FocusHandle> {
         let id = NEXT_TAB.fetch_add(1, Ordering::Relaxed);
         let paths = paths.into_iter().map(PathBuf::from).collect();
         if let Err(error) = self.open_location_tab(&Location::Archive(id).to_uri(), false, cx) {
             self.show_toast(error, crate::status_bar::ToastKind::Error, cx);
-            return;
+            return None;
         }
-        let page = cx.new(|cx| Page::new(paths, cx));
-        let focus = page.read(cx).archive.focus.clone();
-        window.focus(&focus, cx);
+        let page = cx.new(|cx| Page::new(paths, force_create, cx));
+        let state = page.read(cx);
+        let focus = if state.create {
+            &state.source
+        } else {
+            &state.archive
+        }
+        .focus
+        .clone();
         self.archive_pages.insert(id, page);
         cx.notify();
+        Some(focus)
     }
 }
 
@@ -309,12 +334,8 @@ impl Page {
         })
     }
 
-    fn new(mut paths: Vec<PathBuf>, cx: &mut Context<Self>) -> Self {
-        let open = paths.len() == 1
-            && (Format::from_path(&paths[0]).is_some()
-                || engine::is_volume(&paths[0])
-                || is_pkzip_part(&paths[0]))
-            && !paths[0].is_dir();
+    fn new(mut paths: Vec<PathBuf>, force_create: bool, cx: &mut Context<Self>) -> Self {
+        let open = !force_create && paths.len() == 1 && recognized(&paths[0]) && !paths[0].is_dir();
         let path = if open { paths.pop() } else { None };
         let archive = Field::new(&path.as_deref().map_or_else(String::new, show_path), cx);
         let output = Field::new(
@@ -1114,23 +1135,34 @@ impl Page {
                     .items_center()
                     .gap(px(8.))
                     .when(self.compression.has_level(), |bar| {
-                        bar.child(label("等级")).children(
-                            [
-                                ("level-fast", "快速", 1),
-                                ("level-normal", "标准", 6),
-                                ("level-best", "极限", 9),
-                            ]
-                            .into_iter()
-                            .map(|(id, name, level)| {
-                                segment(id, "", name, self.level == level, idle).on_click(
-                                    cx.listener(move |page, _, _, cx| {
-                                        if page.job.is_none() {
-                                            page.level = level;
-                                            cx.notify();
-                                        }
-                                    }),
-                                )
-                            }),
+                        bar.child(label("等级")).child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.))
+                                .p(px(2.))
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(theme::input_border())
+                                .children(
+                                    [
+                                        ("level-fast", "快速", 1),
+                                        ("level-normal", "标准", 6),
+                                        ("level-best", "极限", 9),
+                                    ]
+                                    .into_iter()
+                                    .map(
+                                        |(id, name, level)| {
+                                            segment(id, "", name, self.level == level, idle)
+                                                .on_click(cx.listener(move |page, _, _, cx| {
+                                                    if page.job.is_none() {
+                                                        page.level = level;
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                        },
+                                    ),
+                                ),
                         )
                     })
                     .child(
@@ -1148,31 +1180,61 @@ impl Page {
                             .child(label("MiB")),
                     )
                     .when(self.format.supports_password(), |bar| {
-                        bar.child(
-                            segment(
-                                "archive-encrypt",
-                                "lock",
-                                "AES-256 加密",
-                                self.encrypt,
-                                idle,
-                            )
-                            .on_click(cx.listener(|page, _, _, cx| {
-                                if page.job.is_some() {
-                                    return;
-                                }
-                                page.encrypt = !page.encrypt;
-                                page.message = None;
-                                if page.encrypt && !page.format.can_encrypt(page.compression) {
-                                    page.compression = page.format.default_method();
-                                    page.message =
-                                        Some(Ok("Brotli 不支持 7z 加密，已切换至 LZMA2。".into()));
-                                }
-                                if !page.encrypt {
-                                    page.new_password.set("", cx);
-                                    page.repeat_password.set("", cx);
-                                }
-                                cx.notify();
-                            })),
+                        bar.child(div().flex_1()).child(
+                            div()
+                                .id("archive-encrypt")
+                                .flex()
+                                .flex_shrink_0()
+                                .h(px(32.))
+                                .items_center()
+                                .gap(px(8.))
+                                .px(px(8.))
+                                .rounded(px(5.))
+                                .when(idle, |d| {
+                                    d.cursor_pointer()
+                                        .hover(|s| s.bg(theme::hover_background()))
+                                })
+                                .when(!idle, |d| d.opacity(0.55))
+                                .child(
+                                    div()
+                                        .size(px(16.))
+                                        .rounded(px(4.))
+                                        .border_1()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .border_color(if self.encrypt {
+                                            theme::accent()
+                                        } else {
+                                            theme::text_secondary()
+                                        })
+                                        .when(self.encrypt, |d| {
+                                            d.bg(theme::accent()).child(icon(
+                                                "check",
+                                                12.,
+                                                theme::on_accent(),
+                                            ))
+                                        }),
+                                )
+                                .child("AES-256 加密")
+                                .on_click(cx.listener(|page, _, _, cx| {
+                                    if page.job.is_some() {
+                                        return;
+                                    }
+                                    page.encrypt = !page.encrypt;
+                                    page.message = None;
+                                    if page.encrypt && !page.format.can_encrypt(page.compression) {
+                                        page.compression = page.format.default_method();
+                                        page.message = Some(Ok(
+                                            "Brotli 不支持 7z 加密，已切换至 LZMA2。".into(),
+                                        ));
+                                    }
+                                    if !page.encrypt {
+                                        page.new_password.set("", cx);
+                                        page.repeat_password.set("", cx);
+                                    }
+                                    cx.notify();
+                                })),
                         )
                     })
                     .when(matches!(self.format, Format::Stream(_)), |bar| {

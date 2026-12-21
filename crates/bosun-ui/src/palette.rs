@@ -551,8 +551,8 @@ pub fn render(root: &mut RootView, window_width: f32, cx: &mut Context<RootView>
                             .and_then(|results| results.hits.get(index));
                         if !current.is_some_and(|hit| hit.path == *path) { return; }
                         palette.selected = index;
-                        if event.click_count() >= 2 || event.modifiers().shift {
-                            root.activate_search_result(path, *folder, event.modifiers().shift, window, cx);
+                        if event.click_count() >= 2 {
+                            root.activate_search_result(path, *folder, false, window, cx);
                         } else {
                             cx.notify();
                         }

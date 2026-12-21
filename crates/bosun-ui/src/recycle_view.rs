@@ -467,7 +467,6 @@ fn render_item(
     selected: bool,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
-    let parsing = item.parsing.clone();
     let mut row = div()
         .id(SharedString::from(format!("recycle-row-{index}")))
         .h(px(RECYCLE_ROW_HEIGHT))
@@ -479,13 +478,9 @@ fn render_item(
         .gap(px(1.0))
         .px(px(8.0))
         .cursor_pointer()
-        .on_click(cx.listener(move |root, event: &ClickEvent, _window, cx| {
-            if event.modifiers().shift && !event.modifiers().control {
-                root.view_item(&parsing, cx);
-            } else {
-                root.recycle.select(index);
-                cx.notify();
-            }
+        .on_click(cx.listener(move |root, _: &ClickEvent, _window, cx| {
+            root.recycle.select(index);
+            cx.notify();
         }));
     row = if selected {
         row.bg(theme::shell_active_background())

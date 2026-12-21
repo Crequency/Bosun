@@ -176,6 +176,10 @@ impl Listing {
         self.joined.as_ref().map(|(_, count)| *count)
     }
 
+    pub fn can_recycle_source(&self) -> bool {
+        self.joined.is_none() && file_stamp(self.path()).is_ok_and(|stamp| stamp == self.stamp)
+    }
+
     pub fn format(&self) -> Format {
         self.format
     }
@@ -531,6 +535,94 @@ pub fn extract(
     job.check()?;
     move_new_directory(staging.path(), &dest).context("无法提交解压结果；目标必须是新目录")?;
     Ok(wanted.len())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Destination {
+    Here,
+    Smart,
+    Separate,
+}
+
+/// Keep an existing sibling intact, including when it is a dangling link.
+pub fn available_path(path: &Path, directory: bool) -> Result<PathBuf> {
+    let name = path.file_name().context("缺少输出名称")?;
+    let mut candidate = path.to_owned();
+    for n in 2..=10002 {
+        match fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+            Err(e) => return Err(e.into()),
+            Ok(_) => {}
+        }
+        let mut next = if directory {
+            name
+        } else {
+            path.file_stem().unwrap_or(name)
+        }
+        .to_owned();
+        next.push(format!(" ({n})"));
+        if !directory {
+            if let Some(extension) = path.extension() {
+                next.push(".");
+                next.push(extension);
+            }
+        }
+        candidate = path.with_file_name(next);
+    }
+    anyhow::bail!("同名项目过多，请选择其他输出位置")
+}
+
+/// Extract into an existing folder without ever following its existing children.
+/// Decode completely before publishing top-level entries, never merge trees.
+pub fn extract_to_folder(
+    list: &Listing,
+    folder: &Path,
+    mode: Destination,
+    password: &str,
+    job: &Job,
+) -> Result<usize> {
+    let folder = fs::canonicalize(folder)?;
+    ensure!(folder.is_dir(), "目标不是目录");
+    ensure!(!list.entries.is_empty(), "压缩包为空");
+    let staging = TempDir::new_in(&folder)?;
+    let tree = staging.path().join("contents");
+    let count = extract(list, &[], &tree, password, job)?;
+    let children = fs::read_dir(&tree)?.collect::<io::Result<Vec<_>>>()?;
+    job.check()?;
+    if mode == Destination::Separate || (mode == Destination::Smart && children.len() > 1) {
+        let archive = if list.joined.is_some() {
+            list.path.with_extension("")
+        } else {
+            list.path.clone()
+        };
+        let stem = Format::stem(&archive);
+        let name = stem
+            .file_name()
+            .and_then(|s| s.to_str())
+            .context("无效的压缩包名称")?;
+        ensure!(safe_components(name)?.len() == 1, "解压目录名无效");
+        move_new_directory(&tree, &available_path(&folder.join(name), true)?)?;
+    } else {
+        let mut published = Vec::new();
+        for child in children {
+            let publish = || -> Result<PathBuf> {
+                let dest =
+                    available_path(&folder.join(child.file_name()), child.file_type()?.is_dir())?;
+                move_new_directory(&child.path(), &dest)?;
+                Ok(dest)
+            };
+            match publish() {
+                Ok(path) => published.push((path, child.path())),
+                Err(error) => {
+                    for (dest, source) in published.into_iter().rev() {
+                        let _ = move_new_directory(&dest, &source);
+                    }
+                    return Err(error.context("无法提交解压结果，已保留原压缩包"));
+                }
+            }
+        }
+    }
+    Ok(count)
 }
 
 pub struct CreateOptions<'a> {
@@ -958,6 +1050,42 @@ pub fn edit(list: &Listing, operation: Edit, job: &Job) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_extract_preserves_siblings_and_groups_multiple_roots() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        fs::write(&a, "original")?;
+        fs::write(&b, "other")?;
+        let job = Job::default();
+        let archive = root.join("one.zip");
+        create(
+            std::slice::from_ref(&a),
+            &archive,
+            Compression::Deflate,
+            &job,
+        )?;
+        fs::write(&a, "keep")?;
+        let one = list(&archive, &job)?;
+        extract_to_folder(&one, root, Destination::Smart, "", &job)?;
+        assert_eq!(fs::read_to_string(&a)?, "keep");
+        assert_eq!(fs::read_to_string(root.join("a (2).txt"))?, "original");
+        extract_to_folder(&one, root, Destination::Separate, "", &job)?;
+        assert_eq!(fs::read_to_string(root.join("one/a.txt"))?, "original");
+        let archive = root.join("many.tar.gz");
+        create(&[a, b], &archive, Compression::Deflate, &job)?;
+        fs::create_dir(root.join("many"))?;
+        let many = list(&archive, &job)?;
+        extract_to_folder(&many, root, Destination::Smart, "", &job)?;
+        assert_eq!(fs::read_to_string(root.join("many (2)/b.txt"))?, "other");
+        assert!(fs::read_dir(root.join("many"))?.next().is_none());
+        assert!(many.can_recycle_source());
+        fs::write(&archive, "changed")?;
+        assert!(!many.can_recycle_source());
+        Ok(())
+    }
 
     #[test]
     fn tar_volumes_preserve_tree_and_reject_links_and_truncation() -> Result<()> {

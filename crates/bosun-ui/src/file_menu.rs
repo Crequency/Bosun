@@ -33,6 +33,9 @@ enum Action {
     BatchRename,
     Compare,
     Archive,
+    Options(bool),
+    OptionsBack,
+    RunQuick(Quick),
     Share,
     Delete,
     Open,
@@ -55,6 +58,7 @@ enum Action {
     Workspace(WorkspaceAction),
 }
 use Action::*;
+use crate::archive::Quick;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum WorkspaceAction {
@@ -86,6 +90,16 @@ impl Action {
             BatchRename => "batchRename",
             Compare => "compare",
             Archive => "archive",
+            Options(false) => "compressOptions",
+            Options(true) => "extractOptions",
+            OptionsBack => "optionsBack",
+            RunQuick(q) => match q {
+                Quick::Configure => "configureArchive", Quick::Zip => "zip", Quick::Seven => "sevenZip",
+                Quick::SeparateZip => "separateZip", Quick::SeparateSeven => "separateSevenZip",
+                Quick::Here => "extractHere", Quick::Smart => "extractSmart", Quick::Separate => "extractSeparate",
+                Quick::Choose => "extractTo", Quick::Recycle => "extractRecycle", Quick::Test => "testArchive",
+                Quick::Hash => "hash",
+            },
             Share => "share",
             Delete => "delete",
             Open => "open",
@@ -117,6 +131,36 @@ impl Action {
 }
 
 type Command = (Action, &'static str, &'static str, &'static str);
+
+fn archive_options(extract: bool, paths: &[String]) -> Vec<Command> {
+    let mut rows: Vec<Command> = vec![(OptionsBack, "chevron-left", "返回", "")];
+    if extract {
+        rows.extend([
+            (RunQuick(Quick::Smart), "extract", "智能解压", ""),
+            (RunQuick(Quick::Here), "extract", "解压到当前文件夹", ""),
+            (RunQuick(Quick::Separate), "folder-add", "解压到同名文件夹", ""),
+            (RunQuick(Quick::Choose), "folder-open", "解压到…", ""),
+            (RunQuick(Quick::Test), "check", "测试压缩包", ""),
+        ]);
+        if paths.len() == 1 && !bosun_archive::is_volume(std::path::Path::new(&paths[0])) {
+            rows.push((RunQuick(Quick::Recycle), "delete", "智能解压并删除原包", ""));
+        }
+    } else {
+        rows.extend([
+            (RunQuick(Quick::Configure), "compress", "添加到压缩包…", ""),
+            (RunQuick(Quick::Zip), "archive-zip", "压缩为 ZIP", ""),
+            (RunQuick(Quick::Seven), "archive", "压缩为 7z", ""),
+        ]);
+        if paths.len() > 1 {
+            rows.push((RunQuick(Quick::SeparateZip), "archive-zip", "分别压缩为 ZIP", ""));
+            rows.push((RunQuick(Quick::SeparateSeven), "archive", "分别压缩为 7z", ""));
+        }
+    }
+    if paths.len() == 1 && std::path::Path::new(&paths[0]).is_file() {
+        rows.push((RunQuick(Quick::Hash), "shield", "校验文件哈希", ""));
+    }
+    rows
+}
 
 impl WorkspaceMenuPage {
     const BACK: Command = (Workspace(WorkspaceAction::Page(Self::Main)), "chevron-left", "返回", "");
@@ -278,6 +322,7 @@ pub(crate) struct FileMenu {
     opens_above: bool,
     drive: Option<DriveInfo>,
     workspace: Option<WorkspaceMenu>,
+    options: Option<Vec<Command>>,
     commands: Vec<Command>,
     pinned: usize,
     can_paste: bool,
@@ -299,13 +344,14 @@ impl FileMenu {
         Self {
             pid: pid.into(), at, request: None, popup_id: token, popup_started: false,
             popup_window: None, focus_transfer: None, opens_above: false, drive: None, workspace: None,
-            commands: Vec::new(), pinned: 0, can_paste: false, screen: None, cursor: None, token,
+            commands: Vec::new(), options: None, pinned: 0, can_paste: false, screen: None, cursor: None, token,
             worker: None, prefetch_ms: None, shell: Vec::new(), parents: Vec::new(),
             loading: false, error: None, scroll: gpui::ScrollHandle::new(),
         }
     }
 
     fn status(&self) -> Option<&str> {
+        if self.options.is_some() { return None; }
         self.error.as_deref()
             .or(self.loading.then_some("正在加载 Windows 菜单…"))
             .or_else(|| {
@@ -314,6 +360,7 @@ impl FileMenu {
     }
 
     fn layout(&self) -> (&[Command], usize) {
+        if let Some(rows) = &self.options { return (rows, 0); }
         if let Some(workspace) = &self.workspace {
             return (workspace.page.commands(), 0);
         }
@@ -370,7 +417,11 @@ impl FileMenu {
     }
 
     fn native_index(&self) -> usize {
-        self.builtins() + if self.drive.is_some() { 0 } else { self.shell.len() }
+        self.builtins() + self.visible_shell().len()
+    }
+
+    fn visible_shell(&self) -> &[ShellRow] {
+        if self.drive.is_some() || self.options.is_some() { &[] } else { &self.shell }
     }
 
     pub(crate) fn probe(&self) -> serde_json::Value {
@@ -397,7 +448,7 @@ impl FileMenu {
             "commands": (self.drive.is_some() || self.request.is_none()).then(|| self.layout().0.iter().map(|&(action, _, label, _)| {
                 serde_json::json!({"label": label, "enabled": self.enabled(action)})
             }).collect::<Vec<_>>()),
-            "rows": self.shell.iter().filter(|_| self.drive.is_none()).map(|row| serde_json::json!({
+            "rows": self.visible_shell().iter().map(|row| serde_json::json!({
                 "position": row.children.is_empty().then_some(row.item.position),
                 "id": row.children.is_empty().then_some(row.item.id),
                 "applicationCommands": row.children.iter().map(|child| &child.label).collect::<Vec<_>>(),
@@ -417,7 +468,7 @@ impl FileMenu {
         let (commands, top) = self.layout();
         let builtins = self.builtins();
         let native = self.native_index();
-        let count = native + usize::from(self.request.is_some());
+        let count = native + usize::from(self.request.is_some() && self.options.is_none());
         let mut index = self.cursor.unwrap_or(if forward && builtins > 0 && top > 0 {
             top - 1
         } else if forward {
@@ -799,7 +850,17 @@ impl RootView {
                 } else {
                     commands.insert(8, (Compare, "view-details", "比较…", ""));
                 }
-                commands.insert(if paths.len() > 1 { 10 } else { 9 }, (Archive, "archive", "压缩工具…", ""));
+                let index = if paths.len() > 1 { 10 } else { 9 };
+                commands.insert(index, (Archive, "archive", "压缩工具…", ""));
+                let extract = paths.iter().all(|p| {
+                    let path = std::path::Path::new(p);
+                    crate::archive::recognized(path) && !path.is_dir()
+                });
+                commands.insert(index + 1, if extract {
+                    (Options(true), "extract", "解压选项", "")
+                } else {
+                    (Options(false), "compress", "压缩选项", "")
+                });
                 (ITEM_MENU_PINS, commands)
             }
             (None, MenuTarget::Background(_)) => (BACKGROUND_MENU_PINS, BACKGROUND.to_vec()),
@@ -989,6 +1050,7 @@ impl RootView {
             return;
         };
         match key {
+            "escape" | "left" if menu.options.is_some() => self.choose_menu(OptionsBack, window, cx),
             "escape" | "left" if menu.workspace.as_ref().is_some_and(|menu| menu.page != WorkspaceMenuPage::Main) => {
                 self.choose_menu(Workspace(WorkspaceAction::Page(WorkspaceMenuPage::Main)), window, cx);
             }
@@ -1014,7 +1076,7 @@ impl RootView {
                         }
                     } else {
                         let action = menu.layout().0[index].0;
-                        if key != "right" || matches!(action, Workspace(WorkspaceAction::Page(_))) {
+                        if key != "right" || matches!(action, Options(_) | Workspace(WorkspaceAction::Page(_))) {
                             self.choose_menu(action, window, cx);
                         }
                     }
@@ -1026,6 +1088,20 @@ impl RootView {
     }
 
     fn choose_menu(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(action, Options(_) | OptionsBack) {
+            let Some(menu) = self.file_menu.as_mut() else { return };
+            let Some(MenuTarget::Selection(paths)) = menu.request.as_ref().map(|r| &r.target) else { return };
+            if let Options(extract) = action {
+                menu.options = Some(archive_options(extract, paths));
+                menu.cursor = Some(1);
+            } else {
+                menu.options = None;
+                menu.cursor = menu.commands.iter().position(|c| matches!(c.0, Options(_)));
+            }
+            menu.scroll = gpui::ScrollHandle::new();
+            cx.notify();
+            return;
+        }
         if let Workspace(action) = action {
             self.choose_workspace_action(action, window, cx);
             return;
@@ -1096,6 +1172,12 @@ impl RootView {
             };
             if let Err(error) = self.open_compare(paths, window, cx) {
                 self.show_toast(error, crate::status_bar::ToastKind::Error, cx);
+            }
+            return;
+        }
+        if let RunQuick(quick) = action {
+            if let MenuTarget::Selection(paths) = request.target {
+                self.quick_archive(quick, paths, window, cx);
             }
             return;
         }
@@ -1695,7 +1777,7 @@ impl MenuPlacement {
         let click = self.anchor - self.work.origin;
         let (commands, pinned) = menu.layout();
         let builtin_rows = if menu.at_root() { commands.len() - pinned } else { 0 };
-        let shell = if menu.drive.is_some() { &menu.shell[..0] } else { &menu.shell[..] };
+        let shell = menu.visible_shell();
         let rows_height = ROW_HEIGHT * (builtin_rows + shell.len() + usize::from(menu.status().is_some())) as f32
             + GROUP_GAP * shell.iter().filter(|row| row.divider).count() as f32;
         let width: f32 = if menu.drive.is_some() || menu.request.is_none() { 258. } else { 340. };
@@ -1708,7 +1790,7 @@ impl MenuPlacement {
         } else {
             6. + 51. * pinned.div_ceil(columns) as f32
         };
-        let native = menu.request.is_some();
+        let native = menu.request.is_some() && menu.options.is_none();
         let header_separator = header_height > 0. && (rows_height > 0. || native);
         let fixed = 14. + header_height
             + if header_separator { GROUP_GAP } else { 0. }
@@ -1978,8 +2060,8 @@ fn render(
     } else {
         (&builtin[..0], 0)
     };
-    let has_native = menu.request.is_some();
-    let shell_rows = if menu.drive.is_some() { &menu.shell[..0] } else { &menu.shell[..] };
+    let has_native = menu.request.is_some() && menu.options.is_none();
+    let shell_rows = menu.visible_shell();
     let status = menu.status();
     let header_height = layout.header_height;
     let rows_height = layout.rows_height;
@@ -2052,6 +2134,7 @@ fn render(
             );
         } else {
             let trailing_icon = match action {
+                Options(_) => Some("chevron-right"),
                 Workspace(WorkspaceAction::Page(page)) if page != WorkspaceMenuPage::Main => Some("chevron-right"),
                 Workspace(WorkspaceAction::Theme(value))
                     if workspace_appearance.is_some_and(|appearance| appearance.theme == value) => Some("check"),

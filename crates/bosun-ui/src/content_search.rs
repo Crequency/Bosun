@@ -46,6 +46,7 @@ pub(crate) struct Search {
     flat: bool,
     total: u32,
     selected: HashSet<String>,
+    anchor: Option<String>,
     cursor: Option<String>,
     hits: Vec<Row>,
     rows: Vec<Row>,
@@ -71,6 +72,7 @@ impl Search {
         self.collapsed.clear();
         self.selected.clear();
         self.cursor = None;
+        self.anchor = None;
         self.error = None;
         self.total = 0;
         self.scroll
@@ -187,12 +189,25 @@ impl Search {
     }
 
     fn select(&mut self, path: String, toggle: bool) {
+        self.anchor = Some(path.clone());
         if !toggle {
             self.selected.clear();
         }
         self.cursor = Some(path.clone());
         if !toggle || !self.selected.remove(&path) {
             self.selected.insert(path);
+        }
+    }
+
+    fn extend_to(&mut self, path: &str, additive: bool) {
+        let start = self.rows.iter().position(|r| Some(&r.path) == self.anchor.as_ref());
+        let end = self.rows.iter().position(|r| r.path == path);
+        if let (Some(a), Some(b)) = (start, end) {
+            if !additive { self.selected.clear(); }
+            self.selected.extend(self.rows[a.min(b)..=a.max(b)].iter().map(|r| r.path.clone()));
+            self.cursor = Some(path.to_owned());
+        } else {
+            self.select(path.to_owned(), additive);
         }
     }
 
@@ -392,11 +407,14 @@ pub(crate) fn render(root: &RootView, pid: &str, cx: &mut Context<RootView>) -> 
                             .hover(|s| s.bg(theme::row_hover_background()))
                             .on_click(cx.listener(move |root, event: &ClickEvent, window, cx| {
                                 root.focus_pane_list(&pane_id, window, cx);
-                                if event.modifiers().shift || event.click_count() >= 2 {
+                                if event.modifiers().shift {
+                                    root.panel_mut_for(&pane_id).everything.extend_to(&path, event.modifiers().control);
+                                    cx.notify();
+                                } else if event.click_count() >= 2 {
                                     root.activate_search_result(
                                         &path,
                                         folder,
-                                        event.modifiers().shift,
+                                        false,
                                         window,
                                         cx,
                                     );

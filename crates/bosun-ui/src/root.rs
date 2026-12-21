@@ -844,7 +844,11 @@ impl RootView {
             self.show_toast("此项目没有可预览的文件路径", crate::status_bar::ToastKind::Error, cx);
             return;
         }
-        self.open_viewer(Location::Preview(path), cx);
+        if crate::archive::recognized(&path) && !path.is_dir() {
+            self.archive_tab(vec![path.to_string_lossy().into_owned()], false, cx);
+        } else {
+            self.open_viewer(Location::Preview(path), cx);
+        }
     }
 
     pub(crate) fn open_external_files(paths: Vec<String>, cx: &mut Context<Self>) {
@@ -4902,8 +4906,7 @@ impl RootView {
                 is_held: false,
                 prefer_character_input: false,
             };
-            let pid = self.active_pane.clone();
-            self.panel_mut_for(&pid).list_key_down(&event, true, window, cx)
+            self.content_key_down(&event, true, window, cx)
         };
         self.persist_after_action();
         let mut result = self.selection_result();
@@ -5649,12 +5652,7 @@ impl RootView {
         }
         let focus = self.panel_for(pid).list_focus.clone();
         window.focus(&focus, cx);
-        if event.modifiers().shift && !event.modifiers().control {
-            if let Some(path) = self.panel_for(pid).model.entry_at(row).map(|entry| entry.path.to_string()) {
-                self.view_item(&path, cx);
-            }
-            return;
-        }
+        if event.modifiers().shift { return; }
         self.row_click(pid, row, event.click_count(), cx);
     }
 

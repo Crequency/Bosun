@@ -1078,9 +1078,7 @@ fn render_row(
         element = element
             .cursor_pointer()
             .on_click(cx.listener(move |root, event: &ClickEvent, window, cx| {
-                if event.modifiers().shift && !event.modifiers().control && !toggle_path.is_empty() {
-                    root.view_item(&toggle_path, cx);
-                } else if event.click_count() >= 2 && expandable {
+                if event.click_count() >= 2 && expandable {
                     root.nav_activate(&target, true, cx);
                     root.focus_active_list(window, cx);
                 } else if expandable {

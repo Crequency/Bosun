@@ -2886,7 +2886,8 @@ impl FilePanel {
         let scroll = self.scroll_offset();
         if let Some(row) = self.hit_test(local) {
             let ctrl = event.modifiers.control;
-            if event.modifiers.shift && !ctrl {
+            if event.modifiers.shift {
+                self.select_range(row, ctrl, cx);
                 return MouseDownOutcome::None;
             }
             if self.model.is_selected_row(row) {
@@ -2901,9 +2902,7 @@ impl FilePanel {
                 return MouseDownOutcome::None;
             }
             // 未选中：按下即选中，并转成框选候选（Qt 的 bandFromRow）。
-            if event.modifiers.shift {
-                self.select_range(row, ctrl, cx);
-            } else if ctrl {
+            if ctrl {
                 self.toggle_row(row, cx);
             } else {
                 self.select_only(row, cx);
@@ -4825,6 +4824,34 @@ pub(crate) struct RowData {
 }
 
 impl RootView {
+    pub(crate) fn content_key_down(&mut self, event: &KeyDownEvent, probe: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let stroke = &event.keystroke;
+        let panel = self.active_panel();
+        if stroke.key == "space" && stroke.modifiers == Modifiers::default()
+            && panel.confirm_delete.is_none() && panel.rename_box.is_none()
+            && !panel.editing_address() && !panel.search_open
+            && !panel.search_editor.as_ref().is_some_and(|(editor, _)| editor.read(cx).has_composition())
+        {
+            let target = if panel.everything.active() {
+                panel.everything.selected().map(|(path, _)| path)
+            } else if panel.location().starts_with("recycle:") && self.recycle.confirm.is_none() {
+                self.recycle.selected.and_then(|index| self.recycle.items.get(index)).map(|item| item.parsing.clone())
+            } else if panel.location().starts_with("fs:") {
+                panel.model.current_row().filter(|row| panel.model.is_selected_row(*row))
+                    .or_else(|| panel.model.selected_rows(1).first().copied())
+                    .and_then(|row| panel.model.entry_at(row)).map(|entry| entry.path.to_string())
+            } else { None };
+            if let Some(path) = target {
+                if !event.is_held {
+                    self.view_item(&path, cx);
+                }
+                cx.stop_propagation();
+                return true;
+            }
+        }
+        self.active_panel_mut().list_key_down(event, probe, window, cx)
+    }
+
     pub(crate) fn row_data(&self, pid: &str, row: usize) -> Option<RowData> {
         let panel = self.panel_for(pid);
         let entry = panel.model.entry_at(row)?;
@@ -5090,12 +5117,16 @@ fn render_virtual_pane(
         .on_drop(cx.listener(move |root, tab: &TabDrag, window, cx| {
             root.move_tab(&tab.pane, tab.index, destination.as_ref(), window, cx);
         }))
-        .on_key_down(cx.listener(move |root, event: &KeyDownEvent, _, cx| {
+        .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
             let panel = root.panel_mut_for(rename_pane.as_ref());
             if panel.rename_box.is_some() {
                 let key = &event.keystroke;
                 panel.rename_key(&key.key, key.modifiers, key.key_char.as_deref(), cx);
                 cx.stop_propagation();
+            } else if panel.location().starts_with("recycle:") && event.keystroke.key == "space"
+                && panel.list_focus.is_focused(window)
+            {
+                root.content_key_down(event, false, window, cx);
             }
         }))
         .child(tab_bar)
@@ -5499,7 +5530,7 @@ pub fn render_pane(
                     let pid = pid_key.clone();
                     move |root, event: &KeyDownEvent, window, cx| {
                         root.activate_pane(pid.as_ref(), cx);
-                        root.panel_mut_for(pid.as_ref()).list_key_down(event, false, window, cx);
+                        root.content_key_down(event, false, window, cx);
                     }
                 }))
                 .when(!recursive, |list_area| list_area
