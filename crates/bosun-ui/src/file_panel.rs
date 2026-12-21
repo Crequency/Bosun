@@ -4799,7 +4799,7 @@ fn parse_location(target: &str) -> Result<Location, String> {
     };
     match Location::parse(&raw) {
         // 文件系统与两个虚拟位置都放行；搜索等还没实现的 scheme 继续报错。
-        Ok(location @ Location::Fs(_)) | Ok(location @ Location::ThisPc) | Ok(location @ Location::RecycleBin) | Ok(location @ Location::Preview(_)) | Ok(location @ Location::GitDiff(_)) | Ok(location @ Location::BatchRename(_)) | Ok(location @ Location::Compare(_)) | Ok(location @ Location::Environment) | Ok(location @ Location::ContextMenuManager) => {
+        Ok(location @ Location::Fs(_)) | Ok(location @ Location::ThisPc) | Ok(location @ Location::RecycleBin) | Ok(location @ Location::Preview(_)) | Ok(location @ Location::GitDiff(_)) | Ok(location @ Location::BatchRename(_)) | Ok(location @ Location::Compare(_)) | Ok(location @ Location::Archive(_)) | Ok(location @ Location::Environment) | Ok(location @ Location::ContextMenuManager) => {
             Ok(location)
         }
         Ok(other) => Err(format!("不支持的位置：{}", other.scheme())),
@@ -4964,6 +4964,9 @@ pub fn tab_title(location: &str) -> String {
     if location.starts_with("compare:") {
         return "比较工具".into();
     }
+    if location.starts_with("archive:") {
+        return "压缩工具".into();
+    }
     if location.starts_with("env:") {
         return "环境变量".into();
     }
@@ -5029,6 +5032,9 @@ fn render_virtual_pane(
             page.clone().into_any_element()
         })
             .unwrap_or_else(|| div().p(px(16.)).child("比较页面已关闭。").into_any_element())
+    } else if let Ok(Location::Archive(id)) = Location::parse(location) {
+        root.archive_pages.get(&id).map(|page| page.clone().into_any_element())
+            .unwrap_or_else(|| div().p(px(16.)).child("请从「快速访问 → 工具」重新打开压缩工具。").into_any_element())
     } else if location.starts_with("preview:") || location.starts_with("git-diff:") {
         if let Some(text) = root.viewer_initial_text(pid, location) {
             let title = tab_title(location);
@@ -5112,7 +5118,7 @@ pub fn render_pane(
     // 非文件系统的位置（此电脑 / 回收站）走另一条渲染路径：没有工具条/列标题/列表，
     // 也没有枚举器 —— 它们的页面本身就是内容。
     let location = root.panel_for(pid).location.clone();
-    if let Ok(Location::ThisPc | Location::RecycleBin | Location::Preview(_) | Location::GitDiff(_) | Location::BatchRename(_) | Location::Compare(_) | Location::Environment | Location::ContextMenuManager) = Location::parse(&location) {
+    if let Ok(Location::ThisPc | Location::RecycleBin | Location::Preview(_) | Location::GitDiff(_) | Location::BatchRename(_) | Location::Compare(_) | Location::Archive(_) | Location::Environment | Location::ContextMenuManager) = Location::parse(&location) {
         let _ = active;
         let _ = window;
         return render_virtual_pane(root, pid, rect, &location, window, cx);
@@ -5759,6 +5765,8 @@ fn render_tab_bar(root: &mut RootView, pid: &str, window: &Window, cx: &mut Cont
             "git-branch"
         } else if location.starts_with("batch-rename:") {
             "rename"
+        } else if location.starts_with("archive:") {
+            "archive"
         } else if location.starts_with("env:") || location.starts_with("context-menu-manager:") {
             "settings"
         } else if location.starts_with("preview:") {

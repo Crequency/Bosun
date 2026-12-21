@@ -796,6 +796,25 @@ fn environment_footer(root: &mut RootView, cx: &mut Context<RootView>) -> AnyEle
                 .child(icon_font::icon("view-details", 14., theme::icon_color()))
                 .child("右键菜单管理"),
         );
+        footer = footer.child(
+            div()
+                .id("left-archive-tools")
+                .h(px(26.))
+                .flex_shrink_0()
+                .pl(px(22.))
+                .pr(px(6.))
+                .flex()
+                .items_center()
+                .gap_1()
+                .rounded(px(5.))
+                .text_size(px(12.))
+                .text_color(theme::text_secondary())
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::row_hover_background()).text_color(theme::text_primary()))
+                .on_click(cx.listener(|root, _, window, cx| root.open_archive(Vec::new(), window, cx)))
+                .child(icon_font::icon("archive", 14., theme::icon_color()))
+                .child("压缩工具"),
+        );
     }
     footer.into_any_element()
 }

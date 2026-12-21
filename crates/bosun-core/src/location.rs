@@ -39,6 +39,7 @@ pub enum Location {
     GitDiff(GitDiff),
     BatchRename(u64),
     Compare(u64),
+    Archive(u64),
     Environment,
     ContextMenuManager,
 }
@@ -107,6 +108,8 @@ impl Location {
                 .map_err(|_| LocationError::MissingPath(text.to_string())),
             "compare" => rest.parse().map(Location::Compare)
                 .map_err(|_| LocationError::MissingPath(text.to_string())),
+            "archive" => rest.parse().map(Location::Archive)
+                .map_err(|_| LocationError::MissingPath(text.to_string())),
             "env" => Ok(Location::Environment),
             "context-menu-manager" => Ok(Location::ContextMenuManager),
             "thispc" => Ok(Location::ThisPc),
@@ -139,6 +142,7 @@ impl Location {
             ),
             Location::BatchRename(id) => format!("batch-rename:{id}"),
             Location::Compare(id) => format!("compare:{id}"),
+            Location::Archive(id) => format!("archive:{id}"),
             Location::Environment => "env:".to_string(),
             Location::ContextMenuManager => "context-menu-manager:".to_string(),
             Location::ThisPc => "thispc:".to_string(),
@@ -158,6 +162,7 @@ impl Location {
             Location::GitDiff(_) => "git-diff",
             Location::BatchRename(_) => "batch-rename",
             Location::Compare(_) => "compare",
+            Location::Archive(_) => "archive",
             Location::Environment => "env",
             Location::ContextMenuManager => "context-menu-manager",
         }

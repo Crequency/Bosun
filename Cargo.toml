@@ -7,6 +7,7 @@ members = [
     "crates/bosun-win",
     "crates/bosun-preview",
     "crates/bosun-compare",
+    "crates/bosun-archive",
     "crates/bosun-update",
     "crates/bosun-ui",
     "crates/bosun-app",
@@ -107,6 +108,7 @@ bosun-ui = { path = "crates/bosun-ui" }
 bosun-preview = { path = "crates/bosun-preview" }
 bosun-update = { path = "crates/bosun-update" }
 bosun-compare = { path = "crates/bosun-compare" }
+bosun-archive = { path = "crates/bosun-archive" }
 
 # GPUI 依赖树在 debug 下未优化会慢到不可用（官方示例同样设 1）；debug 仍保留符号与断言的可用性。
 [profile.dev]

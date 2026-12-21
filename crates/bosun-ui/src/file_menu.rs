@@ -30,6 +30,7 @@ enum Action {
     Rename,
     BatchRename,
     Compare,
+    Archive,
     Share,
     Delete,
     Open,
@@ -82,6 +83,7 @@ impl Action {
             Rename => "rename",
             BatchRename => "batchRename",
             Compare => "compare",
+            Archive => "archive",
             Share => "share",
             Delete => "delete",
             Open => "open",
@@ -804,6 +806,7 @@ impl RootView {
                 } else {
                     commands.insert(8, (Compare, "view-details", "比较…", ""));
                 }
+                commands.insert(if paths.len() > 1 { 10 } else { 9 }, (Archive, "archive", "压缩工具…", ""));
                 (ITEM_MENU_PINS, commands)
             }
             (None, MenuTarget::Background(_)) => (BACKGROUND_MENU_PINS, BACKGROUND.to_vec()),
@@ -1100,6 +1103,12 @@ impl RootView {
             };
             if let Err(error) = self.open_compare(paths, window, cx) {
                 self.show_toast(error, crate::status_bar::ToastKind::Error, cx);
+            }
+            return;
+        }
+        if action == Archive {
+            if let MenuTarget::Selection(paths) = request.target {
+                self.open_archive(paths, window, cx);
             }
             return;
         }

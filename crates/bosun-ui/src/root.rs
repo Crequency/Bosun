@@ -69,6 +69,7 @@ struct FileDragSources {
 pub struct RootView {
     pub(crate) batch_renames: std::collections::HashMap<u64, gpui::Entity<crate::batch_rename::Page>>,
     pub(crate) compare_pages: std::collections::HashMap<u64, gpui::Entity<crate::compare::Page>>,
+    pub(crate) archive_pages: std::collections::HashMap<u64, gpui::Entity<crate::archive::Page>>,
     pub(crate) env_vars: Option<gpui::Entity<crate::env_vars::Page>>,
     pub(crate) context_menu_manager: Option<gpui::Entity<crate::context_menu_manager::Page>>,
     /// 环境变量删除确认的模态弹窗（独立 HWND，亚克力材质位于其后）。
@@ -384,6 +385,7 @@ impl RootView {
             io_results: bosun_win::file_ops::subscribe_results(),
             batch_renames: Default::default(),
             compare_pages: Default::default(),
+            archive_pages: Default::default(),
             env_vars: None,
             context_menu_manager: None,
             hash: crate::file_hash::HashController::default(),
@@ -2588,13 +2590,15 @@ impl RootView {
     }
 
     fn prune_batch_rename_pages(&mut self) {
-        if self.batch_renames.is_empty() && self.compare_pages.is_empty() { return; }
+        if self.batch_renames.is_empty() && self.compare_pages.is_empty() && self.archive_pages.is_empty() { return; }
         let mut open = std::collections::HashSet::new();
         let mut open_compare = std::collections::HashSet::new();
+        let mut open_archives = std::collections::HashSet::new();
         let mut keep = |location: &str| {
             match Location::parse(location) {
                 Ok(Location::BatchRename(id)) => { open.insert(id); }
                 Ok(Location::Compare(id)) => { open_compare.insert(id); }
+                Ok(Location::Archive(id)) => { open_archives.insert(id); }
                 _ => {}
             }
         };
@@ -2609,6 +2613,7 @@ impl RootView {
         }
         self.batch_renames.retain(|id, _| open.contains(id));
         self.compare_pages.retain(|id, _| open_compare.contains(id));
+        self.archive_pages.retain(|id, _| open_archives.contains(id));
     }
 
     pub(crate) fn new_tab(&mut self, pid: &str, cx: &mut Context<Self>) {
@@ -4814,6 +4819,13 @@ impl RootView {
         let normalized = normalize_probe_key(key);
         let text = if normalized == "space" { " " } else { key };
         let typed = (text.chars().count() == 1).then_some(text);
+        if let Ok(Location::Archive(id)) = Location::parse(self.active_panel().location()) {
+            if let Some(page) = self.archive_pages.get(&id) {
+                if page.update(cx, |page, cx| page.probe_key(&normalized, modifiers, typed, window, cx)) {
+                    return Ok(json!({ "handled": true }));
+                }
+            }
+        }
         if self.active_panel().location() == "context-menu-manager:" {
             if let Some(page) = self.context_menu_manager.as_ref()
                 .filter(|page| page.read(cx).focus_handle().is_focused(window))
@@ -5220,6 +5232,7 @@ impl RootView {
             "recycle" => "回收站".to_string(),
             "batch-rename" => "批量重命名".to_string(),
             "compare" => "比较工具".to_string(),
+            "archive" => "压缩工具".to_string(),
             "env" => "环境变量".to_string(),
             "context-menu-manager" => "右键菜单管理".to_string(),
             "preview" => location.strip_prefix("preview:").unwrap_or(location).to_string(),
@@ -6024,6 +6037,7 @@ pub fn location_kind(location: &str) -> &'static str {
         Ok(Location::GitDiff(_)) => "git-diff",
         Ok(Location::BatchRename(_)) => "batch-rename",
         Ok(Location::Compare(_)) => "compare",
+        Ok(Location::Archive(_)) => "archive",
         Ok(Location::Environment) => "env",
         Ok(Location::ContextMenuManager) => "context-menu-manager",
         Err(_) => "unknown",
