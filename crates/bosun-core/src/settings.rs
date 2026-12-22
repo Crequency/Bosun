@@ -739,7 +739,7 @@ pub const SETTING_DEFS: [SettingDef; 61] = [
         key: UPDATE_AUTO,
         page: SettingPage::Updates,
         label: "自动检查更新",
-        hint: "发行版在后台检查；也可在「关于 Bosun」手动检查。",
+        hint: "后台检查新版本，主窗口回到前台时显示更新提醒。",
         kind: SettingKind::Bool,
         applied: true,
         risk_when_off: "",

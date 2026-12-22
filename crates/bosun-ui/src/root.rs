@@ -500,6 +500,7 @@ impl RootView {
         let height = (content_height - header).max(0.0);
         let x = total_width - theme::SHELL_RAIL_WIDTH - width;
         let y = theme::TITLEBAR_HEIGHT + header;
+        let height = window_page::preview_height(self, window, x + width, y, height);
         let rect = RectPx::new(x, y, width, height, scale);
         let active = self.right_reveal.value > 0.
             && self.shell.right.view.as_str() == "preview"
@@ -1311,8 +1312,10 @@ impl RootView {
                 };
                 let bounds = pane.rect;
                 let tab_bar = theme::TAB_BAR_HEIGHT;
-                let rect = RectPx::new(left + bounds.x, theme::TITLEBAR_HEIGHT + bounds.y + tab_bar,
-                    bounds.width, (bounds.height - tab_bar).max(0.), scale);
+                let y = theme::TITLEBAR_HEIGHT + bounds.y + tab_bar;
+                let height = window_page::preview_height(self, window, left + bounds.x + bounds.width,
+                    y, (bounds.height - tab_bar).max(0.));
+                let rect = RectPx::new(left + bounds.x, y, bounds.width, height, scale);
                 if rect.is_empty() {
                     if let Some(host) = self.viewers.get_mut(&(pane.pane.clone(), uri.to_owned())) {
                         host.sync(rect, scale, false);
@@ -3758,6 +3761,7 @@ impl RootView {
         value: Value,
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
+        let previous_channel = self.update_channel();
         let applied = self.settings.set_clamped(key, value)?;
         if matches!(key, "appearance.mica" | "appearance.backdrop" | bosun_core::settings::MICA_MENU_FOCUS) {
             self.dismiss_file_menu(cx);
@@ -3792,7 +3796,7 @@ impl RootView {
             }
             "search.resultLimit" => self.apply_search_limit(),
             bosun_core::settings::UPDATE_CHANNEL => {
-                self.updates.result = None;
+                if previous_channel != self.update_channel() { self.updates.reset_channel(); }
                 self.schedule_update_check(cx);
             }
             bosun_core::settings::UPDATE_AUTO => self.schedule_update_check(cx),
@@ -3813,8 +3817,9 @@ impl RootView {
 
     /// 恢复默认：各项回默认值，所有生效点重新套一遍，并立刻落盘。
     pub fn reset_settings(&mut self, cx: &mut Context<Self>) {
+        let previous_channel = self.update_channel();
         self.settings.reset_to_defaults();
-        self.updates.result = None;
+        if previous_channel != self.update_channel() { self.updates.reset_channel(); }
         self.schedule_update_check(cx);
         theme::set_dark(theme::resolve_dark(self.theme_override(), cx.window_appearance()));
         cx.refresh_windows();
@@ -3947,6 +3952,10 @@ impl RootView {
                 "checking": self.updates.checking,
                 "managed": self.updates.managed.is_some(),
                 "downloading": self.updates.downloading,
+                "received": self.updates.progress.received,
+                "total": self.updates.progress.total,
+                "reminder": self.updates.reminder,
+                "ready": self.updates.ready(),
                 "transaction": self.updates.managed_status.as_ref().and_then(|result| result.as_ref().ok()).and_then(Option::as_ref),
                 "error": self.updates.managed_status.as_ref().and_then(|result| result.as_ref().err()),
             },
@@ -6136,7 +6145,7 @@ impl Render for RootView {
             }
             self.schedule_update_check(cx);
             cx.observe_window_activation(window, |root, window, cx| {
-                if root.backdrop == crate::backdrop::Backdrop::Glow {
+                if root.updates.reminder || root.backdrop == crate::backdrop::Backdrop::Glow {
                     cx.notify();
                 }
                 if !window.is_window_active() {
@@ -6217,6 +6226,7 @@ impl Render for RootView {
                     "window-page-reveal", pace, 165., 0.72,
                 ))
                 .child(self.toast_layer())
+                .children(window_page::update_popup(self, window, cx))
                 .into_any_element();
         }
 
@@ -6410,6 +6420,7 @@ impl Render for RootView {
         // toast 浮在状态栏上方：绝对定位，不占布局高度（状态栏 therefore 不会被顶上去）。
         let toast_layer = self.toast_layer();
         let root = root.child(toast_layer)
+            .children(window_page::update_popup(self, window, cx))
             .children(crate::file_panel::address_bar::render_crumb_menu(self, cx));
         self.sync_file_menu_popup(window, cx);
         let root = if palette_open {

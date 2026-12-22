@@ -6,7 +6,7 @@ pub use popup::PopupMica;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
     DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWA_TRANSITIONS_FORCEDISABLED, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
     DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
@@ -31,6 +31,18 @@ pub fn backdrop_type(raw: isize) -> Option<i32> {
 
 pub fn set_dark(raw: isize, dark: bool) {
     let _ = attribute(HWND(raw as *mut _), DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(dark));
+}
+
+/// DWM 的材质属性作用于整个 HWND。实色和辉光由不透明客户区覆盖，
+/// 此时可单独露出原生标题栏的 Mica；透明客户区则沿用已选的系统材质。
+pub fn apply_native_caption(raw: isize, opaque_client: bool) {
+    if !popup_materials_enabled() || backdrop_type(raw).is_none() {
+        return;
+    }
+    let _ = attribute(HWND(raw as *mut _), DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT as i32);
+    if opaque_client {
+        enable_system_backdrop(raw, DWMSBT_MAINWINDOW.0);
+    }
 }
 
 /// 去掉 DWM 默认的 1px 窗口描边；浮层顶部那条亮线来自它。

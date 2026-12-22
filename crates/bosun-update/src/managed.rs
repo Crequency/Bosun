@@ -239,7 +239,7 @@ impl Policy {
         }))
     }
 
-    pub fn download(&self) -> Result<(), String> {
+    pub fn download(&self, progress: impl FnMut(u64, u64)) -> Result<(), String> {
         let _guard = self.lock_file("transaction.lock")?;
         _guard.try_lock().map_err(detail)?;
         self.check_installation(&self.version)?;
@@ -254,12 +254,13 @@ impl Policy {
         let id = windows::nonce().map_err(detail)?;
         let dir = self.home.join(&id);
         fs::create_dir(&dir).map_err(detail)?;
-        let packages = runtime()?.block_on(crate::lab::stage(
+        let packages = runtime()?.block_on(crate::lab::stage_with_progress(
             self.root,
             self.tls_ca,
             &self.home.join("tuf"),
             &dir.join("packages"),
             &self.version,
+            progress,
         ))?;
         let candidate = packages
             .candidate

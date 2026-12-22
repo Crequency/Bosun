@@ -694,6 +694,18 @@ fn combo(
         .into_any_element()
 }
 
+fn settings_card_surface(strength: f32) -> gpui::Div {
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(14.0))
+        .py(px(10.0))
+        .rounded(px(8.0))
+        .bg(theme::settings_item(strength))
+        .border_1()
+        .border_color(theme::settings_card_border())
+}
+
 /// 一项一张卡片：标题、说明与右侧控件。
 fn setting_card(
     def: &'static SettingDef,
@@ -776,20 +788,12 @@ fn setting_card(
         }
     };
 
-    div()
+    settings_card_surface(strength)
         .id(SharedString::from(format!("settings-card-{}", def.key)))
-        .w_full()
-        .flex_shrink_0()
         .flex()
         .flex_row()
         .items_center()
         .gap_3()
-        .px(px(14.0))
-        .py(px(10.0))
-        .rounded(px(8.0))
-        .bg(theme::settings_item(strength))
-        .border_1()
-        .border_color(theme::settings_card_border())
         .when(matches!(def.kind, SettingKind::Color { .. }), |card| card.flex_wrap())
         .child(titles.when(matches!(def.kind, SettingKind::Color { .. }), |titles| titles.min_w(px(195.))))
         .child(div().flex_shrink_0().child(control))
@@ -950,12 +954,18 @@ impl Render for SettingsWindow {
         }).unwrap_or_default();
         let dark = theme::is_dark();
         if let Some(hwnd) = bosun_win::host_window::hwnd_of(window) {
-            if self.caption_dark != Some(dark) {
+            let theme_changed = self.caption_dark != Some(dark);
+            let backdrop_changed = self.applied_backdrop.map(|(source, _)| source) != Some(backdrop);
+            if theme_changed {
                 bosun_win::mica::set_dark(hwnd, dark);
                 self.caption_dark = Some(dark);
             }
-            if self.applied_backdrop.map(|(source, _)| source) != Some(backdrop) {
+            if backdrop_changed {
                 self.applied_backdrop = Some((backdrop, backdrop.apply(window, hwnd)));
+            }
+            if theme_changed || backdrop_changed {
+                let opaque = matches!(self.applied_backdrop, Some((_, Backdrop::Solid | Backdrop::Glow)));
+                bosun_win::mica::apply_native_caption(hwnd, opaque);
             }
         }
         let actual = self.applied_backdrop.map_or(Backdrop::Solid, |(_, actual)| actual);
@@ -1000,6 +1010,14 @@ impl Render for SettingsWindow {
                 setting_card(def, &settings, open_dropdown, strength, editor, cx)
             })
             .collect();
+        if page == SettingPage::Updates {
+            if let Some(main) = self.main.upgrade() {
+                rows.insert(0, settings_card_surface(strength)
+                    .id("settings-card-update-status")
+                    .child(crate::window_page::update_card(main.read(cx), self.main.clone(), crate::window_page::UpdateSurface::Settings))
+                    .into_any_element());
+            }
+        }
         if section == Some(Section::Backdrop) && !glow {
             let current = if dark { "当前（深色）" } else { "当前（浅色）" };
             rows.insert(if show_shadow { 4 } else { 3 }, div()

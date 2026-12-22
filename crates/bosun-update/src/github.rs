@@ -3,7 +3,11 @@
 //! Downloads the published installer and verifies it against the release's
 //! SHA256SUMS asset. This path is separate from the TUF-managed lab flow.
 
-use std::{fs, path::{Path, PathBuf}, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use reqwest::Client;
 use semver::Version;
@@ -99,7 +103,11 @@ pub fn check(current: &str, channel: Channel) -> Result<Outcome, String> {
         let Some(setup) = release.assets.iter().find(|asset| asset.name == setup_name) else {
             continue;
         };
-        let Some(checksum) = release.assets.iter().find(|asset| asset.name == checksum_name) else {
+        let Some(checksum) = release
+            .assets
+            .iter()
+            .find(|asset| asset.name == checksum_name)
+        else {
             continue;
         };
         if !https_github(&setup.browser_download_url)
@@ -121,7 +129,11 @@ pub fn check(current: &str, channel: Channel) -> Result<Outcome, String> {
     })
 }
 
-pub fn download(release: &Release, directory: &Path) -> Result<DownloadedUpdate, String> {
+pub fn download(
+    release: &Release,
+    directory: &Path,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<DownloadedUpdate, String> {
     let setup_url = release
         .setup_url
         .as_deref()
@@ -132,7 +144,13 @@ pub fn download(release: &Release, directory: &Path) -> Result<DownloadedUpdate,
         .ok_or("该更新没有校验清单地址")?;
     let installer_name = format!("Bosun-{}-win64-setup.exe", release.version);
     let client = client(Duration::from_secs(300))?;
-    let (checksum_text, installer_bytes) = runtime()?.block_on(async {
+    fs::create_dir_all(directory).map_err(|error| format!("无法创建更新目录：{error}"))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)
+        .map_err(|error| format!("无法创建更新临时文件：{error}"))?;
+    let mut digest = Sha256::new();
+    let mut received = 0u64;
+    progress(received, release.setup_bytes);
+    let checksum_text = runtime()?.block_on(async {
         let checksum = client
             .get(checksum_url)
             .send()
@@ -145,7 +163,7 @@ pub fn download(release: &Release, directory: &Path) -> Result<DownloadedUpdate,
             .text()
             .await
             .map_err(|error| format!("无法读取 SHA256SUMS：{error}"))?;
-        let installer = client
+        let mut installer = client
             .get(setup_url)
             .send()
             .await
@@ -153,17 +171,26 @@ pub fn download(release: &Release, directory: &Path) -> Result<DownloadedUpdate,
         if !installer.status().is_success() {
             return Err(format!("下载安装包返回 HTTP {}", installer.status()));
         }
-        let bytes = installer
-            .bytes()
+        while let Some(chunk) = installer
+            .chunk()
             .await
-            .map_err(|error| format!("无法读取安装包：{error}"))?;
-        Ok::<_, String>((checksum_text, bytes))
+            .map_err(|error| format!("无法读取安装包：{error}"))?
+        {
+            received += chunk.len() as u64;
+            if received > release.setup_bytes {
+                return Err("安装包超出发布清单标注的大小".into());
+            }
+            std::io::Write::write_all(&mut temporary, &chunk)
+                .map_err(|error| format!("无法写入更新安装包：{error}"))?;
+            digest.update(&chunk);
+            progress(received, release.setup_bytes);
+        }
+        Ok::<_, String>(checksum_text)
     })?;
-    if installer_bytes.len() as u64 != release.setup_bytes {
+    if received != release.setup_bytes || received == 0 {
         return Err(format!(
             "安装包大小不匹配：期望 {}，实际 {}",
-            release.setup_bytes,
-            installer_bytes.len()
+            release.setup_bytes, received
         ));
     }
     let expected = checksum_text
@@ -175,23 +202,15 @@ pub fn download(release: &Release, directory: &Path) -> Result<DownloadedUpdate,
             (name == installer_name && hash.len() == 64).then(|| hash.to_ascii_lowercase())
         })
         .ok_or("SHA256SUMS 中没有该版本的安装包")?;
-    let actual = hex::encode(Sha256::digest(&installer_bytes));
+    let actual = hex::encode(digest.finalize());
     if actual != expected {
         return Err("安装包 SHA-256 校验失败".into());
     }
-    fs::create_dir_all(directory).map_err(|error| format!("无法创建更新目录：{error}"))?;
     let target = directory.join(&installer_name);
-    let mut temporary = tempfile::NamedTempFile::new_in(directory)
-        .map_err(|error| format!("无法创建更新临时文件：{error}"))?;
-    std::io::Write::write_all(&mut temporary, &installer_bytes)
-        .map_err(|error| format!("无法写入更新安装包：{error}"))?;
     temporary
         .as_file()
         .sync_all()
         .map_err(|error| format!("无法保存更新安装包：{error}"))?;
-    if target.exists() {
-        fs::remove_file(&target).map_err(|error| format!("无法替换旧更新安装包：{error}"))?;
-    }
     temporary
         .persist(&target)
         .map_err(|error| format!("无法放置更新安装包：{}", error.error))?;

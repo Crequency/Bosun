@@ -20,12 +20,24 @@ pub struct Packages {
     pub candidate: String,
 }
 
+#[cfg(feature = "update-lab")]
 pub async fn stage(
     root: &[u8],
     ca: &[u8],
     cache: &Path,
     output: &Path,
     current: &Version,
+) -> Result<Packages, String> {
+    stage_with_progress(root, ca, cache, output, current, |_, _| {}).await
+}
+
+pub(crate) async fn stage_with_progress(
+    root: &[u8],
+    ca: &[u8],
+    cache: &Path,
+    output: &Path,
+    current: &Version,
+    mut progress: impl FnMut(u64, u64),
 ) -> Result<Packages, String> {
     fs::create_dir_all(cache).map_err(io_error)?;
     let origin = Url::parse(ORIGIN).expect("valid lab origin");
@@ -65,6 +77,10 @@ pub async fn stage(
     let packages = package_names(current, &release.version)?;
     let parent = output.parent().ok_or("staging directory has no parent")?;
     let staging = tempfile::tempdir_in(parent).map_err(io_error)?;
+    let total =
+        target(&repository, &packages.current)?.1 + target(&repository, &packages.candidate)?.1;
+    let mut received = 0;
+    progress(received, total);
     for name in [&packages.current, &packages.candidate] {
         let (target_name, length, _) = target(&repository, name)?;
         let stream = repository
@@ -76,6 +92,8 @@ pub async fn stage(
         let mut file = File::create_new(staging.path().join(name)).map_err(io_error)?;
         while let Some(chunk) = stream.try_next().await.map_err(io_error)? {
             file.write_all(&chunk).map_err(io_error)?;
+            received += chunk.len() as u64;
+            progress(received, total);
         }
         if file.metadata().map_err(io_error)?.len() != length {
             return Err(format!("incorrect installer length: {name}"));
