@@ -674,8 +674,8 @@ fn queue_view(cx: &Context<RootView>) -> AnyElement {
             index as f32 / total as f32
         };
         let id = progress.op_id;
-        let speed = (progress.bytes_done as f64 / controls.elapsed.as_secs_f64().max(0.1)) as u64;
-        let eta = progress.bytes_total.saturating_sub(progress.bytes_done) / speed.max(1);
+        let speed = tasks::file_rate(progress.op_id, progress.bytes_done, controls.paused);
+        let eta = progress.bytes_total.saturating_sub(progress.bytes_done).div_ceil(speed.max(1));
         let detail = if controls.paused { "暂停中".into() } else if speed > 0 {
             format!("{} / {} · {}/s · 剩余约 {} 秒",format_size(progress.bytes_done),format_size(progress.bytes_total),format_size(speed),eta)
         } else { "正在处理".into() };

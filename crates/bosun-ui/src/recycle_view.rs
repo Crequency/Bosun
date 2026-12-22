@@ -559,6 +559,7 @@ fn render_item(
 /// 与中央区那份的差别只有一处：左栏只有 180–480 宽，按钮上的"（默认 · Enter）"
 /// 这种长标签会溢出卡片，所以窄栏里改成两行提示文字 + 短标签。
 fn render_confirm(confirm: &Confirm, _mica: bool, cx: &mut Context<RootView>) -> AnyElement {
+    use crate::theme::MaterialSurface;
     let (title, body, action) = match confirm.kind {
         ConfirmKind::Clear => (
             "清空回收站？".to_string(),
@@ -610,7 +611,7 @@ fn render_confirm(confirm: &Confirm, _mica: bool, cx: &mut Context<RootView>) ->
                 .py(px(12.0))
                 .rounded_lg()
                 // 卡片必须不透明：左栏底下的行会透上来，文字就糊成一片了。
-                .bg(theme::palette_card())
+                .floating_surface(8.)
                 .border_1()
                 .border_color(theme::danger())
                 .child(

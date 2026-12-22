@@ -44,3 +44,4 @@ mod env_vars;
 mod context_menu_manager;
 mod archive;
 mod tasks;
+mod conflict;

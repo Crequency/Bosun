@@ -1,6 +1,7 @@
 //! 文件窗格的路径栏。导航复用 FilePanel 的历史与异步枚举，输入时不在 UI 线程探测网络路径。
 
 use super::{FilePanel, RootView};
+use crate::theme::MaterialSurface;
 use crate::{icon_font, theme};
 use crate::nav_tree::DirChild;
 use bosun_core::settings::{ADDRESS_NAVIGATE, ADDRESS_OPEN, ADDRESS_PREVIEW};
@@ -293,7 +294,8 @@ pub(super) fn render(
         .items_center()
         .gap(px(3.))
         .rounded(px(5.))
-        .bg(theme::settings_card())
+        .bg(theme::field(panel.address.is_some()))
+        .hover(|style| style.border_color(theme::selection_border()))
         .border_1()
         .border_color(if panel.address.is_some() {
             theme::accent()
@@ -443,7 +445,7 @@ pub(crate) fn render_crumb_menu(root: &RootView, cx: &mut Context<RootView>) -> 
     let menu = root.crumb_menu.as_ref()?;
     let mut body = div().id("crumb-menu").w(px(260.)).max_h(px(300.)).p(px(4.))
         .rounded(px(8.)).border_1().border_color(theme::input_border())
-        .bg(theme::palette_card()).shadow_lg().text_size(px(13.))
+        .floating_surface(7.).shadow_lg().text_size(px(13.))
         .overflow_y_scroll().track_scroll(&menu.scroll).occlude()
         .on_mouse_down_out(cx.listener(|root, _, _, cx| root.dismiss_crumb_menu(cx)));
     let status = match &menu.entries {

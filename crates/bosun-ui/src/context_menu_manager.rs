@@ -252,7 +252,7 @@ impl Render for Page {
             .gap(px(6.))
             .px(px(8.))
             .rounded(px(5.))
-            .bg(theme::settings_card())
+            .bg(theme::field(focused))
             .border_1()
             .border_color(if focused {
                 theme::accent()

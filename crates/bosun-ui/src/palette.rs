@@ -658,6 +658,7 @@ pub fn render(root: &mut RootView, window_width: f32, cx: &mut Context<RootView>
                 root.focus_active_list(window, cx);
             }),
         );
+    use crate::theme::MaterialSurface;
     let card = div()
         .id("palette-card")
         .w(px(if overflow_left.is_some() { OVERFLOW_WIDTH } else { 560. }))
@@ -668,7 +669,7 @@ pub fn render(root: &mut RootView, window_width: f32, cx: &mut Context<RootView>
         .gap_1()
         .p(px(8.0))
         .rounded(px(8.0))
-        .bg(theme::palette_card())
+        .floating_surface(8.)
         .border_1()
         .border_color(theme::settings_panel_border())
         .on_mouse_down(
@@ -687,7 +688,7 @@ pub fn render(root: &mut RootView, window_width: f32, cx: &mut Context<RootView>
                 .px(px(8.0))
                 .rounded(px(5.0))
                 .gap_2()
-                .bg(theme::settings_card())
+                .bg(theme::field(true))
                 .border_1()
                 .border_color(theme::accent())
                 .child(icon_font::icon("search", 16.0, theme::accent()))

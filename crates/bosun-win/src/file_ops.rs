@@ -59,6 +59,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub const RECENT_LIMIT: usize = 50;
 mod controls;
 pub use controls::*;
+mod conflicts;
+pub use conflicts::{Conflict, ConflictChoice, conflict, decide, toggle_all, compare_paths};
 /// 字节采样的间隔。150ms 对 200MB 复制够用（约 1% 粒度），也不会把磁盘读得太忙。
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(150);
 /// 清点目录字节时的条目预算：10 万项目的目录不该为了"总字节"卡住整个操作。
@@ -900,7 +902,14 @@ fn run_op(shared: &Arc<Shared>, op_id: u64, op: Op, record: bool, copies: Vec<Un
         None
     };
 
-    let outcome = perform(shared, op_id, &op, &prepared, pre_abort, copies);
+    let mut prepared = prepared;
+    let mut op = op;
+    let outcome = if !pre_abort && record && op.collision == Collision::Ask
+        && matches!(op.kind, OpKind::Copy | OpKind::Move) {
+        conflicts::transfer(shared, op_id, &mut op, &mut prepared)
+    } else {
+        perform(shared, op_id, &op, &prepared, pre_abort, copies)
+    };
 
     let sampled_bytes = match sampler {
         Some(sampler) => sampler.stop(),
@@ -1368,6 +1377,7 @@ fn copy_action(
     UndoAction::RemoveCopies { items: copies }
 }
 
+#[derive(Default)]
 struct Performed {
     copies: Vec<UndoCopyItem>,
     completed: u32,
@@ -1573,8 +1583,7 @@ fn add_items(file_op: &IFileOperation, op: &Op, prepared: &Prepared) -> Result<(
 /// - 删除默认 `FOF_ALLOWUNDO`（进回收站，可撤销）；`permanent` 才不回退。
 /// - 冲突 `rename` 用 `FOF_RENAMEONCOLLISION`；`overwrite` 用 `FOF_NOCONFIRMATION` 让
 ///   "是否替换"自动答是。
-/// - **只有 `collision != ask` 才加 `FOF_NO_UI`**：ask 策略靠系统对话框人工验证，
-///   加了 `FOF_NO_UI` 就永远看不到对话框，自动化也就不用担心被模态框卡住了。
+/// - 交互复制和移动在提交 Shell 前已拆分；其他 Ask 操作仍交给系统询问。
 fn operation_flags(op: &Op) -> FILEOPERATION_FLAGS {
     let mut flags = 0u32;
     match op.kind {

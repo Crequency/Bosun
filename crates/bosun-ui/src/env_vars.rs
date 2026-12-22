@@ -2166,7 +2166,7 @@ fn input_field(
         } else {
             theme::input_border()
         })
-        .bg(theme::settings_card())
+        .bg(theme::field(focused))
         .when(disabled, |field| field.opacity(0.62))
         .when(!disabled, |field| {
             field

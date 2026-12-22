@@ -3,7 +3,62 @@ use futures::channel::oneshot;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Instant;
 
+#[derive(Default)]
+struct Rate {
+    sample: Option<(Instant, u64)>,
+    speed: f64,
+}
+
+impl Rate {
+    fn update(&mut self, now: Instant, bytes: u64) -> f64 {
+        if let Some((last, previous)) = self.sample {
+            let seconds = now.duration_since(last).as_secs_f64();
+            if bytes < previous || seconds > 5. {
+                self.speed = 0.;
+            } else if seconds < 0.25 {
+                return self.speed;
+            } else {
+                let instant = (bytes - previous) as f64 / seconds;
+                let weight = if self.speed == 0. {
+                    1.
+                } else {
+                    1. - (-seconds / 2.).exp()
+                };
+                self.speed += weight * (instant - self.speed);
+            }
+        }
+        self.sample = Some((now, bytes));
+        self.speed
+    }
+}
+
+pub fn file_rate(id: u64, bytes: u64, paused: bool) -> u64 {
+    thread_local! {
+        static CURRENT: std::cell::RefCell<(u64, Rate)> = Default::default();
+    }
+    CURRENT.with_borrow_mut(|(last, rate)| {
+        if *last != id || paused {
+            *last = id;
+            *rate = Rate::default();
+        }
+        rate.update(Instant::now(), bytes) as u64
+    })
+}
+
+#[test]
+fn speed_rejects_stale_samples_and_smooths_bursts() {
+    use std::time::Duration;
+    let mut rate = Rate::default();
+    let start = Instant::now();
+    rate.update(start, 0);
+    assert_eq!(rate.update(start + Duration::from_secs(1), 1000), 1000.);
+    let speed = rate.update(start + Duration::from_secs(2), 1000);
+    assert!(speed > 0. && speed < 1000.);
+    assert_eq!(rate.update(start + Duration::from_secs(20), 2000), 0.);
+}
+
 struct Record {
+    rate: Rate,
     retry: Option<QuickRetry>,
     id: usize,
     title: String,
@@ -120,23 +175,27 @@ fn queued_archive_priority_and_cancel_release_slots() {
     assert_eq!(counts().0, 4);
     control(d.0, "置顶");
     drop(a);
-    assert!(center()
-        .rows
-        .iter()
-        .find(|r| r.id == d.0)
-        .unwrap()
-        .waiting
-        .is_none());
+    assert!(
+        center()
+            .rows
+            .iter()
+            .find(|r| r.id == d.0)
+            .unwrap()
+            .waiting
+            .is_none()
+    );
     control(c.0, "取消");
     assert!(futures::executor::block_on(c.run(|| Ok(()))).is_err());
     control(d.0, "暂停");
-    assert!(center()
-        .rows
-        .iter()
-        .find(|r| r.id == d.0)
-        .unwrap()
-        .job
-        .paused());
+    assert!(
+        center()
+            .rows
+            .iter()
+            .find(|r| r.id == d.0)
+            .unwrap()
+            .job
+            .paused()
+    );
     control(d.0, "继续");
     drop((b, d));
     assert!(!busy());
@@ -173,6 +232,7 @@ impl Ticket {
         c.next += 1;
         let (tx, rx) = oneshot::channel();
         c.rows.push(Record {
+            rate: Rate::default(),
             retry: None,
             id,
             title: format!("{title} · {}", path.display()),
@@ -253,14 +313,17 @@ pub fn control(id: usize, action: &str) {
             let row = c.rows.remove(i);
             c.rows.insert(0, row);
         }
-        _ => row.job.pause(!row.job.paused()),
+        _ => {
+            row.rate = Rate::default();
+            row.job.pause(!row.job.paused());
+        }
     }
     c.dispatch();
 }
 pub fn rows() -> Vec<(usize, String, String, Option<&'static str>, bool, bool)> {
     use bosun_core::entry::format_size;
-    let c = center();
-    let mut rows: Vec<_> = c.rows.iter().rev().collect();
+    let mut c = center();
+    let mut rows: Vec<_> = c.rows.iter_mut().rev().collect();
     rows.sort_by_key(|r| (r.result.is_some(), r.waiting.is_some()));
     let start = rows.partition_point(|r| r.result.is_none() && r.waiting.is_none());
     let end = rows.partition_point(|r| r.result.is_none());
@@ -274,7 +337,7 @@ pub fn rows() -> Vec<(usize, String, String, Option<&'static str>, bool, bool)> 
                 None if r.job.paused() => ("已暂停".into(), Some("继续"), false),
                 None => {
                     let bytes = r.job.bytes();
-                    let speed = bytes as f64 / r.started.elapsed().as_secs_f64().max(0.1);
+                    let speed = r.rate.update(Instant::now(), bytes);
                     let (total, count) = r.job.expected();
                     let estimate = if total > 0 && speed >= 1. && bytes < total {
                         format!(

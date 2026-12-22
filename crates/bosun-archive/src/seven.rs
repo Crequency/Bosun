@@ -100,8 +100,8 @@ pub(super) fn list(path: &Path, stamp: Stamp, password: &str, job: &Job) -> Resu
         });
     }
     let editable = !entries.is_empty()
-        && password.is_empty()
-        && entries.iter().all(|entry| !entry.link && !entry.encrypted)
+        && (password.is_empty() || entries.iter().any(|e| e.encrypted && e.size > 0))
+        && entries.iter().all(|entry| !entry.link)
         && super::unique(entries.iter().map(|e| (e.name.as_str(), e.directory))).is_ok();
     Ok(Listing {
         path: path.to_owned(),

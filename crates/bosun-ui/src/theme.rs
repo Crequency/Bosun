@@ -11,6 +11,46 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static DARK: AtomicBool = AtomicBool::new(true);
 
+use crate::backdrop::Backdrop;
+
+// Hover 样式由 GPUI 在布局之后求值。保留当前工作区实际生效的材质，
+// 让独立渲染的编辑器和行组件也能使用相同的色阶。
+thread_local! {
+    static CONTROLS: std::cell::Cell<(Backdrop, f32, [u32; 2])> =
+        const { std::cell::Cell::new((Backdrop::Solid, 1., [0; 2])) };
+}
+
+pub(crate) fn sync_controls(material: Backdrop, settings: &bosun_core::Settings, active: bool) {
+    let contrast = match material {
+        Backdrop::Acrylic => 1.1 + (surface_alpha() - 0.35) * 0.5,
+        Backdrop::Mica => 1.05,
+        Backdrop::Glow => 1.,
+        Backdrop::Solid => 1.,
+    };
+    CONTROLS.set((material, if active { contrast } else { contrast * 0.88 }, settings.glow_colors()));
+}
+
+fn layer(solid: Rgba, color: u32, opacity: f32) -> Rgba {
+    let (material, strength, _) = CONTROLS.get();
+    if material == Backdrop::Solid { solid } else { translucent(color, opacity * strength) }
+}
+
+fn neutral(solid: Rgba, opacity: f32) -> Rgba {
+    layer(solid, tone(0xffffff, 0x152e48), opacity)
+}
+
+pub fn field(focused: bool) -> Rgba {
+    layer(rgb(tone(0x303030, 0xfcfcfd)), 0xffffff,
+        match (is_dark(), focused) {
+            (true, false) => 0.067, (true, true) => 0.11,
+            (false, false) => 0.49, (false, true) => 0.72,
+        })
+}
+
+pub fn pressed() -> Rgba {
+    neutral(header_control_background(), 0.052)
+}
+
 pub fn is_dark() -> bool { DARK.load(Ordering::Relaxed) }
 
 pub(crate) fn set_dark(dark: bool) { DARK.store(dark, Ordering::Relaxed); }
@@ -386,6 +426,17 @@ fn menu_glow_tracks_owner_columns() {
 }
 
 pub(crate) trait MaterialSurface: gpui::Styled + gpui::ParentElement + Sized {
+    // 同一 HWND 内的浮层要遮住下方文字；柔光直接取主窗口纹理对应区域。
+    fn floating_surface(self, radius: f32) -> Self {
+        use gpui::Styled;
+        let (material, _, colors) = CONTROLS.get();
+        if material != Backdrop::Glow { return self.bg(palette_card()); }
+        let texture = glow_texture(is_dark(), colors);
+        self.child(gpui::canvas(|_,_,_| (), move |bounds, _, window, _| {
+            let viewport = gpui::Bounds::new(gpui::Point::default(), window.viewport_size());
+            let _ = window.paint_image(bounds, viewport, px(radius).into(), texture, 0, false);
+        }).absolute().inset_0())
+    }
     // 只对独立工作窗口跟踪激活状态。右键菜单、哈希浮窗本身可以不激活，
     // 不能把它们的 WS_EX_NOACTIVATE 当成用户已经切走。
     fn window_material(
@@ -483,19 +534,19 @@ pub fn text_hidden() -> Rgba {
 }
 
 pub fn row_selected_background() -> Rgba {
-    rgb(tone(0x303b43, 0xdcecf7))
+    layer(rgb(tone(0x303b43, 0xdcecf7)), tone(0x75cfff, 0x0076c8), 0.175)
 }
 
 pub fn row_hover_background() -> Rgba {
-    rgba(tone(0xffffff10, 0x172b4010))
+    neutral(rgba(tone(0xffffff10, 0x172b4010)), 0.072)
 }
 
 pub fn list_row_hover() -> Rgba {
-    rgb(tone(0x2d2d2d, 0xe9ebed))
+    neutral(rgb(tone(0x2d2d2d, 0xe9ebed)), 0.075)
 }
 
 pub fn row_selected_inactive() -> Rgba {
-    rgb(tone(0x363636, 0xe4e7eb))
+    neutral(rgb(tone(0x363636, 0xe4e7eb)), 0.115)
 }
 
 pub fn accent() -> Rgba {
@@ -515,11 +566,11 @@ pub fn divider() -> Rgba {
 }
 
 pub fn input_border() -> Rgba {
-    rgb(tone(0x414141, 0xbfc6cc))
+    neutral(rgb(tone(0x414141, 0xbfc6cc)), if is_dark() { 0.12 } else { 0.18 })
 }
 
 pub fn band_fill() -> Rgba {
-    rgba(tone(0x60cdff30, 0x0066b335))
+    layer(rgba(tone(0x60cdff30, 0x0066b335)), tone(0x60cdff, 0x0066b3), 0.19)
 }
 
 pub fn selection_border() -> Rgba {
@@ -527,7 +578,7 @@ pub fn selection_border() -> Rgba {
 }
 
 pub fn view_mode_active_background() -> Rgba {
-    rgba(tone(0x60cdff22, 0x0066b322))
+    layer(rgba(tone(0x60cdff22, 0x0066b322)), tone(0x60cdff, 0x0066b3), 0.14)
 }
 
 pub fn danger() -> Rgba {
@@ -547,11 +598,11 @@ pub fn file_icon() -> Rgba {
 }
 
 pub fn hover_background() -> Rgba {
-    rgba(tone(0xffffff15, 0x172b4015))
+    neutral(rgba(tone(0xffffff15, 0x172b4015)), 0.095)
 }
 
 pub fn header_control_background() -> Rgba {
-    rgba(tone(0xffffff0c, 0x172b400c))
+    neutral(rgba(tone(0xffffff0c, 0x172b400c)), 0.055)
 }
 
 pub fn caption_glyph_color() -> Rgba {
@@ -579,7 +630,8 @@ pub fn palette_backdrop() -> Rgba {
 }
 
 pub fn palette_card() -> Rgba {
-    rgb(tone(0x282828, 0xf8f9fa))
+    let color = tone(0x282828, 0xf8f9fa);
+    if CONTROLS.get().0 == Backdrop::Solid { rgb(color) } else { translucent(color, 0.97) }
 }
 
 pub fn palette_selected() -> Rgba {
@@ -619,10 +671,11 @@ pub fn settings_column(material: bool) -> Rgba {
 }
 
 pub fn settings_card() -> Rgba {
-    rgb(tone(0x303030, 0xfcfcfd))
+    layer(rgb(tone(0x303030, 0xfcfcfd)), 0xffffff, if is_dark() { 0.082 } else { 0.56 })
 }
 
 pub fn settings_item(strength: f32) -> Rgba {
+    if CONTROLS.get().0 != Backdrop::Solid && strength > 0.0 { return settings_card(); }
     backdrop_overlay(tone(0x303030, 0xfcfcfd), surface_alpha() + 0.05, strength)
 }
 
@@ -672,6 +725,22 @@ pub fn settings_risk() -> Rgba {
 mod tests {
     use super::*;
     use crate::backdrop::Backdrop;
+
+    #[test]
+    fn material_controls_keep_selection_distinct_and_solid_opaque() {
+        let settings = bosun_core::Settings::defaults();
+        for material in [Backdrop::Glow, Backdrop::Mica, Backdrop::Acrylic, Backdrop::Solid] {
+            for active in [false, true] {
+                sync_controls(material, &settings, active);
+                for color in [field(false), field(true), settings_card(), row_selected_background(), list_row_hover(), row_selected_inactive()] {
+                    assert_eq!(color.a == 1., material == Backdrop::Solid);
+                    assert!(color.a > 0.);
+                }
+                assert_ne!(row_selected_background(), row_selected_inactive());
+                assert_ne!(list_row_hover(), row_selected_inactive());
+            }
+        }
+    }
 
     #[test]
     fn acrylic_brightness_changes_the_overlay_without_making_it_opaque() {

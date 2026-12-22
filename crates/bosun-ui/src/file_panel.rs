@@ -16,6 +16,7 @@
 //! - 框选锚点钉在**内容坐标**里，自动滚动时起点不漂。
 
 use gpui::prelude::FluentBuilder;
+use crate::theme::MaterialSurface;
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -5071,7 +5072,10 @@ fn render_virtual_pane(
     } else if let Ok(Location::Archive(id)) = Location::parse(location) {
         root.archive_pages.get(&id).map(|page| {
             crate::archive::Page::resize(page, rect.width, cx);
-            page.clone().into_any_element()
+            let target = page.read(cx).drop_bounds.clone();
+            div().relative().flex_1().min_h(px(0.)).child(
+                canvas(move |bounds,_,_| target.set(Some(bounds)), |_,_,_,_| ()).absolute().inset_0()
+            ).child(page.clone()).into_any_element()
         })
             .unwrap_or_else(|| div().p(px(16.)).child("请从「快速访问 → 工具」重新打开压缩工具。").into_any_element())
     } else if location.starts_with("preview:") || location.starts_with("git-diff:") {
@@ -5250,7 +5254,7 @@ pub fn render_pane(
         // IME returns to the hidden editor immediately; the old strip is display-only.
         Some(div().h(px(height * reveal)).flex_shrink_0().overflow_hidden().opacity(reveal)
             .px(px(8.)).child(div().h(px(30.)).rounded(px(5.)).px(px(9.))
-                .flex().items_center().gap(px(8.)).bg(theme::settings_card()).border_1().border_color(theme::input_border())
+                .flex().items_center().gap(px(8.)).bg(theme::field(filter_focused)).border_1().border_color(theme::input_border())
                 .child(icon_font::icon("filter", 15., theme::text_secondary()))
                 .child(div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis()
                     .child(previous)))
@@ -5640,9 +5644,10 @@ pub fn render_pane(
                 }))
                 .on_drop(cx.listener({
                     let pid=pid_key.clone();
-                    move|root,drag:&crate::archive::ArchiveDrag,_,cx|{
-                        if let Some(path)=root.panel_mut_for(pid.as_ref()).directory_path(){
-                            drag.extract(path.to_owned(),cx);
+                    move|root,drag:&crate::archive::ArchiveDrag,window,cx|{
+                        if let Some((_,path))=root.panel_for(pid.as_ref()).drop_destination(window.mouse_position()){
+                            drag.extract(PathBuf::from(path.into_owned()),cx);
+                            cx.stop_propagation();
                         }
                     }
                 }))
@@ -5861,6 +5866,7 @@ fn render_tab_bar(root: &mut RootView, pid: &str, window: &Window, cx: &mut Cont
                 } else {
                     theme::row_hover_background()
                 }))
+                .active(|s| s.bg(theme::pressed()))
                 .on_drag(TabDrag { pane: pid.into(), index, title: title.clone() }, |tab, _, _, cx| {
                     use gpui::AppContext;
                     cx.new(|_| TabDragPreview(tab.title.clone()))
@@ -6161,7 +6167,7 @@ fn render_filter(
         .children(completions).child(
         div().id(SharedString::from(format!("filter-box-{pid}")))
             .w_full().h(px(30.)).flex().items_center().gap(px(8.)).px(px(9.))
-            .rounded(px(5.)).bg(theme::settings_card()).border_1()
+            .rounded(px(5.)).bg(theme::field(focused)).border_1()
             .border_color(if invalid { theme::danger() } else if focused { theme::accent() } else { theme::input_border() })
             .on_mouse_down(MouseButton::Left, cx.listener(move |root, _, window, cx| {
                 root.focus_pane_list(pane.as_ref(), window, cx);
@@ -6335,7 +6341,7 @@ fn rename_overlay(
                 .px(px(20.0))
                 .py(px(18.0))
                 .rounded(px(9.0))
-                .bg(theme::palette_card())
+                .floating_surface(9.)
                 .border_1()
                 .border_color(theme::input_border())
                 .child(
@@ -6483,7 +6489,7 @@ fn confirm_overlay(
                 .px(px(20.0))
                 .py(px(18.0))
                 .rounded(px(9.0))
-                .bg(theme::palette_card())
+                .floating_surface(9.)
                 .border_1()
                 .border_color(theme::input_border())
                 .child(

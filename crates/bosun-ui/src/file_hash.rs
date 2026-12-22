@@ -504,6 +504,7 @@ impl RootView {
                             let activate = plan.focus && matches!(actual, Backdrop::Mica | Backdrop::Acrylic);
                             bosun_win::host_window::attach_popup(hwnd, owner_hwnd, activate);
                             view.material = actual;
+                            view.owner_hwnd = Some(owner_hwnd);
                             view.native_mica = layer;
                             if activate {
                                 focus_transfer = Some((owner_hwnd, hwnd));
@@ -707,6 +708,7 @@ impl RootView {
 }
 
 pub(crate) struct HashPanelView {
+    owner_hwnd: Option<isize>,
     root: WeakEntity<RootView>,
     native_mica: Option<bosun_win::mica::PopupMica>,
     material: Backdrop,
@@ -726,6 +728,7 @@ impl HashPanelView {
         Self {
             root,
             native_mica: None,
+            owner_hwnd: None,
             material: Backdrop::Solid,
             focus: None,
             _observation: observation,
@@ -880,7 +883,9 @@ impl Render for HashPanelView {
             .id("hash-panel")
             .size_full()
             .rounded(px(9.))
-            .material_surface(self.material, background, 9., view.settings())
+            .material_slice(self.material, background, 9., view.settings(),
+                self.owner_hwnd.zip(bosun_win::host_window::hwnd_of(window))
+                    .and_then(|(owner,popup)|bosun_win::host_window::popup_horizontal_span(owner,popup)))
             .when_some(self.focus.as_ref(), |panel, focus| {
                 panel.track_focus(focus)
                     .on_key_down(cx.listener(|panel, event: &gpui::KeyDownEvent, window, cx| {

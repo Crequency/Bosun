@@ -345,6 +345,35 @@ fn queue_control_and_partial_retry() {
     drop(handle);
     let row = result.recent.iter().find(|r| r.op_id == id).unwrap();
     assert!(!row.ok && !row.cancelled && row.error.is_some(), "{row:?}");
+    use ConflictChoice::*;
+    let transfer = |choice, all| {
+        let items = vec![good.display().to_string(), missing.clone()];
+        let id = submit(Op::copy(items, dest.to_string_lossy()).with_collision(Collision::Ask)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut n = 0;
+        while is_busy() {
+            assert!(Instant::now() < deadline, "未收到冲突结果");
+            if let Some(c) = conflict() {
+                assert!(c.replaceable);
+                if all { toggle_all(c.id); }
+                decide(c.id, choice);
+                n += 1;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let result = wait_idle(Duration::from_secs(2));
+        let row = result.recent.iter().find(|r| r.op_id == id).unwrap();
+        assert_eq!(row.cancelled, choice == Cancel, "{row:?}");
+        assert_eq!(row.ok, choice != Cancel, "{row:?}");
+        assert_eq!(n, if all || choice == Cancel { 1 } else { 2 });
+    };
+    transfer(Cancel, false);
+    transfer(Skip, true);
+    assert_eq!(std::fs::read(dest.join("good.txt")).unwrap(), b"first");
+    transfer(Overwrite, false);
+    assert_eq!(std::fs::read(dest.join("good.txt")).unwrap(), b"updated");
+    transfer(Rename, true);
+    assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 4);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

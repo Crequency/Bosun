@@ -205,7 +205,7 @@ fn field(
         } else {
             theme::input_border()
         })
-        .bg(theme::settings_card())
+        .bg(theme::field(focused))
         .when(!disabled && !focused && !invalid, |field| {
             field.hover(|style| style.border_color(theme::text_tertiary()))
         })

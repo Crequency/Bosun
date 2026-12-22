@@ -3,6 +3,7 @@ use std::collections::HashSet;
 
 #[derive(Clone)]
 pub(crate) struct ArchiveDrag(pub gpui::WeakEntity<Page>, pub usize);
+
 pub(super) struct DragLabel;
 impl Render for DragLabel {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -59,6 +60,8 @@ pub(super) struct Browser {
     forward: Vec<String>,
     paths: Vec<String>,
     directories: HashSet<usize>,
+    tree_order: Vec<usize>,
+    folded: Vec<String>,
     implicit: Vec<engine::Entry>,
     sizes: Vec<u64>,
     pub marked: HashSet<usize>,
@@ -142,6 +145,10 @@ impl Browser {
                 path = parent(&path).to_owned();
             }
         }
+        b.folded = b.paths.iter().map(|p| p.to_lowercase()).collect();
+        b.tree_order = b.directories.iter().copied().collect();
+        b.tree_order
+            .sort_unstable_by(|&a, &c| b.paths[a].cmp(&b.paths[c]));
         b
     }
 
@@ -166,7 +173,7 @@ impl Browser {
                     parent(p) == self.folder
                 } else {
                     (self.folder.is_empty() || p.starts_with(&prefix))
-                        && p.to_lowercase().contains(query)
+                        && self.folded[i].contains(query)
                 };
                 show.then_some(i)
             })
@@ -174,7 +181,7 @@ impl Browser {
         rows.sort_by_cached_key(|&i| {
             let key = (
                 if self.sort_size { self.sizes[i] } else { 0 },
-                self.paths[i].to_lowercase(),
+                self.folded[i].as_str(),
             );
             (!self.directories.contains(&i), key)
         });
@@ -225,8 +232,6 @@ impl Page {
         self.query.clear();
         self.browser.marked.clear();
         self.selected = None;
-        self.preview = None;
-        self.image = None;
         self.filter();
         cx.notify();
     }
@@ -285,8 +290,6 @@ impl Page {
         } else {
             b.marked.iter().next().copied()
         };
-        self.preview = None;
-        self.image = None;
         if double {
             self.preview_selected(cx);
         }
@@ -310,6 +313,7 @@ impl Page {
             return false;
         }
         match key {
+            "space" | " " if self.preview_target(cx).is_some() => cx.emit(PreviewAction::Toggle),
             "space" | " " | "enter" => self.preview_selected(cx),
             "backspace" => self.up(cx),
             "up" | "down" if !self.visible.is_empty() => {
@@ -323,10 +327,7 @@ impl Page {
                 });
                 self.select_row(next, m, false, cx);
             }
-            "escape" => {
-                self.preview = None;
-                self.image = None;
-            }
+            "escape" => cx.emit(PreviewAction::Close),
             "a" if m.control => {
                 self.browser.marked = self.browser.shown.clone();
                 self.selected = self.visible.first().copied();
@@ -349,62 +350,17 @@ impl Page {
         let Some(list) = self.listing.clone() else {
             return;
         };
+        let Some(entry) = list.entries().get(i).filter(|e| !e.link) else { return };
+        if !recognized(Path::new(&entry.name)) {
+            cx.emit(PreviewAction::Open);
+            return;
+        }
         let password = self.password.value(cx);
         let depth = self.parents.len();
-        self.start("预览", cx, move |job| {
-            let entry = &list.entries()[i];
-            anyhow::ensure!(!entry.link, "不预览链接");
-            let name = entry.name.replace('\\', "/");
-            let path = Path::new(&name);
-            let ext = path
-                .extension()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_lowercase();
-            let nested = recognized(path);
-            if !nested
-                && !matches!(
-                    ext.as_str(),
-                    "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "pdf"
-                )
-            {
-                return Ok(Outcome::Preview(engine::preview(&list, i, &password, job)?));
-            }
-            anyhow::ensure!(
-                entry.size <= 128 * 1024 * 1024,
-                "预览文件超过 128 MiB，请先解压"
-            );
-            anyhow::ensure!(!nested || depth < 5, "嵌套超过五层，请先解压");
-            let temp = tempfile::tempdir()?;
-            let dir = temp.path().join("preview");
-            engine::extract(&list, &[i], &dir, &password, job)?;
-            let file = dir.join(path);
-            anyhow::ensure!(
-                file.canonicalize()?.starts_with(dir.canonicalize()?),
-                "预览路径无效"
-            );
-            if nested {
-                return Ok(Outcome::Nested(engine::list(&file, job)?, temp));
-            }
-            let data = if ext == "pdf" {
-                bosun_preview::pdf::render_thumb(&show_path(&file), 0, 960)
-                    .map_err(anyhow::Error::msg)?
-                    .png
-            } else {
-                let mut reader = image::ImageReader::open(file)?.with_guessed_format()?;
-                let mut limits = image::Limits::default();
-                limits.max_alloc = Some(128 * 1024 * 1024);
-                limits.max_image_width = Some(8192);
-                limits.max_image_height = Some(8192);
-                reader.limits(limits);
-                let mut png = std::io::Cursor::new(Vec::new());
-                reader
-                    .decode()?
-                    .thumbnail(1200, 1000)
-                    .write_to(&mut png, image::ImageFormat::Png)?;
-                png.into_inner()
-            };
-            Ok(Outcome::Image(name, data))
+        self.start("打开嵌套归档", cx, move |job| {
+            anyhow::ensure!(depth < 5, "嵌套超过五层，请先解压");
+            let (temp, file) = preview::extract_member(&list, i, &password, job)?;
+            Ok(Outcome::Nested(engine::list(&file, job)?, temp))
         });
     }
 
@@ -494,16 +450,15 @@ impl Page {
         }
         let mut result = div().flex().flex_col().flex_shrink_0().child(bar);
         if b.tree {
-            let mut dirs: Vec<_> = b.directories.iter().map(|&i| b.paths[i].clone()).collect();
-            dirs.sort();
             result = result.child(
                 uniform_list(
                     "arc-tree-list",
-                    dirs.len(),
-                    cx.processor(move |_, range: Range<usize>, _, cx| {
+                    b.tree_order.len(),
+                    cx.processor(move |page, range: Range<usize>, _, cx| {
+                        let b = &page.browser;
                         range
                             .map(|i| {
-                                let path = dirs[i].clone();
+                                let path = b.paths[b.tree_order[i]].clone();
                                 div()
                                     .id(("arc-dir", i))
                                     .h(px(24.))

@@ -582,6 +582,7 @@ dependencies = [
  "anyhow",
  "brotli",
  "bzip2",
+ "encoding_rs",
  "flate2",
  "libloading",
  "lz4_flex",

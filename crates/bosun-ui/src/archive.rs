@@ -8,9 +8,14 @@ use std::{
     time::Duration,
 };
 
-use bosun_archive::{self as engine, Compression, Edit, Format, Job, Listing, Preview};
+use bosun_archive::{self as engine, Compression, Edit, Format, Job, Listing};
+use crate::theme::MaterialSurface;
 
 mod browser;
+mod presets;
+mod preview;
+pub(crate) use preview::ArchivePreview;
+use preview::PreviewAction;
 mod quick;
 pub(crate) use browser::ArchiveDrag;
 pub(crate) use quick::Quick;
@@ -51,7 +56,7 @@ impl Field {
         Self { editor, focus }
     }
 
-    fn value(&self, cx: &Context<Page>) -> String {
+    fn value(&self, cx: &gpui::App) -> String {
         self.editor
             .read(cx)
             .committed_search_text()
@@ -95,7 +100,8 @@ impl Field {
             } else {
                 theme::input_border()
             })
-            .bg(theme::settings_card())
+            .bg(theme::field(focused))
+            .when(!focused, |d| d.hover(|s| s.border_color(theme::selection_border())))
             .cursor(gpui::CursorStyle::IBeam)
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 window.focus(&focus, cx)
@@ -158,8 +164,6 @@ enum Outcome {
         backup: Option<PathBuf>,
         message: String,
     },
-    Preview(Preview),
-    Image(String, Vec<u8>),
     Nested(Listing, tempfile::TempDir),
     Notice(String),
 }
@@ -210,6 +214,9 @@ enum Confirm {
 }
 
 pub(crate) struct Page {
+    pub(crate) drop_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    pub(crate) drop_hover: bool,
+    presets: presets::Presets,
     width: f32,
     icons: file_icons::MaterialIcons,
     total_size: u64,
@@ -239,10 +246,8 @@ pub(crate) struct Page {
     visible: Vec<usize>,
     browser: browser::Browser,
     list_focus: FocusHandle,
-    image: Option<Arc<gpui::Image>>,
     parents: Vec<(Arc<Listing>, String, String, String, tempfile::TempDir)>,
     selected: Option<usize>,
-    preview: Option<Preview>,
     confirm: Option<Confirm>,
     job: Option<Arc<Job>>,
     message: Option<Result<String, String>>,
@@ -282,7 +287,23 @@ impl RootView {
             self.show_toast(error, crate::status_bar::ToastKind::Error, cx);
             return None;
         }
-        let page = cx.new(|cx| Page::new(paths, force_create, cx));
+        let directory = PathBuf::from(self.data_dir().as_ref());
+        let page = cx.new(|cx| Page::new(paths, force_create, directory, cx));
+        cx.observe(&page, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&page, move |root, _, action: &PreviewAction, cx| {
+            if !matches!(Location::parse(root.active_panel().location()), Ok(Location::Archive(current)) if current == id) {
+                return;
+            }
+            let visible = root.shell.right.visible && root.shell.right.view == "preview";
+            match action {
+                PreviewAction::Open if visible => {
+                    root.archive_preview = None;
+                    cx.notify();
+                }
+                PreviewAction::Close if !visible => {}
+                _ => root.click_right_tool("preview", cx),
+            }
+        }).detach();
         let state = page.read(cx);
         let focus = if state.create {
             &state.source
@@ -311,7 +332,6 @@ impl Page {
         serde_json::json!({
             "folder":self.browser.folder,"visible":self.visible.len(),"selected":self.browser.marked.len(),
             "depth":self.parents.len(),"busy":self.job.is_some(),
-            "preview":self.preview.as_ref().map(|v|&v.name),"image":self.image.is_some() && self.preview.is_some(),
             "error":self.message.as_ref().and_then(|m|m.as_ref().err())
         })
     }
@@ -337,6 +357,7 @@ impl Page {
             &self.search,
             &self.rename,
             &self.volume,
+            &self.presets.name,
             &self.new_password,
             &self.repeat_password,
             &self.password,
@@ -354,7 +375,7 @@ impl Page {
         })
     }
 
-    fn new(mut paths: Vec<PathBuf>, force_create: bool, cx: &mut Context<Self>) -> Self {
+    fn new(mut paths: Vec<PathBuf>, force_create: bool, directory: PathBuf, cx: &mut Context<Self>) -> Self {
         let open = !force_create && paths.len() == 1 && recognized(&paths[0]) && !paths[0].is_dir();
         let path = if open { paths.pop() } else { None };
         let archive = Field::new(&path.as_deref().map_or_else(String::new, show_path), cx);
@@ -394,6 +415,9 @@ impl Page {
             cx.notify();
         });
         let mut page = Self {
+            drop_bounds: Default::default(),
+            drop_hover: false,
+            presets: presets::Presets::new(directory, cx),
             width: 0.,
             icons: file_icons::MaterialIcons::new(),
             total_size: 0,
@@ -424,9 +448,7 @@ impl Page {
             selected: None,
             browser: Default::default(),
             list_focus: cx.focus_handle(),
-            image: None,
             parents: Vec::new(),
-            preview: None,
             confirm: None,
             job: None,
             message: None,
@@ -473,7 +495,6 @@ impl Page {
             .is_some_and(|index| !self.visible.contains(&index))
         {
             self.selected = self.browser.marked.iter().next().copied();
-            self.preview = None;
             self.confirm = None;
         }
     }
@@ -488,7 +509,6 @@ impl Page {
             .set(&show_path(&suggest_extract(listing.path())), cx);
         self.archive.set(&show_path(listing.path()), cx);
         self.selected = None;
-        self.preview = None;
         self.browser = browser::Browser::from_entries(listing.entries());
         self.listing = Some(Arc::new(listing));
         self.filter();
@@ -546,20 +566,6 @@ impl Page {
                         page.backup = backup;
                         page.open(path, cx);
                         page.message = Some(Ok(message));
-                    }
-                    Ok(Outcome::Preview(preview)) => {
-                        page.image = None;
-                        page.preview = Some(preview);
-                    }
-                    Ok(Outcome::Image(name, data)) => {
-                        page.image = Some(Arc::new(gpui::Image::from_bytes(
-                            gpui::ImageFormat::Png,
-                            data,
-                        )));
-                        page.preview = Some(Preview {
-                            name,
-                            text: String::new(),
-                        });
                     }
                     Ok(Outcome::Nested(list, temp)) => {
                         if let Some(parent) = page.listing.take() {
@@ -619,11 +625,9 @@ impl Page {
         }
         self.listing = None;
         self.browser = Default::default();
-        self.image = None;
         self.search.set("", cx);
         self.query.clear();
         self.selected = None;
-        self.preview = None;
         self.filter();
         let password = self.password.value(cx);
         self.start("读取归档", cx, move |job| {
@@ -647,6 +651,24 @@ impl Page {
         cx.notify();
     }
 
+    pub(crate) fn accepts_paths(&self, cx: &gpui::App) -> bool {
+        self.job.is_none() && self.confirm.is_none() && self.menu.is_none()
+            && (self.create || self.parents.is_empty() && self.listing.as_ref().is_some_and(|l|
+                l.can_edit() && l.path() == input_path(&self.archive.value(cx))))
+    }
+
+    pub(crate) fn drop_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) -> bool {
+        if paths.is_empty() || !self.accepts_paths(cx) { return false; }
+        if self.create {
+            self.sources.extend(paths.clone());
+            Self::identify_folders(paths, cx);
+            cx.notify();
+        } else {
+            self.manage(Edit::Add(paths), cx);
+        }
+        true
+    }
+
     fn manage(&mut self, operation: Edit, cx: &mut Context<Self>) {
         if !self.parents.is_empty() {
             return;
@@ -661,8 +683,9 @@ impl Page {
         let Some(list) = self.listing.clone().filter(|list| list.can_edit()) else {
             return;
         };
+        let password = self.password.value(cx);
         self.start("修改归档", cx, move |job| {
-            let backup = engine::edit(&list, operation, job)?;
+            let backup = engine::edit_with_password(&list, operation, &password, job)?;
             Ok(Outcome::Written {
                 path: list.path().to_owned(),
                 backup: Some(backup),
@@ -1054,7 +1077,7 @@ impl Page {
             .rounded(px(8.))
             .border_1()
             .border_color(theme::input_border())
-            .bg(theme::palette_card())
+            .floating_surface(8.)
             .shadow_lg()
             .overflow_y_scroll()
             .track_scroll(&menu.scroll)
@@ -1179,8 +1202,8 @@ impl Page {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(12.))
-            .p(px(14.))
+            .gap(px(7.))
+            .p(px(9.))
             .rounded(px(9.))
             .border_1()
             .border_color(theme::settings_card_border())
@@ -1216,8 +1239,9 @@ impl Page {
                             cx.notify();
                         }))
                     }),
-                ),
+                ).child(self.preset_controls(window, cx)),
             ))
+            .children(self.saved_presets(cx))
             .child(
                 row(
                     "输出文件",
@@ -1409,7 +1433,7 @@ impl Page {
             .filter(|_| self.browser.marked.len() == 1)
             .and_then(|index| listing?.entries().get(index));
         let destination = Self::destination(available, cx);
-        let mut controls = div().flex().flex_col().gap(px(10.)).child(
+        let mut controls = div().flex().flex_col().gap(px(6.)).child(
             row(
                 "压缩包",
                 self.archive
@@ -1443,7 +1467,7 @@ impl Page {
                     self.password.render(
                         "archive-password",
                         if has_list {
-                            "输入密码后可预览、测试或解压"
+                            "输入原密码后可预览、测试、解压或修改"
                         } else {
                             "可选 · 加密文件名的 7z 请先填写密码再打开"
                         },
@@ -1737,8 +1761,6 @@ impl Page {
             .flex_1()
             .min_h(px(if self.create && !self.sources.is_empty() {
                 90.
-            } else if !self.create && self.preview.is_some() {
-                355.
             } else {
                 190.
             }))
@@ -2042,45 +2064,6 @@ impl Page {
                         )
                     },
                 );
-            if let Some(preview) = &self.preview {
-                body = body.child(
-                    div()
-                        .border_t_1()
-                        .border_color(theme::divider())
-                        .h(px(190.))
-                        .flex()
-                        .flex_col()
-                        .child(
-                            table_bar()
-                                .child(icon("eye", 15., theme::accent()))
-                                .child(line(preview.name.clone()).flex_1().min_w(px(0.)))
-                                .child(
-                                    icon_button("archive-close-preview", "close", "关闭预览")
-                                        .on_click(cx.listener(|page, _, _, cx| {
-                                            page.preview = None;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("archive-preview-text")
-                                .flex_1()
-                                .min_h(px(0.))
-                                .overflow_y_scroll()
-                                .px(px(14.))
-                                .font_family("Consolas")
-                                .when_some(self.image.clone(), |d, img| {
-                                    d.child(
-                                        gpui::img(img)
-                                            .size_full()
-                                            .object_fit(gpui::ObjectFit::Contain),
-                                    )
-                                })
-                                .child(preview.text.clone()),
-                        ),
-                );
-            }
         } else {
             body = body.child(if idle {
                 empty_state(
@@ -2138,18 +2121,7 @@ impl Render for Page {
                 if p.job.is_some() || p.confirm.is_some() || paths.paths().is_empty() {
                     return;
                 }
-                if p.create {
-                    let paths = paths.paths().to_vec();
-                    p.sources.extend(paths.clone());
-                    Self::identify_folders(paths, cx);
-                    cx.notify();
-                } else if p.parents.is_empty()
-                    && p.listing.as_ref().is_some_and(|l| {
-                        l.can_edit() && l.path() == input_path(&p.archive.value(cx))
-                    })
-                {
-                    p.manage(Edit::Add(paths.paths().to_vec()), cx);
-                } else {
+                if !p.drop_paths(paths.paths().to_vec(), cx) {
                     p.message = Some(Err("请先打开可编辑的 ZIP 或 7z 压缩包".into()));
                     cx.notify();
                 }
@@ -2163,12 +2135,13 @@ impl Render for Page {
             .flex_col()
             .text_color(theme::text_primary())
             .text_size(px(12.))
+            .when(self.drop_hover, |d| d.bg(theme::band_fill()))
             .child(
                 div()
                     .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .gap(px(12.))
+                    .gap(px(7.))
                     .child(
                         div()
                             .flex()
@@ -2183,7 +2156,7 @@ impl Render for Page {
                                     .gap(px(10.))
                                     .child(
                                         div()
-                                            .size(px(34.))
+                                            .size(px(28.))
                                             .flex()
                                             .items_center()
                                             .justify_center()
@@ -2488,6 +2461,7 @@ fn button(id: &'static str, label: &'static str, enabled: bool, primary: bool) -
         "cred-load" => "history",
         "cred-clear" => "delete",
         "preset-fast" | "preset-store" | "preset-dense" => "archive",
+        "preset-save" | "preset-delete" => "",
         _ => "close",
     };
     let color = if !enabled {
@@ -2504,7 +2478,7 @@ fn button(id: &'static str, label: &'static str, enabled: bool, primary: bool) -
         .flex()
         .items_center()
         .gap(px(6.))
-        .h(px(32.))
+        .h(px(28.))
         .px(px(9.))
         .rounded(px(5.))
         .flex_shrink_0()
@@ -2523,6 +2497,6 @@ fn button(id: &'static str, label: &'static str, enabled: bool, primary: bool) -
                 })
             })
         })
-        .child(icon(glyph, 15., color))
+        .when(!glyph.is_empty(), |d| d.child(icon(glyph, 15., color)))
         .child(label)
 }

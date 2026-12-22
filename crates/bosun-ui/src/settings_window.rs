@@ -235,6 +235,7 @@ impl SettingsWindow {
             }
         }
         self.open_dropdown = Some(def.key);
+        let owner_hwnd = bosun_win::host_window::hwnd_of(window);
         let owner = cx.entity();
         let generation = self.dropdown_generation;
         let main = self.main.clone();
@@ -256,6 +257,7 @@ impl SettingsWindow {
                     cx.observe(&root, |_, _, cx| cx.notify()).detach();
                 }
                 ChoicePopup {
+                    owner_hwnd,
                     owner: owner.downgrade(),
                     main,
                     generation,
@@ -568,6 +570,7 @@ fn glow_color(
 
 /// 独立的弹出窗口让 DWM 为菜单自身合成材质。
 struct ChoicePopup {
+    owner_hwnd: Option<isize>,
     owner: WeakEntity<SettingsWindow>,
     main: WeakEntity<RootView>,
     generation: u64,
@@ -618,7 +621,9 @@ impl Render for ChoicePopup {
             .track_focus(&self.focus)
             .when_some(root.as_ref(), |menu, root| {
                 let settings = root.read(cx).settings();
-                menu.material_surface(actual, theme::popup_background(actual, settings), 9., settings)
+                menu.material_slice(actual, theme::popup_background(actual, settings), 9., settings,
+                    self.owner_hwnd.zip(bosun_win::host_window::hwnd_of(window))
+                        .and_then(|(owner,popup)|bosun_win::host_window::popup_horizontal_span(owner,popup)))
             })
             .on_key_down(cx.listener(move |menu, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {

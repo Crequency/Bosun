@@ -79,6 +79,7 @@ pub struct RootView {
     pub(crate) env_confirm_acrylic: Option<bool>,
     pub(crate) scroll_drag: Option<ScrollDrag>,
     hovered_file_pane: Option<String>,
+    hovered_archive: Option<u64>,
     file_drag_sources: Option<FileDragSources>,
     file_drag_keys_running: bool,
     native_file_drop_installed: bool,
@@ -206,6 +207,7 @@ pub struct RootView {
     /// M4：最近一次下发的选择集（重建后原样重放给页面）。
     preview_items: Value,
     preview_paths: Vec<String>,
+    pub(crate) archive_preview: Option<crate::archive::ArchivePreview>,
     preview_index: usize,
     preview_kind: String,
     /// 选择集 revision：变了才重新下发（每帧比对签名，不是每帧序列化）。
@@ -354,6 +356,7 @@ impl RootView {
             glow_inactive: Default::default(),
             scroll_drag: None,
             hovered_file_pane: None,
+            hovered_archive: None,
             file_drag_sources: None,
             file_drag_keys_running: false,
             native_file_drop_installed: false,
@@ -440,6 +443,7 @@ impl RootView {
             preview_ready: false,
             preview_items: json!([]),
             preview_paths: Vec::new(),
+            archive_preview: None,
             preview_index: 0,
             preview_kind: String::new(),
             preview_revision: 0,
@@ -508,7 +512,7 @@ impl RootView {
             && height > 1.0
             && !rect.is_empty();
         let covered = self.palette.is_some()
-            || self.window_page.is_some()
+            || self.window_page.is_some() || bosun_win::file_ops::conflict().is_some()
             || self.closing.is_some()
             || self.close_progress > 0.0;
         (rect, scale, active, covered)
@@ -526,7 +530,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) {
         let now = Instant::now();
-        let modal = self.window_page.is_some();
+        let modal = self.window_page.is_some() || bosun_win::file_ops::conflict().is_some();
         let (rect, scale, active, covered) =
             self.preview_geometry(window, total_width, content_height);
         // 最小化必须单独判：GPUI 的 is_visible 在最小化时仍可能为 true（WS_VISIBLE 还在），
@@ -537,6 +541,7 @@ impl RootView {
         let visible = active && !covered && !minimized;
 
         // 1) 选择集变化 = 新的预览需求。
+        self.sync_archive_preview(cx);
         let panel_signature = self.preview_panel_signature();
         let forced_active = self.preview_forced_selection == Some(panel_signature);
         let selection_changed = if forced_active {
@@ -586,7 +591,8 @@ impl RootView {
                         .collect()
                 })
                 .unwrap_or_default();
-            if paths.is_empty() || paths.iter().any(|path| !self.preview_paths.contains(path)) {
+            // 临时解包文件只用于展示，不交给 Shell 或可写的中央编辑器。
+            if self.archive_preview.is_some() || paths.is_empty() || paths.iter().any(|path| !self.preview_paths.contains(path)) {
                 continue;
             }
             if name == "view" {
@@ -740,6 +746,11 @@ impl RootView {
         use std::hash::{Hash, Hasher};
         let model = &self.active_panel().model;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        if self.active_panel().location().starts_with("archive:") {
+            self.active_panel().location().hash(&mut hasher);
+            self.archive_preview.as_ref().and_then(|p| p.path()).hash(&mut hasher);
+            return hasher.finish();
+        }
         model.selected_count().hash(&mut hasher);
         model.current_row().hash(&mut hasher);
         model.selected_bytes().hash(&mut hasher);
@@ -755,7 +766,17 @@ impl RootView {
 
     /// 从活动窗格取一份完整的 selection 快照（只在签名变化时调用）。
     fn refresh_preview_selection(&mut self, signature: u64) {
-        let (items, paths, index, kind) = {
+        let (items, paths, index, kind) = if self.active_panel().location().starts_with("archive:") {
+            if let Some((preview, path)) = self.archive_preview.as_ref().and_then(|p| p.path().map(|path| (p, path))) {
+                let name = std::path::Path::new(path).file_name().unwrap_or_default().to_string_lossy();
+                let kind = bosun_preview::route::kind_for(&name);
+                let entry = preview.entry();
+                (json!([{"path":path,"name":name,"size":entry.size,"kind":kind,"archiveMember":entry.name}]),
+                    vec![path.to_owned()], 0, kind.to_owned())
+            } else {
+                (json!([]), Vec::new(), 0, String::new())
+            }
+        } else {
             let model = &self.active_panel().model;
             let rows = model.selected_rows(PREVIEW_SELECTION_LIMIT);
             let mut items = Vec::with_capacity(rows.len());
@@ -805,6 +826,10 @@ impl RootView {
     /// 这是预览唯一允许读磁盘的范围。**不要**在这里加"按需放宽"的兜底
     /// （比如"同盘符都允许"）：那等于把 ADR 0013 的安全边界拆掉。
     fn preview_allowed_roots(&self) -> Vec<String> {
+        // 包内条目仅授权当前解出的单个文件，不授权临时目录。
+        if let Some(preview) = &self.archive_preview {
+            return preview.path().map(str::to_owned).into_iter().collect();
+        }
         let mut roots = self.preview_static_roots.clone();
         for path in self.left.tree.pinned() {
             if !roots.iter().any(|root| root.eq_ignore_ascii_case(path)) {
@@ -1272,7 +1297,7 @@ impl RootView {
     ) {
         let Some(hwnd) = bosun_win::host_window::hwnd_of(window) else { return };
         let minimized = bosun_win::host_window::is_minimized(hwnd);
-        let modal = self.window_page.is_some();
+        let modal = self.window_page.is_some() || bosun_win::file_ops::conflict().is_some();
         let covered = self.workspace_empty || self.palette.is_some() || modal
             || self.closing.is_some() || minimized;
         let scale = window.scale_factor();
@@ -1910,7 +1935,7 @@ impl RootView {
                 }
             }
         }
-        if self.shell.right.visible && self.shell.right.view == "preview" {
+        if self.archive_preview.is_none() && self.shell.right.visible && self.shell.right.view == "preview" {
             for path in &self.preview_paths {
                 watch_path(std::path::Path::new(path), true);
             }
@@ -1974,7 +1999,7 @@ impl RootView {
     }
 
     fn poll_all(&mut self, cx: &mut Context<Self>) {
-        if crate::tasks::busy() { cx.notify(); }
+        if crate::tasks::busy() || bosun_win::file_ops::conflict().is_some() { cx.notify(); }
         // 状态变化既要进下栏 output，也要浮一条 footer toast：
         // 状态栏右侧那一长行里「已删除 3 项」根本看不见，而文件操作最需要即时反馈。
         use crate::status_bar::ToastKind;
@@ -2426,7 +2451,7 @@ impl RootView {
     }
 
     fn file_drop_pane_at(&self, position: Point<Pixels>) -> Option<&str> {
-        if self.file_menu.is_some() || self.palette.is_some() || self.window_page.is_some() {
+        if self.file_menu.is_some() || self.palette.is_some() || self.window_page.is_some() || bosun_win::file_ops::conflict().is_some() {
             return None;
         }
         if let Some(id) = &self.hovered_file_pane {
@@ -2456,6 +2481,16 @@ impl RootView {
         self.native_file_drop_installed = installed;
     }
 
+    fn archive_drop_at(&self, position: Point<Pixels>, cx: &gpui::App) -> Option<u64> {
+        if self.file_menu.is_some() || self.palette.is_some() || self.window_page.is_some()
+            || bosun_win::file_ops::conflict().is_some() { return None; }
+        self.panes.values().find_map(|panel| {
+            let Location::Archive(id) = Location::parse(panel.location()).ok()? else { return None; };
+            let page = self.archive_pages.get(&id)?.read(cx);
+            (page.drop_bounds.get()?.contains(&position) && page.accepts_paths(cx)).then_some(id)
+        })
+    }
+
     pub fn native_file_drop(
         &mut self, event: bosun_win::drag_drop::NativeFileDrop, window: &mut Window, cx: &mut Context<Self>,
     ) -> bool {
@@ -2464,10 +2499,26 @@ impl RootView {
         let logical = |[x, y]: [i32; 2]| gpui::point(px(x as f32 / scale), px(y as f32 / scale));
         match event {
             NativeFileDrop::Hover { sources, client, modifiers } => {
+                let next = self.archive_drop_at(logical(client), cx);
+                if self.hovered_archive != next {
+                    self.clear_file_drag_hover(cx);
+                    self.hovered_archive = next;
+                    if let Some(page) = next.and_then(|id| self.archive_pages.get(&id)) {
+                        page.update(cx, |p,cx| { p.drop_hover = true; cx.notify(); });
+                    }
+                }
+                if next.is_some() { return true; }
                 self.hover_file_at(&sources, logical(client), modifiers, true, cx)
             }
             NativeFileDrop::Submit { sources, client, modifiers } => {
                 let position = logical(client);
+                if let Some(id) = self.archive_drop_at(position, cx) {
+                    self.clear_file_drag_hover(cx);
+                    // 归档操作只读源文件，忽略普通目录的同卷移动偏好。
+                    let paths = sources.paths_for("", bosun_win::drag_drop::DropEffect::Copy)
+                        .into_iter().map(PathBuf::from).collect();
+                    return self.archive_pages[&id].update(cx, |page,cx| page.drop_paths(paths,cx));
+                }
                 let target = self.file_drop_pane_at(position).map(str::to_owned);
                 self.clear_file_drag_hover(cx);
                 let Some(id) = target else { return false; };
@@ -2545,6 +2596,9 @@ impl RootView {
     }
 
     pub(crate) fn clear_file_drag_hover(&mut self, cx: &mut Context<Self>) {
+        if let Some(page) = self.hovered_archive.take().and_then(|id| self.archive_pages.get(&id)) {
+            page.update(cx, |p,cx| { p.drop_hover = false; cx.notify(); });
+        }
         if let Some(id) = self.hovered_file_pane.take() {
             if let Some(panel) = self.panes.get_mut(&id) {
                 panel.clear_drop_hover(cx);
@@ -4817,6 +4871,10 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
+        if crate::conflict::handle_key(&normalize_probe_key(key)) {
+            cx.notify();
+            return Ok(json!({"handled":true,"conflict":true}));
+        }
         if self.window_page.is_some() {
             self.handle_window_page_key(&normalize_probe_key(key), window, cx);
             return Ok(json!({ "handled": true, "windowPageOpen": self.window_page.is_some() }));
@@ -6131,6 +6189,7 @@ impl Render for RootView {
             bosun_win::file_ops::update_taskbar(hwnd,crate::tasks::aggregate());
         }
         self.sync_theme(window, cx);
+        theme::sync_controls(self.backdrop, &self.settings, window.is_window_active());
         let bounds = window.bounds();
         self.geometry = WindowState {
             x: f64::from(bounds.origin.x),
@@ -6154,7 +6213,7 @@ impl Render for RootView {
             }
             self.schedule_update_check(cx);
             cx.observe_window_activation(window, |root, window, cx| {
-                if root.updates.reminder || root.backdrop == crate::backdrop::Backdrop::Glow {
+                if root.updates.reminder || root.mica() {
                     cx.notify();
                 }
                 if !window.is_window_active() {
@@ -6233,6 +6292,9 @@ impl Render for RootView {
             self.sync_viewers(&[], 0., window, cx);
             self.sync_directory_watches();
             return surface.id("window-page-layer")
+                .capture_key_down(cx.listener(|_,event:&KeyDownEvent,_,cx|{
+                    if crate::conflict::handle_key(&event.keystroke.key){cx.stop_propagation();cx.notify();}
+                }))
                 .opacity(1.0 - self.close_progress)
                 .child(crate::motion::enter(
                     div().size_full().child(window_page::render(page, &self.window_page_focus, self, cx)),
@@ -6240,6 +6302,7 @@ impl Render for RootView {
                 ))
                 .child(self.toast_layer())
                 .children(window_page::update_popup(self, window, cx))
+                .children(crate::conflict::overlay(cx))
                 .into_any_element();
         }
 
@@ -6363,6 +6426,7 @@ impl Render for RootView {
                 }
             }))
             .capture_key_down(cx.listener(|root, event: &KeyDownEvent, window, cx| {
+                if crate::conflict::handle_key(&event.keystroke.key){cx.stop_propagation();cx.notify();return;}
                 if root.file_menu.is_some() {
                     root.menu_key(&event.keystroke.key, window, cx);
                     cx.stop_propagation();
@@ -6445,7 +6509,7 @@ impl Render for RootView {
             .size_full()
             .opacity(opacity)
             .child(crate::motion::enter(
-                div().size_full().child(root), ("main-window-reveal", self.workspaces.active), pace, 155., 0.78,
+                div().size_full().child(root).children(crate::conflict::overlay(cx)), ("main-window-reveal", self.workspaces.active), pace, 155., 0.78,
             ))
             .into_any_element()
     }

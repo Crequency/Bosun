@@ -320,7 +320,7 @@ fn field(
                 .rounded(px(5.))
                 .border_1()
                 .border_color(if focused { theme::accent() } else { theme::input_border() })
-                .bg(theme::settings_card())
+                .bg(theme::field(focused))
                 .cursor(gpui::CursorStyle::IBeam)
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| window.focus(&focus, cx))
                 .child(icon("edit", 13., if focused { theme::accent() } else { theme::icon_color() }))

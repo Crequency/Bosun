@@ -333,12 +333,13 @@ pub(crate) fn preview_height(root: &RootView, window: &gpui::Window, right: f32,
 }
 
 pub(crate) fn update_popup(root: &RootView, window: &gpui::Window, cx: &Context<RootView>) -> Option<AnyElement> {
+    use crate::theme::MaterialSurface;
     (root.updates.reminder && window.is_window_active()).then(|| {
         div().id("update-reminder").absolute().right(px(16.)).bottom(px(POPUP_BOTTOM))
             .w(px(POPUP_WIDTH)).max_w(gpui::relative(0.93)).rounded(px(12.))
             .max_h(px(POPUP_HEIGHT)).overflow_y_scroll()
             .shadow_lg().border_1().border_color(theme::input_border())
-            .bg(theme::palette_card()).p(px(16.)).occlude()
+            .floating_surface(12.).p(px(16.)).occlude()
             .child(update_card(root, cx.weak_entity(), UpdateSurface::Popup)).into_any_element()
     })
 }

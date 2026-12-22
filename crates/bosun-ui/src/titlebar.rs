@@ -204,7 +204,8 @@ fn workspace_tab_strip(root: &mut RootView, capacity: usize, window: &Window, cx
                     tab.bg(theme::view_mode_active_background())
                         .border_b_2().border_color(theme::accent()).pt(px(2.))
                 })
-                .hover(|tab| tab.bg(theme::hover_background()))
+                .hover(move |tab| tab.bg(if active { theme::row_selected_background() } else { theme::hover_background() }))
+                .active(|tab| tab.bg(theme::pressed()))
                 .tooltip(crate::file_panel::toolbar_tip(format!("{name} · 右键菜单")))
                 .child(div().flex_shrink_0().child(icon_font::icon(
                     appearance.icon.glyph(), 14., appearance.icon_color(theme::icon_color()),

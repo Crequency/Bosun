@@ -377,7 +377,10 @@
     card.appendChild(meta);
     card.appendChild(el("div", "pdf-hint", "在内容区查看"));
 
-    card.addEventListener("click", () => postAction("view", node.pdf?.item));
+    card.addEventListener("click", () => {
+      if (node.pdf?.item.archiveMember) openPdfFullscreen();
+      else postAction("view", node.pdf?.item);
+    });
     node.body.appendChild(card);
 
     // 覆盖层：结构先建好，<embed> 等打开时才塞进去。
@@ -418,6 +421,7 @@
     if (!pdf) { return; }
     const key = contentKey(item);
     pdf.item = item;
+    pdf.card.querySelector(".pdf-hint").textContent = item.archiveMember ? "在预览窗格中阅读" : "在内容区查看";
     if (pdf.path !== key) {
       pdf.path = key;
       pdf.cover.style.removeProperty("--preview-scale");
@@ -518,7 +522,7 @@
         ["类型", KIND_TITLE[kindOf(item)]],
         ["大小", kindOf(item) === "folder" ? "—" : prettySize(item.size)],
         ["修改时间", item.modified || "—"],
-        ["路径", item.path]
+        item.archiveMember ? ["包内路径", item.archiveMember] : ["路径", item.path]
       ].forEach(function ([label, value]) {
         meta.appendChild(el("dt", "", label));
         meta.appendChild(el("dd", "", value));
@@ -610,6 +614,7 @@
       wrap.setAttribute("aria-pressed", String(state.wrapText));
       actions.appendChild(wrap);
     }
+    if (item.archiveMember) return actions.childElementCount ? actions : null;
     const file = el("div", "file-actions");
     file.appendChild(textButton("打开", "用默认程序打开", function () { postAction("open", item); }));
     file.appendChild(textButton("定位", "在资源管理器中定位", function () { postAction("reveal", item); }));
@@ -693,7 +698,7 @@
       nodes[tool.kind].head.querySelector(".disclosure")?.focus();
     });
     const item = tool.kind === "info" && tool.count === 1 ? state.items[0] : tool.items?.[tool.index];
-    const view = item && item.path ? iconButton("icon-btn", "view") : null;
+    const view = item && item.path && !item.archiveMember ? iconButton("icon-btn", "view") : null;
     if (view) view.addEventListener("click", () => {
       const current = tools().find((entry) => entry.kind === tool.kind);
       postAction("view", current?.kind === "info" ? state.items[0] : current?.items?.[current.index]);
@@ -725,7 +730,7 @@
       node.section.classList.toggle("hidden", hidden);
       node.section.classList.toggle("focused", state.focused === tool.kind);
       node.section.classList.toggle("collapsed", collapsed);
-      const headerKey = [collapsed, tool.count, tool.index, tool.expanded, width < 220].join(":");
+      const headerKey = [collapsed, tool.count, tool.index, tool.expanded, width < 220, !!state.items[0]?.archiveMember].join(":");
       if (node.headerKey !== headerKey) {
         node.headerKey = headerKey;
         renderHeader(node, tool);

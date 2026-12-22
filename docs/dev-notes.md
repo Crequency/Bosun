@@ -2,6 +2,14 @@
 
 给继任者的操作手册：怎么构建、怎么验证、哪些坑已经踩过、并行开发时谁改哪些文件。
 
+### 材质、冲突和归档回归
+
+- 用 `--path D:\Temp\Bosun-Test --debug-pipe bosun-dev` 隔离布局。切换外观前保存 `settings get` 的 `appearance.theme`、`appearance.mica`、`appearance.backdrop`，测试结束复原。`state.backdrop` 是实际生效值；窗口截图只能验证 GPUI 绘制的图层，DWM 材质需人眼确认。
+- 任务中心「同名：询问」用于复制、移动的顶层冲突。调试管道 `fileOp` 传 `collision:"ask"`，等待 UI 显示后用 `clickProbe` 操作，再调用 `fileOpWait`。提前阻塞等待会占住当前管道，无法发送选择。目录、重解析点和相同路径禁止直接覆盖。保留较新按每对文件的修改时间判断，时间相等时跳过。
+- 文件拖入压缩页需测 Windows 原生 `clickProbe.fileDrop` 的 `enter`、`drop`；从归档拖出则从条目图标发起 GPUI `clickProbe.drag`。两条路径均需核对源文件、目标文件内容及同名副本。包内添加遇重名时整棵新增目录一起编号；显式替换走独立命令。
+- 归档条目复用右侧预览窗格，空格开关，单击 PDF 封面进入窗格内阅读器。用 `webProbe` 核对 `selection` 与 `allowedRootsFromUi`：只授权当前解出的单个文件；切换选择、标签或收起预览后释放临时目录。命名方案存于数据目录 `archive-presets.json`，不写密码。
+- 修改可编辑的单卷加密包会在用户临时目录解出明文，重建 ZIP（Deflate、AES-256）或 7z（LZMA2、加密文件名），回读后备份并替换。预留解包、新包和备份空间。临时目录随任务退出清理；硬终止进程可能留下明文，不能承诺安全擦除。嵌套归档和分卷包保持只读。
+
 ## 1. 现状
 
 里程碑 M1–M11 已完成（目录枚举 / 图标 / 缩略图 / 多标签 / 多窗格 / 文件操作 / 剪贴板 /
