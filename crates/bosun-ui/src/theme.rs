@@ -328,6 +328,63 @@ fn glow_texture(dark: bool, colors: [u32; 2]) -> std::sync::Arc<gpui::RenderImag
     })
 }
 
+// 菜单越出主窗体时延续最外侧的纹理列，避免透明缺口或挪动窗内的光斑。
+fn glow_strip(
+    source: std::sync::Arc<gpui::RenderImage>, (left, right): (f32, f32),
+) -> std::sync::Arc<gpui::RenderImage> {
+    use std::{cell::RefCell, sync::Arc};
+    type Strip = (Arc<gpui::RenderImage>, i32, i32, Arc<gpui::RenderImage>);
+    thread_local! {
+        static LAST: RefCell<Option<Strip>> = const { RefCell::new(None) };
+    }
+    let size = source.size(0);
+    let width = size.width.0;
+    let start = (left * width as f32).round() as i32;
+    let span = ((right * width as f32).round() as i32 - start).max(1);
+    let len = span.min(width * 2) as u32;
+    LAST.with_borrow_mut(|last| {
+        if let Some((image, x, w, strip)) = last.as_ref() {
+            if Arc::ptr_eq(image, &source) && *x == start && *w == span {
+                return strip.clone();
+            }
+        }
+        let bytes = source.as_bytes(0).expect("柔光纹理包含一帧");
+        let pixels = image::RgbaImage::from_fn(len, size.height.0 as u32, |x, y| {
+            let column = (start + (x as i64 * span as i64 / len as i64) as i32).clamp(0, width - 1);
+            let i = (y as usize * width as usize + column as usize) * 4;
+            image::Rgba([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]])
+        });
+        let strip = Arc::new(gpui::RenderImage::new(vec![image::Frame::new(pixels)]));
+        *last = Some((source, start, span, strip.clone()));
+        strip
+    })
+}
+
+fn glow_image_bounds(mut bounds: gpui::Bounds<Pixels>, left: f32, right: f32) -> gpui::Bounds<Pixels> {
+    bounds.size.width = bounds.size.width / (right - left);
+    bounds.origin.x -= bounds.size.width * left;
+    bounds
+}
+
+#[cfg(test)]
+#[test]
+fn menu_glow_tracks_owner_columns() {
+    use gpui::{point, size, Bounds};
+    for scale in [1., 1.25, 1.5, 2.] {
+        let menu = Bounds::new(point(px(0.), px(3.)), size(px(320. * scale), px(450.)));
+        let image = glow_image_bounds(menu, 0.5, 0.75);
+        assert_eq!(image.origin, point(px(-640. * scale), px(3.)));
+        assert_eq!(image.size, size(px(1280. * scale), px(450.)));
+    }
+    let pixels = image::RgbaImage::from_fn(4, 1, |x, _| image::Rgba([x as u8, 0, 0, 255]));
+    let texture = std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(pixels)]));
+    for (span, expected) in [((-0.25, 0.5), [0, 0, 1]), ((0.5, 1.25), [2, 3, 3])] {
+        let strip = glow_strip(texture.clone(), span);
+        let columns: Vec<_> = strip.as_bytes(0).unwrap().iter().step_by(4).copied().collect();
+        assert_eq!(columns, expected);
+    }
+}
+
 pub(crate) trait MaterialSurface: gpui::Styled + gpui::ParentElement + Sized {
     // 只对独立工作窗口跟踪激活状态。右键菜单、哈希浮窗本身可以不激活，
     // 不能把它们的 WS_EX_NOACTIVATE 当成用户已经切走。
@@ -354,13 +411,23 @@ pub(crate) trait MaterialSurface: gpui::Styled + gpui::ParentElement + Sized {
     }
 
     fn material_surface(self, material: crate::backdrop::Backdrop, base: Rgba, radius: f32, settings: &bosun_core::Settings) -> Self {
+        self.material_slice(material, base, radius, settings, None)
+    }
+
+    fn material_slice(self, material: crate::backdrop::Backdrop, base: Rgba, radius: f32, settings: &bosun_core::Settings, span: Option<(f32, f32)>) -> Self {
         use gpui::Styled;
         if material != crate::backdrop::Backdrop::Glow {
             return self.bg(base);
         }
         let texture = glow_texture(is_dark(), settings.glow_colors());
+        // 窗内直接裁切同一张 GPU 纹理；仅越界时需要补齐两侧像素。
+        let (texture, span) = match span {
+            Some((left, right)) if left < 0. || right > 1. => (glow_strip(texture, (left, right)), None),
+            _ => (texture, span),
+        };
         self.relative().child(gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
-            let _ = window.paint_image(bounds, bounds, px(radius).into(), texture, 0, false);
+            let image = span.map_or(bounds, |(left, right)| glow_image_bounds(bounds, left, right));
+            let _ = window.paint_image(bounds, image, px(radius).into(), texture, 0, false);
         }).absolute().inset_0())
     }
 }

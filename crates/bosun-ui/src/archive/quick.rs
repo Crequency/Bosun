@@ -61,9 +61,53 @@ impl RootView {
                 },
                 None => None,
             };
-            let result = cx
-                .background_spawn(async move { run(action, &paths, folder.as_deref()) })
-                .await;
+            let title = match action {
+                Quick::Zip | Quick::Seven | Quick::SeparateZip | Quick::SeparateSeven => "快速压缩",
+                Quick::Test => "完整性测试",
+                _ => "快速解压",
+            };
+            if paths.is_empty() {
+                return;
+            }
+            let combined = matches!(action, Quick::Zip | Quick::Seven);
+            let mut volumes = std::collections::HashSet::new();
+            let mut jobs = Vec::new();
+            for chunk in paths.chunks(if combined { paths.len() } else { 1 }) {
+                let first = &chunk[0];
+                if !matches!(
+                    action,
+                    Quick::Zip | Quick::Seven | Quick::SeparateZip | Quick::SeparateSeven
+                ) && engine::is_volume(first)
+                    && !volumes.insert(first.with_extension(""))
+                {
+                    continue;
+                }
+                let job = Arc::new(Job::default());
+                let mut ticket = crate::tasks::Ticket::new(title, first, job.clone());
+                // Never replay a recycle step: extraction may have already published.
+                if action != Quick::Recycle {
+                    ticket = ticket.retryable(action, chunk);
+                }
+                let group = chunk.to_vec();
+                let output = folder.clone();
+                jobs.push(cx.background_spawn(async move {
+                    ticket
+                        .run(|| run(action, &group, output.as_deref(), &job))
+                        .await
+                }));
+            }
+            let mut results = futures::future::join_all(jobs).await;
+            let failed = results.iter().filter(|r| r.is_err()).count();
+            let result = if results.len() == 1 {
+                results.pop().unwrap()
+            } else if failed > 0 {
+                Err(anyhow::anyhow!(
+                    "{title}：{} 项成功，{failed} 项未完成，请查看任务中心",
+                    results.len() - failed
+                ))
+            } else {
+                Ok(format!("{title}完成，共 {} 项", results.len()))
+            };
             let _ = root.update(cx, |root, cx| {
                 if action != Quick::Test && root.active_panel().location().starts_with("fs:") {
                     root.active_panel_mut().refresh_from_shell(cx);
@@ -78,8 +122,7 @@ impl RootView {
     }
 }
 
-fn run(action: Quick, paths: &[PathBuf], folder: Option<&Path>) -> Result<String> {
-    let job = Job::default();
+fn run(action: Quick, paths: &[PathBuf], folder: Option<&Path>, job: &Job) -> Result<String> {
     let first = paths.first().context("请先选择文件")?;
     if matches!(
         action,

@@ -54,6 +54,8 @@ Start-Process .\target\debug\bosun.exe -ArgumentList @('--path','D:\Temp\Bosun-T
 
 ## 4. 文档与提交
 
+- **只有用户明确要求发版时，才允许修改版本号。** 讨论版本规划、合并功能、开发、测试或构建均不授权升版或预改版本号。工作区版本、锁文件中的项目版本和界面显示版本均遵守此约定。
+
 - 决策写 ADR（`docs/adr/`），坑与操作手册写 `docs/dev-notes.md`，子系统细节写 `docs/notes-*.md`
   （M0 的实测结论在 `docs/notes-rust-m0.md`）。
 - 代码坚持 Code as Document：注释讲"为什么"和约束；不要复述代码，不留 TODO/调试输出。

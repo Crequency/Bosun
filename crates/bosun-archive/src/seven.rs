@@ -99,12 +99,16 @@ pub(super) fn list(path: &Path, stamp: Stamp, password: &str, job: &Job) -> Resu
             method,
         });
     }
+    let editable = !entries.is_empty()
+        && password.is_empty()
+        && entries.iter().all(|entry| !entry.link && !entry.encrypted)
+        && super::unique(entries.iter().map(|e| (e.name.as_str(), e.directory))).is_ok();
     Ok(Listing {
         path: path.to_owned(),
         joined: None,
         stamp,
         entries,
-        editable: false,
+        editable,
         format: Format::SevenZip,
     })
 }

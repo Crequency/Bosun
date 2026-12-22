@@ -56,7 +56,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 /// 队列里最多保留最近几条结果（探针 `recent` 与状态栏都只关心最近几条）。
-pub const RECENT_LIMIT: usize = 5;
+pub const RECENT_LIMIT: usize = 50;
+mod controls;
+pub use controls::*;
 /// 字节采样的间隔。150ms 对 200MB 复制够用（约 1% 粒度），也不会把磁盘读得太忙。
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(150);
 /// 清点目录字节时的条目预算：10 万项目的目录不该为了"总字节"卡住整个操作。
@@ -325,6 +327,12 @@ impl QueueSnapshot {
 
 #[derive(Default)]
 struct QueueState {
+    jobs: VecDeque<Job>,
+    paused: bool,
+    suspended: bool,
+    started: Option<Instant>,
+    failed_sources: Vec<String>,
+    retries: HashMap<u64, Op>,
     pending: usize,
     running: Option<Progress>,
     done: u64,
@@ -357,14 +365,6 @@ impl Shared {
         self.state.lock().unwrap_or_else(|err| err.into_inner())
     }
 
-    fn enqueue(&self) {
-        {
-            let mut state = self.lock();
-            state.pending += 1;
-        }
-        self.bump();
-    }
-
     /// 操作真正开始（或准备阶段就失败）时从 pending 里摘掉。
     fn dequeue(&self) {
         {
@@ -377,6 +377,8 @@ impl Shared {
     fn begin(&self, progress: Progress) {
         {
             let mut state = self.lock();
+            state.started = Some(Instant::now());
+            state.failed_sources.clear();
             state.running = Some(progress);
         }
         self.bump();
@@ -476,10 +478,13 @@ impl Shared {
         self.bump();
     }
 
-    fn finish(&self, result: OpResult) {
+    fn finish(&self, mut result: OpResult) {
         {
             let mut state = self.lock();
             state.running = None;
+            self.abort_requests.store(0, Ordering::SeqCst);
+            state.paused = false;
+            state.started = None;
             if result.cancelled {
                 state.cancelled += 1;
                 state.failed += 1;
@@ -489,9 +494,11 @@ impl Shared {
                 state.failed += 1;
             }
             state.subscribers.retain(|tx| tx.send(result.clone()).is_ok());
+            result.created.truncate(100);
+            result.created.shrink_to_fit();
             state.recent.push_back(result);
             while state.recent.len() > RECENT_LIMIT {
-                state.recent.pop_front();
+                if let Some(old) = state.recent.pop_front() { state.retries.remove(&old.op_id); }
             }
         }
         self.bump();
@@ -540,14 +547,14 @@ enum Job {
 
 /// 队列句柄：进程内只有一个（`queue()`）。
 struct FileOpQueue {
-    tx: Sender<Job>,
+    tx: Sender<()>,
     shared: Arc<Shared>,
     next_id: AtomicU64,
 }
 
 impl FileOpQueue {
     fn start() -> Self {
-        let (tx, rx) = mpsc::channel::<Job>();
+        let (tx, rx) = mpsc::channel();
         let shared = Arc::new(Shared {
             state: Mutex::new(QueueState::default()),
             version: AtomicU64::new(0),
@@ -570,19 +577,13 @@ impl FileOpQueue {
     fn submit(&self, op: Op, record: bool, copies: Vec<UndoCopyItem>) -> Result<u64, String> {
         op.validate()?;
         let op_id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        self.shared.enqueue();
-        self.tx
-            .send(Job::Op { op_id, op, record, copies })
-            .map_err(|_| "file-ops 工作线程已经不在了".to_string())?;
+        self.enqueue(Job::Op { op_id, op, record, copies })?;
         Ok(op_id)
     }
 
     fn submit_restore(&self, items: Vec<(String, String)>) -> Result<u64, String> {
         let op_id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        self.shared.enqueue();
-        self.tx
-            .send(Job::Restore { op_id, items })
-            .map_err(|_| "file-ops 工作线程已经不在了".to_string())?;
+        self.enqueue(Job::Restore { op_id, items })?;
         Ok(op_id)
     }
 }
@@ -601,11 +602,7 @@ pub fn submit_batch_rename(items: Vec<bosun_core::undo::BatchRenameItem>, record
     if items.is_empty() { return Err("没有可重命名的项目".into()); }
     let queue = queue();
     let op_id = queue.next_id.fetch_add(1, Ordering::SeqCst);
-    queue.shared.enqueue();
-    if queue.tx.send(Job::BatchRename { op_id, items, record }).is_err() {
-        queue.shared.dequeue();
-        return Err("文件操作队列已关闭".into());
-    }
+    queue.enqueue(Job::BatchRename { op_id, items, record })?;
     Ok(op_id)
 }
 
@@ -696,7 +693,7 @@ pub fn wait_idle(timeout: Duration) -> QueueSnapshot {
 
 // ---- 工作线程 ----
 
-fn worker_loop(rx: Receiver<Job>, shared: Arc<Shared>) {
+fn worker_loop(rx: Receiver<()>, shared: Arc<Shared>) {
     unsafe {
         // STA 是 IFileOperation 的硬要求；RPC_E_CHANGED_MODE 说明线程已经是别的
         // apartment（我们自己的新线程不该发生），仍继续处理。
@@ -715,7 +712,13 @@ fn worker_loop(rx: Receiver<Job>, shared: Arc<Shared>) {
         // 空闲轮转时自己泵消息：STA 上 Shell 往这个线程投递的调用必须有人取走。
         pump_messages();
         match rx.recv_timeout(PUMP_INTERVAL) {
-            Ok(job) => {
+            Ok(()) => {
+                let job = {
+                    let mut state = shared.lock();
+                    if state.suspended { continue; }
+                    let Some(job) = state.jobs.pop_front() else { continue };
+                    job
+                };
                 let result = match job {
                     Job::BatchRename { op_id, items, record } => run_batch_rename(&shared, op_id, items, record),
                     Job::Op { op_id, op, record, copies } => run_op(&shared, op_id, op, record, copies),
@@ -723,7 +726,6 @@ fn worker_loop(rx: Receiver<Job>, shared: Arc<Shared>) {
                 };
                 // 取消请求只对"当前/下一次"操作有效：操作一结束就清账，
                 // 否则一次取消会把后面排队的所有操作一起打掉。
-                shared.abort_requests.store(0, Ordering::SeqCst);
                 shared.finish(result);
             }
             Err(RecvTimeoutError::Timeout) => continue,
@@ -835,9 +837,12 @@ fn run_op(shared: &Arc<Shared>, op_id: u64, op: Op, record: bool, copies: Vec<Un
     });
     shared.dequeue();
 
-    let prepared = match prepare(&op) {
+    let prepared = match prepare(&op,shared) {
         Ok(prepared) => prepared,
         Err(err) => {
+            if record && matches!(op.kind, OpKind::Move | OpKind::Copy) {
+                shared.save_retry(op_id,&op,&op.items);
+            }
             return OpResult {
                 op_id,
                 kind,
@@ -903,6 +908,9 @@ fn run_op(shared: &Arc<Shared>, op_id: u64, op: Op, record: bool, copies: Vec<Un
     };
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
+    if record && matches!(op.kind, OpKind::Move | OpKind::Copy) {
+        shared.save_retry(op_id, &op, &prepared.missing);
+    }
     match outcome {
         Ok(performed) => {
             let failed = performed.failed + prepared.missing.len() as u32;
@@ -1179,7 +1187,8 @@ fn restore_from_recycle(
     crate::recycle::restore(items).err()
 }
 
-fn prepare(op: &Op) -> Result<Prepared, String> {
+fn prepare(op: &Op, shared:&Shared) -> Result<Prepared, String> {
+    let mut budget=SIZE_WALK_BUDGET;
     let mut sources = Vec::new();
     let mut missing = Vec::new();
     let mut bytes_total = 0u64;
@@ -1196,7 +1205,7 @@ fn prepare(op: &Op) -> Result<Prepared, String> {
                 .map_err(|err| format!("无法创建目标目录 {target}: {err}"))?;
             for item in &op.items {
                 if Path::new(item).exists() {
-                    bytes_total += path_size(Path::new(item));
+                    bytes_total = bytes_total.saturating_add(path_size(Path::new(item),&mut budget,shared));
                     sources.push(item.clone());
                 } else {
                     missing.push(item.clone());
@@ -1207,7 +1216,7 @@ fn prepare(op: &Op) -> Result<Prepared, String> {
         OpKind::Delete => {
             for item in &op.items {
                 if Path::new(item).exists() {
-                    bytes_total += path_size(Path::new(item));
+                    bytes_total = bytes_total.saturating_add(path_size(Path::new(item),&mut budget,shared));
                     sources.push(item.clone());
                 } else {
                     missing.push(item.clone());
@@ -1439,7 +1448,9 @@ fn perform(
 
         let completed = counters.completed.load(Ordering::SeqCst);
         let failed = counters.failed.load(Ordering::SeqCst);
-        let aborted = aborted || counters.aborted.load(Ordering::SeqCst);
+        // GetAnyOperationsAborted also covers failed transfers such as a
+        // sharing violation. Preserve their HRESULT for the retry UI.
+        let aborted = (aborted && failed==0) || counters.aborted.load(Ordering::SeqCst);
         let created = counters
             .created
             .lock()
@@ -1719,6 +1730,12 @@ impl ProgressSink {
     /// 该不该中止了。第一次命中就记下来，之后每个回调都继续交错误值 ——
     /// 只要有一个回调放行，Shell 就会继续往下做。
     fn abort_now(&self) -> bool {
+        while !self.pre_abort && self.shared.abort_requests.load(Ordering::SeqCst) == 0
+            && self.shared.lock().paused
+        {
+            self.pump_if_owner();
+            std::thread::sleep(Duration::from_millis(40));
+        }
         if self.counters.aborted.load(Ordering::SeqCst) {
             return true;
         }
@@ -1857,6 +1874,7 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         hrmove: HRESULT,
         psinewlycreated: windows::core::Ref<IShellItem>,
     ) -> windows::core::Result<()> {
+        self.shared.track_error(hrmove, _psiitem.as_ref());
         if self.post_item(hrmove, psinewlycreated.as_ref()) {
             return Err(E_ABORT.into());
         }
@@ -1887,6 +1905,7 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         hrcopy: HRESULT,
         psinewlycreated: windows::core::Ref<IShellItem>,
     ) -> windows::core::Result<()> {
+        self.shared.track_error(hrcopy, _psiitem.as_ref());
         // 只接受实际创建项的绝对解析名。显示名可能隐藏扩展名，源名也可能因冲突被改写。
         if hrcopy.0 == 0 {
             if let Some(stamp) = psinewlycreated.as_ref()
@@ -2045,6 +2064,9 @@ impl IOperationsProgressDialog_Impl for ProgressDialog_Impl {
         items_total: u64,
     ) -> windows::core::Result<()> {
         // size_total 为 0 说明 Shell 还在算总量（计算阶段），此时不覆盖已有进度。
+        while self.shared.lock().paused && self.shared.abort_requests.load(Ordering::SeqCst)==0 {
+            std::thread::sleep(Duration::from_millis(40));
+        }
         if size_total > 0 || items_total > 0 {
             self.counters.bytes.store(size_current, Ordering::SeqCst);
             self.shared
@@ -2223,19 +2245,20 @@ fn start_sampler(
 // ---- 路径工具 ----
 
 /// 单条目字节数：文件取 metadata，目录递归累加（带条目预算，避免卡死在大目录上）。
-fn path_size(path: &Path) -> u64 {
-    match std::fs::metadata(path) {
+fn path_size(path: &Path,budget:&mut usize,shared:&Shared) -> u64 {
+    use std::os::windows::fs::MetadataExt;
+    if *budget==0 || shared.abort_requests.load(Ordering::Relaxed)>0 {return 0}
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_attributes() & 0x400!=0=>0,
         Ok(meta) if meta.is_file() => meta.len(),
-        Ok(meta) if meta.is_dir() => {
-            let mut budget = SIZE_WALK_BUDGET;
-            walk_size(path, &mut budget)
-        }
+        Ok(meta) if meta.is_dir() => walk_size(path,budget,shared,0),
         _ => 0,
     }
 }
 
-fn walk_size(dir: &Path, budget: &mut usize) -> u64 {
-    if *budget == 0 {
+fn walk_size(dir: &Path, budget: &mut usize,shared:&Shared,depth:usize) -> u64 {
+    use std::os::windows::fs::MetadataExt;
+    if *budget == 0 || depth>=128 {
         return 0;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -2243,17 +2266,18 @@ fn walk_size(dir: &Path, budget: &mut usize) -> u64 {
     };
     let mut total = 0u64;
     for entry in entries.flatten() {
-        if *budget == 0 {
+        if *budget == 0 || shared.abort_requests.load(Ordering::Relaxed)>0 {
             break;
         }
         *budget -= 1;
         let Ok(meta) = entry.metadata() else {
             continue;
         };
+        if meta.file_attributes() & 0x400!=0 {continue}
         if meta.is_dir() {
-            total += walk_size(&entry.path(), budget);
+            total = total.saturating_add(walk_size(&entry.path(), budget,shared,depth+1));
         } else {
-            total += meta.len();
+            total = total.saturating_add(meta.len());
         }
     }
     total

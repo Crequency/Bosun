@@ -10,7 +10,9 @@ use std::{
 
 use bosun_archive::{self as engine, Compression, Edit, Format, Job, Listing, Preview};
 
+mod browser;
 mod quick;
+pub(crate) use browser::ArchiveDrag;
 pub(crate) use quick::Quick;
 
 pub(crate) fn recognized(path: &Path) -> bool {
@@ -157,6 +159,8 @@ enum Outcome {
         message: String,
     },
     Preview(Preview),
+    Image(String, Vec<u8>),
+    Nested(Listing, tempfile::TempDir),
     Notice(String),
 }
 
@@ -201,7 +205,7 @@ enum Picker {
 
 #[derive(Clone, Copy)]
 enum Confirm {
-    Delete(usize),
+    Delete,
     Rename(usize),
 }
 
@@ -233,6 +237,10 @@ pub(crate) struct Page {
     password: Field,
     listing: Option<Arc<Listing>>,
     visible: Vec<usize>,
+    browser: browser::Browser,
+    list_focus: FocusHandle,
+    image: Option<Arc<gpui::Image>>,
+    parents: Vec<(Arc<Listing>, String, String, String, tempfile::TempDir)>,
     selected: Option<usize>,
     preview: Option<Preview>,
     confirm: Option<Confirm>,
@@ -299,6 +307,15 @@ impl Page {
         }
     }
 
+    pub(crate) fn probe_state(&self) -> serde_json::Value {
+        serde_json::json!({
+            "folder":self.browser.folder,"visible":self.visible.len(),"selected":self.browser.marked.len(),
+            "depth":self.parents.len(),"busy":self.job.is_some(),
+            "preview":self.preview.as_ref().map(|v|&v.name),"image":self.image.is_some() && self.preview.is_some(),
+            "error":self.message.as_ref().and_then(|m|m.as_ref().err())
+        })
+    }
+
     pub(crate) fn probe_key(
         &mut self,
         key: &str,
@@ -309,6 +326,9 @@ impl Page {
     ) -> bool {
         if self.menu.is_some() {
             return self.menu_key(key, cx);
+        }
+        if self.list_focus.is_focused(window) {
+            return self.browser_key(key, modifiers, cx);
         }
         [
             &self.archive,
@@ -402,6 +422,10 @@ impl Page {
             listing: None,
             visible: Vec::new(),
             selected: None,
+            browser: Default::default(),
+            list_focus: cx.focus_handle(),
+            image: None,
+            parents: Vec::new(),
             preview: None,
             confirm: None,
             job: None,
@@ -438,20 +462,17 @@ impl Page {
     }
 
     fn filter(&mut self) {
-        self.visible = self
-            .listing
-            .iter()
-            .flat_map(|list| list.entries().iter().enumerate())
-            .filter_map(|(index, entry)| {
-                (self.query.is_empty() || entry.name.to_lowercase().contains(&self.query))
-                    .then_some(index)
-            })
-            .collect();
+        self.visible = self.browser.rows(&self.query);
+        self.browser
+            .marked
+            .retain(|i| self.browser.shown.contains(i));
+        self.browser.anchor = None;
+        self.browser.band = None;
         if self
             .selected
             .is_some_and(|index| !self.visible.contains(&index))
         {
-            self.selected = None;
+            self.selected = self.browser.marked.iter().next().copied();
             self.preview = None;
             self.confirm = None;
         }
@@ -468,12 +489,14 @@ impl Page {
         self.archive.set(&show_path(listing.path()), cx);
         self.selected = None;
         self.preview = None;
+        self.browser = browser::Browser::from_entries(listing.entries());
         self.listing = Some(Arc::new(listing));
         self.filter();
     }
 
     fn start(
         &mut self,
+        title: &'static str,
         cx: &mut Context<Self>,
         work: impl FnOnce(&Job) -> anyhow::Result<Outcome> + Send + 'static,
     ) {
@@ -485,10 +508,18 @@ impl Page {
         let job = Arc::new(Job::default());
         self.job = Some(job.clone());
         let worker_job = job.clone();
-        let task =
-            cx.background_spawn(
-                async move { work(&worker_job).map_err(|error| format!("{error:#}")) },
-            );
+        let path = if self.create || title == "解压" {
+            self.output.value(cx)
+        } else {
+            self.archive.value(cx)
+        };
+        let ticket = crate::tasks::Ticket::new(title, &input_path(&path), job.clone());
+        let task = cx.background_spawn(async move {
+            ticket
+                .run(|| work(&worker_job))
+                .await
+                .map_err(|error| format!("{error:#}"))
+        });
         cx.spawn(async move |page, cx| {
             let result = task.await;
             let _ = page.update(cx, |page, cx| {
@@ -516,7 +547,38 @@ impl Page {
                         page.open(path, cx);
                         page.message = Some(Ok(message));
                     }
-                    Ok(Outcome::Preview(preview)) => page.preview = Some(preview),
+                    Ok(Outcome::Preview(preview)) => {
+                        page.image = None;
+                        page.preview = Some(preview);
+                    }
+                    Ok(Outcome::Image(name, data)) => {
+                        page.image = Some(Arc::new(gpui::Image::from_bytes(
+                            gpui::ImageFormat::Png,
+                            data,
+                        )));
+                        page.preview = Some(Preview {
+                            name,
+                            text: String::new(),
+                        });
+                    }
+                    Ok(Outcome::Nested(list, temp)) => {
+                        if let Some(parent) = page.listing.take() {
+                            page.parents.push((
+                                parent,
+                                page.browser.folder.clone(),
+                                page.output.value(cx),
+                                page.password.value(cx),
+                                temp,
+                            ));
+                            page.password.set("", cx);
+                            let output = page.output.value(cx);
+                            page.search.set("", cx);
+                            page.query.clear();
+                            page.set_listing(list, cx);
+                            page.output.set(&output, cx);
+                            page.backup = None;
+                        }
+                    }
                     Ok(Outcome::Notice(message)) => page.message = Some(Ok(message)),
                     Err(error) => page.message = Some(Err(error)),
                 }
@@ -552,14 +614,19 @@ impl Page {
         if self.job.is_some() {
             return;
         }
+        if self.listing.as_ref().is_none_or(|l| l.path() != path) {
+            self.parents.clear();
+        }
         self.listing = None;
+        self.browser = Default::default();
+        self.image = None;
         self.search.set("", cx);
         self.query.clear();
         self.selected = None;
         self.preview = None;
         self.filter();
         let password = self.password.value(cx);
-        self.start(cx, move |job| {
+        self.start("读取归档", cx, move |job| {
             if is_pkzip_part(&path) {
                 anyhow::bail!("暂不支持 PKZIP 的 .z01 分卷，请使用 .zip.001 或 .7z.001 数字分卷。");
             }
@@ -581,10 +648,20 @@ impl Page {
     }
 
     fn manage(&mut self, operation: Edit, cx: &mut Context<Self>) {
+        if !self.parents.is_empty() {
+            return;
+        }
+        let operation = match operation {
+            Edit::Add(paths) if !self.browser.folder.is_empty() => Edit::AddAt {
+                paths,
+                directory: self.browser.folder.clone(),
+            },
+            other => other,
+        };
         let Some(list) = self.listing.clone().filter(|list| list.can_edit()) else {
             return;
         };
-        self.start(cx, move |job| {
+        self.start("修改归档", cx, move |job| {
             let backup = engine::edit(&list, operation, job)?;
             Ok(Outcome::Written {
                 path: list.path().to_owned(),
@@ -675,28 +752,15 @@ impl Page {
         };
         let mut indices = Vec::new();
         if selected {
-            let Some(index) = self.selected else { return };
-            let entry = &list.entries()[index];
-            indices.push(index);
-            if entry.directory {
-                let prefix = format!(
-                    "{}/",
-                    entry.name.trim_end_matches(['/', '\\']).replace('\\', "/")
-                );
-                indices.extend(
-                    list.entries()
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(other, child)| {
-                            (other != index && child.name.replace('\\', "/").starts_with(&prefix))
-                                .then_some(other)
-                        }),
-                );
+            indices = self.browser.indices(list.entries().len());
+            if indices.is_empty() {
+                return;
             }
         }
         let path = input_path(&self.output.value(cx));
         let password = self.password.value(cx);
-        self.start(cx, move |job| {
+        self.start("解压", cx, move |job| {
+            let path = engine::available_path(&path, true)?;
             let count = engine::extract(&list, &indices, &path, &password, job)?;
             Ok(Outcome::Notice(format!(
                 "已解压 {count} 项 → {}",
@@ -1076,7 +1140,7 @@ impl Page {
             String::new()
         };
         let volume = self.volume.value(cx);
-        self.start(cx, move |job| {
+        self.start("创建压缩包", cx, move |job| {
             let volume_bytes = if volume.trim().is_empty() {
                 None
             } else {
@@ -1120,6 +1184,40 @@ impl Page {
             .rounded(px(9.))
             .border_1()
             .border_color(theme::settings_card_border())
+            .child(row(
+                "常用方案",
+                div().flex().gap(px(6.)).flex_wrap().children(
+                    [
+                        (
+                            "preset-fast",
+                            "快速 ZIP",
+                            Format::Zip,
+                            Compression::Deflate,
+                            1,
+                        ),
+                        ("preset-store", "仅打包", Format::Zip, Compression::Store, 0),
+                        (
+                            "preset-dense",
+                            "高压缩 7z",
+                            Format::SevenZip,
+                            Compression::Lzma2,
+                            9,
+                        ),
+                    ]
+                    .into_iter()
+                    .map(|(id, name, format, method, level)| {
+                        button(id, name, idle, false).on_click(cx.listener(move |p, _, _, cx| {
+                            if p.job.is_some() {
+                                return;
+                            }
+                            p.select_choice(Choice::Format(format), cx);
+                            p.compression = method;
+                            p.level = level;
+                            cx.notify();
+                        }))
+                    }),
+                ),
+            ))
             .child(
                 row(
                     "输出文件",
@@ -1304,9 +1402,11 @@ impl Page {
     ) -> Div {
         let available = self.job.is_none() && self.confirm.is_none();
         let has_list = listing.is_some();
-        let editable = available && listing.is_some_and(|list| list.can_edit());
+        let editable =
+            available && self.parents.is_empty() && listing.is_some_and(|list| list.can_edit());
         let selected = self
             .selected
+            .filter(|_| self.browser.marked.len() == 1)
             .and_then(|index| listing?.entries().get(index));
         let destination = Self::destination(available, cx);
         let mut controls = div().flex().flex_col().gap(px(10.)).child(
@@ -1337,27 +1437,73 @@ impl Page {
             ),
         );
         if !has_list || self.encrypted || !self.password.value(cx).is_empty() {
-            controls = controls.child(row(
-                "密码",
-                self.password.render(
-                    "archive-password",
-                    if has_list {
-                        "输入密码后可预览、测试或解压"
-                    } else {
-                        "可选 · 加密文件名的 7z 请先填写密码再打开"
-                    },
-                    window,
-                    cx,
-                ),
-            ));
+            controls = controls.child(
+                row(
+                    "密码",
+                    self.password.render(
+                        "archive-password",
+                        if has_list {
+                            "输入密码后可预览、测试或解压"
+                        } else {
+                            "可选 · 加密文件名的 7z 请先填写密码再打开"
+                        },
+                        window,
+                        cx,
+                    ),
+                )
+                .when(self.parents.is_empty(), |r| {
+                    r.children(
+                        [
+                            ("cred-save", "保存密码"),
+                            ("cred-load", "读取"),
+                            ("cred-clear", "忘记"),
+                        ]
+                        .into_iter()
+                        .map(|(id, label)| {
+                            button(id, label, available, false).on_click(cx.listener(
+                                move |page, _, _, cx| {
+                                    use bosun_win::archive_credentials::{password, Action};
+                                    if page.job.is_some() || page.confirm.is_some() {
+                                        return;
+                                    }
+                                    let secret = page.password.value(cx);
+                                    let action = match id {
+                                        "cred-save" => Action::Save(&secret),
+                                        "cred-load" => Action::Load,
+                                        _ => Action::Forget,
+                                    };
+                                    page.message = Some(
+                                        password(&input_path(&page.archive.value(cx)), action).map(
+                                            |value| {
+                                                if let Some(s) = value {
+                                                    page.password.set(&s, cx);
+                                                }
+                                                if id == "cred-clear" {
+                                                    page.password.set("", cx);
+                                                }
+                                                format!("Windows 凭据管理器：{label}成功")
+                                            },
+                                        ),
+                                    );
+                                    cx.notify();
+                                },
+                            ))
+                        }),
+                    )
+                }),
+            );
         }
         if has_list {
             controls = controls
                 .child(
                     row(
                         "解压到",
-                        self.output
-                            .render("archive-output", "输入一个尚不存在的目录", window, cx),
+                        self.output.render(
+                            "archive-output",
+                            "输入解压目录，同名时自动改名",
+                            window,
+                            cx,
+                        ),
                     )
                     .child(destination)
                     .child(
@@ -1383,7 +1529,7 @@ impl Page {
                             button(
                                 "archive-extract-one",
                                 "解压选中",
-                                available && selected.is_some_and(|entry| !entry.link),
+                                available && !self.browser.marked.is_empty(),
                                 false,
                             )
                             .on_click(cx.listener(|page, _, _, cx| {
@@ -1405,7 +1551,7 @@ impl Page {
                                         page.listing.clone().filter(|_| page.confirm.is_none())
                                     {
                                         let password = page.password.value(cx);
-                                        page.start(cx, move |job| {
+                                        page.start("完整性测试", cx, move |job| {
                                             Ok(Outcome::Notice(format!(
                                                 "完整性测试通过，共 {} 项",
                                                 engine::test(&list, &password, job)?
@@ -1418,117 +1564,120 @@ impl Page {
                         .child(
                             button(
                                 "archive-preview",
-                                "文本预览",
+                                "预览",
                                 available
                                     && selected
                                         .is_some_and(|entry| !entry.directory && !entry.link),
                                 false,
                             )
                             .on_click(cx.listener(|page, _, _, cx| {
-                                if let Some((list, index)) =
-                                    page.listing.clone().zip(page.selected).filter(|(list, i)| {
-                                        page.confirm.is_none()
-                                            && list
-                                                .entries()
-                                                .get(*i)
-                                                .is_some_and(|e| !e.directory && !e.link)
-                                    })
-                                {
-                                    page.preview = None;
-                                    let password = page.password.value(cx);
-                                    page.start(cx, move |job| {
-                                        Ok(Outcome::Preview(engine::preview(
-                                            &list, index, &password, job,
-                                        )?))
-                                    });
-                                }
+                                page.preview_selected(cx);
                             })),
                         )
-                        .when(listing.is_some_and(|list| list.can_edit()), |tools| {
-                            tools
-                                .child(div().w(px(1.)).h(px(18.)).mx(px(4.)).bg(theme::divider()))
-                                .child(button("archive-add", "添加文件", editable, false).on_click(
-                                    cx.listener(|page, _, _, cx| page.choose(Picker::AddFiles, cx)),
-                                ))
-                                .child(
-                                    button("archive-add-folder", "添加文件夹", editable, false)
-                                        .on_click(cx.listener(|page, _, _, cx| {
-                                            page.choose(Picker::AddFolder, cx)
-                                        })),
-                                )
-                                .child(
-                                    button(
-                                        "archive-replace",
-                                        "替换",
-                                        editable && selected.is_some_and(|entry| !entry.directory),
-                                        false,
+                        .when(
+                            self.parents.is_empty() && listing.is_some_and(|list| list.can_edit()),
+                            |tools| {
+                                tools
+                                    .child(
+                                        div().w(px(1.)).h(px(18.)).mx(px(4.)).bg(theme::divider()),
                                     )
-                                    .on_click(cx.listener(
-                                        |page, _, _, cx| {
-                                            if let Some(index) = page.selected.filter(|i| {
-                                                page.listing
-                                                    .as_ref()
-                                                    .is_some_and(|l| !l.entries()[*i].directory)
-                                            }) {
-                                                page.choose(Picker::Replace(index), cx);
-                                            }
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    button(
-                                        "archive-rename",
-                                        "重命名 / 移动",
-                                        editable && selected.is_some(),
-                                        false,
+                                    .child(
+                                        button("archive-add", "添加文件", editable, false)
+                                            .on_click(cx.listener(|page, _, _, cx| {
+                                                page.choose(Picker::AddFiles, cx)
+                                            })),
                                     )
-                                    .on_click(cx.listener(
-                                        |page, _, window, cx| {
-                                            if page.job.is_some() || page.confirm.is_some() {
-                                                return;
-                                            }
-                                            if let Some((list, index)) = page
-                                                .listing
-                                                .as_ref()
-                                                .filter(|list| list.can_edit())
-                                                .zip(page.selected)
-                                            {
-                                                page.rename.set(
-                                                    list.entries()[index]
-                                                        .name
-                                                        .trim_end_matches(['/', '\\']),
-                                                    cx,
-                                                );
-                                                page.confirm = Some(Confirm::Rename(index));
-                                                window.focus(&page.rename.focus, cx);
-                                                cx.notify();
-                                            }
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    button(
-                                        "archive-delete",
-                                        "删除",
-                                        editable && selected.is_some(),
-                                        false,
+                                    .child(
+                                        button("archive-add-folder", "添加文件夹", editable, false)
+                                            .on_click(cx.listener(|page, _, _, cx| {
+                                                page.choose(Picker::AddFolder, cx)
+                                            })),
                                     )
-                                    .on_click(cx.listener(
-                                        |page, _, _, cx| {
-                                            if page.job.is_none()
-                                                && page.confirm.is_none()
-                                                && page
+                                    .child(
+                                        button(
+                                            "archive-replace",
+                                            "替换",
+                                            editable
+                                                && selected.is_some_and(|entry| !entry.directory),
+                                            false,
+                                        )
+                                        .on_click(
+                                            cx.listener(|page, _, _, cx| {
+                                                if let Some(index) = page.selected.filter(|i| {
+                                                    page.listing.as_ref().is_some_and(|l| {
+                                                        page.browser.marked.len() == 1
+                                                            && l.entries()
+                                                                .get(*i)
+                                                                .is_some_and(|e| !e.directory)
+                                                    })
+                                                }) {
+                                                    page.choose(Picker::Replace(index), cx);
+                                                }
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        button(
+                                            "archive-rename",
+                                            "重命名 / 移动",
+                                            editable && selected.is_some(),
+                                            false,
+                                        )
+                                        .on_click(
+                                            cx.listener(|page, _, window, cx| {
+                                                if page.job.is_some() || page.confirm.is_some() {
+                                                    return;
+                                                }
+                                                if let Some((list, index)) = page
                                                     .listing
                                                     .as_ref()
-                                                    .is_some_and(|list| list.can_edit())
-                                            {
-                                                page.confirm = page.selected.map(Confirm::Delete);
-                                                cx.notify();
-                                            }
-                                        },
-                                    )),
-                                )
-                        }),
+                                                    .filter(|list| {
+                                                        list.can_edit()
+                                                            && page.browser.marked.len() == 1
+                                                            && page.selected.is_some_and(|i| {
+                                                                i < list.entries().len()
+                                                            })
+                                                    })
+                                                    .zip(page.selected)
+                                                {
+                                                    page.rename.set(
+                                                        list.entries()[index]
+                                                            .name
+                                                            .trim_end_matches(['/', '\\']),
+                                                        cx,
+                                                    );
+                                                    page.confirm = Some(Confirm::Rename(index));
+                                                    window.focus(&page.rename.focus, cx);
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        button(
+                                            "archive-delete",
+                                            "删除",
+                                            editable && !self.browser.marked.is_empty(),
+                                            false,
+                                        )
+                                        .on_click(
+                                            cx.listener(|page, _, _, cx| {
+                                                if page.job.is_none()
+                                                    && page.confirm.is_none()
+                                                    && page
+                                                        .listing
+                                                        .as_ref()
+                                                        .is_some_and(|list| list.can_edit())
+                                                {
+                                                    page.confirm =
+                                                        page.selected.map(|_| Confirm::Delete);
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        ),
+                                    )
+                            },
+                        ),
                 );
         }
         controls
@@ -1538,7 +1687,7 @@ impl Page {
         let idle = self.job.is_none();
         self.confirm.map(|confirm| {
             let text = match confirm {
-                Confirm::Delete(_) => "确认删除所选条目？目录中的子项也会删除；原包将保留为备份。",
+                Confirm::Delete => "确认删除所选条目？目录中的子项也会删除；原包将保留为备份。",
                 Confirm::Rename(_) => "输入新包内路径；原包将保留为备份。",
             };
             div()
@@ -1564,7 +1713,9 @@ impl Page {
                         |page, _, _, cx| {
                             let Some(confirm) = page.confirm else { return };
                             let operation = match confirm {
-                                Confirm::Delete(index) => Edit::Delete(index),
+                                Confirm::Delete => Edit::Remove(page.browser.indices(
+                                    page.listing.as_ref().map_or(0, |l| l.entries().len()),
+                                )),
                                 Confirm::Rename(index) => Edit::Rename {
                                     index,
                                     name: page.rename.value(cx),
@@ -1727,7 +1878,7 @@ impl Page {
                                     .child(format!("展开后 {}", format_size(self.total_size))),
                             )
                         })
-                        .when(!list.can_edit(), |bar| bar.child(label("只读")))
+                        .when(!list.can_edit() || !self.parents.is_empty(), |bar| bar.child(label("只读")))
                         .child(div().flex_1())
                         .child(
                             div()
@@ -1750,6 +1901,7 @@ impl Page {
                                 }),
                         ),
                 )
+                .child(self.navigation(cx))
                 .child(
                     table_bar()
                         .child(div().flex_1().child("名称与路径"))
@@ -1776,8 +1928,8 @@ impl Page {
                                         .filter_map(|position| {
                                             let index = *page.visible.get(position)?;
                                             let entry =
-                                                page.listing.as_ref()?.entries().get(index)?;
-                                            let selected = page.selected == Some(index);
+                                                page.browser.entry(page.listing.as_ref()?.entries(),index)?;
+                                            let selected = page.browser.marked.contains(&index);
                                             let size = if entry.directory {
                                                 "—".into()
                                             } else {
@@ -1813,6 +1965,12 @@ impl Page {
                                                         })
                                                     })
                                                     .cursor_pointer()
+                                                    .on_mouse_move(cx.listener(move|page,event:&gpui::MouseMoveEvent,_,cx|{
+                                                        if event.pressed_button==Some(MouseButton::Left) && page.browser.band.is_some_and(|pos|pos!=position) {
+                                                            page.browser.band=Some(position);
+                                                            page.select_row(position,gpui::Modifiers{shift:true,..Default::default()},false,cx);
+                                                        }
+                                                    }))
                                                     .when(selected, |div| {
                                                         div.bg(theme::row_selected_background())
                                                     })
@@ -1820,14 +1978,9 @@ impl Page {
                                                         "{} · {} · {} · 压缩后 {}",
                                                         entry.name, method, size, packed
                                                     )))
-                                                    .on_click(cx.listener(move |page, _, _, cx| {
-                                                        if page.job.is_none()
-                                                            && page.confirm.is_none()
-                                                        {
-                                                            page.selected = Some(index);
-                                                            page.preview = None;
-                                                            cx.notify();
-                                                        }
+                                                    .on_click(cx.listener(move |page, event:&gpui::ClickEvent, window, cx| {
+                                                        window.focus(&page.list_focus,cx);
+                                                        page.select_row(position,event.modifiers(),event.click_count()>=2,cx);
                                                     }))
                                                     .child(
                                                         div()
@@ -1838,15 +1991,25 @@ impl Page {
                                                                 bar.bg(theme::accent())
                                                             }),
                                                     )
-                                                    .child(entry_icon(
+                                                    .child(div().id(("arc-export",index)).cursor_pointer()
+                                                        .tooltip(toolbar_tip("拖动图标到其他分栏解压"))
+                                                        .on_drag(ArchiveDrag(cx.weak_entity(),index),|_,_,_,cx|cx.new(|_|browser::DragLabel))
+                                                        .child(entry_icon(
                                                         &mut page.icons,
                                                         &entry.name,
                                                         entry.directory,
                                                         window,
                                                         cx,
-                                                    ))
+                                                    )))
                                                     .child(
-                                                        line(entry.name.clone())
+                                                        line(if page.query.is_empty(){entry.name.trim_end_matches(['/','\\']).rsplit(['/','\\']).next().unwrap_or("").to_owned()}else{entry.name.clone()})
+                                                            .on_mouse_down(MouseButton::Left,cx.listener(move|p,e:&gpui::MouseDownEvent,w,cx|{
+                                                                if !e.modifiers.control && !e.modifiers.shift && e.click_count==1 && p.job.is_none() && p.confirm.is_none(){
+                                                                    w.focus(&p.list_focus,cx);
+                                                                    p.browser.band=Some(position);
+                                                                    p.select_row(position,e.modifiers,false,cx);
+                                                                }
+                                                            }))
                                                             .flex_1()
                                                             .min_w(px(0.)),
                                                     )
@@ -1907,6 +2070,13 @@ impl Page {
                                 .overflow_y_scroll()
                                 .px(px(14.))
                                 .font_family("Consolas")
+                                .when_some(self.image.clone(), |d, img| {
+                                    d.child(
+                                        gpui::img(img)
+                                            .size_full()
+                                            .object_fit(gpui::ObjectFit::Contain),
+                                    )
+                                })
                                 .child(preview.text.clone()),
                         ),
                 );
@@ -1948,6 +2118,42 @@ impl Render for Page {
         let confirm = self.confirmation(window, cx);
         div()
             .id("archive-page")
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|p, _, _, _| p.browser.band = None),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|p, _, _, _| p.browser.band = None),
+            )
+            .track_focus(&self.list_focus)
+            .on_key_down(cx.listener(|p, e: &KeyDownEvent, w, cx| {
+                if p.list_focus.is_focused(w)
+                    && p.browser_key(&e.keystroke.key, e.keystroke.modifiers, cx)
+                {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_drop(cx.listener(|p, paths: &gpui::ExternalPaths, _, cx| {
+                if p.job.is_some() || p.confirm.is_some() || paths.paths().is_empty() {
+                    return;
+                }
+                if p.create {
+                    let paths = paths.paths().to_vec();
+                    p.sources.extend(paths.clone());
+                    Self::identify_folders(paths, cx);
+                    cx.notify();
+                } else if p.parents.is_empty()
+                    && p.listing.as_ref().is_some_and(|l| {
+                        l.can_edit() && l.path() == input_path(&p.archive.value(cx))
+                    })
+                {
+                    p.manage(Edit::Add(paths.paths().to_vec()), cx);
+                } else {
+                    p.message = Some(Err("请先打开可编辑的 ZIP 或 7z 压缩包".into()));
+                    cx.notify();
+                }
+            }))
             .size_full()
             .overflow_y_scroll()
             .px(px(if self.width < 540. { 9. } else { 18. }))
@@ -2278,6 +2484,10 @@ fn button(id: &'static str, label: &'static str, enabled: bool, primary: bool) -
         "archive-replace" => "replace",
         "archive-rename" => "rename",
         "archive-confirm" => "check",
+        "cred-save" => "lock",
+        "cred-load" => "history",
+        "cred-clear" => "delete",
+        "preset-fast" | "preset-store" | "preset-dense" => "archive",
         _ => "close",
     };
     let color = if !enabled {

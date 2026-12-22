@@ -1930,20 +1930,21 @@ impl FilePanel {
     }
 
     fn apply_active_tab(&mut self, cx: &mut Context<RootView>) {
-        let tab = self.active_tab_state().clone();
+        let tab = self.active_tab_state();
+        let zoom = tab.file_zoom_level.unwrap_or_else(|| {
+            if tab.view_mode() == "icons" { theme::ZOOM_DEFAULT } else { -1 }
+        });
+        let spec = tab.sort_spec();
+        let scroll=tab.scroll_offset;
         match parse_location(&tab.location) {
             Ok(location) => {
                 self.begin_load(&location);
-                let zoom = tab.file_zoom_level.unwrap_or_else(|| {
-                    if tab.view_mode() == "icons" { theme::ZOOM_DEFAULT } else { -1 }
-                });
                 self.apply_zoom(zoom);
-                let spec = tab.sort_spec();
                 self.model.set_sort(spec.key, spec.descending);
                 // begin_load 清空了恢复队列，目标页签的选中/滚动要在它之后补回去。
-                self.restore_selection = tab.selected.clone();
-                self.restore_scroll = if tab.scroll_offset > 0.0 {
-                    Some(tab.scroll_offset as f32)
+                self.restore_selection = self.active_tab_state().selected.clone();
+                self.restore_scroll = if scroll > 0.0 {
+                    Some(scroll as f32)
                 } else {
                     None
                 };
@@ -3443,7 +3444,7 @@ impl FilePanel {
             DropEffect::Copy => ("复制", file_ops::Op::copy(sources, target)),
             DropEffect::Move => ("移动", file_ops::Op::move_to(sources, target)),
         };
-        let result = file_ops::submit(op);
+        let result = file_ops::submit_interactive(op);
         let submitted = result.is_ok();
         self.status_message = Some(match result {
             Ok(_) => format!("{verb} {count} 项已加入队列"),
@@ -4483,7 +4484,7 @@ impl FilePanel {
                 file_ops::Op::move_to(payload.paths.clone(), target.clone())
             }
         };
-        let op_id = file_ops::submit(op)?;
+        let op_id = file_ops::submit_interactive(op)?;
         let verb = if payload.effect == clipboard::ClipEffect::Move {
             "剪切"
         } else {
@@ -4625,6 +4626,14 @@ pub(crate) fn file_op_status(result: &OpResult) -> String {
     text.push('）');
     if let Some(error) = &result.error {
         text.push_str(" · ");
+        let code=error.to_ascii_uppercase();
+        for (codes,hint) in [
+            (["80070020","80070021"],"文件被占用，请关闭使用它的程序后重试"),
+            (["80070005","80270005"],"权限不足，请检查源和目标目录权限"),
+            (["80070070","80070027"],"磁盘空间不足，请释放空间后重试"),
+        ] {
+            if codes.iter().any(|s|code.contains(s)) {text.push_str(hint);text.push_str(" · ");break;}
+        }
         text.push_str(error);
     }
     text
@@ -5627,6 +5636,14 @@ pub fn render_pane(
                         root.panel_mut_for(pid.as_ref())
                             .wheel_event(angle, pixels, ctrl, cx);
                         cx.stop_propagation();
+                    }
+                }))
+                .on_drop(cx.listener({
+                    let pid=pid_key.clone();
+                    move|root,drag:&crate::archive::ArchiveDrag,_,cx|{
+                        if let Some(path)=root.panel_mut_for(pid.as_ref()).directory_path(){
+                            drag.extract(path.to_owned(),cx);
+                        }
                     }
                 }))
                 .on_drop(cx.listener({

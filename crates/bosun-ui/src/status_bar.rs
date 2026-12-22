@@ -214,5 +214,10 @@ pub fn render(
             bar = bar.children(hash_part.take());
         }
     }
-    bar.children(hash_part).into_any_element()
+    let (count,percent,paused)=crate::tasks::aggregate();
+    let label=if count==0 {"任务中心".into()} else if paused {format!("已暂停 · {count} 项")}
+        else if percent==0 {format!("任务中心 · {count} 项")} else {format!("任务中心 · {count} 项 · {percent}%")};
+    bar.children(hash_part).child(div().id("status-tasks").cursor_pointer().flex_shrink_0()
+        .px(px(6.)).hover(|s|s.bg(theme::row_hover_background())).child(label)
+        .on_click(cx.listener(|root,_,_,cx|root.set_bottom_tab(1,cx)))).into_any_element()
 }

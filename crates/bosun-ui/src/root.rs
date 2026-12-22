@@ -1963,7 +1963,7 @@ impl RootView {
     }
 
     fn any_busy(&self) -> bool {
-        self.left.busy()
+        crate::tasks::busy() || bosun_win::file_ops::is_busy() || self.left.busy()
             || self.git_workspace.busy()
             || self.viewers.values().any(|host| host.is_alive() && !host.viewer_content_ready())
             || self.palette.as_ref().is_some_and(|palette| palette.search_pending)
@@ -1974,6 +1974,7 @@ impl RootView {
     }
 
     fn poll_all(&mut self, cx: &mut Context<Self>) {
+        if crate::tasks::busy() { cx.notify(); }
         // 状态变化既要进下栏 output，也要浮一条 footer toast：
         // 状态栏右侧那一长行里「已删除 3 项」根本看不见，而文件操作最需要即时反馈。
         use crate::status_bar::ToastKind;
@@ -3046,6 +3047,11 @@ impl RootView {
     /// 返回 true = 已经在淡出（这次 close 放行，让窗口真的关掉）；
     /// false = 第一次（调用方拦下这次 close 并启动淡出）。
     pub fn begin_close(&mut self, cx: &mut Context<Self>) -> Option<bool> {
+        if crate::tasks::busy() || bosun_win::file_ops::is_busy() {
+            self.set_bottom_tab(1, cx);
+            self.show_toast("仍有任务未完成，请等待完成或在任务中心取消后退出", crate::status_bar::ToastKind::Error, cx);
+            return None;
+        }
         if self.viewers.values().any(WebViewHost::editor_dirty) {
             self.warn_unsaved_preview(cx);
             return None;
@@ -4840,7 +4846,7 @@ impl RootView {
         if let Ok(Location::Archive(id)) = Location::parse(self.active_panel().location()) {
             if let Some(page) = self.archive_pages.get(&id) {
                 if page.update(cx, |page, cx| page.probe_key(&normalized, modifiers, typed, window, cx)) {
-                    return Ok(json!({ "handled": true }));
+                    return Ok(json!({ "handled": true, "archive":page.read(cx).probe_state() }));
                 }
             }
         }
@@ -6121,6 +6127,9 @@ pub fn probe_keystroke(key: &str, modifier: &str) -> gpui::Keystroke {
 
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(hwnd)=bosun_win::host_window::hwnd_of(window){
+            bosun_win::file_ops::update_taskbar(hwnd,crate::tasks::aggregate());
+        }
         self.sync_theme(window, cx);
         let bounds = window.bounds();
         self.geometry = WindowState {
@@ -6214,12 +6223,16 @@ impl Render for RootView {
         self.left_reveal.update(self.shell.left.visible, pace, now, window);
         self.right_reveal.update(self.shell.right.visible, pace, now, window);
         self.bottom_reveal.update(self.shell.panel.visible, pace, now, window);
+        // 柔光由 GPUI 绘制。全窗页面也需要同一层纹理，且只让内容做入场动画。
+        let surface = div().relative().size_full()
+            .window_material(self.backdrop, theme::window_background(self.backdrop, &self.settings),
+                &self.settings, &mut self.glow_inactive, window, cx);
         if let Some(page) = self.window_page {
             // WebView 不属于 GPUI 元素树；全窗页面显示时也必须隐藏原生子窗口。
             self.sync_preview(window, total_width, content_height, cx);
             self.sync_viewers(&[], 0., window, cx);
             self.sync_directory_watches();
-            return div().id("window-page-layer").relative().size_full()
+            return surface.id("window-page-layer")
                 .opacity(1.0 - self.close_progress)
                 .child(crate::motion::enter(
                     div().size_full().child(window_page::render(page, &self.window_page_focus, self, cx)),
@@ -6332,16 +6345,12 @@ impl Render for RootView {
             div().into_any_element()
         };
 
-        let root = div()
+        let root = surface
             .id("bosun-root")
             .font_family("Consolas")
             .text_color(theme::text_primary())
-            .relative()
-            .size_full()
             .flex()
             .flex_col()
-            .window_material(self.backdrop, theme::window_background(self.backdrop, &self.settings),
-                &self.settings, &mut self.glow_inactive, window, cx)
             .on_drag_move::<gpui::ExternalPaths>(cx.listener(|root, event, _, cx| root.move_file_drag(event, cx)))
             .on_file_drop_exit(cx.listener(|root, _, _, cx| {
                 root.clear_file_drag_hover(cx);

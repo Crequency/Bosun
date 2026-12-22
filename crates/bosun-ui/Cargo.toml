@@ -15,7 +15,8 @@ futures = { workspace = true }
 anyhow = { workspace = true }
 # gpui 的 RenderImage 要 image::Frame，**必须**用 workspace 里的同一份 image：
 # 两个 image 版本会得到不兼容的 Frame 类型。
-image = { workspace = true }
+image = { workspace = true, features = ["jpeg", "webp", "gif", "bmp"] }
+tempfile = "3"
 bosun-core = { workspace = true }
 bosun-update = { workspace = true }
 bosun-compare = { workspace = true }

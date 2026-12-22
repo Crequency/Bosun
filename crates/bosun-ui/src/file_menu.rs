@@ -1980,7 +1980,13 @@ impl Render for FileMenuPopup {
         let clipped = px(hidden.unsigned_abs() as f32 / self.placement.scale);
         layout.scroll_height = (layout.scroll_height - f32::from(clipped)).max(0.);
         let owner = self.owner;
-        let menu = root.update(cx, |root, cx| render(root, &layout, owner, actual, background, cx));
+        let glow_span = if actual == Backdrop::Glow {
+            self.owner_hwnd.zip(host_window::hwnd_of(window))
+                .and_then(|(main, popup)| host_window::popup_horizontal_span(main, popup))
+        } else {
+            None
+        };
+        let menu = root.update(cx, |root, cx| render(root, &layout, owner, actual, background, glow_span, cx));
         let mut container = div().size_full().relative();
         if let Some(frame) = &self.removed_frame {
             let padding = px(frame.shape.shadow_inset() as f32 / self.placement.scale);
@@ -2049,6 +2055,7 @@ fn separator() -> impl IntoElement {
 fn render(
     root: &RootView, layout: &MenuLayout, owner: AnyWindowHandle, material: Backdrop,
     background: gpui::Rgba,
+    glow_span: Option<(f32, f32)>,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
     let menu = root.file_menu.as_ref().unwrap();
@@ -2395,7 +2402,7 @@ fn render(
             |menu| menu.p(px(7.)),
             |menu| menu.p(px(6.)).border_1().border_color(theme::settings_panel_border()),
         )
-        .material_surface(material, background, FILE_MENU_CORNER_RADIUS, root.settings())
+        .material_slice(material, background, FILE_MENU_CORNER_RADIUS, root.settings(), glow_span)
         .flex()
         .flex_col()
         .font_family("Segoe UI")

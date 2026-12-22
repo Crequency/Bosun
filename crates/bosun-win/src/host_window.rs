@@ -164,6 +164,17 @@ fn client_screen_rect(hwnd: HWND) -> windows::core::Result<RECT> {
     })
 }
 
+/// 两个客户区都用屏幕物理像素，避免跨屏时混用不同 DPI 的逻辑坐标。
+pub fn popup_horizontal_span(owner: isize, popup: isize) -> Option<(f32, f32)> {
+    let main = client_screen_rect(HWND(owner as *mut _)).ok()?;
+    let menu = client_screen_rect(HWND(popup as *mut _)).ok()?;
+    let width = (main.right - main.left) as f32;
+    if width <= 0. || menu.right <= menu.left {
+        return None;
+    }
+    Some(((menu.left - main.left) as f32 / width, (menu.right - main.left) as f32 / width))
+}
+
 /// show=false 时 GPUI 延迟到激活才应用初始位置。菜单不激活，在隐藏时
 /// 先移到目标屏幕，再按该屏的非客户区尺寸校正落点。
 pub fn prepare_popup(raw: isize, x: i32, y: i32, width: i32, height: i32) -> windows::core::Result<()> {

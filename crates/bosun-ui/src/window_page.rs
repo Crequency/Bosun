@@ -71,7 +71,6 @@ pub(crate) fn render(
         .flex_col()
         .font_family("Segoe UI")
         .text_color(theme::text_primary())
-        .bg(theme::window_background(root.backdrop, root.settings()))
         .track_focus(focus)
         .on_key_down(cx.listener(|root, event: &gpui::KeyDownEvent, window, cx| {
             root.handle_window_page_key(&event.keystroke.key, window, cx);

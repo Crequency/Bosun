@@ -33,11 +33,36 @@ static EDIT: Mutex<()> = Mutex::new(());
 
 #[derive(Default)]
 pub struct Job {
+    expected: AtomicU64,
+    items: AtomicU64,
     cancelled: AtomicBool,
+    paused: AtomicBool,
     bytes: AtomicU64,
 }
 
 impl Job {
+    pub fn expected(&self) -> (u64, u64) {
+        (self.expected.load(Relaxed), self.items.load(Relaxed))
+    }
+
+    fn estimate(&self, lengths: impl Iterator<Item = u64>) {
+        let (bytes, count) = lengths.fold((self.bytes(), 0), |(sum, n), len| {
+            (sum.saturating_add(len), n + 1)
+        });
+        self.expected.store(bytes, Relaxed);
+        self.items.store(count, Relaxed);
+    }
+    pub fn pause(&self, paused: bool) {
+        self.paused.store(paused, Relaxed);
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused.load(Relaxed)
+    }
+    pub fn cancelled(&self) -> bool {
+        self.cancelled.load(Relaxed)
+    }
+
     pub fn cancel(&self) {
         self.cancelled.store(true, Relaxed);
     }
@@ -47,6 +72,9 @@ impl Job {
     }
 
     fn check(&self) -> Result<()> {
+        while self.paused() && !self.cancelled() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         ensure!(!self.cancelled.load(Relaxed), "操作已取消");
         Ok(())
     }
@@ -85,9 +113,7 @@ struct JobReader<'a> {
 
 impl Read for JobReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.job.cancelled.load(Relaxed) {
-            return Err(io::Error::other("操作已取消"));
-        }
+        self.job.check().map_err(io::Error::other)?;
         self.file.read(buf)
     }
 }
@@ -427,6 +453,7 @@ pub fn preview(list: &Listing, index: usize, password: &str, job: &Job) -> Resul
 }
 
 pub fn test(list: &Listing, password: &str, job: &Job) -> Result<usize> {
+    job.estimate(list.entries.iter().map(|e| e.size));
     let ids = list
         .entries
         .iter()
@@ -484,6 +511,12 @@ pub fn extract(
         indices.to_vec()
     };
     let staging = TempDir::new_in(&parent)?;
+    job.estimate(
+        wanted
+            .iter()
+            .filter_map(|i| list.entries.get(*i))
+            .map(|e| e.size),
+    );
     let mut paths = BTreeMap::<String, (String, bool, bool)>::new();
     let mut files = BTreeMap::new();
     for index in &wanted {
@@ -581,12 +614,23 @@ pub fn extract_to_folder(
     password: &str,
     job: &Job,
 ) -> Result<usize> {
+    extract_selection_to_folder(list, &[], folder, mode, password, job)
+}
+
+pub fn extract_selection_to_folder(
+    list: &Listing,
+    indices: &[usize],
+    folder: &Path,
+    mode: Destination,
+    password: &str,
+    job: &Job,
+) -> Result<usize> {
     let folder = fs::canonicalize(folder)?;
     ensure!(folder.is_dir(), "目标不是目录");
     ensure!(!list.entries.is_empty(), "压缩包为空");
     let staging = TempDir::new_in(&folder)?;
     let tree = staging.path().join("contents");
-    let count = extract(list, &[], &tree, password, job)?;
+    let count = extract(list, indices, &tree, password, job)?;
     let children = fs::read_dir(&tree)?.collect::<io::Result<Vec<_>>>()?;
     job.check()?;
     if mode == Destination::Separate || (mode == Destination::Smart && children.len() > 1) {
@@ -863,6 +907,7 @@ pub fn create_with_options(
     let (dest, parent) = output_path(dest)?;
     ensure!(!dest.exists(), "目标文件已存在");
     let sources = sources(paths, "", &dest, job)?;
+    job.estimate(sources.iter().map(|s| s.file.map_or(0, |stamp| stamp.len)));
     unique(
         sources
             .iter()
@@ -917,21 +962,27 @@ pub fn create_with_options(
 
 pub enum Edit {
     Add(Vec<PathBuf>),
+    AddAt {
+        paths: Vec<PathBuf>,
+        directory: String,
+    },
+    Remove(Vec<usize>),
     Delete(usize),
-    Rename { index: usize, name: String },
-    Replace { index: usize, source: PathBuf },
+    Rename {
+        index: usize,
+        name: String,
+    },
+    Replace {
+        index: usize,
+        source: PathBuf,
+    },
 }
 
 pub fn edit(list: &Listing, operation: Edit, job: &Job) -> Result<PathBuf> {
-    let _writer = EDIT
-        .try_lock()
-        .map_err(|_| anyhow::anyhow!("另一个压缩包编辑正在提交"))?;
-    ensure!(
-        list.can_edit(),
-        "此 ZIP 包含暂不能保真的条目或元数据，仅支持读取"
-    );
+    ensure!(list.can_edit(), "此压缩包仅支持读取");
     let (dest, parent) = output_path(list.path())?;
-    let mut input = list.open(job)?;
+    let seven = list.format == Format::SevenZip;
+    ensure!(seven || list.format == Format::Zip, "不支持修改此格式");
     let mut names: Vec<_> = list
         .entries
         .iter()
@@ -941,6 +992,16 @@ pub fn edit(list: &Listing, operation: Edit, job: &Job) -> Result<PathBuf> {
     let mut replace = None;
     match operation {
         Edit::Add(paths) => additions = sources(&paths, "", &dest, job)?,
+        Edit::AddAt { paths, directory } => {
+            let prefix = format!("{}/", safe_components(&directory)?.join("/"));
+            additions = sources(&paths, &prefix, &dest, job)?;
+        }
+        Edit::Remove(indices) => {
+            ensure!(!indices.is_empty(), "请选择要删除的条目");
+            for index in indices {
+                *names.get_mut(index).context("条目不存在")? = None;
+            }
+        }
         Edit::Replace { index, source } => {
             let entry = list.entries.get(index).context("条目不存在")?;
             ensure!(!entry.directory, "目前只能替换文件条目");
@@ -988,7 +1049,51 @@ pub fn edit(list: &Listing, operation: Edit, job: &Job) -> Result<PathBuf> {
     let mut staging = NamedTempFile::new_in(&parent)?;
     let mut count = 0;
     let mut verify = Vec::new();
-    {
+    if seven {
+        let scratch = TempDir::new_in(&parent)?;
+        let tree = scratch.path().join("tree");
+        extract(list, &[], &tree, "", job)?;
+        let mut files = Vec::new();
+        for (index, name) in names.into_iter().enumerate() {
+            let Some(name) = name else { continue };
+            let entry = &list.entries[index];
+            let path = safe_components(&entry.name)?
+                .iter()
+                .fold(tree.clone(), |base, part| base.join(part));
+            let name = safe_components(&name)?.join("/");
+            let source = if replace.as_ref().is_some_and(|(i, _)| *i == index) {
+                let (_, mut source) = replace.take().unwrap();
+                source.name = name;
+                source
+            } else {
+                Source {
+                    name,
+                    file: (!entry.directory).then(|| file_stamp(&path)).transpose()?,
+                    path,
+                }
+            };
+            files.push(source);
+        }
+        files.extend(additions);
+        ensure!(!files.is_empty(), "不能移除 7z 中的全部条目");
+        seven::write(
+            &mut staging,
+            &files,
+            &CreateOptions {
+                compression: Compression::Lzma2,
+                ..Default::default()
+            },
+            job,
+        )?;
+        staging.as_file().sync_all()?;
+        let rewritten = seven::list(staging.path(), file_stamp(staging.path())?, "", job)?;
+        ensure!(
+            rewritten.entries.len() == files.len(),
+            "7z 重建后条目数不一致"
+        );
+        test(&rewritten, "", job)?;
+    } else {
+        let mut input = list.open(job)?;
         let mut writer = ZipWriter::new(staging.as_file_mut());
         writer.set_raw_comment(input.comment().into());
         for (index, name) in names.into_iter().enumerate() {
@@ -1015,11 +1120,13 @@ pub fn edit(list: &Listing, operation: Edit, job: &Job) -> Result<PathBuf> {
         }
         writer.finish()?;
     }
-    check_output(&staging, count, &verify, "", job)?;
+    if !seven {
+        check_output(&staging, count, &verify, "", job)?;
+    }
     ensure!(file_stamp(&dest)? == list.stamp, "原包已变化，未执行修改");
     let backup = tempfile::Builder::new()
         .prefix(".bosun-archive-backup-")
-        .suffix(".zip")
+        .suffix(if seven { ".7z" } else { ".zip" })
         .tempfile_in(&parent)?;
     // Copy instead of hard-linking so a process that already has the original
     // open cannot later modify the saved backup through that handle.
@@ -1037,10 +1144,12 @@ pub fn edit(list: &Listing, operation: Edit, job: &Job) -> Result<PathBuf> {
         }
         output.sync_all()?;
     }
-    ensure!(file_stamp(&dest)? == list.stamp, "原包已变化，未执行修改");
     job.check()?;
+    // Don't hold the commit lock while a copy can pause. Only the final
+    // stamp check and publication need to exclude other Bosun writers.
+    let _writer = EDIT.lock().map_err(|_| anyhow::anyhow!("压缩包提交异常"))?;
+    ensure!(file_stamp(&dest)? == list.stamp, "原包已变化，未执行修改");
     let (_, backup_path) = backup.keep()?;
-    drop(input);
     staging
         .persist(&dest)
         .with_context(|| format!("提交失败，备份保留在 {}", backup_path.display()))?;
@@ -1288,7 +1397,7 @@ mod tests {
             );
             let listing = list(&archive, &Job::default())?;
             assert_eq!(listing.format(), Format::SevenZip);
-            assert!(!listing.can_edit());
+            assert!(listing.can_edit());
             let index = listing
                 .entries()
                 .iter()
@@ -1303,6 +1412,57 @@ mod tests {
             assert_eq!(extract(&listing, &[], &dest, "", &Job::default())?, 3);
             assert_eq!(fs::read_to_string(dest.join("资料/说明.txt"))?, "7z 内容");
             assert_eq!(fs::metadata(dest.join("资料/空.txt"))?.len(), 0);
+            let backup = edit(
+                &listing,
+                Edit::Rename {
+                    index,
+                    name: "资料/更名.txt".into(),
+                },
+                &Job::default(),
+            )?;
+            assert_eq!(
+                test(&list(&backup, &Job::default())?, "", &Job::default())?,
+                3
+            );
+            let edited = list(&archive, &Job::default())?;
+            assert!(edited.entries().iter().any(|e| e.name == "资料/更名.txt"));
+            let extra = root.join("extra.txt");
+            fs::write(&extra, b"replacement")?;
+            edit(
+                &edited,
+                Edit::AddAt {
+                    paths: vec![extra.clone()],
+                    directory: "资料".into(),
+                },
+                &Job::default(),
+            )?;
+            let added = list(&archive, &Job::default())?;
+            let index = added
+                .entries
+                .iter()
+                .position(|e| e.name == "资料/更名.txt")
+                .unwrap();
+            edit(
+                &added,
+                Edit::Replace {
+                    index,
+                    source: extra,
+                },
+                &Job::default(),
+            )?;
+            let changed = list(&archive, &Job::default())?;
+            let remove = changed
+                .entries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| (!e.directory && e.name != "资料/更名.txt").then_some(i))
+                .collect();
+            edit(&changed, Edit::Remove(remove), &Job::default())?;
+            let final_list = list(&archive, &Job::default())?;
+            assert_eq!(final_list.entries.len(), 2);
+            let out = root.join(format!("final-{name}"));
+            extract(&final_list, &[], &out, "", &Job::default())?;
+            assert_eq!(fs::read(out.join("资料/更名.txt"))?, b"replacement");
         }
         Ok(())
     }
@@ -1376,6 +1536,32 @@ mod tests {
             .entries()
             .iter()
             .any(|entry| entry.name.starts_with("folder/")));
+        Ok(())
+    }
+
+    #[test]
+    fn cancelled_large_extract_never_publishes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let source = dir.path().join("large.bin");
+        File::create(&source)?.set_len(64 * 1024 * 1024)?;
+        let archive = dir.path().join("data.zip");
+        create(&[source], &archive, Compression::Deflate, &Job::default())?;
+        let listing = list(&archive, &Job::default())?;
+        let out = dir.path().join("out");
+        let job = Job::default();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| extract(&listing, &[], &out, "", &job));
+            while job.bytes() == 0 && !worker.is_finished() {
+                std::thread::yield_now();
+            }
+            job.pause(true);
+            job.cancel();
+            assert!(worker.join().unwrap().is_err());
+        });
+        assert!(!out.exists());
+        assert_eq!(fs::read_dir(dir.path())?.count(), 2);
+        extract(&listing, &[], &out, "", &Job::default())?;
+        assert_eq!(fs::metadata(out.join("large.bin"))?.len(), 64 * 1024 * 1024);
         Ok(())
     }
 
