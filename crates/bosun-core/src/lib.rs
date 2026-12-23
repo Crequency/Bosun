@@ -5,6 +5,7 @@
 //! 目录模型（可见行/选中/键盘/框选几何）、分栏树 + 外壳几何（M3）与会话兼容读取。
 
 pub mod entry;
+pub mod file_hash;
 pub mod layout;
 pub mod location;
 pub mod model;
@@ -14,6 +15,7 @@ pub mod settings;
 pub mod sort;
 pub mod undo;
 
+pub use file_hash::{HashAlgorithm, hash_file, hash_file_cancellable};
 pub use entry::{
     enumerate_fs, extended_path, Entry, EntryError, EntryKind, EntrySource, Enumeration, FileAttrs,
     FsSource,

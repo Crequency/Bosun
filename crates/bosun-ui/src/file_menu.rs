@@ -1,6 +1,8 @@
 //! 先显示常用命令，再异步补入 Windows Shell 菜单项。
 use super::{MenuRequest, MenuTarget, RootView};
-use bosun_core::settings::{BACKGROUND_MENU_PINS, DRIVE_MENU_PINS, ITEM_MENU_PINS, MICA_MENU_FOCUS, MICA_MENU_SHADOW, THIS_PC_MENU_PINS};
+use bosun_core::settings::{BACKGROUND_MENU_PINS, DRIVE_MENU_PINS, ITEM_MENU_PINS, MICA_MENU_SHADOW, THIS_PC_MENU_PINS};
+use crate::backdrop::PopupPlan;
+use crate::theme::MaterialSurface;
 use bosun_core::Settings;
 use bosun_win::context_menu::{CMD_FIRST, CMD_LAST, MenuItem, MenuSource, MenuWorker, shell_text};
 use bosun_win::drives::{DriveInfo, DriveKind, DriveState};
@@ -16,6 +18,7 @@ use std::{
 
 static MENU_ID: AtomicU64 = AtomicU64::new(0);
 use crate::{backdrop::Backdrop, icon_font::icon, theme};
+use crate::workspaces::{WorkspaceAppearance, WorkspaceMaterial, WorkspaceTheme};
 use gpui::{
     AnyElement, AnyWindowHandle, Bounds, ClickEvent, Context, DisplayId, FocusHandle, Modifiers,
     Pixels, Point, WeakEntity, Window, WindowBounds, WindowKind, WindowOptions, div, point,
@@ -27,6 +30,12 @@ enum Action {
     Cut,
     Copy,
     Rename,
+    BatchRename,
+    Compare,
+    Archive,
+    Options(bool),
+    OptionsBack,
+    RunQuick(Quick),
     Share,
     Delete,
     Open,
@@ -46,8 +55,31 @@ enum Action {
     PinQuick,
     PinStart,
     MapNetworkDrive,
+    Workspace(WorkspaceAction),
 }
 use Action::*;
+use crate::archive::Quick;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WorkspaceAction {
+    Customize,
+    Page(WorkspaceMenuPage),
+    Theme(WorkspaceTheme),
+    Material(WorkspaceMaterial),
+    Reset,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WorkspaceMenuPage {
+    Main,
+    Theme,
+    Material,
+}
+
+struct WorkspaceMenu {
+    index: usize,
+    page: WorkspaceMenuPage,
+}
 
 impl Action {
     fn key(self) -> &'static str {
@@ -55,6 +87,19 @@ impl Action {
             Cut => "cut",
             Copy => "copy",
             Rename => "rename",
+            BatchRename => "batchRename",
+            Compare => "compare",
+            Archive => "archive",
+            Options(false) => "compressOptions",
+            Options(true) => "extractOptions",
+            OptionsBack => "optionsBack",
+            RunQuick(q) => match q {
+                Quick::Configure => "configureArchive", Quick::Zip => "zip", Quick::Seven => "sevenZip",
+                Quick::SeparateZip => "separateZip", Quick::SeparateSeven => "separateSevenZip",
+                Quick::Here => "extractHere", Quick::Smart => "extractSmart", Quick::Separate => "extractSeparate",
+                Quick::Choose => "extractTo", Quick::Recycle => "extractRecycle", Quick::Test => "testArchive",
+                Quick::Hash => "hash",
+            },
             Share => "share",
             Delete => "delete",
             Open => "open",
@@ -74,28 +119,97 @@ impl Action {
             PinQuick => "pinQuick",
             PinStart => "pinStart",
             MapNetworkDrive => "mapNetworkDrive",
+            Workspace(WorkspaceAction::Customize) => "customizeWorkspace",
+            Workspace(WorkspaceAction::Page(WorkspaceMenuPage::Main)) => "workspaceMenuBack",
+            Workspace(WorkspaceAction::Page(WorkspaceMenuPage::Theme)) => "workspaceThemeMenu",
+            Workspace(WorkspaceAction::Page(WorkspaceMenuPage::Material)) => "workspaceMaterialMenu",
+            Workspace(WorkspaceAction::Theme(_)) => "setWorkspaceTheme",
+            Workspace(WorkspaceAction::Material(_)) => "setWorkspaceMaterial",
+            Workspace(WorkspaceAction::Reset) => "resetWorkspaceAppearance",
         }
     }
 }
 
 type Command = (Action, &'static str, &'static str, &'static str);
+
+fn archive_options(extract: bool, paths: &[String]) -> Vec<Command> {
+    let mut rows: Vec<Command> = vec![(OptionsBack, "chevron-left", "返回", "")];
+    if extract {
+        rows.extend([
+            (RunQuick(Quick::Smart), "extract", "智能解压", ""),
+            (RunQuick(Quick::Here), "extract", "解压到当前文件夹", ""),
+            (RunQuick(Quick::Separate), "folder-add", "解压到同名文件夹", ""),
+            (RunQuick(Quick::Choose), "folder-open", "解压到…", ""),
+            (RunQuick(Quick::Test), "check", "测试压缩包", ""),
+        ]);
+        if paths.len() == 1 && !bosun_archive::is_volume(std::path::Path::new(&paths[0])) {
+            rows.push((RunQuick(Quick::Recycle), "delete", "智能解压并删除原包", ""));
+        }
+    } else {
+        rows.extend([
+            (RunQuick(Quick::Configure), "compress", "添加到压缩包…", ""),
+            (RunQuick(Quick::Zip), "archive-zip", "压缩为 ZIP", ""),
+            (RunQuick(Quick::Seven), "archive", "压缩为 7z", ""),
+        ]);
+        if paths.len() > 1 {
+            rows.push((RunQuick(Quick::SeparateZip), "archive-zip", "分别压缩为 ZIP", ""));
+            rows.push((RunQuick(Quick::SeparateSeven), "archive", "分别压缩为 7z", ""));
+        }
+    }
+    if paths.len() == 1 && std::path::Path::new(&paths[0]).is_file() {
+        rows.push((RunQuick(Quick::Hash), "shield", "校验文件哈希", ""));
+    }
+    rows
+}
+
+impl WorkspaceMenuPage {
+    const BACK: Command = (Workspace(WorkspaceAction::Page(Self::Main)), "chevron-left", "返回", "");
+
+    fn commands(self) -> &'static [Command] {
+        use WorkspaceAction::{Customize, Material, Page, Reset, Theme};
+        match self {
+            Self::Main => &[
+                (Workspace(Customize), "settings", "自定义工作区…", ""),
+                (Workspace(Page(Self::Theme)), "theme-auto", "主题", ""),
+                (Workspace(Page(Self::Material)), "view-grid", "背景材质", ""),
+                (Workspace(Reset), "refresh", "恢复默认外观", ""),
+            ],
+            Self::Theme => &[
+                Self::BACK,
+                (Workspace(Theme(WorkspaceTheme::Inherit)), "settings", "跟随全局设置", ""),
+                (Workspace(Theme(WorkspaceTheme::System)), "theme-auto", "跟随系统", ""),
+                (Workspace(Theme(WorkspaceTheme::Light)), "sun", "浅色", ""),
+                (Workspace(Theme(WorkspaceTheme::Dark)), "moon", "深色", ""),
+            ],
+            Self::Material => &[
+                Self::BACK,
+                (Workspace(Material(WorkspaceMaterial::Inherit)), "settings", "跟随全局设置", ""),
+                (Workspace(Material(WorkspaceMaterial::Mica)), "view-grid", "云母", ""),
+                (Workspace(Material(WorkspaceMaterial::Acrylic)), "view-grid", "亚克力", ""),
+                (Workspace(Material(WorkspaceMaterial::Solid)), "view-grid", "纯色", ""),
+            ],
+        }
+    }
+}
+
 const FILE: &[Command] = &[
-    (Cut, "cut", "剪切", ""),
-    (Copy, "copy", "复制", ""),
-    (Paste, "paste", "粘贴", ""),
+    (Cut, "cut", "剪切", "Ctrl+X"),
+    (Copy, "copy", "复制", "Ctrl+C"),
+    (Paste, "paste", "粘贴", "Ctrl+V"),
     (Rename, "rename", "重命名", ""),
     (Share, "share", "分享", ""),
     (Delete, "delete", "删除", ""),
     (Open, "folder-open", "打开", "Enter"),
-    (Path, "document", "复制路径", ""),
+    (Path, "document", "复制绝对路径", "Ctrl+Shift+C"),
     (Properties, "info", "属性", "Alt+Enter"),
 ];
 const BACKGROUND: &[Command] = &[
-    (Paste, "paste", "粘贴", ""),
+    (Paste, "paste", "粘贴", "Ctrl+V"),
     (NewFolder, "add", "新建文件夹", ""),
+    (Compare, "view-details", "比较…", ""),
     (Refresh, "refresh", "刷新", ""),
     (SelectAll, "view-details", "全选", "Ctrl+A"),
-    (Path, "document", "复制当前路径", ""),
+    (Path, "document", "复制当前路径", "Ctrl+Shift+C"),
 ];
 const THIS_PC_BACKGROUND: &[Command] = &[
     (Refresh, "refresh", "刷新", ""),
@@ -207,6 +321,8 @@ pub(crate) struct FileMenu {
     focus_transfer: Option<(isize, isize)>,
     opens_above: bool,
     drive: Option<DriveInfo>,
+    workspace: Option<WorkspaceMenu>,
+    options: Option<Vec<Command>>,
     commands: Vec<Command>,
     pinned: usize,
     can_paste: bool,
@@ -223,7 +339,19 @@ pub(crate) struct FileMenu {
 }
 
 impl FileMenu {
+    fn new(pid: &str, at: Point<Pixels>) -> Self {
+        let token = MENU_ID.fetch_add(1, Ordering::Relaxed);
+        Self {
+            pid: pid.into(), at, request: None, popup_id: token, popup_started: false,
+            popup_window: None, focus_transfer: None, opens_above: false, drive: None, workspace: None,
+            commands: Vec::new(), options: None, pinned: 0, can_paste: false, screen: None, cursor: None, token,
+            worker: None, prefetch_ms: None, shell: Vec::new(), parents: Vec::new(),
+            loading: false, error: None, scroll: gpui::ScrollHandle::new(),
+        }
+    }
+
     fn status(&self) -> Option<&str> {
+        if self.options.is_some() { return None; }
         self.error.as_deref()
             .or(self.loading.then_some("正在加载 Windows 菜单…"))
             .or_else(|| {
@@ -232,6 +360,10 @@ impl FileMenu {
     }
 
     fn layout(&self) -> (&[Command], usize) {
+        if let Some(rows) = &self.options { return (rows, 0); }
+        if let Some(workspace) = &self.workspace {
+            return (workspace.page.commands(), 0);
+        }
         (&self.commands, self.pinned)
     }
     fn enabled(&self, action: Action) -> bool {
@@ -285,10 +417,15 @@ impl FileMenu {
     }
 
     fn native_index(&self) -> usize {
-        self.builtins() + if self.drive.is_some() { 0 } else { self.shell.len() }
+        self.builtins() + self.visible_shell().len()
+    }
+
+    fn visible_shell(&self) -> &[ShellRow] {
+        if self.drive.is_some() || self.options.is_some() { &[] } else { &self.shell }
     }
 
     pub(crate) fn probe(&self) -> serde_json::Value {
+        let (commands, pinned) = self.layout();
         serde_json::json!({
             "loading": self.loading,
             "opensAbove": self.opens_above,
@@ -302,13 +439,16 @@ impl FileMenu {
             "error": self.error,
             "branch": self.parents.iter().map(|parent| &parent.title).collect::<Vec<_>>(),
             "drive": self.drive.as_ref().map(|drive| drive.kind.as_str()),
-            "thisPcBackground": self.request.is_none(),
-            "pinned": self.at_root().then(|| self.commands[..self.pinned].iter().map(|command| command.0.key()).collect::<Vec<_>>()),
-            "builtinRows": self.at_root().then(|| self.commands[self.pinned..].iter().map(|command| command.0.key()).collect::<Vec<_>>()),
+            "thisPcBackground": self.request.is_none() && self.workspace.is_none(),
+            "workspace": self.workspace.as_ref().map(|workspace| workspace.index),
+            "shortcuts": self.at_root().then(|| commands.iter().filter(|entry| !entry.3.is_empty())
+                .map(|entry| (entry.0.key(), entry.3)).collect::<std::collections::BTreeMap<_, _>>()),
+            "pinned": self.at_root().then(|| commands[..pinned].iter().map(|command| command.0.key()).collect::<Vec<_>>()),
+            "builtinRows": self.at_root().then(|| commands[pinned..].iter().map(|command| command.0.key()).collect::<Vec<_>>()),
             "commands": (self.drive.is_some() || self.request.is_none()).then(|| self.layout().0.iter().map(|&(action, _, label, _)| {
                 serde_json::json!({"label": label, "enabled": self.enabled(action)})
             }).collect::<Vec<_>>()),
-            "rows": self.shell.iter().filter(|_| self.drive.is_none()).map(|row| serde_json::json!({
+            "rows": self.visible_shell().iter().map(|row| serde_json::json!({
                 "position": row.children.is_empty().then_some(row.item.position),
                 "id": row.children.is_empty().then_some(row.item.id),
                 "applicationCommands": row.children.iter().map(|child| &child.label).collect::<Vec<_>>(),
@@ -328,7 +468,7 @@ impl FileMenu {
         let (commands, top) = self.layout();
         let builtins = self.builtins();
         let native = self.native_index();
-        let count = native + usize::from(self.request.is_some());
+        let count = native + usize::from(self.request.is_some() && self.options.is_none());
         let mut index = self.cursor.unwrap_or(if forward && builtins > 0 && top > 0 {
             top - 1
         } else if forward {
@@ -362,6 +502,24 @@ impl FileMenu {
 }
 
 impl RootView {
+    pub(crate) fn show_workspace_menu(
+        &mut self, index: usize, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if index >= self.workspace_count() {
+            return;
+        }
+        self.begin_pointer_gesture();
+        self.dismiss_file_menu(cx);
+        self.close_palette(cx);
+        self.focus_active_list(window, cx);
+        self.file_menu = Some(FileMenu {
+            workspace: Some(WorkspaceMenu { index, page: WorkspaceMenuPage::Main }),
+            ..FileMenu::new("", at)
+        });
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     pub fn file_menu_window_handle(&self) -> Option<AnyWindowHandle> {
         self.file_menu.as_ref()?.popup_window
     }
@@ -373,10 +531,11 @@ impl RootView {
         }).ok().flatten()
     }
 
-    pub fn file_menu_mica_state(&self, cx: &mut Context<Self>) -> Option<&'static str> {
+    pub fn file_menu_material_state(&self, cx: &mut Context<Self>) -> Option<(&'static str, Option<&'static str>)> {
         cx.update_window(self.file_menu_window_handle()?, |view, _, app| {
             let popup = view.downcast::<FileMenuPopup>().ok()?;
-            popup.read(app).native_material.as_ref()?.state()
+            let popup = popup.read(app);
+            Some((popup.backdrop?.1.name(), popup.native_material.as_ref().and_then(|layer| layer.state())))
         }).ok().flatten()
     }
 
@@ -430,9 +589,7 @@ impl RootView {
     }
 
     pub(crate) fn sync_file_menu_popup(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let source = self.backdrop;
-        let prefer_menu = source == Backdrop::Mica
-            && self.settings().text_value(MICA_MENU_FOCUS) == "menu";
+        let source = PopupPlan::new(self.backdrop, self.settings());
         let show_shadow = self.settings().bool_value(MICA_MENU_SHADOW);
         let Some(menu) = self.file_menu.as_mut().filter(|menu| !menu.popup_started) else { return };
         let owner_hwnd = bosun_win::host_window::hwnd_of(window);
@@ -484,24 +641,14 @@ impl RootView {
                     popup, physical(bounds.origin.x), physical(bounds.origin.y),
                     physical(bounds.size.width), physical(bounds.size.height),
                 );
-                bosun_win::mica::set_dark(popup, dark);
-                let (actual, wanted) = FileMenuPopup::prepare_backdrop(window, popup, source, prefer_menu);
-                let mut actual = actual;
-                if let Some(material) = wanted {
-                    if let Ok(controller) = bosun_win::mica::PopupMaterial::new(owner, material, dark) {
-                        native_material = Some(controller);
-                        if !show_shadow {
-                            removed_frame = host_window::PopupFrame::remove(popup, scale).ok();
-                        }
-                    } else {
-                        // 控制器建不起来就退回纯色：菜单宁可没有材质，也不能是半透明底
-                        // 叠在没有材质的窗口上（那是 26H2 上"暗灰块"的来源）。
-                        actual = Backdrop::Solid.apply(window, popup);
-                    }
-                }
+                let (actual, layer) = source.apply(window, popup, owner, dark);
+                native_material = layer;
                 backdrop = Some((source, actual, dark));
-                let activate = prefer_menu && actual == Backdrop::Mica && native_material.is_none();
+                let activate = source.focus && matches!(actual, Backdrop::Mica | Backdrop::Acrylic);
                 host_window::attach_popup(popup, owner, activate);
+                if native_material.is_some() && !show_shadow {
+                    removed_frame = host_window::PopupFrame::remove(popup, scale).ok();
+                }
                 activate.then_some((owner, popup))
             });
             window.bounds_changed(cx);
@@ -514,12 +661,15 @@ impl RootView {
                     {
                         let layout = popup.placement.layout(menu, Some(menu.opens_above));
                         if popup.height != layout.bounds.size.height {
+                            let duration = root.read(cx).motion_pace().duration(130.);
                             let growth = layout.bounds.size.height - popup.height;
                             popup.reveal = (popup.removed_frame.is_some() && menu.at_root()
                                 && !menu.loading
-                                && growth > px(ROW_HEIGHT) && host_window::menu_animation_enabled())
+                                && growth > px(ROW_HEIGHT) && !duration.is_zero() && !cx.reduce_motion()
+                                && host_window::menu_animation_enabled())
                                 .then(|| MenuReveal {
                                     start: Instant::now(),
+                                    duration,
                                     extra: (f32::from(growth) * popup.placement.scale).round() as i32,
                                     above: layout.opens_above,
                                 });
@@ -541,8 +691,8 @@ impl RootView {
                 }
                 FileMenuPopup {
                     root: root.downgrade(),
-                    owner,
                     owner_hwnd,
+                    owner,
                     popup_id,
                     placement,
                     height: initial.bounds.size.height,
@@ -677,31 +827,11 @@ impl RootView {
         self.begin_pointer_gesture();
         self.activate_pane(pid, cx);
         self.panel_mut_for(pid).selected_drive = None;
-        let token = MENU_ID.fetch_add(1, Ordering::Relaxed);
         let (commands, pinned) = configured_commands(self.settings(), THIS_PC_MENU_PINS, THIS_PC_BACKGROUND.to_vec());
         self.file_menu = Some(FileMenu {
-            pid: pid.into(),
-            request: None,
-            at,
-            popup_id: token,
-            popup_started: false,
-            popup_window: None,
-            focus_transfer: None,
-            opens_above: false,
-            drive: None,
             commands,
             pinned,
-            can_paste: false,
-            screen: None,
-            cursor: None,
-            token,
-            worker: None,
-            prefetch_ms: None,
-            shell: Vec::new(),
-            parents: Vec::new(),
-            loading: false,
-            error: None,
-            scroll: gpui::ScrollHandle::new(),
+            ..FileMenu::new(pid, at)
         });
         cx.notify();
     }
@@ -710,24 +840,43 @@ impl RootView {
         &mut self, pid: &str, request: MenuRequest, worker: StartedMenu, drive: Option<DriveInfo>,
         at: Point<Pixels>, screen: Option<(i32, i32)>, cx: &mut Context<Self>,
     ) {
-        let token = MENU_ID.fetch_add(1, Ordering::Relaxed);
         let (key, commands) = match (&drive, &request.target) {
             (Some(drive), _) => (DRIVE_MENU_PINS, drive_commands(drive.kind)),
-            (None, MenuTarget::Selection(_)) => (ITEM_MENU_PINS, FILE.to_vec()),
+            (None, MenuTarget::Selection(paths)) => {
+                let mut commands = FILE.to_vec();
+                if paths.len() > 1 {
+                    commands.insert(7, (BatchRename, "rename", "批量重命名…", ""));
+                    commands.insert(9, (Compare, "view-details", "比较…", ""));
+                } else {
+                    commands.insert(8, (Compare, "view-details", "比较…", ""));
+                }
+                let index = if paths.len() > 1 { 10 } else { 9 };
+                commands.insert(index, (Archive, "archive", "压缩工具…", ""));
+                let extract = paths.iter().all(|p| {
+                    let path = std::path::Path::new(p);
+                    crate::archive::recognized(path) && !path.is_dir()
+                });
+                commands.insert(index + 1, if extract {
+                    (Options(true), "extract", "解压选项", "")
+                } else {
+                    (Options(false), "compress", "压缩选项", "")
+                });
+                (ITEM_MENU_PINS, commands)
+            }
             (None, MenuTarget::Background(_)) => (BACKGROUND_MENU_PINS, BACKGROUND.to_vec()),
         };
         let (commands, pinned) = configured_commands(self.settings(), key, commands);
         let can_paste = drive.as_ref().is_none_or(|drive| drive.state == DriveState::Ready)
             && bosun_win::clipboard::has_files();
-        self.file_menu = Some(FileMenu {
-            pid: pid.into(), request: Some(request), at, screen, cursor: None, token,
-            popup_id: token, popup_started: false, popup_window: None, focus_transfer: None, opens_above: false,
+        let menu = FileMenu {
+            request: Some(request), screen,
             drive, commands, pinned, can_paste,
             worker: worker.as_ref().ok().map(|(worker, _)| worker.clone()),
-            prefetch_ms: None,
-            shell: Vec::new(), parents: Vec::new(), loading: worker.is_ok(),
-            error: worker.as_ref().err().cloned(), scroll: gpui::ScrollHandle::new(),
-        });
+            loading: worker.is_ok(), error: worker.as_ref().err().cloned(),
+            ..FileMenu::new(pid, at)
+        };
+        let token = menu.token;
+        self.file_menu = Some(menu);
         if let Ok((_, pending)) = worker {
             Self::load_shell_items(token, vec![(Vec::new(), Ok(pending))], cx);
         }
@@ -901,6 +1050,10 @@ impl RootView {
             return;
         };
         match key {
+            "escape" | "left" if menu.options.is_some() => self.choose_menu(OptionsBack, window, cx),
+            "escape" | "left" if menu.workspace.as_ref().is_some_and(|menu| menu.page != WorkspaceMenuPage::Main) => {
+                self.choose_menu(Workspace(WorkspaceAction::Page(WorkspaceMenuPage::Main)), window, cx);
+            }
             "escape" | "left" if !menu.at_root() => self.shell_back(cx),
             "escape" => self.dismiss_file_menu(cx),
             "down" | "tab" => menu.step(true),
@@ -921,9 +1074,11 @@ impl RootView {
                         {
                             self.choose_shell(index - builtins, window, cx);
                         }
-                    } else if key != "right" {
+                    } else {
                         let action = menu.layout().0[index].0;
-                        self.choose_menu(action, window, cx);
+                        if key != "right" || matches!(action, Options(_) | Workspace(WorkspaceAction::Page(_))) {
+                            self.choose_menu(action, window, cx);
+                        }
                     }
                 }
             }
@@ -933,6 +1088,24 @@ impl RootView {
     }
 
     fn choose_menu(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(action, Options(_) | OptionsBack) {
+            let Some(menu) = self.file_menu.as_mut() else { return };
+            let Some(MenuTarget::Selection(paths)) = menu.request.as_ref().map(|r| &r.target) else { return };
+            if let Options(extract) = action {
+                menu.options = Some(archive_options(extract, paths));
+                menu.cursor = Some(1);
+            } else {
+                menu.options = None;
+                menu.cursor = menu.commands.iter().position(|c| matches!(c.0, Options(_)));
+            }
+            menu.scroll = gpui::ScrollHandle::new();
+            cx.notify();
+            return;
+        }
+        if let Workspace(action) = action {
+            self.choose_workspace_action(action, window, cx);
+            return;
+        }
         let Some(menu) = self.take_file_menu() else {
             return;
         };
@@ -981,23 +1154,53 @@ impl RootView {
             return;
         }
         window.focus(&panel.list_focus, cx);
+        if action == BatchRename {
+            if let MenuTarget::Selection(paths) = request.target {
+                if let Err(error) = self.open_batch_rename(paths, window, cx) {
+                    self.show_toast(error, crate::status_bar::ToastKind::Error, cx);
+                }
+            }
+            return;
+        }
+        if action == Compare {
+            let paths = match request.target {
+                MenuTarget::Selection(paths) => paths,
+                MenuTarget::Background(_) => {
+                    let location = self.active_panel().location();
+                    location.strip_prefix("fs:").map(|path| vec![path.replace('/', "\\")]).unwrap_or_default()
+                }
+            };
+            if let Err(error) = self.open_compare(paths, window, cx) {
+                self.show_toast(error, crate::status_bar::ToastKind::Error, cx);
+            }
+            return;
+        }
+        if let RunQuick(quick) = action {
+            if let MenuTarget::Selection(paths) = request.target {
+                self.quick_archive(quick, paths, window, cx);
+            }
+            return;
+        }
+        if action == Archive {
+            if let MenuTarget::Selection(paths) = request.target {
+                self.open_archive(paths, window, cx);
+            }
+            return;
+        }
         let result: Result<(), String> = match action {
             More => {
                 panel.request_menu(request, menu.screen, cx);
                 Ok(())
             }
             Open => {
-                let MenuTarget::Selection(paths) = request.target else {
+                let MenuTarget::Selection(_) = request.target else {
                     return;
                 };
                 let Some(&row) = panel.model.selected_rows(1).first() else {
                     return;
                 };
-                if panel.open_row(row, cx) {
-                    Ok(())
-                } else {
-                    bosun_win::shell_open::open(&paths[0])
-                }
+                panel.open_row(row, cx);
+                Ok(())
             }
             Share => {
                 let MenuTarget::Selection(paths) = request.target else {
@@ -1058,6 +1261,35 @@ impl RootView {
         if let Err(err) = result {
             panel.status_message = Some(format!("操作失败：{err}"));
         }
+    }
+
+    fn choose_workspace_action(&mut self, action: WorkspaceAction, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.file_menu.as_mut() else { return };
+        let Some(workspace) = &mut menu.workspace else { return };
+        if let WorkspaceAction::Page(page) = action {
+            workspace.page = page;
+            menu.cursor = None;
+            menu.scroll = gpui::ScrollHandle::new();
+            cx.notify();
+            return;
+        }
+        let index = workspace.index;
+        self.dismiss_file_menu(cx);
+        if index >= self.workspace_count() {
+            return;
+        }
+        if action == WorkspaceAction::Customize {
+            self.customize_workspace(index, window, cx);
+            return;
+        }
+        let mut appearance = self.workspace_appearance(index);
+        match action {
+            WorkspaceAction::Theme(value) => appearance.theme = value,
+            WorkspaceAction::Material(value) => appearance.material = value,
+            WorkspaceAction::Reset => appearance = WorkspaceAppearance::default(),
+            WorkspaceAction::Customize | WorkspaceAction::Page(_) => return,
+        }
+        self.persist_workspace_appearance(index, appearance, cx);
     }
 
     fn choose_drive(&mut self, action: Action, menu: FileMenu, window: &mut Window, cx: &mut Context<Self>) {
@@ -1545,7 +1777,7 @@ impl MenuPlacement {
         let click = self.anchor - self.work.origin;
         let (commands, pinned) = menu.layout();
         let builtin_rows = if menu.at_root() { commands.len() - pinned } else { 0 };
-        let shell = if menu.drive.is_some() { &menu.shell[..0] } else { &menu.shell[..] };
+        let shell = menu.visible_shell();
         let rows_height = ROW_HEIGHT * (builtin_rows + shell.len() + usize::from(menu.status().is_some())) as f32
             + GROUP_GAP * shell.iter().filter(|row| row.divider).count() as f32;
         let width: f32 = if menu.drive.is_some() || menu.request.is_none() { 258. } else { 340. };
@@ -1558,7 +1790,7 @@ impl MenuPlacement {
         } else {
             6. + 51. * pinned.div_ceil(columns) as f32
         };
-        let native = menu.request.is_some();
+        let native = menu.request.is_some() && menu.options.is_none();
         let header_separator = header_height > 0. && (rows_height > 0. || native);
         let fixed = 14. + header_height
             + if header_separator { GROUP_GAP } else { 0. }
@@ -1581,6 +1813,7 @@ impl MenuPlacement {
 
 struct MenuReveal {
     start: Instant,
+    duration: Duration,
     extra: i32,
     above: bool,
 }
@@ -1588,8 +1821,8 @@ struct MenuReveal {
 impl MenuReveal {
     // 只展开新内容。窗口一次调整到目标尺寸，裁切边单向减速，不缩放文字。
     fn hidden(&self, elapsed: Duration) -> i32 {
-        let remaining = (1. - elapsed.as_secs_f32() / 0.13).max(0.);
-        let pixels = (self.extra as f32 * remaining * remaining).round() as i32;
+        let t = elapsed.as_secs_f32() / self.duration.as_secs_f32();
+        let pixels = (self.extra as f32 * (1. - crate::motion::ease_out(t))).round() as i32;
         if self.above { pixels } else { -pixels }
     }
 }
@@ -1608,7 +1841,7 @@ struct FileMenuPopup {
     focus: Option<FocusHandle>,
     native_material: Option<bosun_win::mica::PopupMaterial>,
     removed_frame: Option<host_window::PopupFrame>,
-    backdrop: Option<(Backdrop, Backdrop, bool)>,
+    backdrop: Option<(PopupPlan, Backdrop, bool)>,
 }
 
 impl FileMenuPopup {
@@ -1689,69 +1922,6 @@ impl FileMenuPopup {
         defer_menu_owner(self.root.clone(), self.owner, self.popup_id, cx, action);
     }
 
-    /// 决定菜单用哪种方式上材质。
-    ///
-    /// 返回值第二项是"还要由调用方创建的合成控制器材质"：菜单自己那个 GPUI 窗口没有
-    /// 可画材质的表面，控制器必须画在它下方的承载窗口里（`bosun-win/src/mica/popup.rs`）。
-    ///
-    /// 三条路径与 25H2 的现状一一对应：
-    /// - 云母 + 25H2 + 菜单独占焦点：菜单窗口自己吃 DWM 材质（激活态才活）；
-    /// - 云母 + 25H2 + 材质跟随窗口：系统控制器画在下方承载窗口里；
-    /// - 亚克力 + 25H2：accent 模糊（那时还能画出模糊）。
-    ///
-    /// 26H2 不再走控制器：承载窗口永远不是前台窗口，控制器只会画它的 fallback 平色
-    /// （实测菜单内部恒为 `243,245,250`，正是"死块"）。改成和主窗口同一条进程内路径
-    /// （`bosun-ui/src/frost.rs`），菜单保持不透明窗口自己画模糊壁纸。
-    fn prepare_backdrop(
-        window: &Window,
-        hwnd: isize,
-        source: Backdrop,
-        prefer_menu: bool,
-    ) -> (Backdrop, Option<bosun_win::mica::Material>) {
-        use bosun_win::mica::{self, Backend, Material};
-        use gpui::WindowBackgroundAppearance as Background;
-
-        let solid = || Backdrop::Solid.apply(window, hwnd);
-        if source == Backdrop::Solid || !mica::popup_materials_enabled() {
-            return (solid(), None);
-        }
-        let composition = mica::backend() == Backend::Composition;
-        if composition {
-            // 进程内绘制：菜单窗口保持透明（圆角外的阴影要透出桌面），菜单卡自己铺
-            // 底图 + tint。仍然要先清 Accent Policy——GPUI 的 `Transparent` 会写
-            // state=2，而它与 DirectComposition 客户区冲突（`docs/notes-rust-m0.md` §3.8）。
-            if crate::frost::available() {
-                window.set_background_appearance(Background::Transparent);
-                mica::clear_accent(hwnd);
-                return (source, None);
-            }
-            return (solid(), None);
-        }
-        if source == Backdrop::Mica && prefer_menu {
-            return (source.apply(window, hwnd), None);
-        }
-        if source == Backdrop::Acrylic {
-            let _ = solid();
-            if mica::supports_transparent_content(hwnd) {
-                window.set_background_appearance(Background::Transparent);
-                if mica::enable_popup_blur(hwnd) {
-                    return (Backdrop::Acrylic, None);
-                }
-            }
-            return (solid(), None);
-        }
-        // 云母 + 25H2 + 材质跟随窗口：菜单窗口完全透明，材质由下方承载窗口里的控制器绘制。
-        if !mica::supports_transparent_content(hwnd) || !mica::composition_available() {
-            return (source.apply(window, hwnd), None);
-        }
-        let _ = solid();
-        window.set_background_appearance(Background::Transparent);
-        // Transparent 会写 Accent Policy state=2；它与 DirectComposition 客户区冲突
-        // （docs/notes-rust-m0.md §3.8），会把系统材质压掉，所以紧接着清掉。
-        mica::clear_accent(hwnd);
-        (source, Some(Material::Mica))
-    }
-
 }
 
 impl Render for FileMenuPopup {
@@ -1766,31 +1936,14 @@ impl Render for FileMenuPopup {
             return div().into_any_element();
         };
         let mut layout = self.placement.layout(menu, Some(menu.opens_above));
-        let source = view.backdrop;
+        let source = PopupPlan::new(view.backdrop, view.settings());
         let dark = theme::is_dark();
         let mut replaced = false;
         if !self.backdrop.is_some_and(|(old, _, old_dark)| old == source && old_dark == dark) {
-            if let Some(hwnd) = bosun_win::host_window::hwnd_of(window) {
-                bosun_win::mica::set_dark(hwnd, dark);
-                // 主题或来源材质变了就整块重建：控制器的画刷和裁切跟着主题走，
-                // 原地改配置会在裁切层下异步换刷，第一帧仍是旧主题。
-                self.native_material = None;
-                let prefer_menu = source == Backdrop::Mica
-                    && view.settings().text_value(MICA_MENU_FOCUS) == "menu";
-                let (actual, wanted) = Self::prepare_backdrop(window, hwnd, source, prefer_menu);
-                let mut actual = actual;
-                if let (Some(material), Some(owner)) = (wanted, self.owner_hwnd) {
-                    match bosun_win::mica::PopupMaterial::new(owner, material, dark) {
-                        Ok(controller) => {
-                            self.native_material = Some(controller);
-                            replaced = true;
-                        }
-                        Err(err) => {
-                            eprintln!("[menu] controller failed: {err}");
-                            actual = Backdrop::Solid.apply(window, hwnd);
-                        }
-                    }
-                }
+            if let Some((hwnd, owner)) = host_window::hwnd_of(window).zip(self.owner_hwnd) {
+                let (actual, layer) = source.apply(window, hwnd, owner, dark);
+                replaced = layer.is_some();
+                self.native_material = layer;
                 self.backdrop = Some((source, actual, dark));
             }
         }
@@ -1805,6 +1958,7 @@ impl Render for FileMenuPopup {
                 }
             }
         }
+        let pace = view.motion_pace();
         let actual = self.backdrop.map_or(Backdrop::Solid, |(_, actual, _)| actual);
         // 两种底色先算好：`view` 借的是 `cx`，而下面 `position` / `root.update` 要可变借用。
         let plain_background = theme::popup_background(actual, view.settings());
@@ -1843,7 +1997,13 @@ impl Render for FileMenuPopup {
         let background = if frost.is_some() { frost_background } else { plain_background };
         layout.scroll_height = (layout.scroll_height - f32::from(clipped)).max(0.);
         let owner = self.owner;
-        let menu = root.update(cx, |root, cx| render(root, &layout, owner, actual, background, frost, cx));
+        let glow_span = if actual == Backdrop::Glow {
+            self.owner_hwnd.zip(host_window::hwnd_of(window))
+                .and_then(|(main, popup)| host_window::popup_horizontal_span(main, popup))
+        } else {
+            None
+        };
+        let menu = root.update(cx, |root, cx| render(root, &layout, owner, actual, background, frost, glow_span, cx));
         let mut container = div().size_full().relative();
         if let Some(frame) = &self.removed_frame {
             let padding = px(frame.shape.shadow_inset() as f32 / self.placement.scale);
@@ -1860,7 +2020,9 @@ impl Render for FileMenuPopup {
                     cx.stop_propagation();
                 }));
         }
-        let content = container.child(menu);
+        let content = container.child(crate::motion::enter(
+            div().size_full().child(menu), "file-menu-reveal", pace, 106., 0.79,
+        ));
         if hidden != 0 {
             let top = if hidden > 0 { clipped } else { px(0.) };
             let height = window.viewport_size().height - clipped;
@@ -1910,6 +2072,7 @@ fn separator() -> impl IntoElement {
 fn render(
     root: &RootView, layout: &MenuLayout, owner: AnyWindowHandle, material: Backdrop,
     background: gpui::Rgba, frost: Option<AnyElement>,
+    glow_span: Option<(f32, f32)>,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
     let menu = root.file_menu.as_ref().unwrap();
@@ -1921,8 +2084,8 @@ fn render(
     } else {
         (&builtin[..0], 0)
     };
-    let has_native = menu.request.is_some();
-    let shell_rows = if menu.drive.is_some() { &menu.shell[..0] } else { &menu.shell[..] };
+    let has_native = menu.request.is_some() && menu.options.is_none();
+    let shell_rows = menu.visible_shell();
     let status = menu.status();
     let header_height = layout.header_height;
     let rows_height = layout.rows_height;
@@ -1930,6 +2093,9 @@ fn render(
     let scrollable = rows_height > scroll_height;
     let mut pinned_items = Vec::with_capacity(top);
     let mut rows = Vec::new();
+    let workspace_appearance = menu.workspace.as_ref()
+        .filter(|workspace| workspace.index < root.workspace_count())
+        .map(|workspace| root.workspace_appearance(workspace.index));
     for (index, &(action, glyph, label, hint)) in commands.iter().enumerate() {
         let label = match action {
             BitLocker => menu.drive_shell_row(action).map_or(label, |row| row.label.as_str()),
@@ -1985,10 +2151,21 @@ fn render(
                     .child(icon(glyph, 17., ink))
                     .child(div().max_w_full().overflow_hidden().whitespace_nowrap().text_ellipsis()
                         .child(short_label.to_owned()))
-                    .tooltip(crate::file_panel::toolbar_tip(label))
+                    .tooltip(crate::file_panel::toolbar_tip(
+                        if hint.is_empty() { label } else { format!("{label}  {hint}") }
+                    ))
                     .into_any_element(),
             );
         } else {
+            let trailing_icon = match action {
+                Options(_) => Some("chevron-right"),
+                Workspace(WorkspaceAction::Page(page)) if page != WorkspaceMenuPage::Main => Some("chevron-right"),
+                Workspace(WorkspaceAction::Theme(value))
+                    if workspace_appearance.is_some_and(|appearance| appearance.theme == value) => Some("check"),
+                Workspace(WorkspaceAction::Material(value))
+                    if workspace_appearance.is_some_and(|appearance| appearance.material == value) => Some("check"),
+                _ => None,
+            };
             rows.push(
                 item.h(px(ROW_HEIGHT))
                     .flex_shrink_0()
@@ -2003,6 +2180,7 @@ fn render(
                             .text_color(theme::text_secondary())
                             .child(hint),
                     )
+                    .children(trailing_icon.map(|glyph| icon(glyph, 12., ink)))
                     .into_any_element(),
             );
         }
@@ -2231,9 +2409,8 @@ fn render(
     let pinned_below = at_root && layout.opens_above;
     let (top_header, bottom_header) = if pinned_below { (None, header) } else { (header, None) };
 
-    // 26H2 的进程内材质：底图与 tint 都排在内容之前，卡片按圆角裁切。没有底图时
-    // 只用一层同色 tint——与原来 `.bg(background)` 是同一张画，只是统一成一棵子树。
-    let tint = div().absolute().left(px(0.)).top(px(0.)).size_full().bg(background);
+    // 26H2 的进程内材质：底图与 tint 都排在内容之前，卡片按圆角裁切。
+    // 非进程内路径交给 upstream 的 `material_slice`（处理 Glow / Mica / Acrylic / Solid）。
     let frosted = frost.is_some();
     div()
         .id("file-menu")
@@ -2242,12 +2419,18 @@ fn render(
         .rounded(px(FILE_MENU_CORNER_RADIUS))
         .when(frosted, |menu| menu.overflow_hidden())
         .when_else(
-            material == Backdrop::Mica,
+            matches!(material, Backdrop::Mica | Backdrop::Glow),
             |menu| menu.p(px(7.)),
             |menu| menu.p(px(6.)).border_1().border_color(theme::settings_panel_border()),
         )
-        .children(frost)
-        .child(tint)
+        .when_else(
+            frosted,
+            |menu| {
+                let tint = div().absolute().left(px(0.)).top(px(0.)).size_full().bg(background);
+                menu.children(frost).child(tint)
+            },
+            |menu| menu.material_slice(material, background, FILE_MENU_CORNER_RADIUS, root.settings(), glow_span),
+        )
         .flex()
         .flex_col()
         .font_family("Segoe UI")
@@ -2290,7 +2473,7 @@ mod tests {
     #[test]
     fn shell_reveal_only_moves_the_far_edge_towards_its_target() {
         for above in [true, false] {
-            let reveal = MenuReveal { start: Instant::now(), extra: 747, above };
+            let reveal = MenuReveal { start: Instant::now(), duration: Duration::from_millis(130), extra: 747, above };
             let mut previous = reveal.hidden(Duration::ZERO);
             assert_eq!(previous, if above { 747 } else { -747 });
             for ms in 1..=160 {
@@ -2513,31 +2696,14 @@ mod tests {
     fn multi_selection_skips_single_item_commands() {
         let (commands, pinned) = configured_commands(&Settings::defaults(), ITEM_MENU_PINS, FILE.to_vec());
         let mut menu = FileMenu {
-            pid: "left".into(),
-            at: Default::default(),
-            popup_id: 0,
-            popup_started: false,
-            popup_window: None,
-            focus_transfer: None,
-            opens_above: false,
-            drive: None,
             commands,
             pinned,
-            can_paste: false,
             request: Some(MenuRequest {
                 target: MenuTarget::Selection(vec!["a".into(), "b".into()]),
                 shift: false,
             }),
-            screen: None,
             cursor: Some(1),
-            token: 0,
-            worker: None,
-            prefetch_ms: None,
-            shell: Vec::new(),
-            parents: Vec::new(),
-            loading: false,
-            error: None,
-            scroll: gpui::ScrollHandle::new(),
+            ..FileMenu::new("left", Default::default())
         };
         menu.step(true);
         assert_eq!(menu.commands[menu.cursor.unwrap()].0, Share);

@@ -1,104 +1,53 @@
 <div align="center">
 
-<img src="assets/logo/bosun-256.png" width="120" alt="Bosun logo" />
+<a href="https://github.com/Crequency/Bosun"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/banner-dark.svg"><img src="assets/readme/banner-light.svg" alt="Bosun — Windows 11 的文件管理器与工作台"></picture></a>
 
-# Bosun
+<!-- languages:start -->
+<p align="center">
+  <a href="README.md">简体中文</a> ·
+  <a href="readme/README.en-US.md">English</a> ·
+  <a href="readme/README.ja-JP.md">日本語</a> ·
+  <a href="readme/README.ko-KR.md">한국어</a> ·
+  <a href="readme/README.es-ES.md">Español</a> ·
+  <a href="readme/README.fr-FR.md">Français</a> ·
+  <a href="readme/README.de-DE.md">Deutsch</a> ·
+  <a href="readme/README.ru-RU.md">Русский</a>
+</p>
+<!-- languages:end -->
 
-**A Windows 11 file manager and workspace built with Rust + GPUI.**
+<p>Bosun 是一个面向 Windows 11 的原生文件管理器。把文件、预览、搜索和 Git 放在可切换的命名工作区里。</p>
 
-[![Rust](https://img.shields.io/badge/Rust-stable-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![GPUI](https://img.shields.io/badge/GPUI-0.3.0-4A86E8)](https://gpui.rs/)
-[![Platform](https://img.shields.io/badge/Windows-11-0078D4?logo=windows11&logoColor=white)](#build)
-[![Status](https://img.shields.io/badge/status-v1.0.0--alpha.1-orange)](#status)
+<p><a href="https://github.com/Crequency/Bosun/releases/tag/v1.2.3"><strong>下载 Windows · v1.2.3</strong></a> · <a href="docs/getting-started.md">安装与校验</a> · <a href="https://github.com/Crequency/Bosun/issues/new?template=bug_report.yml">问题反馈</a></p>
+
+[![CI](https://github.com/Crequency/Bosun/actions/workflows/ci.yml/badge.svg)](https://github.com/Crequency/Bosun/actions/workflows/ci.yml)
+[![GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 
 </div>
 
-## Status
+![Bosun 的 Studio 工作区，显示两个独立分栏和图片预览](docs/images/screenshot-workspace.png)
 
-The Rust rewrite is at **v1.0.0-alpha.1**. File browsing, Windows Shell integration, the split-pane
-workspace, preview, settings, and the Windows build and packaging workflows are implemented.
-The previous Qt 6 / C++20 version is available on [Releases](https://github.com/Crequency/Bosun/releases)
-and in repository history at tag `v0.3.1`.
+[浅色截图](docs/images/screenshot-light.png)
 
-## Features
+## 快速开始
 
-- **Workspace:** a VS Code-style layout with tabs, nested split panes, a folder tree, a preview
-  sidebar, and a command palette (`Ctrl+Shift+P`). Includes detail and icon views, This PC,
-  Recycle Bin, session restore, and per-folder view settings.
-- **Windows integration:** frameless window with Snap Layouts and Mica, acrylic, or solid backdrops;
-  Windows Shell actions in the context menu, file icons and thumbnails, drag and drop, and a
-  file-operation queue.
-- **Preview and editing:** WebView2 powers sidebar previews and central viewer tabs for images,
-  PDFs, audio, and video. PDFs render through Windows PDF APIs; text and diffs use an offline
-  Monaco editor. These views require the WebView2 Runtime.
-- **Search:** global and folder-scoped results via Everything IPC. Search requires Everything
-  1.4.1 or newer with IPC enabled.
-- **Git and settings:** source control sidebar, commit history, and diffs (requires `git.exe` on
-  `PATH`); a standalone settings window (`Ctrl+,`) and system, light, or dark appearance.
+解压便携 ZIP 后运行 `bosun.exe`，或运行安装器。当前发布面向 Windows 11 x64，应用界面为简体中文。
 
-## Build
+WebView2 Runtime 用于预览和 Monaco。Everything 用于索引搜索，Git 工作区需要系统 PATH 中的 `git.exe`。
 
-Prerequisites: **Rust 1.100 or newer (MSVC toolchain)** — GPUI 0.3.0 uses `std::mem::DropGuard`,
-which is unstable on older compilers (e.g. 1.98 fails with E0658) — **Visual Studio Build Tools**
-(any edition with the C++ workload), and a **Windows 11 SDK** with `fxc.exe` for GPUI's
-Direct3D 11 shaders.
+## 特性
 
-```powershell
-.\scripts\rust-build.ps1              # debug build (imports vcvars64, limits to -j 4)
-.\scripts\rust-build.ps1 -SelfTest    # build + self-test
-.\scripts\rust-build.ps1 -Release     # release build
-```
+- **工作区**：命名工作区记住嵌套分栏、独立标签页和当前布局。目录树、预览侧栏、命令面板（`Ctrl+Shift+P`）与按文件夹的视图设置都随手可用。
+- **Windows 集成**：无边框窗口与 Snap Layouts、Mica / 亚克力 / 纯色背景；右键菜单包含 Windows Shell 动作；Shell 图标与缩略图；拖放以及文件操作队列。
+- **预览与编辑**：WebView2 驱动侧栏预览与中央查看页签——图片、PDF、音频、视频。PDF 通过 Windows PDF API 渲染；文本与 diff 使用离线的 Monaco 编辑器。这些视图需要安装 WebView2 Runtime。
+- **搜索**：通过 Everything IPC 提供全局与文件夹内搜索。需要 Everything 1.4.1 或更新版本，并启用 IPC。
+- **Git 与设置**：源码管理侧栏、提交历史与 diff（需要 `git.exe` 在 `PATH` 中）；独立设置窗口（`Ctrl+,`）以及跟随系统 / 浅色 / 深色外观。
 
-Run an isolated development instance against a scratch directory:
+[开发指南](docs/development.md) · [文档](docs/README.md) · [贡献指南](CONTRIBUTING.md) · [安全报告](SECURITY.md)
 
-```powershell
-.\target\debug\bosun.exe --path D:\Temp\Bosun-Test --debug-pipe bosun-dev
-```
+## 许可证
 
-`--path` selects the scratch data directory and disables session persistence by default.
-`--debug-pipe` exposes a line-delimited JSON protocol for state inspection and UI automation.
-See [bridge.rs](crates/bosun-app/src/bridge.rs) for the command list and [AGENTS.md](AGENTS.md)
-for test isolation and automation rules.
+Bosun 依据 **GNU General Public License v3.0 or later**（GPL-3.0-or-later）发布——完整文本见 [LICENSE](LICENSE)。
 
-## Packaging and CI
+**商业授权。** 如果你的使用场景无法满足 GPL 条款，可以向 Crequency 获取**额外的商业许可**：请通过 https://github.com/Crequency 联系 Crequency。
 
-Run `.\scripts\package.ps1` to build and self-test the release, then write a portable ZIP and
-an Inno Setup 6 installer to `dist\`. Use `-SkipInstaller` for just the ZIP.
-[CI](.github/workflows/ci.yml) runs on every push to `main`: unit tests, release packaging, and
-uploads the installer and portable ZIP as the `bosun-release` artifact. Pushing a tag matching
-`v<Cargo.toml version>` (for example `v1.0.0-alpha.1`) runs the
-[release workflow](.github/workflows/release.yml), which validates the tag against the workspace
-version, reuses that commit's CI artifact, and publishes the GitHub Release (marked prerelease for
-versions with a suffix).
-
-## Project layout
-
-```
-crates/bosun-core/     Location URIs, directory model, layout, settings, session, undo model
-crates/bosun-win/      Win32/COM, Shell operations, window chrome, Everything and Git adapters
-crates/bosun-preview/ WebView2 hosts, PDF rendering, local asset and media routing
-crates/bosun-ui/      GPUI workspace, file panels, search, Git views, settings
-crates/bosun-app/     CLI, window startup, debug bridge, self-test
-web/preview/          Sidebar preview and central viewer front ends
-docs/                 ADRs, development notes, and historical plans
-```
-
-## Docs
-
-- [ADR 0015](docs/adr/0015-vscode-shell-layout.md) — workspace layout and navigation
-- [ADR 0014](docs/adr/0014-rust-gpui-rewrite.md) — why Bosun moved to Rust and GPUI
-- [Rust rewrite plan](docs/plan-rust-rewrite.md) — original milestones and design
-- [Rust packaging notes](docs/notes-rust-m6.md) — release build and packaging details
-- [Qt handoff](docs/handoff.md) — historical implementation and interaction specs
-
-## License
-
-Bosun is licensed under the **GNU General Public License v3.0 or later** (GPL-3.0-or-later) —
-see [LICENSE](LICENSE) for the full text.
-
-**Commercial licensing.** An additional **commercial license is available from Crequency** for
-use cases that cannot comply with the GPL. Contact Crequency
-(https://github.com/Crequency) to obtain an additional license.
-
-Third-party components remain under their own licenses — see
-[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+第三方组件保留各自的许可证——见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。

@@ -272,12 +272,8 @@ fn render_compact_row(index: usize, drive: &DriveInfo, cx: &mut Context<RootView
         .rounded(px(5.0))
         .cursor_pointer()
         .hover(|style| style.bg(theme::row_hover_background()))
-        .on_click(cx.listener(move |root, event: &ClickEvent, _window, cx| {
-            if event.modifiers().shift && !event.modifiers().control {
-                root.view_item(&target, cx);
-            } else {
-                root.nav_activate(&target, false, cx);
-            }
+        .on_click(cx.listener(move |root, _: &ClickEvent, _window, cx| {
+            root.nav_activate(&target, false, cx);
         }))
         .child(
             div()

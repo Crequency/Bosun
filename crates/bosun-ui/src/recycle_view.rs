@@ -467,7 +467,6 @@ fn render_item(
     selected: bool,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
-    let parsing = item.parsing.clone();
     let mut row = div()
         .id(SharedString::from(format!("recycle-row-{index}")))
         .h(px(RECYCLE_ROW_HEIGHT))
@@ -479,13 +478,9 @@ fn render_item(
         .gap(px(1.0))
         .px(px(8.0))
         .cursor_pointer()
-        .on_click(cx.listener(move |root, event: &ClickEvent, _window, cx| {
-            if event.modifiers().shift && !event.modifiers().control {
-                root.view_item(&parsing, cx);
-            } else {
-                root.recycle.select(index);
-                cx.notify();
-            }
+        .on_click(cx.listener(move |root, _: &ClickEvent, _window, cx| {
+            root.recycle.select(index);
+            cx.notify();
         }));
     row = if selected {
         row.bg(theme::shell_active_background())
@@ -564,6 +559,7 @@ fn render_item(
 /// 与中央区那份的差别只有一处：左栏只有 180–480 宽，按钮上的"（默认 · Enter）"
 /// 这种长标签会溢出卡片，所以窄栏里改成两行提示文字 + 短标签。
 fn render_confirm(confirm: &Confirm, _mica: bool, cx: &mut Context<RootView>) -> AnyElement {
+    use crate::theme::MaterialSurface;
     let (title, body, action) = match confirm.kind {
         ConfirmKind::Clear => (
             "清空回收站？".to_string(),
@@ -615,7 +611,7 @@ fn render_confirm(confirm: &Confirm, _mica: bool, cx: &mut Context<RootView>) ->
                 .py(px(12.0))
                 .rounded_lg()
                 // 卡片必须不透明：左栏底下的行会透上来，文字就糊成一片了。
-                .bg(theme::palette_card())
+                .floating_surface(8.)
                 .border_1()
                 .border_color(theme::danger())
                 .child(

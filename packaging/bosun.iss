@@ -39,8 +39,8 @@ AppSupportURL={#AppUrl}/issues
 AppUpdatesURL={#AppUrl}/releases
 
 ; 运行时依赖：release 产物是**静态 CRT**（RUSTFLAGS=-C target-feature=+crt-static 构建，
-; 见 scripts\package.ps1）。因此这里不需要 VC++ 运行库，dist\Bosun 里除了 bosun.exe
-; 没有别的 DLL。哪天改回动态 CRT，就必须同时把 VC_redist.x64 加进 [Files]/[Run]。
+; 见 scripts\package.ps1）。暂存目录包含 bosun.exe、许可证、第三方声明和对应源码信息。
+; 如果改用动态 CRT，需要另行分发 VC++ 运行时。
 ; 只链系统 DLL：d3d11 / dwmapi / d3dcompiler_47 / shell32 / ole32 等，都是 Windows 自带。
 
 ; 默认按用户安装：不需要管理员权限、不弹 UAC，卸载项进 HKCU。
@@ -99,10 +99,19 @@ Name: "chinesesimplified"; MessagesFile: "{#ChineseIsl}"
 #endif
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
+[CustomMessages]
+english.CreateStartMenuShortcut=Create a &Start menu shortcut
+#ifdef ChineseIsl
+chinesesimplified.CreateStartMenuShortcut=创建开始菜单快捷方式(&S)
+#endif
+
 [Tasks]
+Name: "startmenuicon"; Description: "{cm:CreateStartMenuShortcut}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [InstallDelete]
+; Remove a shortcut left by an older installation if the user opts out on upgrade.
+Type: files; Name: "{autoprograms}\{#AppName}.lnk"; Tasks: not startmenuicon
 ; 只清 Qt 线留下的部署目录：从 v0.3.x 升级上来时它们会和新产物混在一起（旧 Qt 插件
 ; 被加载器优先选中，表现成"装完就坏"）。这些目录都是安装器自己部署的，不含用户数据。
 Type: filesandordirs; Name: "{app}\platforms"
@@ -121,7 +130,7 @@ Type: filesandordirs; Name: "{app}\platforminputcontexts"
 Source: "{#SourcePath}..\dist\Bosun\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: startmenuicon
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
 
 [Run]

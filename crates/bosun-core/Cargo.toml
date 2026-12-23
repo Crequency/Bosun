@@ -9,6 +9,11 @@ publish = false
 
 [dependencies]
 regex = "1"
+# 哈希校验：ring 提供带 SHA-NI/汇编加速的 SHA-1/256/384/512；CRC32 也有硬件路径。
+md-5 = "0.11"
+ring = "0.17"
+crc32fast = "1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # 目录枚举直接走 Win32（FindFirstFileExW + LARGE_FETCH），见 src/entry.rs 的说明。

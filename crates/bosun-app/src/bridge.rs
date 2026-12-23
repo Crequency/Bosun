@@ -25,6 +25,15 @@
 //!                                                 -> {"ok":true,"result":{shown,command,ms}}
 //!   {"cmd":"contextMenu","action":"invoke","id":3}-> {"ok":true,"result":{invoked,ms}}
 //!   {"cmd":"contextMenu","action":"verb","id":3}  -> {"ok":true,"result":{id,verb}}（核对 id→verb）
+//!   {"cmd":"batchRename","paths":[...]}            -> {"ok":true,"result":{opened}}（省略 paths 用当前选中集；复用真实打开路径）
+//!   {"cmd":"batchInput","find":"...","replace":"..."} -> 直接写两个输入框（自动化用；绕过 IME）
+//!   {"cmd":"batchOptions","regex":true,"all":false,"sensitive":false,"scope":"full|stem|extension","case":"original|lower|upper|sentence|words"}
+//!   {"cmd":"batchRules","open":false}              -> 窄分栏规则区展开/折叠
+//!   {"cmd":"batchApply"}                           -> 走页脚按钮的 apply 路径
+//!   {"cmd":"envOpen","scope":"user|system"}        -> 打开环境变量页并切作用域
+//!   {"cmd":"envDraft","new":true,"name":"X","value":"Y"} -> 写编辑草稿（不保存）
+//!   {"cmd":"envSandbox","enabled":true}           -> 重定向到 HKCU\Software\Bosun\Tests\... 沙盒（自动化用）
+//!   {"cmd":"envSave"} / {"cmd":"envConfirmDelete","name":"X"} -> 仅沙盒允许的保存/确认删除
 //!   {"cmd":"dragSourceProbe","selected":[0,1]}    -> {"ok":true,"result":{paths,preferredDropEffect,...}}
 //!   {"cmd":"dropTargetProbe","paths":[...],"target":"D:/Temp/x","effect":"copy|move"}
 //!                                                 -> {"ok":true,"result":{copied,moved,renamed,...}}
@@ -120,12 +129,26 @@ use bosun_win::file_ops::{Collision, Op, OpKind, OpResult, Progress, QueueSnapsh
 use bosun_ui::file_panel::MenuTarget;
 use bosun_ui::RootView;
 
+use std::{cell::RefCell, rc::Rc};
+
+use bosun_win::drag_drop::{self, NativeFileDrop};
+use bosun_win::drop_feedback::{DropFeedback, DropFeedbackWindows};
+
 use crate::runtime::{Backdrop, RectLogical, RectPx, RuntimeState};
 
 /// 主线程回写的通道类型。sync_channel(1) 足够：一个命令一个响应。
 pub type Responder = SyncSender<String>;
 
 /// 调试点击默认完整发出，也可拆开按下和松开验证跨帧交互。
+#[derive(Debug, Deserialize)]
+#[serde(tag = "phase", rename_all = "camelCase")]
+pub enum FileDropProbe {
+    Enter { paths: Vec<PathBuf> },
+    Move,
+    Drop,
+    Exit,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ClickPhase {
@@ -149,8 +172,11 @@ pub enum UiCommand {
         path: PathBuf,
         alpha: bool,
         settings_window: bool,
+        dropdown: bool,
         file_menu: bool,
         menu_material: bool,
+        env_confirm: bool,
+        hash_panel: bool,
         respond: Responder,
     },
     Navigate {
@@ -245,6 +271,115 @@ pub enum UiCommand {
     Paste {
         respond: Responder,
     },
+    /// 打开批量重命名标签页（供自动化验收复用真实入口）。
+    BatchRename {
+        paths: Vec<String>,
+        find: Option<String>,
+        replace: Option<String>,
+        respond: Responder,
+    },
+    /// 打开比较工具标签页（自动化验证复用真实入口）。
+    CompareOpen {
+        paths: Vec<String>,
+        respond: Responder,
+    },
+    /// 触发批量重命名的 apply（供自动化验收复用真实入口）。
+    BatchApply {
+        respond: Responder,
+    },
+    /// 设置批量重命名规则区的展开状态（供自动化验收复用真实状态）。
+    BatchRules {
+        open: bool,
+        respond: Responder,
+    },
+    /// 直接写入批量重命名的输入框（供自动化验收）。
+    BatchInput {
+        find: Option<String>,
+        replace: Option<String>,
+        respond: Responder,
+    },
+    /// 设置批量重命名的匹配选项（供自动化验收）。
+    BatchOptions {
+        regex: Option<bool>,
+        all: Option<bool>,
+        sensitive: Option<bool>,
+        scope: Option<String>,
+        case: Option<String>,
+        respond: Responder,
+    },
+    /// 打开环境变量页并切到用户/系统作用域。
+    EnvOpen {
+        scope: String,
+        respond: Responder,
+    },
+    /// 选中一个环境变量并填充编辑框（不保存）。
+    EnvSelect {
+        name: String,
+        respond: Responder,
+    },
+    /// 打开删除确认对话框（不删除）。
+    EnvConfirm {
+        name: String,
+        respond: Responder,
+    },
+    /// 写入环境变量编辑草稿（不保存）。
+    EnvDraft {
+        new: Option<bool>,
+        name: Option<String>,
+        value: Option<String>,
+        respond: Responder,
+    },
+    /// 切换注册表沙盒作用域（自动化用）。
+    EnvSandbox {
+        enabled: bool,
+        respond: Responder,
+    },
+    /// 仅沙盒：走页面保存路径。
+    EnvSave {
+        respond: Responder,
+    },
+    /// 仅沙盒：走页面确认删除路径。
+    EnvConfirmDelete {
+        name: String,
+        respond: Responder,
+    },
+    /// 打开/关闭哈希面板（自动化用）。
+    HashOpen {
+        respond: Responder,
+    },
+    HashClose {
+        respond: Responder,
+    },
+    HashShift {
+        value: bool,
+        respond: Responder,
+    },
+    /// 列表变量（PATH 等）专用编辑页的自动化入口。
+    EnvList {
+        action: String,
+        name: Option<String>,
+        index: Option<usize>,
+        value: Option<String>,
+        respond: Responder,
+    },
+    /// 走页面按钮同一路径打开删除确认（自动化用）。
+    EnvAskDelete {
+        name: String,
+        respond: Responder,
+    },
+    /// 走确认弹窗按钮同一 finish 路径（自动化用）。
+    EnvConfirmFinish {
+        confirmed: bool,
+        respond: Responder,
+    },
+    /// 关闭环境变量确认弹窗（取消）。
+    EnvConfirmCancel {
+        respond: Responder,
+    },
+    /// 仅沙盒：确认弹窗的删除路径。
+    EnvConfirmAccept {
+        respond: Responder,
+    },
     /// M3a：外壳布局（左右栏/下栏的开合与尺寸）。
     Layout {
         action: String,
@@ -321,6 +456,7 @@ pub enum UiCommand {
         middle: bool,
         wheel_y: Option<f32>,
         drag: Option<Vec<[f32; 2]>>,
+        file_drop: Option<FileDropProbe>,
         x: f32,
         y: f32,
         double: bool,
@@ -398,10 +534,16 @@ pub enum Request {
         alpha: bool,
         #[serde(default, rename = "settingsWindow")]
         settings_window: bool,
+        #[serde(default)]
+        dropdown: bool,
         #[serde(default, rename = "fileMenu")]
         file_menu: bool,
         #[serde(default, rename = "menuMaterial")]
         menu_material: bool,
+        #[serde(default, rename = "envConfirm")]
+        env_confirm: bool,
+        #[serde(default, rename = "hashPanel")]
+        hash_panel: bool,
     },
     Navigate {
         target: String,
@@ -487,6 +629,133 @@ pub enum Request {
         shift: bool,
         #[serde(default)]
         id: Option<u32>,
+    },
+    /// 打开批量重命名标签页；省略 paths 时使用当前选中集。
+    #[serde(rename = "batchRename")]
+    BatchRename {
+        #[serde(default)]
+        paths: Vec<String>,
+        /// 可选：打开后直接写入查找/替换文本（绕过 IME 通道，自动化用）。
+        #[serde(default)]
+        find: Option<String>,
+        #[serde(default)]
+        replace: Option<String>,
+    },
+    /// 打开比较工具标签页；paths 省略或为空时使用当前选中集。
+    #[serde(rename = "compareOpen")]
+    CompareOpen {
+        #[serde(default)]
+        paths: Vec<String>,
+    },
+    /// 走页脚按钮的 apply 路径（自动化用）。
+    #[serde(rename = "batchApply")]
+    BatchApply,
+    /// 展开/折叠窄分栏的规则区（自动化用）。
+    #[serde(rename = "batchRules")]
+    BatchRules { open: bool },
+    /// 直接写入查找/替换文本（自动化用）。
+    #[serde(rename = "batchInput")]
+    BatchInput {
+        #[serde(default)]
+        find: Option<String>,
+        #[serde(default)]
+        replace: Option<String>,
+    },
+    /// 打开环境变量页并切到用户/系统作用域。
+    #[serde(rename = "envOpen")]
+    EnvOpen {
+        #[serde(default)]
+        scope: String,
+    },
+    /// 选中一个环境变量并填充编辑框（不保存）。
+    #[serde(rename = "envSelect")]
+    EnvSelect {
+        #[serde(default)]
+        name: String,
+    },
+    /// 打开删除确认对话框（不删除）。
+    #[serde(rename = "envConfirm")]
+    EnvConfirm {
+        #[serde(default)]
+        name: String,
+    },
+    /// 写入环境变量编辑草稿（不保存）。
+    #[serde(rename = "envDraft")]
+    EnvDraft {
+        #[serde(default)]
+        new: Option<bool>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        value: Option<String>,
+    },
+    /// 切换注册表沙盒作用域（自动化用）。
+    #[serde(rename = "envSandbox")]
+    EnvSandbox {
+        #[serde(default)]
+        enabled: bool,
+    },
+    /// 仅沙盒：走页面保存路径。
+    #[serde(rename = "envSave")]
+    EnvSave,
+    /// 仅沙盒：走页面确认删除路径。
+    #[serde(rename = "envConfirmDelete")]
+    EnvConfirmDelete {
+        #[serde(default)]
+        name: String,
+    },
+    /// 打开/关闭哈希面板（自动化用）。
+    #[serde(rename = "hashOpen")]
+    HashOpen,
+    #[serde(rename = "hashClose")]
+    HashClose,
+    #[serde(rename = "hashShift")]
+    HashShift {
+        value: bool,
+    },
+    /// 列表变量（PATH 等）专用编辑页的自动化入口。
+    #[serde(rename = "envList")]
+    EnvList {
+        #[serde(default)]
+        action: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        index: Option<usize>,
+        #[serde(default)]
+        value: Option<String>,
+    },
+    /// 走页面按钮同一路径打开删除确认（自动化用）。
+    #[serde(rename = "envAskDelete")]
+    EnvAskDelete {
+        #[serde(default)]
+        name: String,
+    },
+    /// 走确认弹窗按钮同一 finish 路径（自动化用）。
+    #[serde(rename = "envConfirmFinish")]
+    EnvConfirmFinish {
+        #[serde(default)]
+        confirmed: bool,
+    },
+    /// 关闭环境变量确认弹窗（取消）。
+    #[serde(rename = "envConfirmCancel")]
+    EnvConfirmCancel,
+    /// 仅沙盒：确认弹窗的删除路径。
+    #[serde(rename = "envConfirmAccept")]
+    EnvConfirmAccept,
+    /// 设置正则/匹配全部/大小写/范围/文本格式（自动化用）。
+    #[serde(rename = "batchOptions")]
+    BatchOptions {
+        #[serde(default)]
+        regex: Option<bool>,
+        #[serde(default)]
+        all: Option<bool>,
+        #[serde(default)]
+        sensitive: Option<bool>,
+        #[serde(default)]
+        scope: Option<String>,
+        #[serde(default)]
+        case: Option<String>,
     },
     /// 构造 CF_HDROP 数据对象并读回，**不调用 DoDragDrop**（探针不能真拖）。
     #[serde(rename = "dragSourceProbe")]
@@ -661,6 +930,8 @@ pub enum Request {
         middle: bool,
         wheel_y: Option<f32>,
         drag: Option<Vec<[f32; 2]>>,
+        #[serde(rename = "fileDrop")]
+        file_drop: Option<FileDropProbe>,
         x: f32,
         y: f32,
         #[serde(default)]
@@ -857,7 +1128,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 commands,
             )
         }
-        Request::Shot { path, alpha, settings_window, file_menu, menu_material } => {
+        Request::Shot { path, alpha, settings_window, dropdown, file_menu, menu_material, env_confirm, hash_panel } => {
             let path = PathBuf::from(path);
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -867,8 +1138,11 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                     path,
                     alpha,
                     settings_window,
+                    dropdown,
                     file_menu,
                     menu_material,
+                    env_confirm,
+                    hash_panel,
                     respond,
                 },
                 commands,
@@ -1230,6 +1504,68 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
             other => error_json(format!("clipboard action must be set|get, got {other}")),
         },
         Request::Paste => dispatch(|respond| UiCommand::Paste { respond }, commands),
+        Request::BatchRename { paths, find, replace } => {
+            dispatch(
+                |respond| UiCommand::BatchRename { paths, find, replace, respond },
+                commands,
+            )
+        }
+        Request::CompareOpen { paths } => {
+            dispatch(|respond| UiCommand::CompareOpen { paths, respond }, commands)
+        }
+        Request::BatchApply => dispatch(|respond| UiCommand::BatchApply { respond }, commands),
+        Request::EnvOpen { scope } => {
+            dispatch(|respond| UiCommand::EnvOpen { scope, respond }, commands)
+        }
+        Request::EnvSelect { name } => {
+            dispatch(|respond| UiCommand::EnvSelect { name, respond }, commands)
+        }
+        Request::EnvSandbox { enabled } => {
+            dispatch(|respond| UiCommand::EnvSandbox { enabled, respond }, commands)
+        }
+        Request::EnvSave => dispatch(|respond| UiCommand::EnvSave { respond }, commands),
+        Request::EnvConfirmDelete { name } => {
+            dispatch(|respond| UiCommand::EnvConfirmDelete { name, respond }, commands)
+        }
+        Request::HashOpen => dispatch(|respond| UiCommand::HashOpen { respond }, commands),
+        Request::HashClose => dispatch(|respond| UiCommand::HashClose { respond }, commands),
+        Request::HashShift { value } => {
+            dispatch(|respond| UiCommand::HashShift { value, respond }, commands)
+        }
+        Request::EnvList { action, name, index, value } => {
+            dispatch(
+                |respond| UiCommand::EnvList { action, name, index, value, respond },
+                commands,
+            )
+        }
+        Request::EnvAskDelete { name } => {
+            dispatch(|respond| UiCommand::EnvAskDelete { name, respond }, commands)
+        }
+        Request::EnvConfirmFinish { confirmed } => {
+            dispatch(|respond| UiCommand::EnvConfirmFinish { confirmed, respond }, commands)
+        }
+        Request::EnvConfirmCancel => {
+            dispatch(|respond| UiCommand::EnvConfirmCancel { respond }, commands)
+        }
+        Request::EnvConfirmAccept => {
+            dispatch(|respond| UiCommand::EnvConfirmAccept { respond }, commands)
+        }
+        Request::EnvConfirm { name } => {
+            dispatch(|respond| UiCommand::EnvConfirm { name, respond }, commands)
+        }
+        Request::EnvDraft { new, name, value } => {
+            dispatch(|respond| UiCommand::EnvDraft { new, name, value, respond }, commands)
+        }
+        Request::BatchRules { open } => {
+            dispatch(|respond| UiCommand::BatchRules { open, respond }, commands)
+        }
+        Request::BatchInput { find, replace } => {
+            dispatch(|respond| UiCommand::BatchInput { find, replace, respond }, commands)
+        }
+        Request::BatchOptions { regex, all, sensitive, scope, case } => dispatch(
+            |respond| UiCommand::BatchOptions { regex, all, sensitive, scope, case, respond },
+            commands,
+        ),
         Request::Layout {
             action,
             target,
@@ -1333,10 +1669,10 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
             if !matches!(
                 action.as_str(),
                 "activateview" | "view" | "opentab" | "expand" | "collapse" | "navigate" | "pin"
-                    | "togglelink" | "togglemagnet"
+                    | "togglelink" | "togglemagnet" | "togglecompare"
             ) {
                 return error_json(format!(
-                    "nav action must be activateView|openTab|expand|collapse|navigate|pin|toggleLink|toggleMagnet, got {action}"
+                    "nav action must be activateView|openTab|expand|collapse|navigate|pin|toggleLink|toggleMagnet|toggleCompare, got {action}"
                 ));
             }
             dispatch(
@@ -1459,6 +1795,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
             middle,
             wheel_y,
             drag,
+            file_drop,
             x,
             y,
             double,
@@ -1473,6 +1810,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
             middle,
                 wheel_y,
                 drag,
+                file_drop,
                 x,
                 y,
                 double,
@@ -1688,6 +2026,9 @@ pub async fn pump(
 
     start_caption_poll(cx, window, runtime.clone());
     register_close_fade(cx, window);
+    let native_file_drop = install_native_file_drop(cx, window);
+    let _ = run_root(cx, window, |root, _, _| root.set_native_file_drop_installed(native_file_drop.is_some()));
+    let mut probe_drop_sources: Option<std::sync::Arc<bosun_win::drag_drop::DropSources>> = None;
 
     // 把刚装好的窗口样式和壁纸采样应用到标题栏。
     let _ = run_root(cx, window, |_root, _window, cx| cx.notify());
@@ -1723,10 +2064,16 @@ pub async fn pump(
                     runtime.set_toast(toast);
                 }
                 // P3 的侧栏/窗口观感快照：state.sidebar / widthReady / captionHover 走这里。
-                if let Ok(shell) = run_root(cx, window, |root, _window, cx| {
+                if let Ok(shell) = run_root(cx, window, |root, window, cx| {
                     let mut shell = root.shell_state();
+                    shell["batchRename"] = root.batch_rename_probe(window, cx);
+                    shell["envVars"] = root.env_vars_probe(cx);
+                shell["envConfirm"] = root.env_confirm_probe();
+                shell["hash"] = root.hash_probe();
                     if let Some(menu) = shell["fileMenu"].as_object_mut() {
-                        menu.insert("nativeMicaState".into(), json!(root.file_menu_mica_state(cx)));
+                        let state = root.file_menu_material_state(cx);
+                        menu.insert("material".into(), json!(state.map(|s| s.0)));
+                        menu.insert("nativeMicaState".into(), json!(state.and_then(|s| s.1)));
                     }
                     shell
                 }) {
@@ -1758,10 +2105,29 @@ pub async fn pump(
                 path,
                 alpha,
                 settings_window,
+                dropdown,
                 file_menu,
                 menu_material,
+                env_confirm,
+                hash_panel,
                 respond,
             } => {
+                if hash_panel {
+                    let reply = match run_root(cx, window, |root, _, cx| root.hash_panel_hwnd(cx)) {
+                        Ok(Some(hwnd)) => capture_result(bosun_win::capture::capture_window_png(hwnd, &path, alpha), &path),
+                        _ => error_json("哈希面板未打开"),
+                    };
+                    let _ = respond.send(reply);
+                    continue;
+                }
+                if env_confirm {
+                    let reply = match run_root(cx, window, |root, _, cx| root.env_confirm_hwnd(cx)) {
+                        Ok(Some(hwnd)) => capture_result(bosun_win::capture::capture_window_png(hwnd, &path, alpha), &path),
+                        _ => error_json("环境变量确认弹窗未打开"),
+                    };
+                    let _ = respond.send(reply);
+                    continue;
+                }
                 if menu_material {
                     let reply = match run_root(cx, window, |root, _, cx| root.file_menu_material_window(cx)) {
                         Ok(Some(hwnd)) => capture_result(bosun_win::capture::capture_window_png(hwnd, &path, alpha), &path),
@@ -1770,7 +2136,14 @@ pub async fn pump(
                     let _ = respond.send(reply);
                     continue;
                 }
-                let target = if file_menu {
+                let target = if dropdown {
+                    probe_window(cx, window, true).and_then(|settings| {
+                        cx.update_window(settings, |view, _, app| {
+                            view.downcast::<bosun_ui::SettingsWindow>().ok()
+                                .and_then(|ui| ui.read(app).dropdown_window_handle())
+                        }).map_err(|err| err.to_string())?.ok_or_else(|| "下拉菜单未打开".to_string())
+                    })
+                } else if file_menu {
                     probe_file_menu(cx, window)
                 } else {
                     probe_window(cx, window, settings_window)
@@ -2130,6 +2503,205 @@ pub async fn pump(
                 };
                 let _ = respond.send(reply);
             }
+            UiCommand::BatchRename { paths, find, replace, respond } => {
+                let reply = match run_root(cx, window, |root, window, cx| {
+                    let paths = if paths.is_empty() {
+                        match root.probe_menu_request("selection", false)?.target {
+                            MenuTarget::Selection(paths) => paths,
+                            MenuTarget::Background(_) => {
+                                return Err("请先选中两个以上项目".to_string())
+                            }
+                        }
+                    } else {
+                        paths.clone()
+                    };
+                    let count = paths.len();
+                    root.open_batch_rename(paths, window, cx)?;
+                    root.probe_batch_inputs(find.as_deref(), replace.as_deref(), cx)?;
+                    Ok::<_, String>(json!({ "opened": true, "count": count }))
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::CompareOpen { paths, respond } => {
+                let reply = match run_root(cx, window, |root, window, cx| {
+                    let paths = if paths.is_empty() {
+                        match root.probe_menu_request("selection", false)?.target {
+                            MenuTarget::Selection(paths) => paths,
+                            MenuTarget::Background(_) => {
+                                return Err("请先选中要比较的项目".to_string())
+                            }
+                        }
+                    } else {
+                        paths.clone()
+                    };
+                    let count = paths.len();
+                    root.open_compare(paths, window, cx)?;
+                    Ok::<_, String>(json!({ "opened": true, "count": count }))
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::BatchApply { respond } => {
+                let reply = match run_root(cx, window, |root, _, cx| root.probe_batch_apply(cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::EnvOpen { scope, respond } => {
+                let reply = match run_root(cx, window, |root, window, cx| {
+                    let scope = match scope.as_str() {
+                        "user" => bosun_win::env_vars::Scope::User,
+                        "system" => bosun_win::env_vars::Scope::System,
+                        other => return Err(format!("未知作用域：{other}")),
+                    };
+                    root.open_env_vars(scope, window, cx);
+                    Ok::<_, String>(json!({ "opened": true }))
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::EnvSave { respond } => {
+                let reply = match run_root(cx, window, |root, window, cx| root.probe_env_save(window, cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::HashOpen { respond } => {
+                let reply = match run_root(cx, window, |root, window, cx| root.probe_hash_open(window, cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::HashClose { respond } => {
+                let reply = match run_root(cx, window, |root, _, cx| root.probe_hash_close(cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::HashShift { value, respond } => {
+                let reply = match run_root(cx, window, |root, _, cx| root.probe_hash_shift(value, cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::EnvList { action, name, index, value, respond } => {
+                let reply = match run_root(cx, window, |root, window, cx| {
+                    root.probe_env_list(
+                        &action,
+                        name.as_deref(),
+                        index,
+                        value.as_deref(),
+                        window,
+                        cx,
+                    )
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::EnvAskDelete { name, respond } => {
+                let reply = match run_root(cx, window, |root, window, cx| root.probe_env_ask_delete(&name, window, cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::EnvConfirmFinish { confirmed, respond } => {
+                let reply = match run_root(cx, window, |root, _, cx| root.probe_env_confirm_finish(confirmed, cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::EnvConfirmCancel { respond } => {
+                let reply = match run_root(cx, window, |root, _, cx| root.probe_env_confirm_cancel(cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::EnvConfirmAccept { respond } => {
+                let reply = match run_root(cx, window, |root, _, cx| root.probe_env_confirm_accept(cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::EnvConfirmDelete { name, respond } => {
+                let reply = match run_root(cx, window, |root, _, cx| root.probe_env_confirm_delete(&name, cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::EnvSandbox { enabled, respond } => {
+                let reply = match run_root(cx, window, |root, _, cx| root.probe_env_sandbox(enabled, cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::EnvConfirm { name, respond } => {
+                let reply = match run_root(cx, window, |root, window, cx| root.probe_env_confirm(&name, window, cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::EnvSelect { name, respond } => {
+                let reply = match run_root(cx, window, |root, _, cx| root.probe_env_select(&name, cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::EnvDraft { new, name, value, respond } => {
+                let reply = match run_root(cx, window, |root, _, cx| {
+                    root.probe_env_draft(new, name.as_deref(), value.as_deref(), cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::BatchInput { find, replace, respond } => {
+                let reply = match run_root(cx, window, |root, _, cx| {
+                    root.probe_batch_inputs(find.as_deref(), replace.as_deref(), cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::BatchOptions { regex, all, sensitive, scope, case, respond } => {
+                let reply = match run_root(cx, window, |root, _, cx| {
+                    root.probe_batch_options(regex, all, sensitive, scope.as_deref(), case.as_deref(), cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::BatchRules { open, respond } => {
+                let reply = match run_root(cx, window, |root, _, cx| root.probe_batch_rules(open, cx)) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
             UiCommand::Paste { respond } => {
                 let reply = match run_root(cx, window, |root, _window, cx| root.probe_paste(cx)) {
                     Ok(Ok(value)) => result_json(value),
@@ -2200,6 +2772,7 @@ pub async fn pump(
             middle,
                 wheel_y,
                 drag,
+                file_drop,
                 x,
                 y,
                 double,
@@ -2207,7 +2780,43 @@ pub async fn pump(
                 shift,
                 respond,
             } => {
-                if window_relative || settings_window || phase != ClickPhase::Click {
+                if let (Some(feedback), Some(file_drop), false) =
+                    (native_file_drop.as_ref(), file_drop.as_ref(), settings_window)
+                {
+                    use drag_drop::{DropModifiers, DropSources};
+                    let started = std::time::Instant::now();
+                    let scale = cx.update_window(window, |_, window, _| window.scale_factor()).unwrap_or(1.);
+                    let client = [(x * scale).round() as i32, (y * scale).round() as i32];
+                    let modifiers = DropModifiers { control: ctrl, shift };
+                    let event = match file_drop {
+                        FileDropProbe::Enter { paths } => {
+                            let paths = paths.iter().map(|path| path.to_string_lossy().into_owned()).collect();
+                            let sources = std::sync::Arc::new(DropSources::new(paths));
+                            probe_drop_sources = Some(sources.clone());
+                            Some(NativeFileDrop::Hover { sources, client, modifiers })
+                        }
+                        FileDropProbe::Move => probe_drop_sources.clone()
+                            .map(|sources| NativeFileDrop::Hover { sources, client, modifiers }),
+                        FileDropProbe::Drop => probe_drop_sources.take()
+                            .map(|sources| NativeFileDrop::Submit { sources, client, modifiers }),
+                        FileDropProbe::Exit => {
+                            probe_drop_sources = None;
+                            Some(NativeFileDrop::Exit)
+                        }
+                    };
+                    let accepted = event.is_some_and(|event| dispatch_file_drop(cx, window, feedback, event));
+                    let handler_micros = started.elapsed().as_micros() as u64;
+                    let _ = respond.send(result_json(json!({
+                        "dispatched": true,
+                        "accepted": accepted,
+                        "native": true,
+                        "overlayVisible": feedback.borrow().visible(),
+                        "overlayInterceptsPoint": feedback.borrow().intercepts_point(client),
+                        "handlerMicros": handler_micros,
+                    })));
+                    continue;
+                }
+                if window_relative || settings_window || file_drop.is_some() || phase != ClickPhase::Click {
                     let target = match probe_window(cx, window, settings_window) {
                         Ok(target) => target,
                         Err(err) => {
@@ -2219,6 +2828,20 @@ pub async fn pump(
                     let reply = cx.update_window(target, |_, window, app| {
                         use gpui::{MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point, px};
                         let position = point(px(x), px(y));
+                        if let Some(file_drop) = file_drop {
+                            use gpui::{ExternalPaths, FileDropEvent};
+                            let event = match file_drop {
+                                FileDropProbe::Enter { paths } => FileDropEvent::Entered {
+                                    position,
+                                    paths: ExternalPaths(paths.into_iter().collect()),
+                                },
+                                FileDropProbe::Move => FileDropEvent::Pending { position },
+                                FileDropProbe::Drop => FileDropEvent::Submit { position },
+                                FileDropProbe::Exit => FileDropEvent::Exited,
+                            };
+                            window.dispatch_event(PlatformInput::FileDrop(event), app);
+                            return;
+                        }
                         let button = if middle { MouseButton::Middle } else if right { MouseButton::Right } else { MouseButton::Left };
                         let modifiers = gpui::Modifiers {control:ctrl, shift, ..Default::default()};
                         if let Some(y) = wheel_y {
@@ -2393,6 +3016,68 @@ fn probe_window(cx: &mut AsyncApp, main: AnyWindowHandle, settings: bool) -> Res
 fn probe_file_menu(cx: &mut AsyncApp, main: AnyWindowHandle) -> Result<AnyWindowHandle, String> {
     run_root(cx, main, |root, _, _| root.file_menu_window_handle())?
         .ok_or_else(|| "右键菜单未打开".to_string())
+}
+
+fn install_native_file_drop(cx: &mut AsyncApp, window: AnyWindowHandle) -> Option<Rc<RefCell<DropFeedbackWindows>>> {
+    let hwnd = cx.update_window(window, |_, window, _| hwnd_of(window)).ok()??;
+    let result = (|| {
+        let feedback = Rc::new(RefCell::new(DropFeedbackWindows::new(hwnd)?));
+        let scroll_overlay = Rc::downgrade(&feedback);
+        let scroll_app = cx.clone();
+        feedback.borrow_mut().on_autoscroll(bosun_ui::file_panel::AUTO_SCROLL_FRAME_MS as u32, move |elapsed| {
+            let Some(overlay) = scroll_overlay.upgrade() else { return; };
+            if let Ok((visual, can_scroll)) = run_root(&mut scroll_app.clone(), window, |root, window, cx| {
+                root.file_drop_scroll_tick(elapsed, cx);
+                (root.native_drop_feedback(window.scale_factor()), root.file_drop_can_scroll())
+            }) {
+                update_drop_feedback(&overlay, visual, can_scroll);
+            }
+        });
+        let app = cx.clone();
+        let overlay = feedback.clone();
+        drag_drop::install_file_drop_target(hwnd, move |event| {
+            dispatch_file_drop(&mut app.clone(), window, &overlay, event)
+        })?;
+        Ok::<_, windows::core::Error>(feedback)
+    })();
+    match result {
+        Ok(feedback) => Some(feedback),
+        Err(error) => {
+            eprintln!("[bosun] native file drop target: {error}");
+            None
+        }
+    }
+}
+
+fn dispatch_file_drop(
+    app: &mut AsyncApp,
+    handle: AnyWindowHandle,
+    overlay: &RefCell<DropFeedbackWindows>,
+    event: NativeFileDrop,
+) -> bool {
+    if !matches!(&event, NativeFileDrop::Hover { .. }) {
+        // Hide immediately on release or escape, even if GPUI is busy.
+        update_drop_feedback(overlay, None, false);
+    }
+    let outcome = run_root(app, handle, |root, window, cx| {
+        let accepted = root.native_file_drop(event, window, cx);
+        (accepted, root.native_drop_feedback(window.scale_factor()), root.file_drop_can_scroll())
+    });
+    let Ok((accepted, visual, can_scroll)) = outcome else { return false; };
+    update_drop_feedback(overlay, visual, can_scroll);
+    accepted
+}
+
+fn update_drop_feedback(overlay: &RefCell<DropFeedbackWindows>, visual: Option<DropFeedback>, can_scroll: bool) {
+    let mut overlay = overlay.borrow_mut();
+    overlay.set_autoscroll(can_scroll);
+    if let Some(visual) = visual {
+        if overlay.show(visual).is_err() {
+            overlay.hide();
+        }
+    } else {
+        overlay.hide();
+    }
 }
 
 fn run_root<R>(
@@ -2583,10 +3268,13 @@ fn observe_environment(
             let view = root.read(app);
             let settings = view.settings();
             let dark = view.dark_for_window(window);
-            let requested = Backdrop::requested(settings);
-            let profile = settings.backdrop_profile(dark);
-            let tint = settings.bool_value(profile.wallpaper_tint);
-            let opacity_offset = settings.int_value(profile.panel_opacity_offset);
+            let requested = view.requested_backdrop();
+            let profile = match requested {
+                Backdrop::Solid => settings.backdrop_profile(dark),
+                _ => bosun_core::settings::backdrop_profile(requested == Backdrop::Mica, dark),
+            };
+            let tint = requested != Backdrop::Glow && settings.bool_value(profile.wallpaper_tint);
+            let opacity_offset = if requested == Backdrop::Glow { 0 } else { settings.int_value(profile.panel_opacity_offset) };
             let next = (requested, dark, tint, opacity_offset);
             if previous == Some(next) {
                 return;
@@ -2704,17 +3392,17 @@ fn register_close_fade(cx: &mut AsyncApp, handle: AnyWindowHandle) {
                 Some(false) => {}
                 None => return false,
             }
+            let duration = entity.read(cx).close_animation_duration();
+            if duration.is_zero() || cx.reduce_motion() {
+                return true;
+            }
             let Some(hwnd) = hwnd else {
                 return true;
             };
             cx.spawn(async move |cx: &mut AsyncApp| {
-                // 进度按**真实时间**算，不按拍数：GPUI 的定时器分辨率会随帧率浮动，
-                // 按拍数整数累加实测能拖成 400ms+。按 elapsed 算就永远是 130ms。
                 let started = Instant::now();
                 loop {
-                    let progress = (started.elapsed().as_millis() as f32
-                        / bosun_ui::theme::CLOSE_FADE_MS)
-                        .min(1.0);
+                    let progress = (started.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.0);
                     let _ = entity.update(cx, |root, cx| root.set_close_progress(progress, cx));
                     if progress >= 1.0 {
                         break;

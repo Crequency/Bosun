@@ -211,7 +211,7 @@ impl RootView {
         };
         drag.pointer = event.position;
         drag.alt = event.modifiers.alt;
-        if panel.list_mouse_move(event, cx) {
+        if panel.list_mouse_move(&drag.source, event, cx) {
             drag.distribute(self);
             self.ensure_band_autoscroll(&drag.source, cx);
         }

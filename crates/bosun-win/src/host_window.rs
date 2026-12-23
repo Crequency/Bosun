@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Gdi::{
     RGN_ERROR, RGN_OR, SetRectRgn, SetWindowRgn,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetFocus, SetActiveWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetActiveWindow, GetFocus, SetActiveWindow, SetFocus};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GWL_EXSTYLE, GWL_STYLE, GWLP_HWNDPARENT,
@@ -44,6 +44,16 @@ pub fn is_minimized(hwnd: isize) -> bool {
         return false;
     }
     unsafe { IsIconic(HWND(hwnd as *mut core::ffi::c_void)).as_bool() }
+}
+
+/// 模态弹窗期间临时禁用宿主窗口（EnableWindow）；关闭时恢复。
+pub fn set_enabled(raw: isize, enabled: bool) {
+    if raw == 0 {
+        return;
+    }
+    unsafe {
+        let _ = EnableWindow(HWND(raw as *mut _), enabled);
+    }
 }
 
 /// 把系统键盘焦点还给宿主窗口（Esc 从 WebView2 回列表时用）。
@@ -152,6 +162,17 @@ fn client_screen_rect(hwnd: HWND) -> windows::core::Result<RECT> {
         right: origin.x + client.right,
         bottom: origin.y + client.bottom,
     })
+}
+
+/// 两个客户区都用屏幕物理像素，避免跨屏时混用不同 DPI 的逻辑坐标。
+pub fn popup_horizontal_span(owner: isize, popup: isize) -> Option<(f32, f32)> {
+    let main = client_screen_rect(HWND(owner as *mut _)).ok()?;
+    let menu = client_screen_rect(HWND(popup as *mut _)).ok()?;
+    let width = (main.right - main.left) as f32;
+    if width <= 0. || menu.right <= menu.left {
+        return None;
+    }
+    Some(((menu.left - main.left) as f32 / width, (menu.right - main.left) as f32 / width))
 }
 
 /// show=false 时 GPUI 延迟到激活才应用初始位置。菜单不激活，在隐藏时

@@ -10,7 +10,7 @@ use gpui::{
 
 use gpui::prelude::FluentBuilder;
 
-use crate::{RootView, icon_font, palette::SearchWorker, theme};
+use crate::{RootView, icon_font, icons::IconSpec, palette::SearchWorker, theme};
 
 pub(crate) const PROTOCOLS: [&str; 2] = ["regex://", "everything://"];
 
@@ -45,7 +45,9 @@ pub(crate) struct Search {
     error: Option<String>,
     flat: bool,
     total: u32,
-    selected: Option<String>,
+    selected: HashSet<String>,
+    anchor: Option<String>,
+    cursor: Option<String>,
     hits: Vec<Row>,
     rows: Vec<Row>,
     collapsed: HashSet<String>,
@@ -68,7 +70,9 @@ impl Search {
         self.hits.clear();
         self.rows.clear();
         self.collapsed.clear();
-        self.selected = None;
+        self.selected.clear();
+        self.cursor = None;
+        self.anchor = None;
         self.error = None;
         self.total = 0;
         self.scroll
@@ -162,7 +166,7 @@ impl Search {
             return;
         }
         let selected = self
-            .selected
+            .cursor
             .as_ref()
             .and_then(|path| self.rows.iter().position(|row| row.path == *path));
         let next = match selected {
@@ -171,7 +175,8 @@ impl Search {
             None if down => 0,
             None => self.rows.len() - 1,
         };
-        self.selected = Some(self.rows[next].path.clone());
+        let path = self.rows[next].path.clone();
+        self.select(path, false);
         self.scroll
             .scroll_to_item(next, gpui::ScrollStrategy::Nearest);
     }
@@ -179,8 +184,43 @@ impl Search {
     pub(crate) fn selected(&self) -> Option<(String, bool)> {
         self.rows
             .iter()
-            .find(|row| self.selected.as_ref() == Some(&row.path))
+            .find(|row| self.cursor.as_ref() == Some(&row.path) && self.selected.contains(&row.path))
             .map(|row| (row.path.clone(), row.folder))
+    }
+
+    fn select(&mut self, path: String, toggle: bool) {
+        self.anchor = Some(path.clone());
+        if !toggle {
+            self.selected.clear();
+        }
+        self.cursor = Some(path.clone());
+        if !toggle || !self.selected.remove(&path) {
+            self.selected.insert(path);
+        }
+    }
+
+    fn extend_to(&mut self, path: &str, additive: bool) {
+        let start = self.rows.iter().position(|r| Some(&r.path) == self.anchor.as_ref());
+        let end = self.rows.iter().position(|r| r.path == path);
+        if let (Some(a), Some(b)) = (start, end) {
+            if !additive { self.selected.clear(); }
+            self.selected.extend(self.rows[a.min(b)..=a.max(b)].iter().map(|r| r.path.clone()));
+            self.cursor = Some(path.to_owned());
+        } else {
+            self.select(path.to_owned(), additive);
+        }
+    }
+
+    pub(crate) fn select_all(&mut self) {
+        // Tree-only ancestors are navigation rows, not Everything matches.
+        let matches: HashSet<_> = self.hits.iter().map(|row| crate::nav_tree::key_of(&row.path)).collect();
+        self.selected = self.rows.iter().filter(|row| matches.contains(&crate::nav_tree::key_of(&row.path)))
+            .map(|row| row.path.clone()).collect();
+    }
+
+    pub(crate) fn selected_paths(&self) -> Vec<String> {
+        self.rows.iter().filter(|row| self.selected.contains(&row.path))
+            .map(|row| row.path.clone()).collect()
     }
 
     pub(crate) fn probe(&self) -> serde_json::Value {
@@ -318,15 +358,30 @@ pub(crate) fn render(root: &RootView, pid: &str, cx: &mut Context<RootView>) -> 
             ));
     let pane = pid.to_owned();
     let rows = uniform_list(
-        "everything-results",
+        gpui::SharedString::from(format!("everything-results-{pid}")),
         count,
         cx.processor(move |root, range: std::ops::Range<usize>, _, cx| {
-            let search = &root.panel_for(&pane).everything;
             range
                 .filter_map(|index| {
-                    search.rows.get(index).map(|row| {
+                    let search = &root.panel_for(&pane).everything;
+                    let row = search.rows.get(index).map(|row| {
+                        (row.clone(), search.selected.contains(&row.path), search.collapsed.contains(&row.path))
+                    });
+                    row.map(|(row, selected, collapsed)| {
                         let path = row.path.clone();
                         let folder = row.folder;
+                        let extension = if folder {
+                            String::new()
+                        } else {
+                            Path::new(&row.name).extension().and_then(|ext| ext.to_str())
+                                .unwrap_or_default().to_lowercase()
+                        };
+                        // Everything returns paths and kinds; icon lookup stays on the
+                        // same cached rendering path as directory rows without stat'ing hits.
+                        let spec = IconSpec {
+                            path: row.path.clone(), extension, is_dir: folder, modified: 0, size: 0,
+                        };
+                        let icon = root.small_icon(&pane, &spec, &row.name, folder, cx);
                         let pane_id = pane.clone();
                         let mut item = div()
                             .id(index)
@@ -344,7 +399,7 @@ pub(crate) fn render(root: &RootView, pid: &str, cx: &mut Context<RootView>) -> 
                             .pr(px(10.))
                             .text_size(px(13.))
                             .text_color(theme::text_primary())
-                            .bg(if search.selected.as_ref() == Some(&path) {
+                            .bg(if selected {
                                 theme::row_selected_background()
                             } else {
                                 gpui::rgba(0)
@@ -352,24 +407,26 @@ pub(crate) fn render(root: &RootView, pid: &str, cx: &mut Context<RootView>) -> 
                             .hover(|s| s.bg(theme::row_hover_background()))
                             .on_click(cx.listener(move |root, event: &ClickEvent, window, cx| {
                                 root.focus_pane_list(&pane_id, window, cx);
-                                if event.modifiers().shift || event.click_count() >= 2 {
+                                if event.modifiers().shift {
+                                    root.panel_mut_for(&pane_id).everything.extend_to(&path, event.modifiers().control);
+                                    cx.notify();
+                                } else if event.click_count() >= 2 {
                                     root.activate_search_result(
                                         &path,
                                         folder,
-                                        event.modifiers().shift,
+                                        false,
                                         window,
                                         cx,
                                     );
                                 } else {
-                                    root.panel_mut_for(&pane_id).everything.selected =
-                                        Some(path.clone());
+                                    root.panel_mut_for(&pane_id).everything
+                                        .select(path.clone(), event.modifiers().control);
                                     cx.notify();
                                 }
                             }));
                         if !flat {
                             let path = row.path.clone();
                             let pane_id = pane.clone();
-                            let collapsed = search.collapsed.contains(&path);
                             let mut arrow = div().id("branch").w(px(13.)).flex_shrink_0();
                             if row.expand {
                                 arrow = arrow
@@ -399,11 +456,7 @@ pub(crate) fn render(root: &RootView, pid: &str, cx: &mut Context<RootView>) -> 
                             }
                             item = item.child(arrow);
                         }
-                        item.child(icon_font::icon(
-                            if folder { "folder" } else { "document" },
-                            15.,
-                            theme::icon_color(),
-                        ))
+                        item.child(icon)
                         .child(
                             div()
                                 .flex_1()
@@ -411,7 +464,7 @@ pub(crate) fn render(root: &RootView, pid: &str, cx: &mut Context<RootView>) -> 
                                 .whitespace_nowrap()
                                 .overflow_hidden()
                                 .text_ellipsis()
-                                .child(row.name.clone()),
+                                .child(row.name),
                         )
                         .when(flat, |item| {
                             item.child(
@@ -422,7 +475,7 @@ pub(crate) fn render(root: &RootView, pid: &str, cx: &mut Context<RootView>) -> 
                                     .whitespace_nowrap()
                                     .overflow_hidden()
                                     .text_ellipsis()
-                                    .child(row.parent.clone()),
+                                    .child(row.parent),
                             )
                         })
                     })
@@ -431,14 +484,18 @@ pub(crate) fn render(root: &RootView, pid: &str, cx: &mut Context<RootView>) -> 
         }),
     )
     .track_scroll(&search.scroll)
-    .h_full();
+    .flex_1()
+    .min_h(px(0.))
+    .w_full();
+    // The pane's list wrapper is not a flex container. Give the virtual list a
+    // definite viewport through this column, even on the frame with zero hits.
     div()
-        .flex_1()
+        .size_full()
         .min_h(px(0.))
         .flex()
         .flex_col()
-        .child(bar)
-        .child(div().flex_1().min_h(px(0.)).child(rows))
+        .child(bar.flex_shrink_0())
+        .child(rows)
         .into_any_element()
 }
 

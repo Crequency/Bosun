@@ -16,6 +16,7 @@
 //! - 框选锚点钉在**内容坐标**里，自动滚动时起点不漂。
 
 use gpui::prelude::FluentBuilder;
+use crate::theme::MaterialSurface;
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -37,7 +38,7 @@ use bosun_win::shell_icons::{CacheStats, IconVariant};
 use gpui::{
     canvas, div, point, px, relative, uniform_list, AnyElement, Bounds, ClickEvent, Context,
     ExternalPaths,
-    FileDropEvent, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton,
+    FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Rgba, ScrollDelta,
     ScrollEvent, ScrollStrategy, SharedString, StatefulInteractiveElement, Styled,
     UniformListScrollHandle, Window,
@@ -93,6 +94,17 @@ pub fn auto_scroll_step(overflow: f32) -> f32 {
 }
 
 
+/// File drops scroll inside the viewport, without needing to leave the list.
+fn drop_edge_scroll_speed(y: f32, height: f32) -> f32 {
+    if height <= 0.0 || !(0.0..height).contains(&y) {
+        return 0.0;
+    }
+    let edge = 56.0_f32.min(height * 0.4);
+    let proximity = (1.0 - y.min(height - y) / edge).max(0.0);
+    let direction = if y < height / 2.0 { -1.0 } else { 1.0 };
+    direction * AUTO_SCROLL_MAX_SPEED * proximity * proximity
+}
+
 // ---- P2 滚动系统：数值与行为逐条照 Qt SmoothScrollBar.qml ----
 
 /// 滚动参数的**运行期真值**（M5a 起从 settings 读，不再是硬编码常量）。
@@ -114,6 +126,7 @@ pub struct ScrollTuning {
     pub duration_fast: f32,
     pub idle_opacity: f32,
     pub fade_delay_ms: u64,
+    pub fade_duration_ms: f32,
 }
 
 impl Default for ScrollTuning {
@@ -135,20 +148,24 @@ impl ScrollTuning {
             duration_fast: theme::SCROLL_DURATION_FAST_MS,
             idle_opacity: theme::SCROLL_IDLE_OPACITY,
             fade_delay_ms: theme::SCROLL_FADE_DELAY_MS,
+            fade_duration_ms: theme::SCROLL_FADE_MS,
         }
     }
 
     pub fn from_settings(settings: &bosun_core::Settings) -> Self {
+        let pace = crate::motion::Pace::from_settings(settings);
+        let scaled = |ms| pace.duration(ms).as_secs_f32() * 1000.;
         Self {
-            smooth: settings.bool_value("scroll.smooth"),
+            smooth: pace != crate::motion::Pace::Off && settings.bool_value("scroll.smooth"),
             wheel_step: settings.number_value("scroll.wheelStep") as f32,
             adaptive: settings.bool_value("scroll.adaptive"),
             speed_low: settings.number_value("scroll.speedLow") as f32,
             speed_high: settings.number_value("scroll.speedHigh") as f32,
-            duration_slow: settings.number_value("scroll.durationSlow") as f32,
-            duration_fast: settings.number_value("scroll.durationFast") as f32,
+            duration_slow: scaled(settings.number_value("scroll.durationSlow") as f32),
+            duration_fast: scaled(settings.number_value("scroll.durationFast") as f32),
             idle_opacity: settings.number_value("scroll.idleOpacity") as f32,
             fade_delay_ms: settings.number_value("scroll.fadeDelay").max(0.0) as u64,
+            fade_duration_ms: scaled(theme::SCROLL_FADE_MS),
         }
     }
 
@@ -160,13 +177,12 @@ impl ScrollTuning {
 
 /// 滚动条从"活跃"回到"静置"所需的完整窗口（回落延迟 + 160ms 过渡 + 64ms 余量）。
 pub fn scroll_fade_window_ms(tuning: &ScrollTuning) -> u128 {
-    (tuning.fade_delay_ms + theme::SCROLL_FADE_MS as u64 + 64) as u128
+    (tuning.fade_delay_ms + tuning.fade_duration_ms as u64 + 64) as u128
 }
 
 /// OutCubic 缓动（Qt 的 `Easing.OutCubic`）。平滑滚动与透明度过渡共用。
 pub fn out_cubic(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t).powi(3)
+    crate::motion::ease_out(t)
 }
 
 /// smoothstep：`k²(3−2k)`。Qt 用它把归一化速度映射到倍率/时长，阈值附近才不跳变。
@@ -835,20 +851,131 @@ struct RowPress {
     ctrl: bool,
 }
 
-/// 外部文件悬停在列表上：目标行（None = 空白区）与当前修饰键暗示的效果。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct DropHover {
     row: Option<usize>,
-    /// None = 没有按键强制，落盘时再按盘符决定（界面上只写"拖放到此文件夹"）。
+    destination: Option<String>,
     effect: Option<DropEffect>,
+    blocked: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+struct DropOverlayGeometry {
+    width: f32,
+    height: f32,
+    scroll: f32,
+    grid: Option<(usize, f32, f32)>,
+}
+
+impl DropHover {
+    fn allowed_effect(&self) -> Option<DropEffect> {
+        self.effect.filter(|_| self.blocked.is_none())
+    }
+
+    fn verb(&self) -> &'static str {
+        match self.effect {
+            Some(DropEffect::Copy) => "复制",
+            Some(DropEffect::Move) => "移动",
+            None => "放入",
+        }
+    }
+
+    fn label(&self) -> String {
+        let verb = self.verb();
+        let destination = self.destination.as_deref().and_then(|path| Path::new(path).file_name())
+            .and_then(|name| name.to_str()).unwrap_or("此文件夹");
+        self.blocked.map_or_else(|| format!("{verb}到 {destination}"), str::to_owned)
+    }
+}
+
+impl DropOverlayGeometry {
+    fn target_rect(self, row: Option<usize>) -> Option<[f32; 4]> {
+        let (left, top, width, height) = match (row, self.grid) {
+            (Some(row), Some((cols, cell_width, cell_height))) => (
+                (row % cols) as f32 * cell_width + 4.,
+                (row / cols) as f32 * cell_height - self.scroll + 2.,
+                cell_width - 8., cell_height - 4.,
+            ),
+            (Some(row), None) => (
+                theme::GUTTER_WIDTH, row as f32 * theme::ROW_HEIGHT - self.scroll + 1.,
+                self.width - theme::GUTTER_WIDTH - FILE_SCROLL_GUTTER, theme::ROW_HEIGHT - 2.,
+            ),
+            (None, _) => (0., 0., self.width, self.height),
+        };
+        let right = (left + width).min(self.width);
+        let bottom = (top + height).min(self.height);
+        let top = top.max(0.);
+        (right > left && bottom > top).then_some([left, top, right - left, bottom - top])
+    }
+}
+
+#[derive(Default)]
+struct DropOverlay {
+    hover: Option<DropHover>,
+    geometry: DropOverlayGeometry,
+}
+
+impl gpui::Render for DropOverlay {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let mut layer = div().absolute().inset_0().overflow_hidden();
+        let Some(hover) = self.hover.as_ref() else { return layer };
+        let accent = if hover.blocked.is_some() { theme::danger() } else { theme::accent() };
+        let geometry = self.geometry;
+        if let Some(row) = hover.row {
+            if let Some([left, top, width, height]) = geometry.target_rect(Some(row)) {
+                layer = layer.child(div().absolute().left(px(left)).top(px(top))
+                    .w(px(width)).h(px(height)).rounded(px(5.))
+                    .border_2().border_color(accent)
+                    .bg(if hover.blocked.is_some() { theme::danger_background() } else { theme::band_fill() }));
+            }
+        } else {
+            layer = layer.rounded(px(6.)).border_1().border_color(accent).bg(theme::band_fill());
+        }
+        let label = hover.label();
+        layer.child(div().absolute().left(px(12.)).right(px(12.)).bottom(px(10.)).flex()
+            .child(div().h(px(28.)).min_w(px(0.)).px(px(10.)).gap(px(8.)).rounded(px(5.))
+                .flex().items_center().bg(theme::palette_card()).border_1().border_color(accent)
+                .text_size(px(12.)).text_color(theme::text_primary())
+                .children(hover.allowed_effect().map(|effect| {
+                    let icon = match effect {
+                        DropEffect::Copy => "copy",
+                        DropEffect::Move => "forward",
+                    };
+                    div().flex_shrink_0().child(icon_font::icon(icon, 14., theme::text_primary()))
+                }))
+                .child(div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(SharedString::from(label)))
+                .children(hover.effect.is_some().then(|| div().flex_shrink_0().text_color(theme::text_secondary()).child("Shift 切换")))))
+    }
+}
+
+struct IncomingDrop {
+    sources: std::sync::Arc<drag_drop::DropSources>,
+    modifiers: drag_drop::DropModifiers,
+    preference: drag_drop::DropPreference,
+    native: bool,
+    position: Point<Pixels>,
+}
+
+pub(crate) fn drop_preference(settings: &bosun_core::Settings) -> drag_drop::DropPreference {
+    use bosun_core::settings::{DROP_CROSS_VOLUME, DROP_SAME_VOLUME};
+    let defaults = drag_drop::DropPreference::default();
+    let read = |key, fallback| settings.get(key).and_then(serde_json::Value::as_str)
+        .and_then(|value| DropEffect::parse(value).ok()).unwrap_or(fallback);
+    drag_drop::DropPreference {
+        same_volume: read(DROP_SAME_VOLUME, defaults.same_volume),
+        cross_volume: read(DROP_CROSS_VOLUME, defaults.cross_volume),
+    }
+}
+
+pub(crate) fn collect_drop_paths(paths: &ExternalPaths) -> drag_drop::DropSources {
+    drag_drop::DropSources::new(paths.paths().iter().map(|path| path.to_string_lossy().into_owned()).collect())
 }
 
 /// F2 重命名浮层：一个自绘单行输入框。
 ///
-/// 刻意只有"文本 + 光标在末尾"：完整文本编辑（选区、光标移动、IME 组合）是另一个量级的
-/// 工作，而 F2 的日常用法就是"改个名字回车"。中文输入依赖 IME，本期不支持 —— 这是
-/// 已知限制（docs/notes-rust-m2.md 里如实写了），不是"顺手漏掉"。
+/// 与文件列表共用焦点，组合输入交由 GPUI 的文本编辑器处理。
 struct RenameBox {
+    editor: gpui::Entity<address_bar::Editor>,
     /// 正在编辑的新名字。
     text: String,
     /// 原名字：Esc 取消、空名字回退、以及"没改就别提交"都要用它。
@@ -926,6 +1053,11 @@ pub struct WheelReport {
 }
 
 /// 文件面板状态。
+pub(crate) fn is_file_shortcut(key: &str, modifiers: Modifiers) -> bool {
+    modifiers.control && !modifiers.alt && !modifiers.platform
+        && matches!(key, "a" | "c" | "v" | "x") && (!modifiers.shift || key == "c")
+}
+
 pub struct FilePanel {
     pub(crate) selected_drive: Option<char>,
     pub model: DirModel,
@@ -937,6 +1069,7 @@ pub struct FilePanel {
     pub(crate) everything: crate::content_search::Search,
     search_limit: u32,
     address: Option<gpui::Entity<address_bar::Editor>>,
+    address_request: u64,
     filter_text: String,
     view_mode: &'static str,
     /// 缩放档位（真值）：view_mode 由它派生，尺寸也由它派生。
@@ -976,6 +1109,8 @@ pub struct FilePanel {
     error: Option<String>,
     /// 载入完成后要恢复的选中路径（会话恢复）。
     restore_selection: Vec<String>,
+    folder_selections: std::collections::VecDeque<(String, Vec<String>)>,
+    reveal_parent_entry: bool,
     /// 载入完成后要恢复的滚动位置（逻辑像素）。
     restore_scroll: Option<f32>,
     /// 已经在 render 里排好队、等列表按全量行数布局后再设置一次的滚动位置。
@@ -1007,7 +1142,12 @@ pub struct FilePanel {
     /// DoDragDrop 正在跑：期间重入的鼠标事件全部忽略（模态消息循环会重入 GPUI）。
     dragging: bool,
     /// 外部文件拖入时的悬停状态（高亮层与状态栏提示都用它）。
+    drop_overlay: gpui::Entity<DropOverlay>,
     drop_hover: Option<DropHover>,
+    hover_folder_since: Option<Instant>,
+    incoming_drop: Option<IncomingDrop>,
+    list_ready_at: Option<Instant>,
+    load_animation: usize,
     /// 拖出吞掉一次 click：OLE 的模态循环不保证 mouse-up 走 GPUI，万一走回来了
     /// 不能让它把"拖动"当成"点开"。
     pub(crate) suppress_click_row: Option<usize>,
@@ -1026,6 +1166,12 @@ pub struct FilePanel {
     pub dirty: bool,
     /// 页签元数据。活动页签的实时状态以本结构为准（location/view/scroll/selection/sort），
     /// 非活动页签只在这里保存快照，切回去时重新载入。
+    tab_keys: Vec<usize>,
+    next_tab_key: usize,
+    tab_strip: crate::motion::TabStrip,
+    filter_reveal: crate::motion::Reveal,
+    filter_height: f32,
+    filter_preview: String,
     pub(crate) tabs: Vec<TabState>,
     active_tab: usize,
 }
@@ -1071,6 +1217,7 @@ impl FilePanel {
             selected_drive: None,
             search_limit: init.search_limit,
             address: None,
+            address_request: 0,
             filter_text: String::new(),
             view_mode,
             zoom_level,
@@ -1111,6 +1258,8 @@ impl FilePanel {
             load_ms: 0,
             error: None,
             restore_selection: init.selected,
+            folder_selections: Default::default(),
+            reveal_parent_entry: false,
             restore_scroll: if init.scroll_offset > 0.0 {
                 Some(init.scroll_offset)
             } else {
@@ -1131,7 +1280,12 @@ impl FilePanel {
             drag_press: None,
             pending_drag_row: None,
             dragging: false,
+            drop_overlay: gpui::AppContext::new(cx, |_| DropOverlay::default()),
             drop_hover: None,
+            hover_folder_since: None,
+            incoming_drop: None,
+            load_animation: 0,
+            list_ready_at: None,
             suppress_click_row: None,
             status_message: None,
             drag_item_count: 0,
@@ -1140,6 +1294,12 @@ impl FilePanel {
             rename_box: None,
             confirm_delete: None,
             dirty: false,
+            tab_keys: (0..tabs.len()).collect(),
+            next_tab_key: tabs.len(),
+            tab_strip: Default::default(),
+            filter_reveal: Default::default(),
+            filter_height: 40.,
+            filter_preview: String::new(),
             tabs,
             active_tab,
         };
@@ -1174,6 +1334,11 @@ impl FilePanel {
 
     fn begin_load(&mut self, location: &Location) {
         self.watched_refresh_pending = false;
+        self.drop_hover = None;
+        self.hover_folder_since = None;
+        self.incoming_drop = None;
+        self.load_animation = self.load_animation.wrapping_add(1);
+        self.list_ready_at = None;
         self.address = None;
         self.search_editor = None;
         self.search_open = false;
@@ -1215,6 +1380,7 @@ impl FilePanel {
         self.first_batch_ms = 0;
         self.load_ms = 0;
         self.restore_selection.clear();
+        self.reveal_parent_entry = false;
         // 旧目录的图标还在排队时结果已经没有意义；作废掉，别让它们占住 4 个线程。
         self.icons.abandon();
         self.loader = Some(spawn_loader(path.clone()));
@@ -1274,9 +1440,27 @@ impl FilePanel {
     }
 
     fn navigate_to(&mut self, location: &Location) {
+        let previous = self.path.clone();
+        if previous.is_some() && self.loader.is_none() {
+            self.folder_selections.retain(|(uri, _)| uri != &self.location);
+            if let Some(paths) = self.model.selection_for_session(128).filter(|p| !p.is_empty()) {
+                self.folder_selections.push_front((self.location.clone(), paths));
+                self.folder_selections.truncate(32);
+            }
+        }
         self.remember_folder_view();
         self.begin_load(location);
         self.restore_folder_view();
+        if let Some((_, paths)) = self.folder_selections.iter().find(|(uri, _)| uri == &self.location) {
+            self.restore_selection.clone_from(paths);
+        }
+        if let Some(child) = previous.filter(|p| self.path.is_some() && p.parent() == self.path.as_deref()) {
+            let child = child.to_string_lossy().replace('/', "\\");
+            if !self.restore_selection.iter().any(|path| path.eq_ignore_ascii_case(&child)) {
+                self.restore_selection = vec![child];
+            }
+            self.reveal_parent_entry = true;
+        }
     }
 
     pub(crate) fn directory_path(&self) -> Option<&std::path::Path> {
@@ -1316,6 +1500,7 @@ impl FilePanel {
                     } else {
                         if !batch.is_empty() && !self.first_batch_seen {
                             self.first_batch_seen = true;
+                            self.list_ready_at = Some(Instant::now());
                             self.first_batch_ms = self.load_started.elapsed().as_millis() as u64;
                         }
                         self.model.append(batch);
@@ -1359,6 +1544,17 @@ impl FilePanel {
             if !self.restore_selection.is_empty() {
                 self.model.select_paths(&self.restore_selection);
                 self.restore_selection.clear();
+            }
+            if std::mem::take(&mut self.reveal_parent_entry) {
+                if let Some(row) = self.model.current_row() {
+                    let height = if self.view_mode == "icons" { self.icon_cell_height } else { theme::ROW_HEIGHT };
+                    let y = self.list_item_for_row(row) as f32 * height;
+                    let view = self.list_height().max(height);
+                    let offset = self.restore_scroll.unwrap_or_default();
+                    if y < offset || y + height > offset + view {
+                        self.restore_scroll = Some((y - (view - height) / 2.).max(0.));
+                    }
+                }
             }
             if let Some(offset) = self.restore_scroll.take() {
                 // 这里只排队；真正 set_offset 放在下一帧 render 里——那一帧列表已经
@@ -1520,9 +1716,15 @@ impl FilePanel {
         Some(tab)
     }
 
+    fn push_tab_key(&mut self) {
+        self.tab_keys.push(self.next_tab_key);
+        self.next_tab_key += 1;
+    }
+
     pub(crate) fn receive_tab(&mut self, tab: TabState, cx: &mut Context<RootView>) {
         self.sync_active_tab();
         self.tabs.push(tab);
+        self.push_tab_key();
         self.active_tab = self.tabs.len() - 1;
         self.apply_active_tab(cx);
     }
@@ -1531,6 +1733,7 @@ impl FilePanel {
         if !crate::shell::move_item(&mut self.tabs, from, to) {
             return false;
         }
+        crate::shell::move_item(&mut self.tab_keys, from, to);
         let active = self.active_tab;
         self.active_tab = if active == from {
             to
@@ -1544,7 +1747,7 @@ impl FilePanel {
         true
     }
 
-    fn sync_active_tab(&mut self) {
+    pub(crate) fn sync_active_tab(&mut self) {
         self.remember_folder_view();
         let spec = self.model.sort_spec();
         let scroll = self.unfiltered_scroll.unwrap_or_else(|| self.restorable_scroll()) as f64;
@@ -1611,6 +1814,13 @@ impl FilePanel {
     }
 
     /// 页签栏的标题与活动标记。活动页签取实时位置：它才是用户眼前那一个。
+    pub(crate) fn motion_state(&self) -> serde_json::Value {
+        serde_json::json!({
+            "tabs": self.tab_strip.fractions(),
+            "search": self.filter_reveal.value,
+        })
+    }
+
     pub fn tab_entries(&self) -> Vec<(usize, String, bool)> {
         self.tabs
             .iter()
@@ -1669,6 +1879,7 @@ impl FilePanel {
                 .map(|parent| Location::Fs(parent.to_path_buf()).to_uri())
                 .unwrap_or_else(|| Location::ThisPc.to_uri()),
             Ok(Location::GitDiff(diff)) => Location::Fs(diff.root).to_uri(),
+            Ok(Location::BatchRename(_)) => self.batch_rename_source_location(),
             _ => current.location,
         };
         self.tabs.push(TabState {
@@ -1679,10 +1890,18 @@ impl FilePanel {
             sort_descending: current.sort_descending,
             ..TabState::default()
         });
+        self.push_tab_key();
         self.active_tab = self.tabs.len() - 1;
         self.apply_active_tab(cx);
         self.restore_folder_view();
         true
+    }
+
+    pub(crate) fn batch_rename_source_location(&self) -> String {
+        self.tabs[..self.active_tab].iter().rev()
+            .find(|tab| tab.location.starts_with("fs:"))
+            .map(|tab| tab.location.clone())
+            .unwrap_or_else(|| Location::ThisPc.to_uri())
     }
 
     /// 打开一个新位置时直接载入目标，避免先枚举当前目录再取消。
@@ -1693,6 +1912,7 @@ impl FilePanel {
         let mut tab = TabState::new(&uri);
         tab.push_history(&uri);
         self.tabs.push(tab);
+        self.push_tab_key();
         self.active_tab = self.tabs.len() - 1;
         self.begin_load(&location);
         self.restore_folder_view();
@@ -1707,6 +1927,7 @@ impl FilePanel {
         }
         self.sync_active_tab();
         self.tabs.remove(index);
+        self.tab_keys.remove(index);
         if index < self.active_tab {
             self.active_tab -= 1;
         } else if index == self.active_tab {
@@ -1721,6 +1942,9 @@ impl FilePanel {
     pub(crate) fn reset_for_empty_workspace(&mut self, cx: &mut Context<RootView>) {
         self.remember_folder_view();
         self.tabs = vec![TabState::default()];
+        self.tab_keys.clear();
+        self.push_tab_key();
+        self.tab_strip.reset_empty();
         self.active_tab = 0;
         self.apply_active_tab(cx);
     }
@@ -1742,21 +1966,22 @@ impl FilePanel {
         self.switch_tab(prev, cx)
     }
 
-    fn apply_active_tab(&mut self, cx: &mut Context<RootView>) {
-        let tab = self.active_tab_state().clone();
+    pub(crate) fn apply_active_tab(&mut self, cx: &mut Context<RootView>) {
+        let tab = self.active_tab_state();
+        let zoom = tab.file_zoom_level.unwrap_or_else(|| {
+            if tab.view_mode() == "icons" { theme::ZOOM_DEFAULT } else { -1 }
+        });
+        let spec = tab.sort_spec();
+        let scroll=tab.scroll_offset;
         match parse_location(&tab.location) {
             Ok(location) => {
                 self.begin_load(&location);
-                let zoom = tab.file_zoom_level.unwrap_or_else(|| {
-                    if tab.view_mode() == "icons" { theme::ZOOM_DEFAULT } else { -1 }
-                });
                 self.apply_zoom(zoom);
-                let spec = tab.sort_spec();
                 self.model.set_sort(spec.key, spec.descending);
                 // begin_load 清空了恢复队列，目标页签的选中/滚动要在它之后补回去。
-                self.restore_selection = tab.selected.clone();
-                self.restore_scroll = if tab.scroll_offset > 0.0 {
-                    Some(tab.scroll_offset as f32)
+                self.restore_selection = self.active_tab_state().selected.clone();
+                self.restore_scroll = if scroll > 0.0 {
+                    Some(scroll as f32)
                 } else {
                     None
                 };
@@ -1818,6 +2043,10 @@ impl FilePanel {
         rows.max(1)
     }
 
+    fn visible_grid_rows(&self) -> usize {
+        ((self.list_height() / self.icon_cell_height.max(1.)).floor() as usize).max(1)
+    }
+
     fn icon_rows(&self) -> usize {
         let count = self.model.row_count();
         if count == 0 {
@@ -1873,14 +2102,7 @@ impl FilePanel {
         let Some(entry) = self.model.entry_at(row) else {
             return false;
         };
-        if !entry.is_dir() {
-            return false;
-        }
-        let location = Location::Fs(PathBuf::from(entry.path.as_ref()));
-        let uri = location.to_uri();
-        self.record_history(&uri);
-        self.navigate_to(&location);
-        cx.notify();
+        self.open_item(entry.path.to_string(), entry.is_dir(), cx);
         true
     }
 
@@ -1888,15 +2110,19 @@ impl FilePanel {
         let Some((path, is_dir)) = self.model.enter_target() else {
             return false;
         };
-        if !is_dir {
-            return false;
-        }
-        let location = Location::Fs(PathBuf::from(path));
-        let uri = location.to_uri();
-        self.record_history(&uri);
-        self.navigate_to(&location);
-        cx.notify();
+        self.open_item(path, is_dir, cx);
         true
+    }
+
+    fn open_item(&mut self, path: String, is_dir: bool, cx: &mut Context<RootView>) {
+        if is_dir {
+            let location = Location::Fs(PathBuf::from(path));
+            self.record_history(&location.to_uri());
+            self.navigate_to(&location);
+            cx.notify();
+        } else {
+            RootView::open_external_files(vec![path], cx);
+        }
     }
 
     // ---- 视图 / 排序 / 过滤 ----
@@ -1935,6 +2161,11 @@ impl FilePanel {
             return;
         }
         self.tuning = tuning;
+        if !tuning.smooth {
+            if let Some(anim) = self.scroll_anim.take() {
+                self.set_scroll_offset(anim.to);
+            }
+        }
         let idle = !self.scrollbar.hovered && !self.scrollbar.dragging && self.scroll_anim.is_none();
         if idle {
             self.scrollbar.alpha = tuning.idle_opacity;
@@ -2170,7 +2401,7 @@ impl FilePanel {
     fn animate_to(&mut self, target: f32, duration: f32) {
         let destination = target.clamp(0.0, self.max_scroll_offset());
         let current = self.scroll_offset();
-        if (destination - current).abs() < 0.5 {
+        if duration <= 0. || (destination - current).abs() < 0.5 {
             self.scroll_anim = None;
             self.set_scroll_offset(destination);
             return;
@@ -2228,7 +2459,7 @@ impl FilePanel {
             .saturating_duration_since(self.scrollbar.fade_started)
             .as_secs_f32()
             * 1000.0;
-        let t = elapsed / theme::SCROLL_FADE_MS.max(1.0);
+        let t = if tuning.fade_duration_ms > 0. { elapsed / tuning.fade_duration_ms } else { 1. };
         self.scrollbar.alpha = if t >= 1.0 {
             self.scrollbar.fade_to
         } else {
@@ -2693,7 +2924,8 @@ impl FilePanel {
         let scroll = self.scroll_offset();
         if let Some(row) = self.hit_test(local) {
             let ctrl = event.modifiers.control;
-            if event.modifiers.shift && !ctrl {
+            if event.modifiers.shift {
+                self.select_range(row, ctrl, cx);
                 return MouseDownOutcome::None;
             }
             if self.model.is_selected_row(row) {
@@ -2708,9 +2940,7 @@ impl FilePanel {
                 return MouseDownOutcome::None;
             }
             // 未选中：按下即选中，并转成框选候选（Qt 的 bandFromRow）。
-            if event.modifiers.shift {
-                self.select_range(row, ctrl, cx);
-            } else if ctrl {
+            if ctrl {
                 self.toggle_row(row, cx);
             } else {
                 self.select_only(row, cx);
@@ -2770,32 +3000,15 @@ impl FilePanel {
 
     /// 左键移动。返回 true = 这一帧刚把框选推进到「已越过 4 DIP」，
     /// 调用方据此启动 16ms 的自动滚动节拍器（指针移出窗格后不会再收到 move 事件）。
-    fn list_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<RootView>) -> bool {
+    fn list_mouse_move(&mut self, pid: &str, event: &MouseMoveEvent, cx: &mut Context<RootView>) -> bool {
         if self.dragging {
             return false;
         }
 
-        // 外部文件拖入：GPUI 把 FileDropEvent::Entered/Pending 翻译成 MouseMove 才派发，
-        // 真正的 FileDropEvent 不会到达这里，所以"悬停高亮"只能沿着这条线索识别：
-        // 有平台拖拽在途（has_active_drag）+ 左键按着，且不是我们自己发起的拖出。
-        if cx.has_active_drag() && event.pressed_button == Some(MouseButton::Left) {
-            let row = self
-                .local_point(event.position)
-                .and_then(|local| self.hit_test(local));
-            let effect = self.drop_effect_hint();
-            let changed = match self.drop_hover {
-                Some(hover) => hover.row != row || hover.effect != effect,
-                None => true,
-            };
-            self.drop_hover = Some(DropHover { row, effect });
-            if changed {
-                cx.notify();
-            }
+        if cx.has_active_drag() {
             return false;
         }
-        if self.drop_hover.take().is_some() {
-            cx.notify();
-        }
+        self.clear_drop_hover(cx);
 
         // 行上按下 + 位移过阈值 = 拖出。
         if let Some(press) = self.drag_press.as_mut() {
@@ -2811,7 +3024,7 @@ impl FilePanel {
                     // 不清这个闸门就会在拖动过程中又启动一次。
                     self.dragging = true;
                     self.suppress_click_row = Some(row);
-                    self.spawn_drag_out(cx);
+                    self.spawn_drag_out(pid.to_owned(), cx);
                     return false;
                 }
             }
@@ -2948,19 +3161,6 @@ impl FilePanel {
         (rows as f32 * row_height - self.list_height()).max(0.0)
     }
 
-    /// 悬停时能确定的效果：Ctrl 强制复制、Shift 强制移动；都不按则留空，
-    /// 等 drop 时按源/目标盘符判断（此时还没拿到外部路径，不能瞎猜）。
-    fn drop_effect_hint(&self) -> Option<DropEffect> {
-        let modifiers = drag_drop::current_modifiers();
-        if modifiers.control {
-            Some(DropEffect::Copy)
-        } else if modifiers.shift {
-            Some(DropEffect::Move)
-        } else {
-            None
-        }
-    }
-
     /// 左键松开。返回值 BlankClick = 「在空白处单击了」，由 root 排 250ms 的延迟清除。
     ///
     /// 三个分支（Qt onReleased 的两条路径）：
@@ -3029,24 +3229,29 @@ impl FilePanel {
 
     /// 排队开始系统拖拽：等这一轮事件派发与 App 借用结束再进 DoDragDrop 的模态循环。
     /// 与右键菜单同一条规矩——借用期间到达的 GPUI 窗口消息会被 try_borrow_mut 丢掉。
-    fn spawn_drag_out(&mut self, cx: &mut Context<RootView>) {
+    fn spawn_drag_out(&mut self, pid: String, cx: &mut Context<RootView>) {
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(1))
                 .await;
             let paths = this
-                .update(cx, |root, _cx| root.active_panel_mut().take_drag_paths())
+                .update(cx, |root, _cx| root.panes.get_mut(&pid).and_then(FilePanel::take_drag_paths))
                 .ok()
                 .flatten();
             let Some(paths) = paths else {
                 let _ = this.update(cx, |root, cx| {
-                    root.active_panel_mut()
-                        .finish_drag_out(Err("没有可拖出的条目".to_string()), cx)
+                    if let Some(panel) = root.panes.get_mut(&pid) {
+                        panel.finish_drag_out(Err("没有可拖出的条目".to_string()), cx);
+                    }
                 });
                 return;
             };
             let outcome = drag_drop::start_file_drag(&paths);
-            let _ = this.update(cx, |root, cx| root.active_panel_mut().finish_drag_out(outcome, cx));
+            let _ = this.update(cx, |root, cx| {
+                if let Some(panel) = root.panes.get_mut(&pid) {
+                    panel.finish_drag_out(outcome, cx);
+                }
+            });
         })
         .detach();
     }
@@ -3080,7 +3285,7 @@ impl FilePanel {
             // 绝不再执行一次移动/删除 —— 那会把已经搬走的源再删一遍。
             Ok(outcome) if outcome.effect == Some(DropEffect::Move) => {
                 self.status_message = Some(format!(
-                    "已移动 {} 项（由 Explorer 完成）",
+                    "已移动 {} 项",
                     self.drag_item_count
                 ));
                 self.refresh_from_shell(cx);
@@ -3092,40 +3297,216 @@ impl FilePanel {
         cx.notify();
     }
 
-    /// 外部文件落在列表上（GPUI 的 on_drop 入口）。
-    ///
-    /// M2b2b1 起**不再在 UI 线程同步落盘**：交给 bosun_win 的 IFileOperation 队列
-    /// （专用 STA 线程），大文件复制不会冻界面，还能取消。进度与结果由
-    /// `poll_file_ops` 回到浮层/状态栏；同步的 `drag_drop::apply_drop` 只留给探针做兜底。
-    pub(crate) fn external_drop(&mut self, paths: &ExternalPaths, cx: &mut Context<RootView>) {
-        self.drop_hover = None;
-        self.drag_press = None;
-        let Some(target) = self.path_text() else {
-            self.status_message = Some("拖入失败：当前面板不是文件系统目录".to_string());
-            cx.notify();
-            return;
+    pub(crate) fn accepts_file_drop(&self, position: Point<Pixels>) -> bool {
+        self.path.is_some() && !self.everything.active()
+            && self.list_bounds.get().is_some_and(|bounds| bounds.contains(&position))
+    }
+
+    fn drop_destination(&self, position: Point<Pixels>) -> Option<(Option<usize>, std::borrow::Cow<'_, str>)> {
+        if !self.accepts_file_drop(position) { return None; }
+        if let Some(index) = self.local_point(position).and_then(|local| self.hit_test(local)) {
+            if let Some(entry) = self.model.entry_at(index).filter(|entry| entry.is_dir()) {
+                return Some((Some(index), std::borrow::Cow::Borrowed(entry.path.as_ref())));
+            }
+        }
+        self.path.as_ref().map(|path| (None, path.to_string_lossy()))
+    }
+
+    pub(crate) fn update_drop_hover(
+        &mut self, sources: &std::sync::Arc<drag_drop::DropSources>, position: Point<Pixels>,
+        preference: drag_drop::DropPreference, modifiers: drag_drop::DropModifiers, native: bool,
+        cx: &mut Context<RootView>,
+    ) -> bool {
+        let Some((row, target)) = self.drop_destination(position) else {
+            self.clear_drop_hover(cx);
+            return false;
         };
-        let sources: Vec<String> = paths
-            .paths()
-            .iter()
-            .map(|path| path.to_string_lossy().into_owned())
-            .collect();
+        let same_drag = self.incoming_drop.as_ref()
+            .is_some_and(|old| std::sync::Arc::ptr_eq(&old.sources, sources));
+        if same_drag && self.incoming_drop.as_ref().is_some_and(|drag| {
+            drag.modifiers == modifiers && drag.preference == preference && drag.native == native
+        }) && self.drop_hover.as_ref().is_some_and(|hover| {
+            hover.row == row && hover.destination.as_deref() == Some(target.as_ref())
+        }) {
+            if let Some(drag) = &mut self.incoming_drop {
+                drag.position = position;
+            }
+            return self.drop_hover.as_ref().is_some_and(|hover| hover.blocked.is_none());
+        }
+        let target = target.into_owned();
+        self.incoming_drop = Some(IncomingDrop { sources: sources.clone(), modifiers, preference, native, position });
+        let effect = sources.effect(&target, preference, modifiers);
+        let hover = DropHover {
+            row, blocked: sources.blocked(&target, effect), destination: Some(target), effect: Some(effect),
+        };
+        let accepted = hover.blocked.is_none();
+        if self.drop_hover.as_ref() != Some(&hover) {
+            self.hover_folder_since = (accepted && row.is_some()).then(Instant::now);
+            self.drop_hover = Some(hover);
+            self.publish_drop_overlay(cx);
+        }
+        accepted
+    }
+
+    pub(crate) fn enter_hovered_folder(&mut self, cx: &mut Context<RootView>) {
+        let Some(since) = self.hover_folder_since else { return };
+        if since.elapsed() < Duration::from_millis(900) || self.drop_autoscroll_speed() != 0. { return }
+        self.hover_folder_since = None;
+        let (Some(hover), Some(position)) = (&self.drop_hover, self.drop_pointer()) else { return };
+        let Some((Some(row), target)) = self.drop_destination(position) else { return };
+        if hover.blocked.is_some() || hover.destination.as_deref() != Some(target.as_ref()) { return }
+        self.open_row(row, cx);
+    }
+
+    pub(crate) fn drop_pointer(&self) -> Option<Point<Pixels>> {
+        self.incoming_drop.as_ref().map(|drag| drag.position)
+    }
+
+    pub(crate) fn drop_autoscroll_speed(&self) -> f32 {
+        let Some(position) = self.drop_pointer().filter(|position| self.accepts_file_drop(*position)) else { return 0.0; };
+        let Some(local) = self.local_point(position) else { return 0.0; };
+        let speed = drop_edge_scroll_speed(local.y, self.list_height());
+        let offset = self.scroll_offset();
+        if (speed < 0.0 && offset <= 0.0) || (speed > 0.0 && offset >= self.max_scroll_offset()) {
+            0.0
+        } else {
+            speed
+        }
+    }
+
+    pub(crate) fn drop_autoscroll_tick(&mut self, elapsed: Duration, cx: &mut Context<RootView>) {
+        let speed = self.drop_autoscroll_speed();
+        let Some(drag) = self.incoming_drop.as_ref().filter(|_| speed != 0.0) else { return; };
+        let (sources, position, preference, modifiers, native) =
+            (drag.sources.clone(), drag.position, drag.preference, drag.modifiers, drag.native);
+        self.scroll_anim = None;
+        self.set_scroll_offset(self.scroll_offset() + speed * elapsed.as_secs_f32().min(0.05));
+        self.poke_scrollbar();
+        self.dirty = true;
+        // The pointer has not moved, but a different model row may now be under it.
+        self.update_drop_hover(&sources, position, preference, modifiers, native, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_drop_modifiers(&mut self, cx: &mut Context<RootView>) -> bool {
+        let Some(drag) = self.incoming_drop.as_mut() else { return false; };
+        if !cx.has_active_drag() {
+            self.clear_drop_hover(cx);
+            return false;
+        }
         let modifiers = drag_drop::current_modifiers();
-        let effect = drag_drop::resolve_effect(&sources, &target, modifiers);
+        if modifiers != drag.modifiers {
+            drag.modifiers = modifiers;
+            if let Some(hover) = &mut self.drop_hover {
+                if let Some(target) = &hover.destination {
+                    let effect = drag.sources.effect(target, drag.preference, modifiers);
+                    hover.effect = Some(effect);
+                    hover.blocked = drag.sources.blocked(target, effect);
+                }
+            }
+            self.publish_drop_overlay(cx);
+        }
+        true
+    }
+
+    fn publish_drop_overlay(&self, cx: &mut Context<RootView>) {
+        let hover = self.gpui_drop_hover();
+        self.drop_overlay.update(cx, |overlay, cx| {
+            if overlay.hover.as_ref() != hover {
+                overlay.hover = hover.cloned();
+                cx.notify();
+            }
+        });
+    }
+
+    fn gpui_drop_hover(&self) -> Option<&DropHover> {
+        if self.incoming_drop.as_ref().is_some_and(|drag| drag.native) {
+            None
+        } else {
+            self.drop_hover.as_ref()
+        }
+    }
+
+    fn drop_overlay_geometry(&self, width: f32, height: f32) -> DropOverlayGeometry {
+        DropOverlayGeometry {
+            width, height, scroll: self.scroll_offset(),
+            grid: (self.view_mode == "icons").then_some((
+                self.icon_cols.max(1), self.icon_cell_width, self.icon_cell_height,
+            )),
+        }
+    }
+
+    pub(crate) fn native_drop_feedback(&self, scale: f32) -> Option<bosun_win::drop_feedback::DropFeedback> {
+        let hover = self.drop_hover.as_ref()?;
+        let bounds = self.list_bounds.get()?;
+        let [width, height] = [f32::from(bounds.size.width), f32::from(bounds.size.height)];
+        let geometry = self.drop_overlay_geometry(width, height);
+        let target = geometry.target_rect(hover.row)?;
+        let px = |value: f32| (value * scale).round() as i32;
+        let rect = |[left, top, width, height]: [f32; 4]| {
+            let x = f32::from(bounds.origin.x) + left;
+            let y = f32::from(bounds.origin.y) + top;
+            [px(x), px(y), px(x + width) - px(x), px(y + height) - px(y)]
+        };
+        let color = |value| u32::from(value).to_be_bytes();
+        // The highlighted row identifies the destination. Keep the caption stable as it moves,
+        // so passing over another folder only repositions the already-painted highlight.
+        let text = hover.blocked.map_or_else(|| format!("{}到此处   ·   Shift 切换", hover.verb()), str::to_owned);
+        let mut surface = color(theme::palette_card());
+        surface[3] = 255;
+        Some(bosun_win::drop_feedback::DropFeedback {
+            target: rect(target),
+            caption: rect([12., (height - 38.).max(0.), (width - 24.).clamp(0., 226.), height.min(28.)]),
+            border_width: px(if hover.row.is_some() { 2. } else { 1. }).max(1),
+            font_size: px(12.).max(1),
+            accent: color(if hover.blocked.is_some() { theme::danger() } else { theme::accent() }),
+            fill: color(if hover.blocked.is_some() { theme::danger_background() } else { theme::band_fill() }),
+            surface,
+            text_color: color(theme::text_primary()),
+            effect: hover.allowed_effect(),
+            text,
+        })
+    }
+
+    pub(crate) fn external_drop(
+        &mut self,
+        sources: &drag_drop::DropSources,
+        position: Point<Pixels>,
+        preference: drag_drop::DropPreference,
+        modifiers: drag_drop::DropModifiers,
+        cx: &mut Context<RootView>,
+    ) -> bool {
+        self.clear_drop_hover(cx);
+        self.drag_press = None;
+        let Some((_, target)) = self.drop_destination(position) else { return false; };
+        let target = target.into_owned();
+        let effect = sources.effect(&target, preference, modifiers);
+        if let Some(blocked) = sources.blocked(&target, effect) {
+            self.status_message = Some(blocked.into());
+            cx.notify();
+            return false;
+        }
+        let sources = sources.paths_for(&target, effect);
         let count = sources.len();
-        let verb = match effect {
-            DropEffect::Copy => "复制",
-            DropEffect::Move => "移动",
+        let (verb, op) = match effect {
+            DropEffect::Copy => ("复制", file_ops::Op::copy(sources, target)),
+            DropEffect::Move => ("移动", file_ops::Op::move_to(sources, target)),
         };
-        let op = match effect {
-            DropEffect::Copy => file_ops::Op::copy(sources, target),
-            DropEffect::Move => file_ops::Op::move_to(sources, target),
-        };
-        self.status_message = Some(match file_ops::submit(op) {
+        let result = file_ops::submit_interactive(op);
+        let submitted = result.is_ok();
+        self.status_message = Some(match result {
             Ok(_) => format!("{verb} {count} 项已加入队列"),
             Err(err) => format!("拖入失败：{err}"),
         });
         cx.notify();
+        submitted
+    }
+
+    pub(crate) fn drop_visual_state(&self) -> Option<serde_json::Value> {
+        self.drop_hover.as_ref().map(|hover| serde_json::json!({
+            "row": hover.row, "effect": hover.effect.map(DropEffect::as_str),
+            "destination": hover.destination, "blocked": hover.blocked,
+        }))
     }
 
     /// 同一轮可能有多个操作涉及当前窗格，合并为一次目录枚举。
@@ -3184,14 +3565,16 @@ impl FilePanel {
             Some(text) => Some(DropEffect::parse(text)?),
             None => None,
         };
-        self.drop_hover = Some(DropHover { row, effect });
-        cx.notify();
+        self.drop_hover = Some(DropHover { row, destination: None, effect, blocked: None });
+        self.publish_drop_overlay(cx);
         Ok(())
     }
 
     pub(crate) fn clear_drop_hover(&mut self, cx: &mut Context<RootView>) {
+        self.hover_folder_since = None;
+        self.incoming_drop = None;
         if self.drop_hover.take().is_some() {
-            cx.notify();
+            self.publish_drop_overlay(cx);
         }
     }
 
@@ -3342,7 +3725,9 @@ impl FilePanel {
         let filter = self.filter_text.clone();
         let unfiltered_scroll = self.unfiltered_scroll;
         let recorded_view = self.recorded_view.take();
+        let rename = self.rename_box.take();
         self.begin_load(&location);
+        self.rename_box = rename;
         self.unfiltered_scroll = unfiltered_scroll;
         self.recorded_view = recorded_view;
         // begin_load 会清空过滤并重置模型；批次到达时 append 只认模型自己的 filter。
@@ -3544,7 +3929,13 @@ impl FilePanel {
 
     pub(crate) fn list_key_down(&mut self, event: &KeyDownEvent, probe: bool, window: &mut Window, cx: &mut Context<RootView>) -> bool {
         let stroke = &event.keystroke;
-        if self.confirm_delete.is_some() || self.rename_box.is_some() || self.path.is_none() {
+        if self.rename_box.is_some() {
+            let typed = if probe && stroke.key == "space" { Some(" ") } else if probe { stroke.key_char.as_deref() } else { None };
+            let handled = self.rename_key(&stroke.key, stroke.modifiers, typed, cx);
+            if handled { cx.stop_propagation(); }
+            return handled;
+        }
+        if self.confirm_delete.is_some() || self.path.is_none() {
             return self.key_down(event, cx);
         }
         if stroke.key == "escape" && (self.search_open || !self.filter_text.is_empty()) {
@@ -3581,8 +3972,10 @@ impl FilePanel {
                     return true;
                 }
             }
+            let grid_selection_space = !self.search_open && self.view_mode == "icons"
+                && stroke.key == "space" && stroke.modifiers.shift;
             let typed = stroke.key_char.as_deref().filter(|text| {
-                !stroke.modifiers.control && !stroke.modifiers.alt && !stroke.modifiers.platform
+                !grid_selection_space && !stroke.modifiers.control && !stroke.modifiers.alt && !stroke.modifiers.platform
                     && !text.is_empty() && text.chars().all(|ch| !ch.is_control())
             });
             if self.search_open || (probe && typed.is_some()) {
@@ -3619,6 +4012,19 @@ impl FilePanel {
             // Directory-row actions must never operate on the hidden directory model.
             if !stroke.modifiers.modified() && matches!(stroke.key.as_str(), "up" | "down") {
                 self.everything.select_next(stroke.key == "down");
+                cx.stop_propagation();
+                cx.notify();
+                return true;
+            }
+            if is_file_shortcut(&stroke.key, stroke.modifiers) {
+                match stroke.key.as_str() {
+                    "a" => self.everything.select_all(),
+                    "c" if stroke.modifiers.shift => self.copy_absolute_paths(cx),
+                    "c" => self.copy_selection_to_clipboard(clipboard::ClipEffect::Copy, cx),
+                    "x" => self.copy_selection_to_clipboard(clipboard::ClipEffect::Move, cx),
+                    "v" => self.paste_from_clipboard(cx),
+                    _ => unreachable!(),
+                }
                 cx.stop_propagation();
                 cx.notify();
                 return true;
@@ -3670,6 +4076,24 @@ impl FilePanel {
         }
         let extend = modifiers.shift;
         let count = self.model.row_count();
+        let grid = self.view_mode == "icons";
+        if grid && !modifiers.alt && !modifiers.platform {
+            if let Some(target) = grid_navigation_target(
+                &key, self.model.current_row(), count, self.icon_cols, self.visible_grid_rows(),
+            ) {
+                if modifiers.shift {
+                    self.model.select_range_to(target, modifiers.control);
+                } else if modifiers.control {
+                    self.model.focus_row(target);
+                } else {
+                    self.model.select_only(target);
+                }
+                self.scroll_to_model_row(target);
+                self.dirty = true;
+                cx.notify();
+                return true;
+            }
+        }
         match key.as_str() {
             "up" => self.model.move_current(-1, extend),
             "down" => self.model.move_current(1, extend),
@@ -3690,7 +4114,10 @@ impl FilePanel {
             // Esc 只关浮层（浮层在上面已经拦掉了）。列表上没有浮层时**不清空选中**：
             // M2c 的约定是"Esc 是取消，不是取消选择"，清空选中是点空白的事。
             "escape" => self.dirty = true,
-            "a" if modifiers.control => self.model.select_all(),
+            "a" if is_file_shortcut(&key, modifiers) => self.model.select_all(),
+            "space" if grid && modifiers.shift && !modifiers.control && !modifiers.alt && !modifiers.platform => {
+                self.model.add_row_to_selection(self.model.current_row().unwrap_or(0));
+            }
             "space" if modifiers.control => self.model.toggle_row(
                 self.model.current_row().unwrap_or(0),
             ),
@@ -3717,17 +4144,17 @@ impl FilePanel {
                 self.status_message = Some("已刷新".to_string());
             }
             "z" if modifiers.control => self.undo_step(cx),
-            "c" if modifiers.control => {
+            "c" if modifiers.control && modifiers.shift && !modifiers.alt && !modifiers.platform => {
+                self.copy_absolute_paths(cx);
+            }
+            "c" if modifiers.control && !modifiers.shift && !modifiers.alt && !modifiers.platform => {
                 self.copy_selection_to_clipboard(clipboard::ClipEffect::Copy, cx)
             }
-            "x" if modifiers.control => {
+            "x" if is_file_shortcut(&key, modifiers) => {
                 self.copy_selection_to_clipboard(clipboard::ClipEffect::Move, cx)
             }
-            "v" if modifiers.control => {
-                if let Err(err) = self.paste_here(cx) {
-                    self.status_message = Some(err);
-                    cx.notify();
-                }
+            "v" if is_file_shortcut(&key, modifiers) => {
+                self.paste_from_clipboard(cx);
             }
             other => {
                 let mut chars = other.chars();
@@ -3888,23 +4315,21 @@ impl FilePanel {
         cx.notify();
     }
 
-    /// F2：打开重命名浮层，预填当前名字（光标在末尾）。
+    /// 文件默认选中主名；文件夹即使包含点号也选中全名。
     fn open_rename_box(&mut self, cx: &mut Context<RootView>) {
-        let Some(path) = self.action_paths().into_iter().next() else {
+        use gpui::AppContext;
+        let Some(entry) = self.model.selected_rows(1).first().and_then(|i| self.model.entry_at(*i)) else {
             self.status_message = Some("重命名：没有选中项".to_string());
             cx.notify();
             return;
         };
-        let Some(name) = PathBuf::from(&path)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-        else {
-            self.status_message = Some(format!("重命名：{path} 没有名字"));
-            cx.notify();
-            return;
-        };
+        let path = entry.path.to_string();
+        let name = entry.name.to_string();
+        let directory = entry.is_dir();
         self.status_message = None;
+        let editor = cx.new(|_| address_bar::Editor::rename(self.list_focus.clone(), &name, directory));
         self.rename_box = Some(RenameBox {
+            editor,
             text: name.clone(),
             original: name,
             path,
@@ -3915,8 +4340,10 @@ impl FilePanel {
     }
 
     fn rename_drive(&mut self, drive: bosun_win::drives::DriveInfo, cx: &mut Context<RootView>) {
+        use gpui::AppContext;
         let label = drive.label.clone();
         self.rename_box = Some(RenameBox {
+            editor: cx.new(|_| address_bar::Editor::rename(self.list_focus.clone(), &label, true)),
             text: label.clone(),
             original: label,
             path: drive.root.clone(),
@@ -3925,7 +4352,6 @@ impl FilePanel {
         cx.notify();
     }
 
-    /// 重命名浮层的按键。不做光标移动/选区/IME —— 见 RenameBox 的注释。
     fn rename_key(
         &mut self,
         key: &str,
@@ -3936,33 +4362,45 @@ impl FilePanel {
         let Some(mut rename) = self.rename_box.take() else {
             return true;
         };
+        if rename.editor.read(cx).has_composition() {
+            self.rename_box = Some(rename);
+            return false;
+        }
         match key {
             "escape" => {
                 self.status_message = Some("已取消重命名".to_string());
             }
-            "enter" => {
-                let message = self.commit_rename(&rename, cx);
-                self.status_message = Some(message);
-            }
-            "backspace" => {
-                rename.text.pop();
-                self.rename_box = Some(rename);
-            }
-            _ => {
-                if !modifiers.control && !modifiers.alt {
-                    match text {
-                        Some(chars) => rename.text.push_str(chars),
-                        None => {
-                            // 探针没有 key_char：单字符键名（"a"、"1"）就是字符本身。
-                            // 中文/IME 走不了这条路，这是本期已知限制。
-                            let mut chars = key.chars();
-                            if let (Some(ch), None) = (chars.next(), chars.next()) {
-                                rename.text.push(ch);
-                            }
-                        }
+            "enter" | "tab" => {
+                rename.text = rename.editor.read(cx).committed_search_text().unwrap_or_default().to_owned();
+                let message = match self.commit_rename(&rename, cx) {
+                    Ok(message) => message,
+                    Err(error) => {
+                        self.status_message = Some(format!("重命名失败：{error}"));
+                        self.rename_box = Some(rename);
+                        cx.notify();
+                        return true;
+                    }
+                };
+                if key == "tab" && rename.drive.is_none() {
+                    let step = if modifiers.shift { -1 } else { 1 };
+                    if let Some(next) = self.model.current_row().and_then(|row| row.checked_add_signed(step))
+                        .filter(|&i| i < self.model.row_count()) {
+                        self.select_only(next, cx);
+                        self.scroll_to_model_row(next);
+                        self.open_rename_box(cx);
                     }
                 }
+                self.status_message = Some(message);
+            }
+            _ => {
+                let handled = rename.editor.update(cx, |editor, cx| {
+                    let handled = editor.search_key(key, modifiers, text).unwrap_or(true);
+                    if handled { cx.notify(); }
+                    handled
+                });
+                rename.text = rename.editor.read(cx).committed_search_text().unwrap_or_default().to_owned();
                 self.rename_box = Some(rename);
+                return handled || modifiers.control || modifiers.alt;
             }
         }
         self.dirty = true;
@@ -3971,16 +4409,16 @@ impl FilePanel {
     }
 
     /// 回车提交：先做本地校验，能被 Shell 直接拒绝的形状不要变成一条失败记录。
-    fn commit_rename(&mut self, rename: &RenameBox, cx: &mut Context<RootView>) -> String {
+    fn commit_rename(&mut self, rename: &RenameBox, cx: &mut Context<RootView>) -> Result<String, String> {
         let name = rename.text.trim().to_string();
         if name.is_empty() && rename.drive.is_none() {
-            return "重命名失败：名字不能为空".to_string();
+            return Err("名字不能为空".into());
         }
         if name == rename.original {
-            return "名字没有变化".to_string();
+            return Ok("名字没有变化".into());
         }
         if name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
-            return format!("重命名失败：名字里有非法字符（{name}）");
+            return Err(format!("名字里有非法字符（{name}）"));
         }
         if let Some(drive) = rename.drive.clone() {
             use gpui::AppContext;
@@ -4001,22 +4439,17 @@ impl FilePanel {
                     Err(err) => root.show_toast(err, crate::status_bar::ToastKind::Error, cx),
                 });
             }).detach();
-            return "正在重命名驱动器…".into();
+            return Ok("正在重命名驱动器…".into());
         }
-        match file_ops::submit(file_ops::Op::rename(rename.path.clone(), name.clone())) {
-            Ok(_) => format!("重命名已加入队列：{name}"),
-            Err(err) => format!("重命名失败：{err}"),
+        if name.ends_with('.') || name.chars().any(char::is_control) {
+            return Err("文件名不能以点结尾或包含控制字符".into());
         }
+        file_ops::submit(file_ops::Op::rename(rename.path.clone(), name.clone()))?;
+        Ok(format!("重命名已加入队列：{name}"))
     }
 
     pub(crate) fn accept_rename(&mut self, cx: &mut Context<RootView>) {
-        let Some(rename) = self.rename_box.take() else {
-            return;
-        };
-        let message = self.commit_rename(&rename, cx);
-        self.status_message = Some(message);
-        self.dirty = true;
-        cx.notify();
+        self.rename_key("enter", Modifiers::default(), None, cx);
     }
 
     pub(crate) fn cancel_rename(&mut self, cx: &mut Context<RootView>) {
@@ -4043,13 +4476,30 @@ impl FilePanel {
         cx.notify();
     }
 
+    fn copy_absolute_paths(&mut self, cx: &mut Context<RootView>) {
+        let paths = if self.everything.active() { self.everything.selected_paths() }
+            else { self.model.selected_paths(usize::MAX) };
+        let text = if paths.is_empty() {
+            self.path.as_ref().map(|path| path.to_string_lossy().into_owned())
+        } else {
+            Some(paths.join("\r\n"))
+        };
+        if let Some(text) = text {
+            self.status_message = Some(match clipboard::set_text(&text) {
+                Ok(_) => "已复制绝对路径".into(),
+                Err(error) => format!("复制路径失败：{error}"),
+            });
+            cx.notify();
+        }
+    }
+
     /// Ctrl+C / Ctrl+X：写 CF_HDROP + Preferred DropEffect，Explorer 能直接粘贴。
     fn copy_selection_to_clipboard(
         &mut self,
         effect: clipboard::ClipEffect,
         cx: &mut Context<RootView>,
     ) {
-        let paths = self.action_paths();
+        let paths = if self.everything.active() { self.everything.selected_paths() } else { self.action_paths() };
         if paths.is_empty() {
             self.status_message = Some("剪贴板：没有选中项".to_string());
             cx.notify();
@@ -4066,6 +4516,13 @@ impl FilePanel {
         });
         self.dirty = true;
         cx.notify();
+    }
+
+    fn paste_from_clipboard(&mut self, cx: &mut Context<RootView>) {
+        if let Err(error) = self.paste_here(cx) {
+            self.status_message = Some(error);
+            cx.notify();
+        }
     }
 
     /// Ctrl+V / 探针 paste：读剪贴板，按 DropEffect 走队列。
@@ -4090,7 +4547,7 @@ impl FilePanel {
                 file_ops::Op::move_to(payload.paths.clone(), target.clone())
             }
         };
-        let op_id = file_ops::submit(op)?;
+        let op_id = file_ops::submit_interactive(op)?;
         let verb = if payload.effect == clipboard::ClipEffect::Move {
             "剪切"
         } else {
@@ -4232,14 +4689,50 @@ pub(crate) fn file_op_status(result: &OpResult) -> String {
     text.push('）');
     if let Some(error) = &result.error {
         text.push_str(" · ");
+        let code=error.to_ascii_uppercase();
+        for (codes,hint) in [
+            (["80070020","80070021"],"文件被占用，请关闭使用它的程序后重试"),
+            (["80070005","80270005"],"权限不足，请检查源和目标目录权限"),
+            (["80070070","80070027"],"磁盘空间不足，请释放空间后重试"),
+        ] {
+            if codes.iter().any(|s|code.contains(s)) {text.push_str(hint);text.push_str(" · ");break;}
+        }
         text.push_str(error);
     }
     text
 }
 
 #[cfg(test)]
-mod queue_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn file_drop_scroll_accelerates_towards_each_edge() {
+        let speed = |y| drop_edge_scroll_speed(y, 300.0);
+        assert_eq!(speed(150.0), 0.0);
+        assert_eq!(speed(56.0), 0.0);
+        assert_eq!(speed(244.0), 0.0);
+        assert_eq!(speed(-1.0), 0.0);
+        assert_eq!(speed(300.0), 0.0);
+        assert!(speed(3.0) < speed(28.0) && speed(28.0) < 0.0);
+        assert!(speed(297.0) > speed(272.0) && speed(272.0) > 0.0);
+        assert_eq!(speed(3.0), -speed(297.0));
+        assert_eq!(drop_edge_scroll_speed(20.0, 40.0), 0.0);
+    }
+
+    #[test]
+    fn grid_navigation_follows_columns_and_stays_in_bounds() {
+        let next = |key, item| grid_navigation_target(key, Some(item), 11, 4, 2);
+        assert_eq!(next("right", 2), Some(3));
+        assert_eq!(next("right", 3), Some(3));
+        assert_eq!(next("left", 4), Some(4));
+        assert_eq!(next("down", 2), Some(6));
+        assert_eq!(next("down", 7), Some(10));
+        assert_eq!(next("up", 10), Some(6));
+        assert_eq!(next("pagedown", 1), Some(9));
+        assert_eq!(next("pageup", 9), Some(1));
+        assert_eq!(grid_navigation_target("down", None, 0, 4, 2), None);
+    }
 
     fn result(op_id: u64) -> OpResult {
         OpResult {
@@ -4317,6 +4810,34 @@ fn show_properties(paths: &[String]) -> Result<(), String> {
     bosun_win::context_menu::invoke_queried(id)
 }
 
+fn grid_navigation_target(key: &str, current: Option<usize>, count: usize, cols: usize, page: usize) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+    let cols = cols.max(1);
+    if key == "home" { return Some(0); }
+    if key == "end" { return Some(last); }
+    let current = match current {
+        Some(row) => row.min(last),
+        None => return match key {
+            "left" | "up" | "pageup" => Some(last),
+            "right" | "down" | "pagedown" => Some(0),
+            _ => None,
+        },
+    };
+    let row = current / cols;
+    let col = current % cols;
+    let last_row = last / cols;
+    let target_row = match key {
+        "left" => return Some(if col > 0 { current - 1 } else { current }),
+        "right" => return Some(if col + 1 < cols { (current + 1).min(last) } else { current }),
+        "up" => row.saturating_sub(1),
+        "down" => (row + 1).min(last_row),
+        "pageup" => row.saturating_sub(page),
+        "pagedown" => row.saturating_add(page).min(last_row),
+        _ => return None,
+    };
+    Some((target_row * cols + col).min(last))
+}
+
 fn normalize_key(raw: &str) -> String {
     let text = raw.trim();
     let stripped = text
@@ -4349,7 +4870,7 @@ fn parse_location(target: &str) -> Result<Location, String> {
     };
     match Location::parse(&raw) {
         // 文件系统与两个虚拟位置都放行；搜索等还没实现的 scheme 继续报错。
-        Ok(location @ Location::Fs(_)) | Ok(location @ Location::ThisPc) | Ok(location @ Location::RecycleBin) | Ok(location @ Location::Preview(_)) | Ok(location @ Location::GitDiff(_)) => {
+        Ok(location @ Location::Fs(_)) | Ok(location @ Location::ThisPc) | Ok(location @ Location::RecycleBin) | Ok(location @ Location::Preview(_)) | Ok(location @ Location::GitDiff(_)) | Ok(location @ Location::BatchRename(_)) | Ok(location @ Location::Compare(_)) | Ok(location @ Location::Archive(_)) | Ok(location @ Location::Environment) | Ok(location @ Location::ContextMenuManager) => {
             Ok(location)
         }
         Ok(other) => Err(format!("不支持的位置：{}", other.scheme())),
@@ -4375,6 +4896,34 @@ pub(crate) struct RowData {
 }
 
 impl RootView {
+    pub(crate) fn content_key_down(&mut self, event: &KeyDownEvent, probe: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let stroke = &event.keystroke;
+        let panel = self.active_panel();
+        if stroke.key == "space" && stroke.modifiers == Modifiers::default()
+            && panel.confirm_delete.is_none() && panel.rename_box.is_none()
+            && !panel.editing_address() && !panel.search_open
+            && !panel.search_editor.as_ref().is_some_and(|(editor, _)| editor.read(cx).has_composition())
+        {
+            let target = if panel.everything.active() {
+                panel.everything.selected().map(|(path, _)| path)
+            } else if panel.location().starts_with("recycle:") && self.recycle.confirm.is_none() {
+                self.recycle.selected.and_then(|index| self.recycle.items.get(index)).map(|item| item.parsing.clone())
+            } else if panel.location().starts_with("fs:") {
+                panel.model.current_row().filter(|row| panel.model.is_selected_row(*row))
+                    .or_else(|| panel.model.selected_rows(1).first().copied())
+                    .and_then(|row| panel.model.entry_at(row)).map(|entry| entry.path.to_string())
+            } else { None };
+            if let Some(path) = target {
+                if !event.is_held {
+                    self.view_item(&path, cx);
+                }
+                cx.stop_propagation();
+                return true;
+            }
+        }
+        self.active_panel_mut().list_key_down(event, probe, window, cx)
+    }
+
     pub(crate) fn row_data(&self, pid: &str, row: usize) -> Option<RowData> {
         let panel = self.panel_for(pid);
         let entry = panel.model.entry_at(row)?;
@@ -4508,6 +5057,21 @@ impl RootView {
 
 /// 页签标题：目录名（过长在渲染时省略），盘符根本身就用 "D:"。
 pub fn tab_title(location: &str) -> String {
+    if location.starts_with("batch-rename:") {
+        return "批量重命名".into();
+    }
+    if location.starts_with("compare:") {
+        return "比较工具".into();
+    }
+    if location.starts_with("archive:") {
+        return "压缩工具".into();
+    }
+    if location.starts_with("env:") {
+        return "环境变量".into();
+    }
+    if location.starts_with("context-menu-manager:") {
+        return "右键菜单管理".into();
+    }
     if let Ok(Location::GitDiff(diff)) = Location::parse(location) {
         return format!("{} ({})", diff.file_name(), if diff.staged { "已暂存" } else { "未暂存" });
     }
@@ -4537,17 +5101,45 @@ fn render_virtual_pane(
     pid: &str,
     rect: Rect,
     location: &str,
-    scale: f32,
+    window: &Window,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
+    let scale = window.scale_factor();
     let pid_key = SharedString::from(pid);
     let destination = pid_key.clone();
     let rename_pane = pid_key.clone();
-    let tab_bar = render_tab_bar(root, pid, scale, cx);
+    let tab_bar = render_tab_bar(root, pid, window, cx);
     let address = root.panel_for(pid).address.as_ref()
         .map(|_| address_bar::standalone(root, pid, cx));
     let body = if location.starts_with("thispc:") {
         crate::this_pc_view::render(root, pid, rect.width, scale, cx)
+    } else if location.starts_with("env:") {
+        let page = root.env_vars_page(cx);
+        crate::env_vars::Page::resize(&page, rect.width, rect.height - theme::TAB_BAR_HEIGHT, cx);
+        page.into_any_element()
+    } else if location.starts_with("context-menu-manager:") {
+        root.context_menu_manager_page(cx).into_any_element()
+    } else if let Ok(Location::BatchRename(id)) = Location::parse(location) {
+        root.batch_renames.get(&id).map(|page| {
+            crate::batch_rename::Page::resize(page, rect.width, rect.height - theme::TAB_BAR_HEIGHT, cx);
+            page.clone().into_any_element()
+        })
+            .unwrap_or_else(|| div().p(px(16.)).child("请在文件列表中重新选择要重命名的项目。").into_any_element())
+    } else if let Ok(Location::Compare(id)) = Location::parse(location) {
+        root.compare_pages.get(&id).map(|page| {
+            crate::compare::Page::resize(page, rect.width, rect.height - theme::TAB_BAR_HEIGHT, cx);
+            page.clone().into_any_element()
+        })
+            .unwrap_or_else(|| div().p(px(16.)).child("比较页面已关闭。").into_any_element())
+    } else if let Ok(Location::Archive(id)) = Location::parse(location) {
+        root.archive_pages.get(&id).map(|page| {
+            crate::archive::Page::resize(page, rect.width, cx);
+            let target = page.read(cx).drop_bounds.clone();
+            div().relative().flex_1().min_h(px(0.)).child(
+                canvas(move |bounds,_,_| target.set(Some(bounds)), |_,_,_,_| ()).absolute().inset_0()
+            ).child(page.clone()).into_any_element()
+        })
+            .unwrap_or_else(|| div().p(px(16.)).child("请从「快速访问 → 工具」重新打开压缩工具。").into_any_element())
     } else if location.starts_with("preview:") || location.starts_with("git-diff:") {
         if let Some(text) = root.viewer_initial_text(pid, location) {
             let title = tab_title(location);
@@ -4592,21 +5184,23 @@ fn render_virtual_pane(
         .flex_col()
         .overflow_hidden()
         .track_focus(&root.panel_for(pid).list_focus)
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |root, _event: &MouseDownEvent, _window, cx| {
-                root.activate_pane(pid_key.as_ref(), cx);
-            }),
-        )
+        .capture_any_mouse_down(cx.listener(move |root, _, window, cx| {
+            if !root.panel_for(pid_key.as_ref()).editing_address() {
+                root.focus_content_pane(pid_key.as_ref(), window, cx);
+            }
+        }))
         .on_drop(cx.listener(move |root, tab: &TabDrag, window, cx| {
             root.move_tab(&tab.pane, tab.index, destination.as_ref(), window, cx);
         }))
-        .on_key_down(cx.listener(move |root, event: &KeyDownEvent, _, cx| {
+        .on_key_down(cx.listener(move |root, event: &KeyDownEvent, window, cx| {
             let panel = root.panel_mut_for(rename_pane.as_ref());
             if panel.rename_box.is_some() {
                 let key = &event.keystroke;
-                panel.rename_key(&key.key, key.modifiers, key.key_char.as_deref(), cx);
-                cx.stop_propagation();
+                if panel.rename_key(&key.key, key.modifiers, None, cx) { cx.stop_propagation(); }
+            } else if panel.location().starts_with("recycle:") && event.keystroke.key == "space"
+                && panel.list_focus.is_focused(window)
+            {
+                root.content_key_down(event, false, window, cx);
             }
         }))
         .child(tab_bar)
@@ -4632,13 +5226,12 @@ pub fn render_pane(
     // 非文件系统的位置（此电脑 / 回收站）走另一条渲染路径：没有工具条/列标题/列表，
     // 也没有枚举器 —— 它们的页面本身就是内容。
     let location = root.panel_for(pid).location.clone();
-    if let Ok(Location::ThisPc | Location::RecycleBin | Location::Preview(_) | Location::GitDiff(_)) = Location::parse(&location) {
+    if let Ok(Location::ThisPc | Location::RecycleBin | Location::Preview(_) | Location::GitDiff(_) | Location::BatchRename(_) | Location::Compare(_) | Location::Archive(_) | Location::Environment | Location::ContextMenuManager) = Location::parse(&location) {
         let _ = active;
         let _ = window;
-        return render_virtual_pane(root, pid, rect, &location, window.scale_factor(), cx);
+        return render_virtual_pane(root, pid, rect, &location, window, cx);
     }
 
-    let mica = root.mica();
     let scale = window.scale_factor();
     let filter_focused;
     {
@@ -4689,15 +5282,44 @@ pub fn render_pane(
     let error = root.panel_for(pid).error.clone();
     let sort_spec = root.panel_for(pid).model.sort_spec();
     let row_count = root.panel_for(pid).model.row_count();
-    let loading = root.panel_for(pid).loader.as_ref().is_some_and(|loader| loader.replacement.is_none());
-    let tab_bar = render_tab_bar(root, pid, scale, cx);
+    let panel = root.panel_for(pid);
+    let loading = panel.loader.as_ref().is_some_and(|loader| loader.replacement.is_none());
+    let load_age = panel.load_started.elapsed();
+    let list_ready_at = panel.list_ready_at;
+    let load_generation = panel.load_animation;
+    let tab_bar = render_tab_bar(root, pid, window, cx);
     let toolbar = render_toolbar(root, pid, rect, cx);
     let panel = root.panel_mut_for(pid);
     let can_search = panel.path.is_some() && panel.confirm_delete.is_none() && panel.rename_box.is_none();
     let search_visible = panel.search_open || !panel.filter_text.is_empty();
     let editor = can_search.then(|| panel.search_editor(pid, cx));
+    let pace = if cx.reduce_motion() { crate::motion::Pace::Off } else { root.motion_pace() };
+    let panel = root.panel_mut_for(pid);
+    panel.filter_reveal.update(search_visible, pace, Instant::now(), window);
+    if search_visible {
+        let suggestions = if filter_focused { panel.search_suggestions().len() } else { 0 };
+        panel.filter_height = 40. + suggestions as f32 * 31.;
+        panel.filter_preview.clone_from(&panel.filter_text);
+    }
+    let height = panel.filter_height;
+    let reveal = panel.filter_reveal.value;
     let filter = if search_visible {
-        editor.clone().map(|editor| render_filter(root, pid, editor, filter_focused, cx))
+        editor.clone().map(|editor| {
+            let filter = render_filter(root, pid, editor, filter_focused, cx);
+            let strip = div().flex_shrink_0().overflow_hidden().opacity(0.7 + 0.3 * reveal);
+            if reveal < 1. { strip.h(px(height * reveal)).child(filter) } else { strip.child(filter) }
+                .into_any_element()
+        })
+    } else if reveal > 0. {
+        let previous = SharedString::from(root.panel_for(pid).filter_preview.clone());
+        // IME returns to the hidden editor immediately; the old strip is display-only.
+        Some(div().h(px(height * reveal)).flex_shrink_0().overflow_hidden().opacity(reveal)
+            .px(px(8.)).child(div().h(px(30.)).rounded(px(5.)).px(px(9.))
+                .flex().items_center().gap(px(8.)).bg(theme::field(filter_focused)).border_1().border_color(theme::input_border())
+                .child(icon_font::icon("filter", 15., theme::text_secondary()))
+                .child(div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis()
+                    .child(previous)))
+            .into_any_element())
     } else {
         None
     };
@@ -4742,17 +5364,32 @@ pub fn render_pane(
 
     let list = if recursive {
         crate::content_search::render(root, pid, cx)
+    } else if row_count == 0 && loading {
+        if load_age < Duration::from_millis(95) {
+            // Quick folders can show their items directly without flashing a loading label.
+            window.request_animation_frame();
+            div().h_full().into_any_element()
+        } else {
+            let placeholder = div().size_full().flex().flex_col().gap(px(12.)).pt(px(12.))
+                .pl(px(theme::GUTTER_WIDTH + 12.)).text_size(px(12.)).text_color(theme::text_secondary())
+                .child("正在载入…")
+                .children([146., 207., 173., 122.].into_iter().map(|width| {
+                    div().flex().items_center().gap(px(11.))
+                        .child(div().size(px(20.)).rounded(px(5.)).bg(theme::view_mode_active_background()))
+                        .child(div().w(px(width)).h(px(7.)).rounded(px(4.)).bg(theme::view_mode_active_background()))
+                }));
+            crate::motion::breathe(placeholder, SharedString::from(format!("load-wait-{pid}-{load_generation}")), pace)
+        }
     } else if row_count == 0 {
         let (glyph, message) = if error.is_some() {
             ("folder", "无法读取此目录")
-        } else if loading {
-            ("clock", "正在载入…")
         } else if !root.panel_for(pid).filter_text.is_empty() {
             ("filter", "没有匹配的项目")
         } else {
             ("folder-open", "此文件夹为空")
         };
         div()
+            .when(error.is_none() && root.panel_for(pid).filter_text.is_empty(), |empty| empty.pt(px(56.)))
             .flex_1()
             .flex()
             .flex_col()
@@ -4804,6 +5441,25 @@ pub fn render_pane(
         .into_any_element()
     };
 
+    let arrival = pace.duration(210.);
+    let arrival_progress = list_ready_at
+        .filter(|_| !recursive && row_count > 0)
+        .map(|start| start.elapsed())
+        .filter(|elapsed| *elapsed < arrival)
+        .map(|elapsed| elapsed.as_secs_f32() / arrival.as_secs_f32());
+    let list = if let Some(progress) = arrival_progress {
+        let alpha = crate::motion::ease_out(progress);
+        window.request_animation_frame();
+        div().relative().size_full()
+            .child(div().size_full().opacity(0.48 + 0.52 * alpha).child(list))
+            .child(div().absolute().left(px(theme::GUTTER_WIDTH)).top(px(0.))
+                .w(gpui::relative(0.14 + 0.37 * alpha)).h(px(2.))
+                .rounded_full().bg(theme::accent()).opacity(1. - crate::motion::ease_in_out(progress)))
+            .into_any_element()
+    } else {
+        list
+    };
+
     // 框选矩形画的是**最近一次已应用到选择集的那个矩形**（BandDrag.rect），不再自己重算：
     // 渲染与命中用同一组数字，"画出来压住了这一行、却没选中"这类分叉从结构上消失。
     // 自动滚动每推一帧都会先 refresh_band_geometry 再重绘，所以矩形仍然跟着内容走。
@@ -4822,74 +5478,25 @@ pub fn render_pane(
             .border_color(theme::accent())
     });
 
-    // 拖入高亮：整块列表加边框 + 半透明覆盖，悬停到某一行/格子时再叠一条更亮的条带。
-    // 只读 drop_hover（真实拖动时由 MouseMove 更新，探针 dropHover 直接写入），不在
-    // 渲染里改任何状态；覆盖层没有 id/hitbox，不会挡鼠标。
-    let drop_hover = root.panel_for(pid).drop_hover;
-    let icon_cols = root.panel_for(pid).icon_cols.max(1);
-    let scroll_offset = root.panel_for(pid).scroll_offset();
-    let list_height = root.panel_for(pid).list_height();
-    let drop_overlay = drop_hover.map(|hover| {
-        let label = match hover.effect {
-            Some(DropEffect::Copy) => "复制到此文件夹",
-            Some(DropEffect::Move) => "移动到此文件夹",
-            None => "释放以放入此文件夹",
-        };
-        let mut overlay = div()
-            .absolute()
-            .top(px(0.0))
-            .left(px(0.0))
-            .size_full()
-            .bg(theme::band_fill())
-            .border_2()
-            .border_color(theme::accent());
-        if let Some(row) = hover.row {
-            let (top, height) = if view_mode == "icons" {
-                let grid_row = row / icon_cols;
-                let cell_height = root.panel_for(pid).icon_cell_height;
-                (
-                    grid_row as f32 * cell_height - scroll_offset,
-                    cell_height,
-                )
-            } else {
-                (row as f32 * theme::ROW_HEIGHT - scroll_offset, theme::ROW_HEIGHT)
-            };
-            if top + height > 0.0 && top < list_height {
-                overlay = overlay.child(
-                    div()
-                        .absolute()
-                        .left(px(0.0))
-                        .top(px(top))
-                        .w_full()
-                        .h(px(height))
-                        .bg(gpui::rgba(0x4c9aff44))
-                        .border_1()
-                        .border_color(theme::accent()),
-                );
-            }
+    let drop_overlay = root.panel_for(pid).drop_overlay.clone();
+    let panel = root.panel_for(pid);
+    let geometry = panel.drop_overlay_geometry(rect.width, panel.list_height());
+    let hover = panel.gpui_drop_hover();
+    drop_overlay.update(cx, |overlay, cx| {
+        if overlay.geometry != geometry || overlay.hover.as_ref() != hover {
+            overlay.geometry = geometry;
+            overlay.hover = hover.cloned();
+            if overlay.hover.is_some() { cx.notify(); }
         }
-        overlay.child(
-            div()
-                .absolute()
-                .left(px(12.0))
-                .bottom(px(10.0))
-                .h(px(24.0))
-                .px(px(10.0))
-                .flex()
-                .items_center()
-                .rounded_md()
-                .bg(theme::chrome_background(mica))
-                .border_1()
-                .border_color(theme::accent())
-                .text_size(px(12.0))
-                .text_color(theme::accent())
-                .child(SharedString::from(label)),
-        )
     });
 
     // 进度浮层：只在 IFileOperation 队列有活时出现，绝对定位在列表底部，不占布局高度。
     let io_progress = root.panel_for(pid).io_progress.clone();
     let io_overlay = io_progress.map(|progress| file_op_overlay(&progress, pid, cx));
+    let io_overlay = io_overlay.map(|element| crate::motion::enter(
+        div().absolute().inset_0().child(element), SharedString::from(format!("io_overlay-{pid}")),
+        pace, 125., 0.72,
+    ));
 
     // M2c 浮层：与进度浮层同一种做法 —— 绝对定位、不占布局高度，
     // 按键由 handle_key 的"浮层优先"分支接管（见 handle_key_text）。
@@ -4898,11 +5505,19 @@ pub fn render_pane(
         .rename_box
         .as_ref()
         .map(|rename| rename_overlay(rename, pid, cx));
+    let rename_layer = rename_layer.map(|element| crate::motion::enter(
+        div().absolute().inset_0().child(element), SharedString::from(format!("rename_layer-{pid}")),
+        pace, 125., 0.72,
+    ));
     let confirm_layer = root
         .panel_for(pid)
         .confirm_delete
         .as_ref()
         .map(|confirm| confirm_overlay(confirm, pid, cx));
+    let confirm_layer = confirm_layer.map(|element| crate::motion::enter(
+        div().absolute().inset_0().child(element), SharedString::from(format!("confirm_layer-{pid}")),
+        pace, 125., 0.72,
+    ));
 
     // 滚动条覆盖层：列表之后画，占最右侧 8 DIP（只吃那一窄条的鼠标）。
     let scrollbar = render_scrollbar(root, pid, cx);
@@ -4938,13 +5553,13 @@ pub fn render_pane(
         .flex()
         .flex_col()
         .overflow_hidden()
-        // 点格子里的任何地方先成为活动窗格：导航只作用于活动窗格。
-        .on_mouse_down(
-            MouseButton::Left,
+        .capture_any_mouse_down(
             cx.listener({
                 let pid = pid_key.clone();
-                move |root, _event: &MouseDownEvent, _window, cx| {
-                    root.activate_pane(pid.as_ref(), cx);
+                move |root, _event: &MouseDownEvent, window, cx| {
+                    if !root.panel_for(pid.as_ref()).editing_address() {
+                        root.focus_content_pane(pid.as_ref(), window, cx);
+                    }
                 }
             }),
         )
@@ -4969,17 +5584,30 @@ pub fn render_pane(
         .child(
             div()
                 .id(SharedString::from(format!("file-list-area-{pid}")))
+                // 连同命中检测和框选原点一起下移，保持虚拟列表行高一致。
+                .when(!recursive && row_count > 0, |area| area.mt(px(6.)))
                 .relative()
                 .flex_1()
                 .min_h(px(0.0))
                 .flex()
                 .flex_col()
                 .track_focus(&list_focus)
+                .capture_any_mouse_down(cx.listener({
+                    let pid = pid_key.clone();
+                    move |root, _, _, cx| {
+                        let panel = root.panel_mut_for(pid.as_ref());
+                        if panel.search_open {
+                            panel.search_open = false;
+                            panel.filter_focused = false;
+                            cx.notify();
+                        }
+                    }
+                }))
                 .on_key_down(cx.listener({
                     let pid = pid_key.clone();
                     move |root, event: &KeyDownEvent, window, cx| {
                         root.activate_pane(pid.as_ref(), cx);
-                        root.panel_mut_for(pid.as_ref()).list_key_down(event, false, window, cx);
+                        root.content_key_down(event, false, window, cx);
                     }
                 }))
                 .when(!recursive, |list_area| list_area
@@ -4988,10 +5616,9 @@ pub fn render_pane(
                     cx.listener({
                         let pid = pid_key.clone();
                         move |root, event: &MouseDownEvent, window, cx| {
-                            root.activate_pane(pid.as_ref(), cx);
+                            root.focus_content_pane(pid.as_ref(), window, cx);
                             // 新手势开始：作废上一轮排着的空白单击（否则它会把刚选的清掉）。
                             root.begin_pointer_gesture();
-                            window.focus(&root.panel_for(pid.as_ref()).list_focus.clone(), cx);
                             let outcome = {
                                 root.panel_mut_for(pid.as_ref())
                                     .list_mouse_down(event, cx)
@@ -5010,7 +5637,7 @@ pub fn render_pane(
                     move |root, event: &MouseMoveEvent, _window, cx| {
                         // 框选交由工作区捕获。列表本身只处理系统拖入、拖出。
                         if root.workspace_band.is_none() {
-                            root.panel_mut_for(pid.as_ref()).list_mouse_move(event, cx);
+                            root.panel_mut_for(pid.as_ref()).list_mouse_move(pid.as_ref(), event, cx);
                         }
                     }
                 }))
@@ -5079,27 +5706,34 @@ pub fn render_pane(
                         cx.stop_propagation();
                     }
                 }))
-                // 外部文件落下：GPUI 已经注册了 IDropTarget，这里拿到的就是它解析出的路径。
-                // 修饰键要自己读（GPUI 把 drop 转成 MouseUp 时把 modifiers 清空了）。
                 .on_drop(cx.listener({
-                    let pid = pid_key.clone();
-                    move |root, paths: &ExternalPaths, _window, cx| {
-                        root.activate_pane(pid.as_ref(), cx);
-                        root.panel_mut_for(pid.as_ref()).external_drop(paths, cx);
+                    let pid=pid_key.clone();
+                    move|root,drag:&crate::archive::ArchiveDrag,window,cx|{
+                        if let Some((_,path))=root.panel_for(pid.as_ref()).drop_destination(window.mouse_position()){
+                            drag.extract(PathBuf::from(path.into_owned()),cx);
+                            cx.stop_propagation();
+                        }
                     }
                 }))
-                // 拖到窗口外松手/取消：Entered/Pending 不进这里，只能用 Exited 收尾高亮。
-                .on_file_drop_exit(cx.listener({
+                .on_drop(cx.listener({
                     let pid = pid_key.clone();
-                    move |root, _event: &FileDropEvent, _window, cx| {
-                        root.panel_mut_for(pid.as_ref()).clear_drop_hover(cx);
+                    move |root, paths: &ExternalPaths, window, cx| {
+                        let preference = drop_preference(root.settings());
+                        root.activate_pane(pid.as_ref(), cx);
+                        let sources = root.file_drag_sources(paths);
+                        root.panel_mut_for(pid.as_ref()).external_drop(
+                            &sources, window.mouse_position(), preference, drag_drop::current_modifiers(), cx,
+                        );
+                        root.clear_file_drag_hover(cx);
+                        root.end_file_drag();
+                        cx.stop_propagation();
                     }
                 }))
                 )
                 .child(div().size_full().pr(px(if recursive { 0. } else { FILE_SCROLL_GUTTER })).child(list))
                 .children((!recursive).then_some(scrollbar))
                 .children(band_overlay)
-                .children(drop_overlay)
+                .child(drop_overlay)
                 .children(io_overlay)
                 .children(rename_layer)
                 .children(confirm_layer)
@@ -5214,8 +5848,13 @@ impl gpui::Render for TabDragPreview {
     }
 }
 
-fn render_tab_bar(root: &mut RootView, pid: &str, scale: f32, cx: &mut Context<RootView>) -> AnyElement {
-    let entries = root.panel_for(pid).tab_entries();
+fn render_tab_bar(root: &mut RootView, pid: &str, window: &Window, cx: &mut Context<RootView>) -> AnyElement {
+    let pace = if cx.reduce_motion() { crate::motion::Pace::Off } else { root.motion_pace() };
+    let scale = window.scale_factor();
+    let panel = root.panel_mut_for(pid);
+    let entries = panel.tab_entries();
+    let keys: Vec<_> = entries.iter().map(|(index, title, _)| (panel.tab_keys[*index], title.clone())).collect();
+    let painted = panel.tab_strip.update(&keys, pace, window);
     let pid_key = SharedString::from(pid);
 
     let mut bar = div()
@@ -5229,7 +5868,13 @@ fn render_tab_bar(root: &mut RootView, pid: &str, scale: f32, cx: &mut Context<R
         .flex_shrink_0()
         .overflow_hidden();
 
-    for (index, title, active_tab) in entries {
+    for slot in painted {
+        if slot.fraction <= 0. { continue; }
+        if !slot.live {
+            bar = bar.child(crate::motion::tab_ghost(&slot, 172., theme::TAB_BAR_HEIGHT - 8.));
+            continue;
+        }
+        let Some((index, title, active_tab)) = entries.iter().find(|(index, _, _)| keys[*index].0 == slot.key).cloned() else { continue; };
         let panel = root.panel_for(pid);
         let location = if active_tab { &panel.location } else { &panel.tabs[index].location };
         let glyph = if location.starts_with("thispc:") {
@@ -5238,6 +5883,12 @@ fn render_tab_bar(root: &mut RootView, pid: &str, scale: f32, cx: &mut Context<R
             "delete"
         } else if location.starts_with("git-diff:") {
             "git-branch"
+        } else if location.starts_with("batch-rename:") {
+            "rename"
+        } else if location.starts_with("archive:") {
+            "archive"
+        } else if location.starts_with("env:") || location.starts_with("context-menu-manager:") {
+            "settings"
         } else if location.starts_with("preview:") {
             "eye"
         } else if active_tab {
@@ -5250,15 +5901,17 @@ fn render_tab_bar(root: &mut RootView, pid: &str, scale: f32, cx: &mut Context<R
             _ => None,
         };
         let active = active_tab && root.is_active_pane(pid);
+        let pinned = root.panel_for(pid).tabs.get(index).is_some_and(|tab| tab.pinned);
         let icon = div().w(px(16.0)).h(px(16.0)).flex_shrink_0().child(match folder {
             Some(image) => file_icons::icon_element(image, 16.0),
             None => icon_font::icon(glyph, 16.0, if active { theme::accent() } else { theme::icon_color() }),
         });
         bar = bar.child(
             div()
-                .id(SharedString::from(format!("tab-{pid}-{index}")))
+                .id(SharedString::from(format!("tab-{pid}-{}", slot.key)))
                 .h(px(theme::TAB_BAR_HEIGHT - 8.0))
-                .w(px(172.0))
+                .w(px(172. * slot.fraction))
+                .opacity(0.65 + 0.35 * slot.fraction)
                 .min_w(px(0.0))
                 .flex()
                 .items_center()
@@ -5274,10 +5927,11 @@ fn render_tab_bar(root: &mut RootView, pid: &str, scale: f32, cx: &mut Context<R
                 .text_color(if active_tab { theme::text_primary() } else { theme::text_secondary() })
                 .cursor_pointer()
                 .hover(move |style| style.bg(if active_tab {
-                    gpui::rgb(0x363636)
+                    theme::row_selected_inactive()
                 } else {
                     theme::row_hover_background()
                 }))
+                .active(|s| s.bg(theme::pressed()))
                 .on_drag(TabDrag { pane: pid.into(), index, title: title.clone() }, |tab, _, _, cx| {
                     use gpui::AppContext;
                     cx.new(|_| TabDragPreview(tab.title.clone()))
@@ -5343,7 +5997,7 @@ fn render_tab_bar(root: &mut RootView, pid: &str, scale: f32, cx: &mut Context<R
                         .items_center()
                         .justify_center()
                         .rounded(px(4.0))
-                        .tooltip(toolbar_tip("关闭标签页"))
+                        .tooltip(toolbar_tip(if pinned { "取消固定 (Ctrl+Alt+P)" } else { "关闭标签页 (Ctrl+W) · 固定 Ctrl+Alt+P" }))
                         .cursor_pointer()
                         .hover(|style| style.bg(theme::hover_background()))
                         .on_click(cx.listener({
@@ -5351,13 +6005,21 @@ fn render_tab_bar(root: &mut RootView, pid: &str, scale: f32, cx: &mut Context<R
                             move |root, _event: &ClickEvent, window, cx| {
                                 // 关闭字形在页签里面：不掐断冒泡会连带触发外层页签的切换。
                                 cx.stop_propagation();
+                                if pinned {
+                                    if let Some(tab) = root.panel_mut_for(&pid).tabs.get_mut(index) {
+                                        tab.pinned = false;
+                                    }
+                                    root.save_session();
+                                    cx.notify();
+                                    return;
+                                }
                                 if root.close_tab(pid.as_ref(), index, cx) {
                                     root.focus_active_list(window, cx);
                                 }
                             }
                         }))
                         .child(icon_font::icon(
-                            "close",
+                            if pinned { "pin" } else { "close" },
                             icon_font::SIZE_TAB_CLOSE,
                             theme::icon_color(),
                         )),
@@ -5578,11 +6240,12 @@ fn render_filter(
         .children(completions).child(
         div().id(SharedString::from(format!("filter-box-{pid}")))
             .w_full().h(px(30.)).flex().items_center().gap(px(8.)).px(px(9.))
-            .rounded(px(5.)).bg(theme::settings_card()).border_1()
+            .rounded(px(5.)).bg(theme::field(focused)).border_1()
             .border_color(if invalid { theme::danger() } else if focused { theme::accent() } else { theme::input_border() })
             .on_mouse_down(MouseButton::Left, cx.listener(move |root, _, window, cx| {
-                root.activate_pane(pane.as_ref(), cx);
                 root.focus_pane_list(pane.as_ref(), window, cx);
+                root.panel_mut_for(pane.as_ref()).mark_filter_focused();
+                cx.notify();
             }))
             .child(icon_font::icon("filter", 15., if focused { theme::accent() } else { theme::icon_color() }))
             .child(editor)
@@ -5637,7 +6300,7 @@ fn file_op_overlay(
         .w_full()
         .flex()
         .flex_col()
-        .bg(gpui::rgb(0x292929))
+        .bg(theme::palette_card())
         // 顶部 1px 分隔线就是"浮层与列表的分界"，比整圈边框更贴近系统进度条观感。
         .child(div().h(px(1.0)).w_full().bg(theme::divider()))
         .child(
@@ -5751,7 +6414,7 @@ fn rename_overlay(
                 .px(px(20.0))
                 .py(px(18.0))
                 .rounded(px(9.0))
-                .bg(gpui::rgb(0x292929))
+                .floating_surface(9.)
                 .border_1()
                 .border_color(theme::input_border())
                 .child(
@@ -5764,7 +6427,7 @@ fn rename_overlay(
                 .child(
                     div()
                         .id("rename-input")
-                        .bg(theme::panel_background(false))
+                        .bg(theme::field(true))
                         .h(px(34.0))
                         .flex()
                         .items_center()
@@ -5776,9 +6439,10 @@ fn rename_overlay(
                         .text_color(theme::text_primary())
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .child(SharedString::from(rename.text.clone()))
-                        .child(div().w(px(1.0)).h(px(16.0)).bg(theme::accent())),
+                        .child(rename.editor.clone()),
                 )
+                .when(rename.drive.is_none(), |dialog| dialog.child(div().text_size(px(12.))
+                    .text_color(theme::text_secondary()).child("Tab 下一项 · Shift+Tab 上一项 · Ctrl+A 选择全名")))
                 .child(
                     div()
                         .flex()
@@ -5796,8 +6460,8 @@ fn rename_overlay(
                                 .justify_center()
                                 .rounded(px(5.0))
                                 .cursor_pointer()
-                                .bg(gpui::rgb(0x343434))
-                                .hover(|style| style.bg(gpui::rgb(0x414141)))
+                                .bg(theme::settings_card())
+                                .hover(|style| style.bg(theme::row_selected_inactive()))
                                 .border_1()
                                 .border_color(theme::divider())
                                 .text_size(px(12.0))
@@ -5821,11 +6485,10 @@ fn rename_overlay(
                                 .justify_center()
                                 .rounded(px(5.0))
                                 .cursor_pointer()
-                                .bg(gpui::rgb(0x343434))
-                                .hover(|style| style.bg(gpui::rgb(0x88daff)))
                                 .bg(theme::accent())
+                                .hover(|style| style.bg(theme::accent_hover()))
                                 .text_size(px(12.5))
-                                .text_color(gpui::rgb(0x101010))
+                                .text_color(theme::on_accent())
                                 .on_click(cx.listener({
                                     let pid = pid_key.clone();
                                     move |root, _event: &ClickEvent, _window, cx| {
@@ -5900,7 +6563,7 @@ fn confirm_overlay(
                 .px(px(20.0))
                 .py(px(18.0))
                 .rounded(px(9.0))
-                .bg(gpui::rgb(0x292929))
+                .floating_surface(9.)
                 .border_1()
                 .border_color(theme::input_border())
                 .child(
@@ -5937,8 +6600,8 @@ fn confirm_overlay(
                                 .justify_center()
                                 .rounded(px(5.0))
                                 .cursor_pointer()
-                                .bg(gpui::rgb(0x343434))
-                                .hover(|style| style.bg(gpui::rgb(0x414141)))
+                                .bg(theme::settings_card())
+                                .hover(|style| style.bg(theme::row_selected_inactive()))
                                 .border_1()
                                 .border_color(cancel_border)
                                 .text_size(px(12.0))
@@ -5962,8 +6625,8 @@ fn confirm_overlay(
                                 .justify_center()
                                 .rounded(px(5.0))
                                 .cursor_pointer()
-                                .bg(gpui::rgb(0x343434))
-                                .hover(|style| style.bg(gpui::rgb(0x414141)))
+                                .bg(theme::settings_card())
+                                .hover(|style| style.bg(theme::row_selected_inactive()))
                                 .border_1()
                                 .border_color(delete_border)
                                 .text_size(px(12.0))
@@ -6186,6 +6849,7 @@ fn render_details_row(
                 .on_hover(cx.listener({
                     let pid = pid_key.clone();
                     move |root, hovered: &bool, _window, cx| {
+                        if cx.has_active_drag() { return; }
                         if *hovered {
                             root.panel_mut_for(pid.as_ref()).hover_enter(row, cx);
                         } else {
@@ -6298,6 +6962,7 @@ fn render_icon_cell(
     let icon = root.thumb_icon(pid, &data.spec, &data.name, data.is_dir, cx);
     let pid_key = SharedString::from(pid);
     let active_pane = root.is_active_pane(pid);
+    let keyboard_focus = active_pane && root.panel_for(pid).model.current_row() == Some(index);
     let hovered = root.panel_for(pid).hover_row == Some(index);
     let chrome = row_chrome(selected, hovered, active_pane);
     div()
@@ -6309,7 +6974,7 @@ fn render_icon_cell(
         .my(px(2.0))
         .rounded(px(6.0))
         .border_1()
-        .border_color(if selected && active_pane { gpui::rgba(0x60cdff55) } else { gpui::rgba(0) })
+        .border_color(if keyboard_focus { theme::accent() } else if selected && active_pane { theme::selection_border() } else { gpui::rgba(0) })
         .flex()
         .flex_col()
         .items_center()
@@ -6325,6 +6990,7 @@ fn render_icon_cell(
         .on_hover(cx.listener({
             let pid = pid_key.clone();
             move |root, hovered: &bool, _window, cx| {
+                if cx.has_active_drag() { return; }
                 if *hovered {
                     root.panel_mut_for(pid.as_ref()).hover_enter(index, cx);
                 } else {
@@ -6376,6 +7042,7 @@ fn render_two_column_cell(
     let icon = root.thumb_icon(pid, &data.spec, &data.name, data.is_dir, cx);
     let pid_key = SharedString::from(pid);
     let active_pane = root.is_active_pane(pid);
+    let keyboard_focus = active_pane && root.panel_for(pid).model.current_row() == Some(index);
     let hovered = root.panel_for(pid).hover_row == Some(index);
     let chrome = row_chrome(data.selected, hovered, active_pane);
     div()
@@ -6390,6 +7057,7 @@ fn render_two_column_cell(
         .gap(px(6.0))
         .px(px(8.0))
         .rounded(px(5.0))
+        .border_1().border_color(if keyboard_focus { theme::accent() } else { gpui::rgba(0) })
         .overflow_hidden()
         // 双栏格与详情行/图标格同一套光标语义：默认箭头。
         .bg(chrome.background)
@@ -6402,6 +7070,7 @@ fn render_two_column_cell(
         .on_hover(cx.listener({
             let pid = pid_key.clone();
             move |root, hovered: &bool, _window, cx| {
+                if cx.has_active_drag() { return; }
                 if *hovered {
                     root.panel_mut_for(pid.as_ref()).hover_enter(index, cx);
                 } else {

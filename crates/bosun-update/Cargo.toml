@@ -1,0 +1,35 @@
+[package]
+name = "bosun-update"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Bosun signed update discovery"
+publish = false
+
+[features]
+update-lab = []
+managed-lab = ["update-lab"]
+
+[[example]]
+name = "update-lab"
+required-features = ["update-lab"]
+
+[dependencies]
+async-trait = "0.1"
+futures.workspace = true
+hex = "0.4"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "system-proxy"] }
+semver = { version = "1", features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "time", "net"] }
+tough = "0.24.1"
+winreg = "0.56"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Security_Cryptography", "Win32_Security_WinTrust",
+    "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip",
+    "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Storage_FileSystem",
+] }

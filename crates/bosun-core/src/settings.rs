@@ -23,7 +23,7 @@ pub type SettingsValue = serde_json::Value;
 pub const DEFAULT_SEARCH_LIMIT: u32 = 200;
 pub const MAX_SEARCH_LIMIT: u32 = 2000;
 
-/// 7 个分类（Qt `SettingsWindow.qml` 的 pages）。左栏顺序就是这里的顺序。
+/// 设置分类。左栏顺序由设置窗口决定。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingPage {
     Appearance,
@@ -32,18 +32,20 @@ pub enum SettingPage {
     Sidebar,
     Files,
     Search,
+    Updates,
     Advanced,
 }
 
 impl SettingPage {
     /// 左栏从上到下的顺序。设置窗口与探针的 `settingsPage` 都按它枚举。
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Appearance,
         Self::View,
         Self::Scroll,
         Self::Sidebar,
         Self::Files,
         Self::Search,
+        Self::Updates,
         Self::Advanced,
     ];
 
@@ -56,6 +58,7 @@ impl SettingPage {
             Self::Sidebar => "sidebar",
             Self::Files => "files",
             Self::Search => "search",
+            Self::Updates => "updates",
             Self::Advanced => "advanced",
         }
     }
@@ -68,6 +71,7 @@ impl SettingPage {
             Self::Sidebar => "侧栏",
             Self::Files => "文件操作",
             Self::Search => "搜索",
+            Self::Updates => "更新",
             Self::Advanced => "高级",
         }
     }
@@ -78,8 +82,9 @@ impl SettingPage {
             Self::View => "文件列表、布局与滚动",
             Self::Scroll => "滚轮与动画手感",
             Self::Sidebar => "侧栏宽度与目录树行为",
-            Self::Files => "删除与确认",
+            Self::Files => "删除、确认与哈希校验",
             Self::Search => "Everything 全局与目录搜索",
+            Self::Updates => "版本通道与检查频率",
             Self::Advanced => "管理和重置设置",
         }
     }
@@ -93,6 +98,7 @@ impl SettingPage {
             "sidebar" | "preview" | "侧栏" | "侧栏与预览" => Some(Self::Sidebar),
             "files" | "文件操作" => Some(Self::Files),
             "search" | "搜索" => Some(Self::Search),
+            "updates" | "更新" => Some(Self::Updates),
             "advanced" | "高级" => Some(Self::Advanced),
             _ => None,
         }
@@ -103,6 +109,7 @@ impl SettingPage {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SettingKind {
     Bool,
+    Color { default: &'static str },
     /// min..max 闭区间，step 是步进粒度，decimals=0 时按整数存（旧文件里是 int）。
     Number {
         min: f64,
@@ -150,6 +157,16 @@ const VIEW_MODE_LABELS: &[&str] = &["详细信息", "图标"];
 const PREVIEW_OPTIONS: &[&str] = &["web", "native"];
 const PREVIEW_LABELS: &[&str] = &["WebView2（默认）", "原生（回退）"];
 
+pub const ADDRESS_NAVIGATE: &str = "files.addressNavigateKey";
+pub const ADDRESS_OPEN: &str = "files.addressOpenKey";
+pub const ADDRESS_PREVIEW: &str = "files.addressPreviewKey";
+const ADDRESS_KEYS: [&str; 3] = [ADDRESS_NAVIGATE, ADDRESS_OPEN, ADDRESS_PREVIEW];
+const ADDRESS_DEFAULTS: [&str; 3] = ["enter", "shift+enter", "ctrl+enter"];
+const ADDRESS_CHOICES: SettingKind = SettingKind::Choice {
+    options: &["enter", "shift+enter", "ctrl+enter", "alt+enter", "ctrl+shift+enter", "ctrl+alt+enter", "shift+alt+enter", "ctrl+shift+alt+enter"],
+    labels: &["Enter", "Shift + Enter", "Ctrl + Enter", "Alt + Enter", "Ctrl + Shift + Enter", "Ctrl + Alt + Enter", "Shift + Alt + Enter", "Ctrl + Shift + Alt + Enter"],
+};
+
 pub const ITEM_MENU_PINS: &str = "files.itemMenuPins";
 pub const BACKGROUND_MENU_PINS: &str = "files.backgroundMenuPins";
 pub const DRIVE_MENU_PINS: &str = "files.driveMenuPins";
@@ -171,8 +188,27 @@ impl BackdropProfile {
     }
 }
 
+pub const DROP_SAME_VOLUME: &str = "files.dropSameVolume";
+pub const DROP_CROSS_VOLUME: &str = "files.dropCrossVolume";
+pub const HASH_AUTO_LIMIT: &str = "files.hashAutoLimitMB";
+pub const HASH_CONCURRENCY: &str = "files.hashConcurrency";
+pub const MOTION_PACE: &str = "appearance.motionPace";
+pub const WORKSPACE_LAYOUT: &str = "appearance.workspaceLayout";
 pub const MICA_MENU_FOCUS: &str = "appearance.micaMenuFocus";
 pub const MICA_MENU_SHADOW: &str = "appearance.micaMenuShadow";
+pub const GLOW_PRIMARY: &str = "appearance.glowPrimary";
+pub const GLOW_SECONDARY: &str = "appearance.glowSecondary";
+const SKY: &str = "#52B9FF";
+const OCEAN: &str = "#416CF5";
+
+pub fn parse_rgb(text: &str) -> Option<u32> {
+    let text = text.trim();
+    let digits = text.strip_prefix('#').unwrap_or(text);
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(digits, 16).ok()
+}
 
 pub const MICA_PROFILE: BackdropProfile = BackdropProfile {
     strength: "appearance.micaStrength",
@@ -263,8 +299,11 @@ const SETTING_MICA_PANEL_OPACITY_OFFSET: SettingDef = SettingDef {
     risk_when_off: "",
 };
 
+pub const UPDATE_AUTO: &str = "updates.autoCheck";
+pub const UPDATE_CHANNEL: &str = "updates.channel";
+
 /// 设置定义表（顺序即写入顺序，与旧线 `definitions()` 一致）。
-pub const SETTING_DEFS: [SettingDef; 48] = [
+pub const SETTING_DEFS: [SettingDef; 61] = [
     SettingDef {
         key: "appearance.theme",
         page: SettingPage::Appearance,
@@ -273,6 +312,30 @@ pub const SETTING_DEFS: [SettingDef; 48] = [
         kind: SettingKind::Choice {
             options: &["system", "light", "dark"],
             labels: &["跟随系统", "浅色", "深色"],
+        },
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: MOTION_PACE,
+        page: SettingPage::Appearance,
+        label: "动画节奏",
+        hint: "调整窗口、窗格和浮层过渡的速度，也可以关闭动画。",
+        kind: SettingKind::Choice {
+            options: &["off", "fast", "balanced", "relaxed"],
+            labels: &["关闭", "迅捷", "轻快", "舒缓"],
+        },
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: WORKSPACE_LAYOUT,
+        page: SettingPage::Appearance,
+        label: "标题栏工作区布局",
+        hint: "选择工作区下拉选择器，或在标题栏显示最近使用的工作区标签。",
+        kind: SettingKind::Choice {
+            options: &["picker", "tabs"],
+            labels: &["下拉选择器", "最近工作区标签"],
         },
         applied: true,
         risk_when_off: "",
@@ -290,10 +353,10 @@ pub const SETTING_DEFS: [SettingDef; 48] = [
         key: "appearance.backdrop",
         page: SettingPage::Appearance,
         label: "背景材质",
-        hint: "云母由 Windows 合成，不支持时使用纯色。亚克力模糊窗口背后的内容。",
+        hint: "云母和亚克力由 Windows 合成。柔光由 Bosun 自绘，系统材质不可用时也会自动使用。",
         kind: SettingKind::Choice {
-            options: &["acrylic", "mica"],
-            labels: &["亚克力", "云母 (Mica)"],
+            options: &["acrylic", "mica", "glow"],
+            labels: &["亚克力", "云母 (Mica)", "柔光（自绘）"],
         },
         applied: true,
         risk_when_off: "",
@@ -301,11 +364,11 @@ pub const SETTING_DEFS: [SettingDef; 48] = [
     SettingDef {
         key: MICA_MENU_FOCUS,
         page: SettingPage::Appearance,
-        label: "右键菜单的云母效果",
-        hint: "默认保留主窗口焦点，并在系统支持时让两个窗口同时显示云母。优先菜单时，打开菜单会临时转移焦点。",
+        label: "浮窗材质",
+        hint: "适用于右键菜单和哈希值浮窗。相反材质会互换云母与亚克力；焦点模式会临时激活浮窗。柔光始终跟随主窗口。",
         kind: SettingKind::Choice {
-            options: &["window", "menu"],
-            labels: &["优先主窗口", "优先右键菜单"],
+            options: &["window", "opposite", "menu", "off"],
+            labels: &["同时启用材质", "使用相反材质", "焦点启用材质", "不使用材质"],
         },
         applied: true,
         risk_when_off: "",
@@ -313,9 +376,27 @@ pub const SETTING_DEFS: [SettingDef; 48] = [
     SettingDef {
         key: MICA_MENU_SHADOW,
         page: SettingPage::Appearance,
-        label: "云母右键菜单使用系统阴影",
+        label: "右键菜单使用系统阴影",
         hint: "关闭时使用较柔和的 Bosun 阴影，开启时使用 Windows 系统阴影。",
         kind: SettingKind::Bool,
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: GLOW_PRIMARY,
+        page: SettingPage::Appearance,
+        label: "柔光主色",
+        hint: "左上和底部的光晕。选择色块或输入 #RRGGBB。",
+        kind: SettingKind::Color { default: SKY },
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: GLOW_SECONDARY,
+        page: SettingPage::Appearance,
+        label: "柔光辅色",
+        hint: "右侧和左下的光晕。深浅主题会自动调整亮度。",
+        kind: SettingKind::Color { default: OCEAN },
         applied: true,
         risk_when_off: "",
     },
@@ -529,6 +610,24 @@ pub const SETTING_DEFS: [SettingDef; 48] = [
         risk_when_off: "",
     },
     SettingDef {
+        key: DROP_SAME_VOLUME,
+        page: SettingPage::Files,
+        label: "同盘拖放",
+        hint: "选择同一磁盘上的默认操作。拖拽时按住 Shift 切换为另一项操作。",
+        kind: SettingKind::Choice { options: &["copy", "move"], labels: &["复制", "移动"] },
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: DROP_CROSS_VOLUME,
+        page: SettingPage::Files,
+        label: "跨盘拖放",
+        hint: "选择跨磁盘或网络共享时的默认操作。拖拽时按住 Shift 切换为另一项操作。",
+        kind: SettingKind::Choice { options: &["copy", "move"], labels: &["复制", "移动"] },
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
         key: "files.confirmTrash",
         page: SettingPage::Files,
         label: "删除到回收站时二次确认",
@@ -545,6 +644,33 @@ pub const SETTING_DEFS: [SettingDef; 48] = [
         kind: SettingKind::Bool,
         applied: true,
         risk_when_off: "永久删除不可撤销：关闭确认后，文件会被直接删除，无法从回收站恢复。",
+    },
+    SettingDef {
+        key: ADDRESS_NAVIGATE,
+        page: SettingPage::Files,
+        label: "地址栏：进入文件所在目录",
+        hint: "编辑地址时生效。选择已分配的组合键会交换两项的按键。",
+        kind: ADDRESS_CHOICES,
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: ADDRESS_OPEN,
+        page: SettingPage::Files,
+        label: "地址栏：用默认应用打开文件",
+        hint: "编辑地址时生效。选择已分配的组合键会交换两项的按键。",
+        kind: ADDRESS_CHOICES,
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: ADDRESS_PREVIEW,
+        page: SettingPage::Files,
+        label: "地址栏：在 Bosun 中预览文件",
+        hint: "编辑地址时生效。选择已分配的组合键会交换两项的按键。",
+        kind: ADDRESS_CHOICES,
+        applied: true,
+        risk_when_off: "",
     },
     SettingDef {
         key: ITEM_MENU_PINS,
@@ -610,12 +736,51 @@ pub const SETTING_DEFS: [SettingDef; 48] = [
         risk_when_off: "",
     },
     SettingDef {
+        key: UPDATE_AUTO,
+        page: SettingPage::Updates,
+        label: "自动检查更新",
+        hint: "后台检查新版本，主窗口回到前台时显示更新提醒。",
+        kind: SettingKind::Bool,
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: UPDATE_CHANNEL,
+        page: SettingPage::Updates,
+        label: "更新通道",
+        hint: "切回稳定通道不会降级，Bosun 会等待更新的稳定版本。",
+        kind: SettingKind::Choice {
+            options: &["stable", "preview"],
+            labels: &["稳定版", "预览版"],
+        },
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
         key: "advanced.crashHelper",
         page: SettingPage::Advanced,
         label: "崩溃看门狗",
         hint: "程序异常退出时自动重新拉起并记录崩溃信息。M6 才实现，本轮只保存取值。",
         kind: SettingKind::Bool,
         applied: false,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: HASH_AUTO_LIMIT,
+        page: SettingPage::Files,
+        label: "自动计算哈希的大小上限",
+        hint: "单选文件小于此值时自动计算全部哈希；更大的文件需要点开状态栏的哈希面板才计算。0 表示从不自动计算。",
+        kind: num!(0.0, 8192.0, 64.0, 0, " MB"),
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: HASH_CONCURRENCY,
+        page: SettingPage::Files,
+        label: "哈希计算并发数",
+        hint: "同时计算的算法数量（1–7）。默认 4；并行度越高，后台 CPU 占用越明显。",
+        kind: num!(1.0, 7.0, 1.0, 0, " 个"),
+        applied: true,
         risk_when_off: "",
     },
 ];
@@ -652,6 +817,9 @@ pub fn snap_number(raw: f64, min: f64, max: f64, step: f64, decimals: u8) -> Set
 /// 把一个外来值校正成该设置项的合法值；类型不对时返回原因（不静默改成默认值）。
 fn coerce(def: &SettingDef, value: &SettingsValue) -> Result<SettingsValue, String> {
     match def.kind {
+        SettingKind::Color { .. } => value.as_str().and_then(parse_rgb)
+            .map(|color| format!("#{color:06X}").into())
+            .ok_or_else(|| "请输入六位十六进制颜色，例如 #52B9FF".to_owned()),
         SettingKind::Bool => match value {
             SettingsValue::Bool(flag) => Ok(SettingsValue::Bool(*flag)),
             SettingsValue::String(text) => match text.trim().to_ascii_lowercase().as_str() {
@@ -730,6 +898,8 @@ impl Settings {
             ("appearance.backdrop", "acrylic".into()),
             (MICA_MENU_FOCUS, "window".into()),
             (MICA_MENU_SHADOW, false.into()),
+            (GLOW_PRIMARY, SKY.into()),
+            (GLOW_SECONDARY, OCEAN.into()),
             (MICA_PROFILE.strength, 100.into()),
             (ACRYLIC_PROFILE.strength, 100.into()),
             (MICA_LIGHT_PROFILE.strength, 100.into()),
@@ -737,6 +907,8 @@ impl Settings {
             (ACRYLIC_BRIGHTNESS, 35.into()),
             (ACRYLIC_LIGHT_BRIGHTNESS, 50.into()),
             ("appearance.theme", "system".into()),
+            (WORKSPACE_LAYOUT, "picker".into()),
+            (MOTION_PACE, "balanced".into()),
             (MICA_PROFILE.wallpaper_tint, true.into()),
             (ACRYLIC_PROFILE.wallpaper_tint, true.into()),
             (MICA_PROFILE.panel_opacity_offset, 0.into()),
@@ -765,8 +937,12 @@ impl Settings {
             ("sidebar.pinDrives", false.into()),
             ("preview.videoFrames", true.into()),
             ("preview.backend", "web".into()),
+            (DROP_SAME_VOLUME, "move".into()),
+            (DROP_CROSS_VOLUME, "copy".into()),
             ("files.confirmTrash", false.into()),
             ("files.permanentDeleteConfirm", true.into()),
+            (HASH_AUTO_LIMIT, 512.into()),
+            (HASH_CONCURRENCY, 4.into()),
             (ITEM_MENU_PINS, serde_json::json!(["cut", "copy", "paste", "rename", "share", "delete"])),
             (BACKGROUND_MENU_PINS, serde_json::json!(["paste", "newFolder", "refresh"])),
             (DRIVE_MENU_PINS, serde_json::json!(["copy", "paste", "rename"])),
@@ -774,6 +950,11 @@ impl Settings {
             ("search.resultLimit", DEFAULT_SEARCH_LIMIT.into()),
             ("advanced.logRetentionDays", 7.into()),
             ("advanced.crashHelper", true.into()),
+            (UPDATE_AUTO, true.into()),
+            (UPDATE_CHANNEL, "stable".into()),
+            (ADDRESS_NAVIGATE, ADDRESS_DEFAULTS[0].into()),
+            (ADDRESS_OPEN, ADDRESS_DEFAULTS[1].into()),
+            (ADDRESS_PREVIEW, ADDRESS_DEFAULTS[2].into()),
         ];
         let mut values = BTreeMap::new();
         for (key, value) in table {
@@ -802,6 +983,12 @@ impl Settings {
     ) -> Result<SettingsValue, String> {
         let def = definition(key).ok_or_else(|| format!("未知设置项：{key}"))?;
         let fixed = coerce(def, &value)?;
+        if let Some(index) = ADDRESS_KEYS.iter().position(|candidate| *candidate == key) {
+            if let Some(other) = ADDRESS_KEYS.into_iter().find(|other| *other != key && self.get(other) == Some(&fixed)) {
+                let previous = self.get(key).cloned().unwrap_or_else(|| ADDRESS_DEFAULTS[index].into());
+                self.values.insert(other.to_owned(), previous);
+            }
+        }
         self.values.insert(key.to_string(), fixed.clone());
         Ok(fixed)
     }
@@ -856,7 +1043,20 @@ impl Settings {
                 }
             }
         }
+        let bindings = ADDRESS_KEYS.map(|key| out.text_value(key));
+        if (0..bindings.len()).any(|index| bindings[..index].contains(&bindings[index])) {
+            for (key, value) in ADDRESS_KEYS.into_iter().zip(ADDRESS_DEFAULTS) {
+                out.values.insert(key.to_owned(), value.into());
+            }
+        }
         out
+    }
+
+    pub fn glow_colors(&self) -> [u32; 2] {
+        [(GLOW_PRIMARY, SKY), (GLOW_SECONDARY, OCEAN)].map(|(key, default)| {
+            self.get(key).and_then(SettingsValue::as_str).and_then(parse_rgb)
+                .unwrap_or_else(|| parse_rgb(default).unwrap())
+        })
     }
 
     pub fn backdrop_profile(&self, dark: bool) -> &'static BackdropProfile {
@@ -1002,6 +1202,16 @@ mod tests {
             assert_eq!(settings.text_value("appearance.backdrop"), "mica");
             assert_eq!(settings.mica(), enabled);
         }
+    }
+
+    #[test]
+    fn assigning_an_address_shortcut_swaps_the_existing_binding() {
+        let mut settings = Settings::defaults();
+        settings.set_clamped(ADDRESS_PREVIEW, "enter".into()).unwrap();
+        assert_eq!(settings.text_value(ADDRESS_PREVIEW), "enter");
+        assert_eq!(settings.text_value(ADDRESS_NAVIGATE), "ctrl+enter");
+        assert_eq!(settings.text_value(ADDRESS_OPEN), "shift+enter");
+        assert_eq!(settings.normalized().text_value(ADDRESS_PREVIEW), "enter");
     }
 
     #[test]

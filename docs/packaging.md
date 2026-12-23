@@ -1,5 +1,7 @@
 # 打包（Windows）
 
+> 历史资料。当前 Rust 版的开发、构建和发布步骤请查阅[开发指南](development.md)。
+
 一条命令出包：
 
 ```powershell

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/Crequency/Bosun/security/advisories/new
+    about: Report vulnerabilities privately; please do not open a public issue.
+  - name: Documentation
+    url: https://github.com/Crequency/Bosun/tree/main/docs
+    about: ADRs and development notes.

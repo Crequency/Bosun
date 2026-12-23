@@ -2,6 +2,23 @@
 
 给继任者的操作手册：怎么构建、怎么验证、哪些坑已经踩过、并行开发时谁改哪些文件。
 
+### 导航、预览与异常退出回归
+
+- `Ctrl+Alt+T` 复制文件夹页签，`Ctrl+Alt+P` 切换固定，`Ctrl+Shift+T` 恢复最近关闭的文件夹页签。固定状态随会话保存，关闭记录仅在当前工作区内保留 20 条。返回父目录应选中刚离开的子目录并滚到可见位置；选择历史按窗格缓存最近 32 个目录，每个最多 128 项。
+- F2 默认选中文件主名，文件夹选中全名。Tab / Shift+Tab 提交后切换相邻项目；Ctrl+A 可编辑扩展名。拖入文件时，在允许放置的子目录上停留 900 ms 会进入该目录。拖到边缘自动滚动时检查目标是否仍匹配。
+- 多选超过 200 项时，右侧预览的总数与抽样数量分开显示；包内多选只读索引，`webProbe.allowedRootsFromUi` 应为空。图片放大后可按住拖动，双击复位。测试中央预览的 `viewerStartup.pageContent` 和右侧的 `webProbe.previewPainted` 时需等宿主完成绘制。
+- 验证传输中断要另加 `--session-dir D:\Temp\Bosun-Test\_tmp\recovery-session`，单独使用 `--path` 时没有会话目录。向同一目标提交一个冲突文件和一个新文件，`collision:"ask"`，在弹窗出现后强制结束该测试进程。以相同参数重启，从任务中心点「仅补复制缺失文件」，检查两个源文件和目标冲突文件均保留、新文件内容一致。核对后点「移除记录」。
+- `interrupted-transfers` 记录执行中的复制和移动，包含路径、文件身份和时间戳。只对不超过 4096 个顶层源的任务记录可校验的普通文件。已存在的目标（包括可能不完整的文件）一律跳过。恢复按文件重新复制，不续写字节，不自动删除移动源，也不重放目录、删除、覆盖或撤销。
+- 明文回收测试将进程 `TEMP` 和 `TMP` 指到 `D:\Temp\Bosun-Test\_tmp`。在包内预览打开时强制结束测试实例，重启后检查带有效标记的 `bosun-member-*` 暂存目录被清理。其他实例仍持锁的目录必须保留。旧版匿名临时目录无所有权标记，不能批量清除。
+
+### 材质、冲突和归档回归
+
+- 用 `--path D:\Temp\Bosun-Test --debug-pipe bosun-dev` 隔离布局。切换外观前保存 `settings get` 的 `appearance.theme`、`appearance.mica`、`appearance.backdrop`，测试结束复原。`state.backdrop` 是实际生效值；窗口截图只能验证 GPUI 绘制的图层，DWM 材质需人眼确认。
+- 任务中心「同名：询问」用于复制、移动的顶层冲突。调试管道 `fileOp` 传 `collision:"ask"`，等待 UI 显示后用 `clickProbe` 操作，再调用 `fileOpWait`。提前阻塞等待会占住当前管道，无法发送选择。目录、重解析点和相同路径禁止直接覆盖。保留较新按每对文件的修改时间判断，时间相等时跳过。
+- 文件拖入压缩页需测 Windows 原生 `clickProbe.fileDrop` 的 `enter`、`drop`；从归档拖出则从条目图标发起 GPUI `clickProbe.drag`。两条路径均需核对源文件、目标文件内容及同名副本。包内添加遇重名时整棵新增目录一起编号；显式替换走独立命令。
+- 归档条目复用右侧预览窗格，空格开关，单击 PDF 封面进入窗格内阅读器。用 `webProbe` 核对 `selection` 与 `allowedRootsFromUi`：只授权当前解出的单个文件；切换选择、标签或收起预览后释放临时目录。命名方案存于数据目录 `archive-presets.json`，不写密码。
+- 修改可编辑的单卷加密包会在用户临时目录解出明文，重建 ZIP（Deflate、AES-256）或 7z（LZMA2、加密文件名），回读后备份并替换。预留解包、新包和备份空间。临时目录随任务退出清理；硬终止进程可能留下明文，不能承诺安全擦除。嵌套归档和分卷包保持只读。
+
 ## 1. 现状
 
 里程碑 M1–M11 已完成（目录枚举 / 图标 / 缩略图 / 多标签 / 多窗格 / 文件操作 / 剪贴板 /
@@ -111,7 +128,7 @@ Get-Content "$env:TEMP\o.log" -Encoding utf8
 | M12 | 原生 Shell 右键菜单（条目 + 空白背景）、多选（Ctrl/Shift/框选/Ctrl+A/Esc） | 屏幕抓图带出 BowPad/Git/Everything/PowerRename；合成输入实测 Ctrl+A=17 项、框选=10 项 |
 | M13 | 全盘索引与搜索（USN 优先 + 16 线程回退）、工具栏搜索框与结果浮层 | 6.1M 条目 12.5 s 建索引、query 164 ms；20 万条目 4–8 ms；`--search` CLI 有命中 |
 | M14 | 搜索命中直接定位：回车/点击结果跳目录并选中文件 | 实测搜索 note-05 → 回车 → 左窗格选中 index=19 的 note-05.txt |
-| M15 | IPreviewHandler 原生预览宿主（PDF/DOCX）+ 自动降级 | PDF 在面板内真实渲染（截图见 docs/images/ui-preview-pdf.png）；MP4 无处理器干净降级 |
+| M15 | IPreviewHandler 原生预览宿主（PDF/DOCX）+ 自动降级 | PDF 在面板内真实渲染（Qt 线截图已随重写移除）；MP4 无处理器干净降级 |
 
 ### 这一轮踩到、且容易复发的坑
 

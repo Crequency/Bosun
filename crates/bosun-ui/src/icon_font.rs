@@ -135,6 +135,13 @@ const CONTROLS: &[Control] = &[
     control!("terminal", "M2 2.5H14V13.5H2ZM4.5 5.5L7 8L4.5 10.5M8.5 10.5H11.5"),
     control!("pin", "M7 2L14 9L11.5 9.5L9 12L7 10L3 14M7 2L6.5 4.5L4 7L7 10"),
     control!("archive", "M2 2.5H14V5.5H2ZM3 5.5H13V13.5H3ZM6 8H10"),
+    control!("archive-zip", "M3 1.5H10L13.5 5V14.5H3ZM10 1.5V5H13.5M6 2H7M7 4H8M6 6H7M7 8H8M6 10H8V12H6Z"),
+    control!("extract", "M8 1.5V10M4.5 6.5L8 10L11.5 6.5M2 10V13.5H14V10"),
+    control!("compress", "M1.5 2H6V6.5M6 2L1.5 6.5M14.5 14H10V9.5M10 14L14.5 9.5"),
+    control!("file-add", "M7 14H2.5V1.5H9L13 5.5V7M9 1.5V5.5H13M9 11.5H15M12 8.5V14.5"),
+    control!("folder-add", "M7 13.5H1.5V3H6L8 5H14V7M1.5 7H9M9 11.5H15M12 8.5V14.5"),
+    control!("lock", "M3 7H13V14H3ZM5 7V5A3 3 0 0 1 11 5V7M8 10V11.5"),
+    control!("replace", "M2 5H14L11 2M14 11H2L5 14"),
     control!("star", "M8 1.75L10 5.8L14.5 6.5L11.25 9.7L12 14.15L8 12.05L4 14.15L4.75 9.7L1.5 6.5L6 5.8Z"),
     control!("edit", "M3 10.5L10.75 2.75L13.25 5.25L5.5 13H3ZM9.5 4L12 6.5"),
     control!("cloud", "M5 12.5H12A2.7 2.7 0 0 0 12.6 7.2A4 4 0 0 0 5 6.1A3.2 3.2 0 0 0 5 12.5Z"),
@@ -169,14 +176,18 @@ pub fn caption_glyph(slot: &str, maximized: bool) -> &'static str {
 }
 
 pub fn icon(name: &str, size: f32, color: Rgba) -> AnyElement {
-    icon_inner(name, size, color, false)
+    icon_inner(name, size, Some(color), false)
 }
 
 pub fn icon_filled(name: &str, size: f32, color: Rgba) -> AnyElement {
-    icon_inner(name, size, color, true)
+    icon_inner(name, size, Some(color), true)
 }
 
-fn icon_inner(name: &str, size: f32, color: Rgba, filled: bool) -> AnyElement {
+pub(crate) fn text_icon(name: &str, size: f32) -> AnyElement {
+    icon_inner(name, size, None, false)
+}
+
+fn icon_inner(name: &str, size: f32, color: Option<Rgba>, filled: bool) -> AnyElement {
     let Some(shape) = lookup(name, filled) else {
         return div().size(px(size)).flex_shrink_0().into_any_element();
     };
@@ -185,12 +196,13 @@ fn icon_inner(name: &str, size: f32, color: Rgba, filled: bool) -> AnyElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, cx| {
+            let color = color.map_or_else(|| window.text_style().color, Into::into);
             let _ = window.paint_svg(
                 bounds,
                 shape.key.into(),
                 Some(shape.data.as_bytes()),
                 Default::default(),
-                color.into(),
+                color,
                 cx,
             );
         },

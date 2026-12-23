@@ -12,21 +12,25 @@ use serde_json::json;
 
 use bosun_core::settings::{
     BACKGROUND_MENU_PINS, DRIVE_MENU_PINS, ITEM_MENU_PINS, THIS_PC_MENU_PINS,
+    GLOW_PRIMARY, GLOW_SECONDARY, parse_rgb,
     MICA_MENU_FOCUS, MICA_MENU_SHADOW, SettingDef, SettingKind, SettingPage, Settings, definitions_of, is_backdrop_parameter,
 };
 
 use crate::backdrop::Backdrop;
+use crate::theme::MaterialSurface;
+use gpui::prelude::FluentBuilder;
 use crate::file_panel::address_bar::Editor;
 use crate::root::RootView;
 use crate::{icon_font, theme};
 
 const COLUMN_WIDTH: f32 = 194.0;
-const PAGES: [SettingPage; 6] = [
+const PAGES: [SettingPage; 7] = [
     SettingPage::Appearance,
     SettingPage::View,
     SettingPage::Sidebar,
     SettingPage::Files,
     SettingPage::Search,
+    SettingPage::Updates,
     SettingPage::Advanced,
 ];
 
@@ -52,7 +56,7 @@ impl Section {
 
     fn hint(self) -> &'static str {
         match self {
-            Self::Backdrop => "云母、亚克力的强度与面板不透明度",
+            Self::Backdrop => "窗口背景、浮窗材质与面板不透明度",
             Self::Layout => "当前窗格、缩放和按文件夹记忆",
             Self::Wheel => "单格位移、自适应速度和动画时长",
             Self::Scrollbar => "静置透明度和淡出延迟",
@@ -62,7 +66,8 @@ impl Section {
 
     fn for_key(key: &str) -> Option<Self> {
         match key {
-            "appearance.mica" | "appearance.backdrop" | MICA_MENU_FOCUS | MICA_MENU_SHADOW => Some(Self::Backdrop),
+            "appearance.mica" | "appearance.backdrop" | MICA_MENU_FOCUS | MICA_MENU_SHADOW
+                | GLOW_PRIMARY | GLOW_SECONDARY => Some(Self::Backdrop),
             key if is_backdrop_parameter(key) => Some(Self::Backdrop),
             "view.mode" | "view.zoomLevel" | "view.thisPcMode" | "view.rememberZoomPerFolder" => Some(Self::Layout),
             "scroll.wheelStep" | "scroll.adaptive" | "scroll.speedLow" | "scroll.speedHigh"
@@ -79,6 +84,7 @@ pub struct SettingsWindow {
     main: WeakEntity<RootView>,
     caption_dark: Option<bool>,
     applied_backdrop: Option<(Backdrop, Backdrop)>,
+    glow_inactive: crate::motion::Reveal,
     /// 当前分类。
     page: SettingPage,
     section: Option<Section>,
@@ -88,7 +94,7 @@ pub struct SettingsWindow {
     open_dropdown: Option<&'static str>,
     dropdown_window: Option<AnyWindowHandle>,
     dropdown_generation: u64,
-    number_edit: Option<(&'static str, Entity<Editor>)>,
+    value_edit: Option<(&'static str, Entity<Editor>)>,
     slider_drag: Option<(&'static SettingDef, Bounds<Pixels>)>,
     backdrop_edit_dark: Option<bool>,
 }
@@ -100,8 +106,11 @@ impl SettingsWindow {
 
     pub fn new(main: WeakEntity<RootView>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.observe_window_activation(window, |settings: &mut Self, window, cx| {
+            if matches!(settings.applied_backdrop, Some((_, Backdrop::Glow))) {
+                cx.notify();
+            }
             if !window.is_window_active() {
-                settings.finish_number_edit(true, window, cx);
+                settings.finish_value_edit(true, window, cx);
                 settings.slider_drag = None;
             }
         }).detach();
@@ -109,13 +118,14 @@ impl SettingsWindow {
             main,
             caption_dark: None,
             applied_backdrop: None,
+            glow_inactive: Default::default(),
             page: SettingPage::Appearance,
             section: None,
             focus: cx.focus_handle(),
             open_dropdown: None,
             dropdown_window: None,
             dropdown_generation: 0,
-            number_edit: None,
+            value_edit: None,
             slider_drag: None,
             backdrop_edit_dark: None,
         }
@@ -140,7 +150,7 @@ impl SettingsWindow {
     fn show_section(&mut self, section: Option<Section>) {
         self.section = section;
         self.open_dropdown = None;
-        self.number_edit = None;
+        self.value_edit = None;
         self.slider_drag = None;
     }
 
@@ -158,13 +168,18 @@ impl SettingsWindow {
         cx.notify();
     }
 
-    fn finish_number_edit(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((key, editor)) = self.number_edit.take() else { return };
+    fn finish_value_edit(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((key, editor)) = self.value_edit.take() else { return };
         if commit {
-            let value = editor.read(cx).committed_search_text()
-                .and_then(|text| text.trim().parse::<i64>().ok());
+            let value = editor.read(cx).committed_search_text().and_then(|text| {
+                if matches!(key, GLOW_PRIMARY | GLOW_SECONDARY) {
+                    parse_rgb(text).map(|_| json!(text))
+                } else {
+                    text.trim().parse::<i64>().ok().map(|v| json!(v))
+                }
+            });
             if let Some(value) = value {
-                self.set_setting(key, json!(value), cx);
+                self.set_setting(key, value, cx);
             }
         }
         window.focus(&self.focus, cx);
@@ -220,6 +235,7 @@ impl SettingsWindow {
             }
         }
         self.open_dropdown = Some(def.key);
+        let owner_hwnd = bosun_win::host_window::hwnd_of(window);
         let owner = cx.entity();
         let generation = self.dropdown_generation;
         let main = self.main.clone();
@@ -241,6 +257,7 @@ impl SettingsWindow {
                     cx.observe(&root, |_, _, cx| cx.notify()).detach();
                 }
                 ChoicePopup {
+                    owner_hwnd,
                     owner: owner.downgrade(),
                     main,
                     generation,
@@ -463,7 +480,7 @@ fn material_number(
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, cx.listener(move |root, event: &gpui::MouseDownEvent, window, cx| {
             let bounds = measured.get();
-            root.finish_number_edit(true, window, cx);
+            root.finish_value_edit(true, window, cx);
             root.slider_drag = Some((def, bounds));
             root.set_slider(def, bounds, event.position.x, cx);
         }))
@@ -475,35 +492,7 @@ fn material_number(
         )
         .child(canvas(move |area, _, _| bounds.set(area), |_, (), _, _| {}).absolute().inset_0());
 
-    let field = div()
-        .id(SharedString::from(format!("material-input-{}", def.key)))
-        .w(px(51.)).h(px(30.)).px(px(6.))
-        .flex().items_center()
-        .rounded(px(4.)).border_1()
-        .border_color(if editor.is_some() { theme::accent() } else { theme::settings_card_border() })
-        .bg(theme::settings_item(strength))
-        .text_size(px(12.))
-        .text_color(theme::settings_value());
-    let field = if let Some(editor) = editor {
-        field.on_mouse_down_out(cx.listener(|root, _, window, cx| {
-            root.finish_number_edit(true, window, cx);
-        })).child(editor)
-    } else {
-        let value = value as i64;
-        field.cursor(gpui::CursorStyle::IBeam)
-            .on_click(cx.listener(move |root, _, window, cx| {
-                let focus = cx.focus_handle();
-                let editor = cx.new(|_| {
-                    let mut editor = Editor::text_field(focus.clone());
-                    editor.set_search_text(&value.to_string());
-                    let _ = editor.search_key("a", gpui::Modifiers { control: true, ..Default::default() }, None);
-                    editor
-                });
-                root.number_edit = Some((def.key, editor));
-                window.focus(&focus, cx);
-                cx.notify();
-            })).child(value.to_string())
-    };
+    let field = material_field(def, (value as i64).to_string(), editor, strength, cx);
     div().flex().items_center().gap_3()
         .child(track)
         .child(field)
@@ -511,8 +500,77 @@ fn material_number(
         .into_any_element()
 }
 
+fn material_field(
+    def: &'static SettingDef, value: String, editor: Option<Entity<Editor>>,
+    strength: f32, cx: &mut Context<SettingsWindow>,
+) -> AnyElement {
+    let color = matches!(def.kind, SettingKind::Color { .. });
+    let invalid = color && editor.as_ref().is_some_and(|e| {
+        e.read(cx).committed_search_text().is_some_and(|text| parse_rgb(text).is_none())
+    });
+    let field = div()
+        .id(SharedString::from(format!("material-input-{}", def.key)))
+        .w(px(if color { 92. } else { 51. })).h(px(30.)).px(px(6.))
+        .flex().items_center()
+        .rounded(px(4.)).border_1()
+        .border_color(if invalid { theme::settings_risk() } else if editor.is_some() { theme::accent() } else { theme::settings_card_border() })
+        .bg(theme::settings_item(strength))
+        .text_size(px(12.))
+        .text_color(theme::settings_value());
+    let field = if let Some(editor) = editor {
+        field.on_mouse_down_out(cx.listener(|root, _, window, cx| {
+            root.finish_value_edit(true, window, cx);
+        })).child(editor)
+    } else {
+        let initial = value.clone();
+        field.cursor(gpui::CursorStyle::IBeam)
+            .on_click(cx.listener(move |root, _, window, cx| {
+                let focus = cx.focus_handle();
+                let editor = cx.new(|_| {
+                    let mut editor = Editor::text_field(focus.clone());
+                    editor.set_search_text(&initial);
+                    let _ = editor.search_key("a", gpui::Modifiers { control: true, ..Default::default() }, None);
+                    editor
+                });
+                root.value_edit = Some((def.key, editor));
+                window.focus(&focus, cx);
+                cx.notify();
+            })).child(value)
+    };
+    field.into_any_element()
+}
+
+fn glow_color(
+    def: &'static SettingDef, value: String, default: &'static str,
+    editor: Option<Entity<Editor>>, strength: f32, cx: &mut Context<SettingsWindow>,
+) -> AnyElement {
+    let current = parse_rgb(&value).unwrap_or_default();
+    let swatches = [0x52b9ff, 0x416cf5, 0x9762ed, 0xe66ba3, 0xf6a34b, 0x40c5a2, 0x8996a9];
+    div().flex().items_center().gap_2()
+        .child(div().flex().items_center().gap_1().children(swatches.into_iter().map(|color| {
+            div().id(SharedString::from(format!("{}-{color}", def.key)))
+                .size(px(21.)).rounded_full().border_1().p(px(2.))
+                .border_color(if color == current { theme::text_primary() } else { gpui::rgba(0) })
+                .hover(|s| s.border_color(theme::accent())).cursor_pointer()
+                .child(div().size_full().rounded_full().bg(gpui::rgb(color)))
+                .on_click(cx.listener(move |root, _, _, cx| {
+                    root.set_setting(def.key, json!(format!("#{color:06X}")), cx);
+                }))
+        })))
+        .child(div().w(px(1.)).h(px(18.)).bg(theme::divider()))
+        .child(div().size(px(18.)).rounded(px(4.)).bg(gpui::rgb(current))
+            .border_1().border_color(theme::settings_panel_border()))
+        .child(material_field(def, value, editor, strength, cx))
+        .child(div().id(SharedString::from(format!("reset-{}", def.key)))
+            .text_size(px(12.)).text_color(theme::accent()).cursor_pointer()
+            .hover(|s| s.text_color(theme::accent_hover())).child("恢复默认")
+            .on_click(cx.listener(move |root, _, _, cx| root.set_setting(def.key, json!(default), cx))))
+        .into_any_element()
+}
+
 /// 独立的弹出窗口让 DWM 为菜单自身合成材质。
 struct ChoicePopup {
+    owner_hwnd: Option<isize>,
     owner: WeakEntity<SettingsWindow>,
     main: WeakEntity<RootView>,
     generation: u64,
@@ -547,23 +605,26 @@ impl Render for ChoicePopup {
         if !self.backdrop.is_some_and(|(old, _, old_dark)| old == source && old_dark == dark) {
             if let Some(hwnd) = bosun_win::host_window::hwnd_of(window) {
                 bosun_win::mica::set_dark(hwnd, dark);
-                self.backdrop = Some((source, source.apply(window, hwnd), dark));
+                self.backdrop = Some((source, source.apply_popup(window, hwnd), dark));
             }
         }
         let actual = self.backdrop.map_or(Backdrop::Solid, |(_, actual, _)| actual);
-        let background = root.as_ref().map_or_else(theme::settings_card, |root| {
-            theme::popup_background(actual, root.read(cx).settings())
-        });
         if window.focused(cx).is_none() {
             window.focus(&self.focus, cx);
         }
         let SettingKind::Choice { options, labels } = self.def.kind else { unreachable!() };
         div().id("settings-choice-popup")
             .size_full().flex().flex_col().p(px(4.))
-            .rounded(px(7.)).border_1().border_color(theme::settings_panel_border())
+            .rounded(px(9.))
+            .when(actual != Backdrop::Glow, |menu| menu.border_1().border_color(theme::settings_panel_border()))
             .font_family("Segoe UI")
             .track_focus(&self.focus)
-            .bg(background)
+            .when_some(root.as_ref(), |menu, root| {
+                let settings = root.read(cx).settings();
+                menu.material_slice(actual, theme::popup_background(actual, settings), 9., settings,
+                    self.owner_hwnd.zip(bosun_win::host_window::hwnd_of(window))
+                        .and_then(|(owner,popup)|bosun_win::host_window::popup_horizontal_span(owner,popup)))
+            })
             .on_key_down(cx.listener(move |menu, event: &KeyDownEvent, window, cx| {
                 match event.keystroke.key.as_str() {
                     "escape" => menu.dismiss(None, window, cx),
@@ -638,6 +699,18 @@ fn combo(
         .into_any_element()
 }
 
+fn settings_card_surface(strength: f32) -> gpui::Div {
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(14.0))
+        .py(px(10.0))
+        .rounded(px(8.0))
+        .bg(theme::settings_item(strength))
+        .border_1()
+        .border_color(theme::settings_card_border())
+}
+
 /// 一项一张卡片：标题、说明与右侧控件。
 fn setting_card(
     def: &'static SettingDef,
@@ -665,6 +738,7 @@ fn setting_card(
     );
 
     let control = match def.kind {
+        SettingKind::Color { default } => glow_color(def, text_of(settings, def.key), default, editor, strength, cx),
         SettingKind::Bool => {
             let checked = bool_of(settings, def.key);
             // 风险提示只在这一项**关掉**时出现：它是"后果不可逆"的唯一提示位。
@@ -719,21 +793,14 @@ fn setting_card(
         }
     };
 
-    div()
+    settings_card_surface(strength)
         .id(SharedString::from(format!("settings-card-{}", def.key)))
-        .w_full()
-        .flex_shrink_0()
         .flex()
         .flex_row()
         .items_center()
         .gap_3()
-        .px(px(14.0))
-        .py(px(10.0))
-        .rounded(px(8.0))
-        .bg(theme::settings_item(strength))
-        .border_1()
-        .border_color(theme::settings_card_border())
-        .child(titles)
+        .when(matches!(def.kind, SettingKind::Color { .. }), |card| card.flex_wrap())
+        .child(titles.when(matches!(def.kind, SettingKind::Color { .. }), |titles| titles.min_w(px(195.))))
         .child(div().flex_shrink_0().child(control))
         .into_any_element()
 }
@@ -793,6 +860,7 @@ fn page_column(current: SettingPage, material: bool, cx: &mut Context<SettingsWi
             SettingPage::Sidebar => "panel-right",
             SettingPage::Files => "folder",
             SettingPage::Search => "search",
+            SettingPage::Updates => "refresh",
             SettingPage::Advanced => "settings",
         };
         row = row.child(icon_font::icon(
@@ -868,14 +936,14 @@ fn footer_button(id: &'static str, label: &'static str, strength: f32) -> gpui::
         })
         .text_size(px(12.0))
         .text_color(if primary {
-            theme::sidebar_background(false)
+            theme::on_accent()
         } else {
             theme::text_primary()
         })
         .cursor_pointer()
         .hover(move |style| {
             style.bg(if primary {
-                gpui::rgb(0x88dbff)
+                theme::accent_hover()
             } else {
                 theme::row_hover_background()
             })
@@ -891,12 +959,19 @@ impl Render for SettingsWindow {
         }).unwrap_or_default();
         let dark = theme::is_dark();
         if let Some(hwnd) = bosun_win::host_window::hwnd_of(window) {
-            if self.caption_dark != Some(dark) {
+            let theme_changed = self.caption_dark != Some(dark);
+            let backdrop_changed = self.applied_backdrop.map(|(source, _)| source) != Some(backdrop);
+            if theme_changed {
                 bosun_win::mica::set_dark(hwnd, dark);
                 self.caption_dark = Some(dark);
             }
-            if self.applied_backdrop.map(|(source, _)| source) != Some(backdrop) {
+            if backdrop_changed {
                 self.applied_backdrop = Some((backdrop, backdrop.apply_frosted(window, hwnd)));
+            }
+            if theme_changed || backdrop_changed {
+                let opaque = matches!(self.applied_backdrop, Some((_, Backdrop::Solid | Backdrop::Glow)))
+                    || self.applied_backdrop.is_some_and(|(_, actual)| actual.in_process());
+                bosun_win::mica::apply_native_caption(hwnd, opaque);
             }
         }
         let actual = self.applied_backdrop.map_or(Backdrop::Solid, |(_, actual)| actual);
@@ -913,32 +988,45 @@ impl Render for SettingsWindow {
         let focus = self.focus.clone();
         let editing_theme = self.backdrop_edit_dark;
         let profile = settings.backdrop_profile(editing_theme.unwrap_or(dark));
-        if self.number_edit.as_ref().is_some_and(|(key, _)| !profile.contains(key)) {
-            self.finish_number_edit(false, window, cx);
+        let glow = Backdrop::requested(&settings) == Backdrop::Glow || backdrop == Backdrop::Glow;
+        if self.value_edit.as_ref().is_some_and(|(key, _)| {
+            if glow { !matches!(*key, GLOW_PRIMARY | GLOW_SECONDARY) } else { !profile.contains(key) }
+        }) {
+            self.finish_value_edit(false, window, cx);
         }
         if self.slider_drag.is_some_and(|(def, _)| !profile.contains(def.key)) {
             self.slider_drag = None;
         }
 
+        let show_shadow = matches!(backdrop, Backdrop::Mica | Backdrop::Acrylic)
+            && matches!(settings.text_value(MICA_MENU_FOCUS).as_str(), "window" | "opposite");
         let mut rows: Vec<AnyElement> = definitions_of(page)
             .filter(|def| def.applied && Section::for_key(def.key) == section)
             .filter(|def| profile.contains(def.key) || !is_backdrop_parameter(def.key))
             .filter(|def| match def.key {
-                MICA_MENU_FOCUS => Backdrop::requested(&settings) == Backdrop::Mica,
-                MICA_MENU_SHADOW => Backdrop::requested(&settings) == Backdrop::Mica
-                    && settings.text_value(MICA_MENU_FOCUS) == "window",
+                MICA_MENU_SHADOW => show_shadow,
+                GLOW_PRIMARY | GLOW_SECONDARY => glow,
+                key if is_backdrop_parameter(key) => !glow,
                 _ => true,
             })
             .map(|def| {
-                let editor = self.number_edit.as_ref()
+                let editor = self.value_edit.as_ref()
                     .filter(|(key, _)| *key == def.key)
                     .map(|(_, editor)| editor.clone());
                 setting_card(def, &settings, open_dropdown, strength, editor, cx)
             })
             .collect();
-        if section == Some(Section::Backdrop) {
+        if page == SettingPage::Updates {
+            if let Some(main) = self.main.upgrade() {
+                rows.insert(0, settings_card_surface(strength)
+                    .id("settings-card-update-status")
+                    .child(crate::window_page::update_card(main.read(cx), self.main.clone(), crate::window_page::UpdateSurface::Settings))
+                    .into_any_element());
+            }
+        }
+        if section == Some(Section::Backdrop) && !glow {
             let current = if dark { "当前（深色）" } else { "当前（浅色）" };
-            rows.insert(2, div()
+            rows.insert(if show_shadow { 4 } else { 3 }, div()
                 .id("backdrop-parameter-theme")
                 .flex().items_center().justify_between().flex_wrap().gap_2()
                 .p(px(14.)).rounded(px(8.)).border_1().border_color(theme::settings_card_border())
@@ -955,7 +1043,7 @@ impl Render for SettingsWindow {
                                 .bg(if editing_theme == choice { theme::settings_page_active() } else { gpui::rgba(0) })
                                 .hover(|style| style.bg(theme::row_hover_background()))
                                 .on_click(cx.listener(move |root, _, window, cx| {
-                                    root.finish_number_edit(true, window, cx);
+                                    root.finish_value_edit(true, window, cx);
                                     root.backdrop_edit_dark = choice;
                                     root.slider_drag = None;
                                     cx.notify();
@@ -1086,17 +1174,20 @@ impl Render for SettingsWindow {
                 .size_full()
                 .bg(theme::frost_settings_background(actual, &settings))
         });
-        div()
+        let base_bg = if frost_tint.is_some() {
+            gpui::rgba(0)
+        } else {
+            theme::settings_background(actual, &settings)
+        };
+        let panel = div()
             .id("settings-window")
             .size_full()
             .relative()
             .flex()
             .font_family("Segoe UI")
-            .bg(if frost_tint.is_some() {
-                gpui::rgba(0)
-            } else {
-                theme::settings_background(actual, &settings)
-            })
+            .window_material(actual, base_bg, &settings, &mut self.glow_inactive, window, cx)
+            .children(frost_layer)
+            .children(frost_tint)
             .track_focus(&focus)
             .on_mouse_move(cx.listener(|root, event: &gpui::MouseMoveEvent, _, cx| {
                 if event.pressed_button == Some(MouseButton::Left) {
@@ -1111,12 +1202,12 @@ impl Render for SettingsWindow {
                 root.slider_drag = None;
             }))
             .on_key_down(cx.listener(|settings, event: &KeyDownEvent, window, cx| {
-                if let Some((_, editor)) = settings.number_edit.clone() {
+                if let Some((_, editor)) = settings.value_edit.clone() {
                     match event.keystroke.key.as_str() {
                         "enter" | "tab" if !editor.read(cx).has_composition() => {
-                            settings.finish_number_edit(true, window, cx);
+                            settings.finish_value_edit(true, window, cx);
                         }
-                        "escape" => settings.finish_number_edit(false, window, cx),
+                        "escape" => settings.finish_value_edit(false, window, cx),
                         key => {
                             let handled = editor.update(cx, |editor, cx| {
                                 let handled = editor.search_key(key, event.keystroke.modifiers, None).unwrap_or(false);
@@ -1126,6 +1217,7 @@ impl Render for SettingsWindow {
                                 handled
                             });
                             if !handled { return; }
+                            cx.notify();
                         }
                     }
                     cx.stop_propagation();
@@ -1153,9 +1245,10 @@ impl Render for SettingsWindow {
                 }
                 cx.stop_propagation();
             }))
-            .children(frost_layer)
-            .children(frost_tint)
             .child(page_column(category, material, cx))
-            .child(content)
+            .child(content);
+        crate::motion::enter(
+            panel, "settings-window-reveal", crate::motion::Pace::from_settings(&settings), 160., 0.76,
+        )
     }
 }

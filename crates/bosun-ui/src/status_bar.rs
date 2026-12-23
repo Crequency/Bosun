@@ -36,17 +36,17 @@ pub enum ToastKind {
 impl ToastKind {
     pub fn color(self) -> Rgba {
         match self {
-            ToastKind::Success => gpui::rgb(0x6fcf97),
-            ToastKind::Error => gpui::rgb(0xe06c75),
+            ToastKind::Success => gpui::rgb(if theme::is_dark() { 0x6fcf97 } else { 0x236641 }),
+            ToastKind::Error => gpui::rgb(if theme::is_dark() { 0xe06c75 } else { 0xaa291f }),
         }
     }
 
-    /// toast 底色：把语气色压到很暗的一档，做成不透明的药丸。
+    /// toast 底色：配合深浅主题的语气色，做成不透明的药丸。
     /// 不能直接用半透明语气色：toast 浮在 Mica 半透明面板上，0.09 alpha 会看不清边界。
     fn background(self) -> Rgba {
         match self {
-            ToastKind::Success => gpui::rgb(0x1f2b22),
-            ToastKind::Error => gpui::rgb(0x2b1f20),
+            ToastKind::Success => gpui::rgb(if theme::is_dark() { 0x1f2b22 } else { 0xe3f2e8 }),
+            ToastKind::Error => gpui::rgb(if theme::is_dark() { 0x2b1f20 } else { 0xfbeae9 }),
         }
     }
 
@@ -163,7 +163,13 @@ pub struct ShellStatus {
     pub path_chars: usize,
 }
 
-pub fn render(mica: bool, shell: &ShellStatus, order: [usize; 3], cx: &mut Context<RootView>) -> AnyElement {
+pub fn render(
+    mica: bool,
+    shell: &ShellStatus,
+    hash_part: Option<AnyElement>,
+    order: [usize; 3],
+    cx: &mut Context<RootView>,
+) -> AnyElement {
     let mut bar = div()
         .id("status-bar")
         .h(theme::status_bar_height())
@@ -177,6 +183,8 @@ pub fn render(mica: bool, shell: &ShellStatus, order: [usize; 3], cx: &mut Conte
         .bg(theme::status_bar_background(mica))
         .text_size(px(12.))
         .text_color(theme::text_secondary());
+    let mut hash_part = hash_part;
+    let mut first_part = true;
     for index in order {
         let item = div().id(("status-item", index)).h_full().flex().items_center().whitespace_nowrap();
         let (item, label) = match index {
@@ -199,6 +207,17 @@ pub fn render(mica: bool, shell: &ShellStatus, order: [usize; 3], cx: &mut Conte
             _ => continue,
         };
         bar = bar.child(draggable_tab(item, TabStrip::Status, index, label, cx));
+        // 哈希 part 放在第一个状态项（路径）之后，让它离右边缘有余量：
+        // 锚定面板是 500 DIP 宽的，贴在最后一个 part 上会在右边缘溢出、无法居中。
+        if first_part {
+            first_part = false;
+            bar = bar.children(hash_part.take());
+        }
     }
-    bar.into_any_element()
+    let (count,percent,paused)=crate::tasks::aggregate();
+    let label=if count==0 {"任务中心".into()} else if paused {format!("已暂停 · {count} 项")}
+        else if percent==0 {format!("任务中心 · {count} 项")} else {format!("任务中心 · {count} 项 · {percent}%")};
+    bar.children(hash_part).child(div().id("status-tasks").cursor_pointer().flex_shrink_0()
+        .px(px(6.)).hover(|s|s.bg(theme::row_hover_background())).child(label)
+        .on_click(cx.listener(|root,_,_,cx|root.set_bottom_tab(1,cx)))).into_any_element()
 }

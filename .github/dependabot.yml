@@ -1,0 +1,16 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    ignore:
+      # GPUI is pinned to =0.3.0 on purpose (ADR 0014); upgrades are a dedicated task.
+      - dependency-name: "gpui"
+      - dependency-name: "gpui_platform"
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5

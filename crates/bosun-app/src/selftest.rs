@@ -103,6 +103,16 @@ pub fn run(args: &AppArgs, data_dir: &str) -> ExitCode {
 
 fn collect(data_dir: &str, skip_clipboard_test: bool) -> Vec<Check> {
     let mut checks = Vec::new();
+    let update_config = bosun_update::validate_configuration();
+    checks.push(check(
+        "update: 内嵌更新源与信任根",
+        update_config.is_ok(),
+        match update_config {
+            Err(error) => error,
+            Ok(()) if bosun_update::configured() => "HTTPS 地址与根签名验证通过".into(),
+            Ok(()) => "未配置线上更新源".into(),
+        },
+    ));
 
     // 1. Location：fs 解析会规范化路径，并保留 scheme。
     match Location::parse("fs:D:/Temp//x/./y/../z/") {
@@ -217,8 +227,8 @@ fn collect(data_dir: &str, skip_clipboard_test: bool) -> Vec<Check> {
         "protocol: M0/M1 命令解析",
         matches!(ping, Ok(Request::Ping))
             && matches!(&resize, Ok(Request::Resize { width, height }) if *width == 1400.0 && *height == 900.0)
-            && matches!(&shot, Ok(Request::Shot { path, alpha: false, settings_window: false, file_menu: false, menu_material: false }) if path.ends_with("Bosun-Test/x.png"))
-            && matches!(&shot_alpha, Ok(Request::Shot { path, alpha: true, settings_window: true, file_menu: false, menu_material: false }) if path.ends_with("Bosun-Test/x.png"))
+            && matches!(&shot, Ok(Request::Shot { path, alpha: false, settings_window: false, dropdown: false, file_menu: false, menu_material: false, env_confirm: false, hash_panel: false }) if path.ends_with("Bosun-Test/x.png"))
+            && matches!(&shot_alpha, Ok(Request::Shot { path, alpha: true, settings_window: true, dropdown: false, file_menu: false, menu_material: false, env_confirm: false, hash_panel: false }) if path.ends_with("Bosun-Test/x.png"))
             && matches!(decode_request(r#"{"cmd":"shot","path":"D:/Temp/Bosun-Test/mica.png","menuMaterial":true}"#), Ok(Request::Shot { menu_material: true, .. }))
             && matches!(&navigate, Ok(Request::Navigate { target }) if target == "fs:D:/Temp/Bosun-Test/big10w")
             && matches!(&select, Ok(Request::Select { index }) if *index == 0)

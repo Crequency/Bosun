@@ -1,8 +1,7 @@
 name: ci
 
-# CI 只在 main 上跑：push 即执行（单测 -> release 打包 -> 自检）。
-# 发行产物以固定名字的 artifact 上传，tag 触发的 release.yml 会直接复用它们。
 on:
+  pull_request:
   push:
     branches: [main]
 
@@ -10,37 +9,55 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-main
-  cancel-in-progress: false
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
+    name: Windows build and tests
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Prepare Windows SDK
+        shell: pwsh
+        run: .\scripts\ci-env.ps1 -SkipInstaller
 
-      - uses: Swatinem/rust-cache@v2
+      - name: Unit tests
+        shell: pwsh
+        run: |
+          . .\scripts\msvc-env.ps1
+          cargo test --workspace --locked -j 4 -- --test-threads=4
 
-      - name: Prepare runner env (fxc, Inno Setup)
+      - name: Debug build and app self-test
+        shell: pwsh
+        run: .\scripts\rust-build.ps1 -SelfTest
+
+      - name: Prepare installer toolchain
+        if: github.event_name == 'push'
         shell: pwsh
         run: .\scripts\ci-env.ps1
 
-      - name: Unit tests
-        run: cargo test --workspace --locked -j 4 -- --test-threads=4
-
-      - name: Package (release build + self-test + zip + installer)
+      - name: Package and verify release artifacts
+        if: github.event_name == 'push'
         shell: pwsh
-        run: .\scripts\package.ps1
+        run: |
+          .\scripts\package.ps1
+          .\scripts\verify-release.ps1 -SmokeInstall
 
-      - name: Upload release artifacts (reused by release.yml)
-        uses: actions/upload-artifact@v4
+      - name: Upload release artifacts
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bosun-release
           path: |
             dist/Bosun-*-win64-portable.zip
             dist/Bosun-*-win64-setup.exe
+            dist/Bosun-*-win64-SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30

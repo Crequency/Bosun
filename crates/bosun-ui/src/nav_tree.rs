@@ -30,6 +30,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{channel, Receiver};
 
+use bosun_compare::Mode;
 use bosun_core::Location;
 use bosun_win::drives::DriveInfo;
 use bosun_win::places::Place;
@@ -583,8 +584,42 @@ fn last_segment(path: &str) -> Option<String> {
 
 // ---- 渲染 ----
 
+const TREE_MOTION_LIMIT: usize = 5;
+
+pub(crate) struct BranchMotion {
+    path: String,
+    started: std::time::Instant,
+    closing: bool,
+    waiting_for_children: bool,
+    departing: Vec<NavRow>,
+}
+
+impl BranchMotion {
+    pub(crate) fn new(tree: &NavTree, path: &str) -> Self {
+        let path = key_of(path);
+        let closing = tree.is_expanded(&path);
+        let departing = if closing {
+            let rows = tree.rows(RowsMode::Tree);
+            branch_rows(&rows, &path).map_or_else(Vec::new, |(_, range)| {
+                rows[range].iter().take(TREE_MOTION_LIMIT).cloned().collect()
+            })
+        } else {
+            Vec::new()
+        };
+        let waiting_for_children = !closing && !tree.children.contains_key(&path);
+        Self { path, started: std::time::Instant::now(), closing, waiting_for_children, departing }
+    }
+}
+
+fn branch_rows(rows: &[NavRow], path: &str) -> Option<(usize, std::ops::Range<usize>)> {
+    let parent = rows.iter().position(|row| !row.path.is_empty() && key_of(&row.path) == path)?;
+    let start = parent + 1;
+    let end = start + rows[start..].iter().take_while(|row| row.depth > rows[parent].depth).count();
+    Some((parent, start..end))
+}
+
 /// 目录树视图：一条 uniform_list，行数与 rows(Tree) 同源。
-pub fn render_tree(root: &mut RootView, scale: f32, cx: &mut Context<RootView>) -> AnyElement {
+pub fn render_tree(root: &mut RootView, window: &gpui::Window, cx: &mut Context<RootView>) -> AnyElement {
     let mut toolbar = div().h(px(32.)).flex_shrink_0().flex().items_center().gap_1().px(px(6.));
     for (pin, enabled, icon, label) in [
         (false, root.left.link_tree, "link", "跟随活动目录"),
@@ -598,18 +633,222 @@ pub fn render_tree(root: &mut RootView, scale: f32, cx: &mut Context<RootView>) 
             .on_click(cx.listener(move |root, _, _, cx| root.toggle_tree_option(pin, cx)));
         toolbar = toolbar.child(if enabled { button.bg(theme::shell_active_background()) } else { button });
     }
-    let body = render_rows(root, cx, RowsMode::Tree, scale);
+    let body = render_rows(root, cx, RowsMode::Tree, window.scale_factor(), Some(window));
     div().flex().flex_col().flex_1().min_h(px(0.)).overflow_hidden().child(toolbar).child(body).into_any_element()
 }
 
 /// 快速访问视图。
 pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
-    render_rows(root, cx, RowsMode::QuickAccess, 1.)
+    let body = render_rows(root, cx, RowsMode::QuickAccess, 1., None);
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.))
+        .child(body)
+        .child(environment_footer(root, cx))
+        .into_any_element()
 }
 
-fn render_rows(root: &mut RootView, cx: &mut Context<RootView>, mode: RowsMode, scale: f32) -> AnyElement {
+/// 快速访问列表底部的固定 expander：默认展开的用户/系统环境变量入口。
+fn environment_footer(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
+    let expanded = root.left.env_expanded;
+    let header = div()
+        .id("left-tools-toggle")
+        .h(px(28.))
+        .flex_shrink_0()
+        .px(px(6.))
+        .flex()
+        .items_center()
+        .gap_1()
+        .rounded(px(5.))
+        .text_size(px(11.5))
+        .text_color(theme::text_secondary())
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::row_hover_background()))
+        .on_click(cx.listener(|root, _, _, cx| {
+            root.left.env_expanded = !root.left.env_expanded;
+            cx.notify();
+        }))
+        .child(icon_font::icon("terminal", 15., theme::icon_color()))
+        .child("工具")
+        .child(div().flex_1())
+        .child(icon_font::icon(
+            if expanded { "chevron-down" } else { "chevron-right" },
+            14.,
+            theme::icon_color(),
+        ));
+    let mut footer = div()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(1.))
+        .p(px(4.))
+        .border_t_1()
+        .border_color(theme::divider())
+        .child(header);
+    if expanded {
+        footer = footer.child(
+            div()
+                .id("left-env-editor")
+                .h(px(26.))
+                .flex_shrink_0()
+                .pl(px(22.))
+                .pr(px(6.))
+                .flex()
+                .items_center()
+                .gap_1()
+                .rounded(px(5.))
+                .text_size(px(12.))
+                .text_color(theme::text_secondary())
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::row_hover_background()).text_color(theme::text_primary()))
+                .on_click(cx.listener(|root, _, window, cx| root.open_env_editor(window, cx)))
+                .child(icon_font::icon("settings", 14., theme::icon_color()))
+                .child("环境变量编辑器"),
+        );
+        let compare_expanded = root.left.compare_expanded;
+        footer = footer.child(
+            div()
+                .id("left-compare-toggle")
+                .h(px(26.))
+                .flex_shrink_0()
+                .pl(px(22.))
+                .pr(px(6.))
+                .flex()
+                .items_center()
+                .gap_1()
+                .rounded(px(5.))
+                .text_size(px(12.))
+                .text_color(theme::text_secondary())
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::row_hover_background()).text_color(theme::text_primary()))
+                .on_click(cx.listener(|root, _, _, cx| {
+                    root.left.compare_expanded = !root.left.compare_expanded;
+                    cx.notify();
+                }))
+                .child(icon_font::icon("view-details", 14., theme::icon_color()))
+                .child("比较工具")
+                .child(div().flex_1())
+                .child(icon_font::icon(
+                    if compare_expanded { "chevron-down" } else { "chevron-right" },
+                    14.,
+                    theme::icon_color(),
+                )),
+        );
+        if compare_expanded {
+            let mut tree = div()
+                .id("left-compare-tree")
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .ml(px(22.))
+                .pl(px(10.))
+                .border_l_1()
+                .border_color(theme::divider())
+                .max_h(px(286.))
+                .overflow_y_scroll();
+            for mode in Mode::ALL {
+                tree = tree.child(
+                    div()
+                        .id(SharedString::from(format!("left-compare-mode-{}", mode.key())))
+                        .h(px(24.))
+                        .px(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .text_color(theme::text_secondary())
+                        .hover(|style| style.bg(theme::row_hover_background()).text_color(theme::text_primary()))
+                        .on_click(cx.listener(move |root, _, window, cx| {
+                            if let Err(error) = root.open_compare_mode(mode, window, cx) {
+                                root.show_toast(
+                                    format!("无法打开比较工具：{error}"),
+                                    crate::status_bar::ToastKind::Error,
+                                    cx,
+                                );
+                            }
+                        }))
+                        .child(div().w(px(4.)).h(px(4.)).flex_shrink_0().rounded_full().bg(theme::text_hidden()))
+                        .child(mode.label()),
+                );
+            }
+            footer = footer.child(tree);
+        }
+        footer = footer.child(
+            div()
+                .id("left-context-menu-manager")
+                .h(px(26.))
+                .flex_shrink_0()
+                .pl(px(22.))
+                .pr(px(6.))
+                .flex()
+                .items_center()
+                .gap_1()
+                .rounded(px(5.))
+                .text_size(px(12.))
+                .text_color(theme::text_secondary())
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::row_hover_background()).text_color(theme::text_primary()))
+                .on_click(cx.listener(|root, _, window, cx| root.open_context_menu_manager(window, cx)))
+                .child(icon_font::icon("view-details", 14., theme::icon_color()))
+                .child("右键菜单管理"),
+        );
+        footer = footer.child(
+            div()
+                .id("left-archive-tools")
+                .h(px(26.))
+                .flex_shrink_0()
+                .pl(px(22.))
+                .pr(px(6.))
+                .flex()
+                .items_center()
+                .gap_1()
+                .rounded(px(5.))
+                .text_size(px(12.))
+                .text_color(theme::text_secondary())
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::row_hover_background()).text_color(theme::text_primary()))
+                .on_click(cx.listener(|root, _, window, cx| root.open_archive(Vec::new(), window, cx)))
+                .child(icon_font::icon("archive", 14., theme::icon_color()))
+                .child("压缩工具"),
+        );
+    }
+    footer.into_any_element()
+}
+
+fn render_rows(
+    root: &mut RootView, cx: &mut Context<RootView>, mode: RowsMode, scale: f32, window: Option<&gpui::Window>,
+) -> AnyElement {
     let magnetic = mode == RowsMode::Tree && root.left.tree.pin_drives() && !root.left.tree.drives().is_empty();
     let all_rows = root.left.tree.rows(mode);
+    let mut motion = None;
+    if let Some(window) = window {
+        let duration = root.motion_pace().duration(165.);
+        if let Some(branch) = root.left.branch_motion.as_mut() {
+            if duration.is_zero() || cx.reduce_motion() {
+                root.left.branch_motion = None;
+            } else if let Some((parent, range)) = branch_rows(&all_rows, &branch.path) {
+                let awaiting = branch.waiting_for_children && all_rows[parent].loading;
+                if branch.waiting_for_children && !awaiting {
+                    branch.waiting_for_children = false;
+                    branch.started = std::time::Instant::now();
+                }
+                let elapsed = branch.started.elapsed();
+                if elapsed < duration {
+                    let progress = crate::motion::ease_in_out(elapsed.as_secs_f32() / duration.as_secs_f32());
+                    motion = Some((parent, range, progress, branch.closing, branch.departing.clone()));
+                    window.request_animation_frame();
+                } else if !awaiting {
+                    root.left.branch_motion = None;
+                }
+            } else {
+                root.left.branch_motion = None;
+            }
+        }
+    }
     let mut before = Vec::new();
     let mut after = Vec::new();
     let mut rows = Vec::new();
@@ -628,7 +867,12 @@ fn render_rows(root: &mut RootView, cx: &mut Context<RootView>, mode: RowsMode, 
     } else {
         rows.extend(all_rows.into_iter().enumerate());
     }
-    let count = rows.len();
+    let closing_rows = motion.as_ref().and_then(|(parent, _, progress, closing, departing)| {
+        if !closing || departing.is_empty() { return None; }
+        let insert_at = rows.partition_point(|(index, _)| index <= parent);
+        Some((insert_at, departing.len(), *progress))
+    });
+    let count = rows.len() + closing_rows.map_or(0, |(_, count, _)| count);
     if count == 0 {
         root.left.take_reveal_pending();
         return div().flex().flex_col().flex_1().children(before).children(after).into_any_element();
@@ -642,7 +886,10 @@ fn render_rows(root: &mut RootView, cx: &mut Context<RootView>, mode: RowsMode, 
     // 导航到新目录后把它的行滚进来：只做一次，之后用户自己滚不会被抢。
     if mode == RowsMode::Tree && root.left.take_reveal_pending() && !root.left.tree.current().is_empty() {
         match rows.iter().position(|(_, row)| row.current) {
-            Some(index) => scroll.scroll_to_item(index, gpui::ScrollStrategy::Top),
+            Some(index) => {
+                let ghosts = closing_rows.filter(|(start, _, _)| index >= *start).map_or(0, |(_, count, _)| count);
+                scroll.scroll_to_item(index + ghosts, gpui::ScrollStrategy::Top);
+            }
             // 父链还在枚举/树里没有这个路径（例如无盘符的 UNC）：留着标志等下一帧。
             None if root.left.tree.busy() => root.left.keep_reveal_pending(),
             None => {},
@@ -658,8 +905,40 @@ fn render_rows(root: &mut RootView, cx: &mut Context<RootView>, mode: RowsMode, 
                 let scale = window.scale_factor();
                 let mut items = Vec::with_capacity(range.len());
                 for index in range {
-                    if let Some((row_index, row)) = rows.get(index) {
-                        items.push(render_row(root, *row_index, row, scale, cx));
+                    let mut row_index_in_list = index;
+                    let mut offset = 0.;
+                    if let Some((start, count, progress)) = closing_rows {
+                        if (start..start + count).contains(&index) {
+                            let row = &motion.as_ref().unwrap().4[index - start];
+                            items.push(tree_motion_row(
+                                div().h_full().flex().items_center().gap_1()
+                                    .pl(px(10. + row.depth as f32 * INDENT))
+                                    .text_size(px(13.)).text_color(theme::text_secondary())
+                                    .overflow_hidden().whitespace_nowrap()
+                                    .child(icon_font::icon("folder", NAV_ICON, theme::icon_color()))
+                                    .child(SharedString::from(row.label.clone())).into_any_element(),
+                                -((index - start) as f32) * NAV_ROW_HEIGHT * progress,
+                                1. - progress,
+                            ));
+                            continue;
+                        }
+                        if index >= start + count {
+                            row_index_in_list -= count;
+                            offset = -(count as f32) * NAV_ROW_HEIGHT * progress;
+                        }
+                    }
+                    if let Some((row_index, row)) = rows.get(row_index_in_list) {
+                        let mut alpha = 1.;
+                        if let Some((_, entering, progress, false, _)) = &motion {
+                            if entering.contains(row_index) {
+                                alpha = *progress;
+                                offset = -6. * (1. - progress);
+                            } else if *row_index >= entering.end {
+                                offset = -(entering.len().min(TREE_MOTION_LIMIT) as f32) * NAV_ROW_HEIGHT * (1. - progress);
+                            }
+                        }
+                        let item = render_row(root, *row_index, row, scale, cx);
+                        items.push(if alpha < 1. || offset != 0. { tree_motion_row(item, offset, alpha) } else { item });
                     }
                 }
                 items
@@ -669,6 +948,20 @@ fn render_rows(root: &mut RootView, cx: &mut Context<RootView>, mode: RowsMode, 
     .track_scroll(&scroll)
     .size_full();
     let handle = scroll.0.borrow().base_handle.clone();
+    let viewport = div().id(SharedString::from(format!("{list_id}-viewport")))
+        .relative().flex_1().min_h(px(0.))
+        .on_scroll(cx.listener(move |root, _: &gpui::ScrollEvent, _, _| {
+            root.left.cancel_scroll_restore(scroll_key);
+        }))
+        .child(list).child(navigation_scrollbar(list_id, handle, Some(scroll_key), cx));
+    div().flex().flex_col().flex_1().min_h(px(0.)).children(before)
+        .child(viewport).children(after).into_any_element()
+}
+
+pub(crate) fn navigation_scrollbar(
+    list_id: &str, handle: gpui::ScrollHandle, scroll_key: Option<&'static str>, cx: &Context<RootView>,
+) -> AnyElement {
+    let drag_handle = handle.clone();
     let rail = gpui::canvas(|bounds, _, _| bounds, move |_, bounds, window, _| {
         let height = f32::from(bounds.size.height);
         let total = height + f32::from(handle.max_offset().y);
@@ -681,17 +974,11 @@ fn render_rows(root: &mut RootView, cx: &mut Context<RootView>, mode: RowsMode, 
             ));
         }
     }).size_full();
-    let handle = scroll.0.borrow().base_handle.clone();
-    let viewport = div().id(SharedString::from(format!("{list_id}-viewport")))
-        .relative().flex_1().min_h(px(0.))
-        .on_scroll(cx.listener(move |root, _: &gpui::ScrollEvent, _, _| {
-            root.left.cancel_scroll_restore(scroll_key);
-        }))
-        .child(list).child(
-        div().id(SharedString::from(format!("{list_id}-scrollbar"))).absolute()
+    let handle = drag_handle;
+    div().id(SharedString::from(format!("{list_id}-scrollbar"))).absolute()
             .top(px(0.)).right(px(0.)).bottom(px(0.)).w(px(8.))
             .on_mouse_down(MouseButton::Left, cx.listener(move |root, event: &gpui::MouseDownEvent, _, cx| {
-                root.left.cancel_scroll_restore(scroll_key);
+                if let Some(key) = scroll_key { root.left.cancel_scroll_restore(key); }
                 let height = f32::from(handle.bounds().size.height);
                 let max = f32::from(handle.max_offset().y);
                 let offset = -f32::from(handle.offset().y);
@@ -706,10 +993,11 @@ fn render_rows(root: &mut RootView, cx: &mut Context<RootView>, mode: RowsMode, 
                 }
                 cx.stop_propagation();
                 cx.notify();
-            })).child(rail)
-    );
-    div().flex().flex_col().flex_1().min_h(px(0.)).children(before)
-        .child(viewport).children(after).into_any_element()
+            })).child(rail).into_any_element()
+}
+
+fn tree_motion_row(row: AnyElement, offset: f32, alpha: f32) -> AnyElement {
+    div().h(px(NAV_ROW_HEIGHT)).w_full().relative().top(px(offset)).opacity(alpha).child(row).into_any_element()
 }
 
 fn render_row(
@@ -795,9 +1083,7 @@ fn render_row(
         element = element
             .cursor_pointer()
             .on_click(cx.listener(move |root, event: &ClickEvent, window, cx| {
-                if event.modifiers().shift && !event.modifiers().control && !toggle_path.is_empty() {
-                    root.view_item(&toggle_path, cx);
-                } else if event.click_count() >= 2 && expandable {
+                if event.click_count() >= 2 && expandable {
                     root.nav_activate(&target, true, cx);
                     root.focus_active_list(window, cx);
                 } else if expandable {

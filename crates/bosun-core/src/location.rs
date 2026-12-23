@@ -37,6 +37,11 @@ pub enum Location {
     /// 内容区内置文件查看器。
     Preview(PathBuf),
     GitDiff(GitDiff),
+    BatchRename(u64),
+    Compare(u64),
+    Archive(u64),
+    Environment,
+    ContextMenuManager,
 }
 
 /// 解析失败的原因。
@@ -99,6 +104,14 @@ impl Location {
                 }
                 Ok(Location::GitDiff(diff))
             }
+            "batch-rename" => rest.parse().map(Location::BatchRename)
+                .map_err(|_| LocationError::MissingPath(text.to_string())),
+            "compare" => rest.parse().map(Location::Compare)
+                .map_err(|_| LocationError::MissingPath(text.to_string())),
+            "archive" => rest.parse().map(Location::Archive)
+                .map_err(|_| LocationError::MissingPath(text.to_string())),
+            "env" => Ok(Location::Environment),
+            "context-menu-manager" => Ok(Location::ContextMenuManager),
             "thispc" => Ok(Location::ThisPc),
             "recycle" => Ok(Location::RecycleBin),
             "search" => {
@@ -127,6 +140,11 @@ impl Location {
                 "git-diff:{}",
                 serde_json::to_string(diff).expect("Git diff location can be serialized")
             ),
+            Location::BatchRename(id) => format!("batch-rename:{id}"),
+            Location::Compare(id) => format!("compare:{id}"),
+            Location::Archive(id) => format!("archive:{id}"),
+            Location::Environment => "env:".to_string(),
+            Location::ContextMenuManager => "context-menu-manager:".to_string(),
             Location::ThisPc => "thispc:".to_string(),
             Location::RecycleBin => "recycle:".to_string(),
             Location::Search(keyword) => format!("search:{keyword}"),
@@ -142,6 +160,11 @@ impl Location {
             Location::Search(_) => "search",
             Location::Preview(_) => "preview",
             Location::GitDiff(_) => "git-diff",
+            Location::BatchRename(_) => "batch-rename",
+            Location::Compare(_) => "compare",
+            Location::Archive(_) => "archive",
+            Location::Environment => "env",
+            Location::ContextMenuManager => "context-menu-manager",
         }
     }
 }

@@ -9,7 +9,7 @@ const color = matchMedia("(prefers-color-scheme: light)");
 let documentData, editor, model, baseline, saving, saveButton, discardButton;
 let selectedEncoding = "";
 let monacoReady;
-let diffEditor, diffModels = [], releaseMedia;
+let diffEditor, diffModels = [], releasePreview;
 let loading = false, pendingDiskChange = false, applyingDiskText = false, assetRevision = 0;
 
 function hasEdits() {
@@ -56,40 +56,114 @@ function localUrl(route, path) {
   return "/" + route + "/" + encodeURIComponent(path) + "?v=" + assetRevision;
 }
 
-function renderMedia(kind) {
+function visualStage(element, kind, size) {
+  const content = document.createElement("div");
+  content.className = "visual-content";
+  content.classList.toggle("document-page", kind === "pdf");
+  content.append(element);
+  stage.className = "visual-stage";
+  stage.replaceChildren(content);
+  let zoom = 1;
+  let actual = false;
+  const fit = () => {
+    const natural = size();
+    if (!natural.width) return;
+    const width = Math.max(1, stage.clientWidth - 24);
+    const height = Math.max(1, stage.clientHeight - 24);
+    const ratio = actual ? 1 : Math.min(1, width / natural.width,
+      kind === "pdf" || !natural.height ? Infinity : height / natural.height);
+    element.style.width = (natural.width * ratio * zoom) + "px";
+    if (natural.height) element.style.height = (natural.height * ratio * zoom) + "px";
+  };
+  const resize = new ResizeObserver(fit);
+  resize.observe(stage);
+  const wheel = (event) => {
+    if (!event.ctrlKey || !event.deltaY) return;
+    event.preventDefault();
+    const before = element.getBoundingClientRect();
+    if (!before.width || !before.height) return;
+    const x = (event.clientX - before.left) / before.width;
+    const y = (event.clientY - before.top) / before.height;
+    zoom = Math.min(5, Math.max(0.25, zoom * (event.deltaY < 0 ? 1.15 : 1 / 1.15)));
+    fit();
+    const after = element.getBoundingClientRect();
+    stage.scrollLeft += after.left + x * after.width - event.clientX;
+    stage.scrollTop += after.top + y * after.height - event.clientY;
+  };
+  stage.addEventListener("wheel", wheel, { passive: false });
+  fit();
+  return {
+    fit,
+    setActual(value) {
+      actual = value;
+      zoom = 1;
+      fit();
+    },
+    dispose() {
+      resize.disconnect();
+      stage.removeEventListener("wheel", wheel);
+    },
+  };
+}
+
+function reportAssetReady(started) {
+  stage.dataset.assetReadyMs = String(Math.round(performance.now() - started));
+}
+
+function renderMedia(kind, started) {
   const media = document.createElement(kind === "image" ? "img" : kind);
   media.className = "media";
   if (kind === "image") {
     media.alt = documentData.name;
-    action("实际大小", (event) => {
-      const actual = media.classList.toggle("actual");
-      event.currentTarget.textContent = actual ? "适应窗口" : "实际大小";
-    });
   } else {
     media.controls = true;
-    media.preload = "metadata";
+    // Decode the first frame for the dedicated viewer. The sidebar only needs metadata.
+    media.preload = kind === "video" ? "auto" : "metadata";
+  }
+  const surface = visualStage(media, kind, () => ({
+    width: media.naturalWidth || media.videoWidth || (kind === "audio" ? 640 : 0),
+    height: media.naturalHeight || media.videoHeight || 0,
+  }));
+  media.addEventListener(kind === "image" ? "load" : "loadedmetadata", surface.fit);
+  media.addEventListener(kind === "image" ? "load" : kind === "video" ? "loadeddata" : "loadedmetadata",
+    () => { if (media.isConnected) reportAssetReady(started); }, { once: true });
+  if (kind === "image") {
+    let actual = false;
+    action("实际大小", (event) => {
+      actual = !actual;
+      surface.setActual(actual);
+      event.currentTarget.textContent = actual ? "适应窗口" : "实际大小";
+    });
   }
   const url = localUrl("file", documentData.path);
-  const onError = () => notice("无法播放或显示此格式，请使用外部程序打开。");
+  const onError = () => {
+    if (media.isConnected) notice("无法播放或显示此格式，请使用外部程序打开。");
+  };
+  const release = kind === "image" ? undefined : BosunMedia.attach(media, url, documentData.name, onError);
   if (kind === "image") {
     media.addEventListener("error", onError);
     media.src = url;
-  } else {
-    releaseMedia = BosunMedia.attach(media, url, documentData.name, onError);
   }
-  stage.className = "centered";
-  stage.replaceChildren(media);
+  releasePreview = () => {
+    surface.dispose();
+    release?.();
+  };
 }
 
-async function renderPdf() {
+async function renderPdf(started) {
   const path = documentData.path;
-  let pages;
+  // The rendered first page already contains the document's metadata.
+  // Request both together so WinRT opens the PDF only once on startup.
+  const width = Math.max(512, Math.min(1600,
+    Math.ceil((stage.clientWidth || 800) * devicePixelRatio / 256) * 256));
+  const pageUrl = (page) => localUrl("pdfthumb", path) + "&page=" + page + "&w=" + width;
+  let pages, firstPage;
   try {
-    const response = await fetch(localUrl("pdfinfo", path), { cache: "no-store" });
+    const response = await fetch(pageUrl(0), { cache: "no-store" });
     if (!response.ok) throw new Error();
-    const info = await response.json();
-    pages = info.pages;
+    pages = Number(response.headers.get("X-Bosun-Pdf-Pages"));
     if (!(pages > 0)) throw new Error();
+    firstPage = URL.createObjectURL(await response.blob());
   } catch {
     notice("无法读取 PDF。");
     return;
@@ -97,20 +171,25 @@ async function renderPdf() {
   let page = 0;
   const image = document.createElement("img");
   image.className = "pdf-page";
-  image.addEventListener("error", () => { status.textContent = "无法读取此页"; });
+  const surface = visualStage(image, "pdf", () => ({ width: image.naturalWidth, height: image.naturalHeight }));
+  releasePreview = () => {
+    surface.dispose();
+    URL.revokeObjectURL(firstPage);
+  };
+  image.addEventListener("load", surface.fit);
+  image.addEventListener("load", () => { if (image.isConnected) reportAssetReady(started); }, { once: true });
+  image.addEventListener("error", () => { if (image.isConnected) status.textContent = "无法读取此页"; });
   const previous = action("上一页", () => show(page - 1));
   const next = action("下一页", () => show(page + 1));
   function show(index) {
     page = Math.max(0, Math.min(index, pages - 1));
     status.textContent = "第 " + (page + 1) + " / " + pages + " 页";
     image.alt = status.textContent;
-    image.src = localUrl("pdfthumb", path) + "&page=" + page + "&w=1600";
+    image.src = page === 0 ? firstPage : pageUrl(page);
     previous.disabled = page === 0;
     next.disabled = page === pages - 1;
     stage.scrollTop = 0;
   }
-  stage.className = "";
-  stage.replaceChildren(image);
   show(0);
 }
 
@@ -215,7 +294,7 @@ async function renderText() {
     editor = monaco.editor.create(stage, {
       model, theme: editorTheme(), readOnly: documentData.readOnly,
       automaticLayout: true, fontFamily: '"Cascadia Mono", Consolas, monospace',
-      fontSize: 14, padding: { top: 8 }, minimap: { enabled: false },
+      fontSize: 14, mouseWheelZoom: true, padding: { top: 8 }, minimap: { enabled: false },
       scrollBeyondLastLine: false, renderWhitespace: "selection",
     });
     editor.render();
@@ -270,7 +349,7 @@ async function renderDiff() {
       renderSideBySide: true, useInlineViewWhenSpaceIsLimited: false,
       renderMarginRevertIcon: false, renderOverviewRuler: false,
       ignoreTrimWhitespace: false, minimap: { enabled: false },
-      fontFamily: '"Cascadia Mono", Consolas, monospace', fontSize: 14,
+      fontFamily: '"Cascadia Mono", Consolas, monospace', fontSize: 14, mouseWheelZoom: true,
       scrollBeyondLastLine: false,
     });
     diffEditor.setModel({ original, modified });
@@ -440,13 +519,15 @@ async function boot(preserveEditor = false) {
     loading = false;
     header.inert = false;
     stage.inert = false;
-    post("viewerContentReady");
+    requestAnimationFrame(() => requestAnimationFrame(() => post("viewerContentReady")));
     if (restoreFocus && document.hasFocus()) editor?.focus();
     refreshFromDisk();
   }
 }
 
 async function loadDocument(preserveEditor) {
+  const started = performance.now();
+  delete stage.dataset.assetReadyMs;
   const response = await fetch("/app/viewer-data?encoding=" + encodeURIComponent(selectedEncoding), { cache: "no-store" });
   if (!response.ok) throw new Error();
   const next = await response.json();
@@ -472,8 +553,8 @@ async function loadDocument(preserveEditor) {
     return;
   }
   documentData = next;
-  releaseMedia?.();
-  releaseMedia = undefined;
+  releasePreview?.();
+  releasePreview = undefined;
   diffEditor?.dispose();
   for (const side of diffModels) side.dispose();
   diffEditor = undefined;
@@ -498,9 +579,9 @@ async function loadDocument(preserveEditor) {
   } else if (kind === "text" && typeof documentData.text === "string") {
     await renderText();
   } else if (kind === "pdf") {
-    await renderPdf();
+    await renderPdf(started);
   } else if (["image", "video", "audio"].includes(kind)) {
-    renderMedia(kind);
+    renderMedia(kind, started);
   } else if (kind === "folder") {
     if (documentData.members?.length) renderList(documentData.members, "");
     else notice("文件夹");
@@ -533,6 +614,7 @@ if (document.body.hasAttribute("data-await-source")) {
       boot();
     }
   });
+  post("pageReady");
 } else {
   boot();
 }

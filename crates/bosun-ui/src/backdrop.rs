@@ -7,16 +7,19 @@ pub enum Backdrop {
     Solid,
     Acrylic,
     Mica,
+    Glow,
 }
 
 impl Backdrop {
     pub fn requested(settings: &Settings) -> Self {
         if !settings.bool_value("appearance.mica") {
             Self::Solid
-        } else if settings.text_value("appearance.backdrop") == "mica" {
-            Self::Mica
         } else {
-            Self::Acrylic
+            match settings.text_value("appearance.backdrop").as_str() {
+                "mica" => Self::Mica,
+                "glow" => Self::Glow,
+                _ => Self::Acrylic,
+            }
         }
     }
 
@@ -25,11 +28,13 @@ impl Backdrop {
             Self::Solid => "solid",
             Self::Acrylic => "acrylic",
             Self::Mica => "mica",
+            Self::Glow => "glow",
         }
     }
 
     pub(crate) fn strength(self, settings: &Settings) -> f32 {
         if self == Self::Solid { return 0.0; }
+        if self == Self::Glow { return 1.0; }
         let profile = bosun_core::settings::backdrop_profile(self == Self::Mica, crate::theme::is_dark());
         settings.number_value(profile.strength) as f32 / 100.0
     }
@@ -46,9 +51,10 @@ impl Backdrop {
     /// 材质是否由界面自己画（26H2 的进程内模糊壁纸）。
     ///
     /// 只在这条路径上窗口才保持不透明、由 `frost` 层铺满客户区；`dwm` 后端仍然靠系统
-    /// 在窗口下面合成，界面不能自己画一层底图。
+    /// 在窗口下面合成，界面不能自己画一层底图。`Glow` 走自己的柔光纹理路径，不走 `frost`。
     pub fn in_process(self) -> bool {
-        self != Self::Solid && bosun_win::mica::backend() == bosun_win::mica::Backend::Composition
+        matches!(self, Self::Mica | Self::Acrylic)
+            && bosun_win::mica::backend() == bosun_win::mica::Backend::Composition
     }
 
     /// 把材质落到**会自己画底图**的窗口上（主窗口、设置窗口）。
@@ -56,9 +62,18 @@ impl Backdrop {
         self.install(window, hwnd, true)
     }
 
-    /// 把材质落到**不画底图**的窗口上（设置页的小下拉框、菜单的纯色回退）。
-    ///
-    /// 26H2 上返回 `Solid`：那个窗口没有地方铺模糊壁纸，给它半透明色只会露出清屏色。
+    pub(crate) fn apply_popup(self, window: &Window, hwnd: isize) -> Self {
+        use bosun_win::mica;
+        let actual = self.apply(window, hwnd);
+        mica::set_border_none(hwnd);
+        // 圆角外必须保留 GPUI 的覆盖率 alpha；Opaque 会把这些像素清成白色。
+        if matches!(actual, Self::Glow | Self::Solid) && mica::supports_transparent_content(hwnd) {
+            window.set_background_appearance(Background::Transparent);
+            mica::clear_accent(hwnd);
+        }
+        actual
+    }
+
     pub fn apply(self, window: &Window, hwnd: isize) -> Self {
         self.install(window, hwnd, false)
     }
@@ -68,51 +83,33 @@ impl Backdrop {
     /// 两条后端按 Windows build 选（`bosun_win::mica::backend`）：
     /// - `dwm`：25H2 及更早的默认路径，`DWMWA_SYSTEMBACKDROP_TYPE` + accent 亚克力，行为不变；
     /// - `composition`：26H2 起 DWM 对 DirectComposition 客户区只画平底色。主窗口与设置窗口
-    ///   改由 `frost` 层在进程内画模糊壁纸（窗口保持不透明），菜单仍走系统控制器
-    ///   （`bosun-win/src/mica/popup.rs`）。
+    ///   改由 `frost` 层在进程内画模糊壁纸（窗口保持不透明）。
     ///
-    /// 任何一步失败都退回 `Solid` 并保持窗口不透明：宁可没有材质，也不能给用户一块黑底
+    /// 任何一步失败都退回 `Glow` / `Solid` 并保持窗口不透明：宁可没有材质，也不能给用户一块黑底
     /// 或者"state 说 acrylic、屏幕上是灰块"。
     fn install(self, window: &Window, hwnd: isize, frosted: bool) -> Self {
-        use bosun_win::mica::{self, Backend, Material};
+        use bosun_win::mica::{self, Backend};
 
         // Accent Policy 与 DWM 互不清除；切换时先退出旧模式。
         window.set_background_appearance(Background::Opaque);
+        mica::clear_accent(hwnd);
         mica::reset(hwnd);
-        let material = match self {
-            Self::Solid => return Self::Solid,
-            Self::Mica => Material::Mica,
-            Self::Acrylic => Material::Acrylic,
-        };
-        if !mica::supports_transparent_content(hwnd) {
-            eprintln!("[backdrop] hwnd={hwnd:#x} {} unavailable; using solid", material.name());
-            return Self::Solid;
-        }
-        match mica::backend() {
-            Backend::Composition => {
-                // 进程内绘制不需要透明清屏：底图与 tint 都画在自己的客户区里，
-                // 窗口保持不透明反而避免了"内容没铺满时露出桌面"。
+        match self {
+            Self::Solid | Self::Glow => self,
+            Self::Acrylic | Self::Mica
+                if mica::backend() == Backend::Composition =>
+            {
                 if frosted && crate::frost::available() {
                     return self;
                 }
                 eprintln!(
                     "[backdrop] hwnd={hwnd:#x} {} in-process unavailable; using solid",
-                    material.name()
+                    self.name()
                 );
                 Self::Solid
             }
-            Backend::Dwm => match material {
-                Material::Mica => {
-                    if mica::enable_mica(hwnd) {
-                        window.set_background_appearance(Background::MicaBackdrop);
-                        Self::Mica
-                    } else {
-                        mica::reset(hwnd);
-                        eprintln!("[backdrop] hwnd={hwnd:#x} mica unavailable; using solid");
-                        Self::Solid
-                    }
-                }
-                Material::Acrylic => {
+            Self::Acrylic => {
+                if mica::supports_transparent_content(hwnd) {
                     // 只向 GPUI 申请透明清屏，实际选择哪条亚克力路径交给 Windows 层。
                     window.set_background_appearance(Background::Transparent);
                     if let Some(backend) = mica::enable_acrylic(hwnd) {
@@ -122,9 +119,77 @@ impl Backdrop {
                     window.set_background_appearance(Background::Opaque);
                     mica::reset(hwnd);
                     eprintln!("[backdrop] hwnd={hwnd:#x} acrylic unavailable; using solid");
-                    Self::Solid
                 }
-            },
+                Self::Glow
+            }
+            Self::Mica if mica::enable_mica(hwnd) => {
+                window.set_background_appearance(Background::MicaBackdrop);
+                Self::Mica
+            }
+            // 不回退到亚克力，避免意外显示窗口背后的其他内容。
+            Self::Mica => {
+                mica::reset(hwnd);
+                Self::Glow
+            }
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PopupPlan {
+    material: Backdrop,
+    pub focus: bool,
+}
+
+impl PopupPlan {
+    pub fn new(main: Backdrop, settings: &Settings) -> Self {
+        use Backdrop::*;
+        let mode = settings.text_value(bosun_core::settings::MICA_MENU_FOCUS);
+        let material = match (main, mode.as_str()) {
+            (Glow | Solid, _) => main,
+            (_, "off") => Solid,
+            (Mica, "opposite") => Acrylic,
+            (Acrylic, "opposite") => Mica,
+            _ => main,
+        };
+        Self { material, focus: mode == "menu" && matches!(material, Mica | Acrylic) }
+    }
+
+    pub fn apply(self, window: &Window, popup: isize, owner: isize, dark: bool)
+        -> (Backdrop, Option<bosun_win::mica::PopupMica>)
+    {
+        use bosun_win::mica;
+        use Backdrop::*;
+        mica::set_dark(popup, dark);
+        if matches!(self.material, Solid | Glow) {
+            return (self.material.apply_popup(window, popup), None);
+        }
+        if !mica::popup_materials_enabled() {
+            return (Solid.apply_popup(window, popup), None);
+        }
+        if self.material.in_process() {
+            // 26H2：浮窗走与主窗口同一条进程内模糊壁纸路径；保留透明清屏供圆角阴影使用。
+            Solid.apply_popup(window, popup);
+            if crate::frost::available() {
+                return (self.material, None);
+            }
+            return (Glow.apply_popup(window, popup), None);
+        }
+        if self.focus {
+            return (self.material.apply_popup(window, popup), None);
+        }
+        // 非激活浮窗由独立的活动画刷合成，否则 DWM 会把云母替换成纯色。
+        Solid.apply_popup(window, popup);
+        if mica::supports_transparent_content(popup) {
+            if let Ok(layer) = mica::PopupMica::new(owner, dark, self.material == Acrylic) {
+                return (self.material, Some(layer));
+            }
+            if self.material == Acrylic {
+                if mica::enable_popup_blur(popup) {
+                    return (Acrylic, None);
+                }
+            }
+        }
+        (Glow, None)
     }
 }

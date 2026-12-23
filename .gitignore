@@ -22,3 +22,6 @@ desktop.ini
 
 # Rust workspace 构建产物（cargo build/check/test 全写这里）
 /target/
+
+# 私有辅助内容（工作区级 .meta 的仓库内残留）
+.meta/

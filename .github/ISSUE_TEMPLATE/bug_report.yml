@@ -1,0 +1,57 @@
+name: Bug report
+description: Report a reproducible problem with Bosun
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Please **do not include secrets, tokens, or personal file paths**
+        (such as `C:\Users\<you>`) in the report.
+  - type: input
+    id: version
+    attributes:
+      label: Bosun version
+      description: Shown in the About screen or in the executable's file properties.
+      placeholder: "1.2.3"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version and build
+      description: Run winver to find the version and OS build.
+      placeholder: "Windows 11 25H2, OS build 26200.x"
+    validations:
+      required: true
+  - type: input
+    id: dpi
+    attributes:
+      label: Display scale
+      description: For example 100%, 150%, mixed multi-monitor.
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Right-click ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs, screenshots, or recordings
+      description: Paste any relevant output. Remove personal paths and account names first.

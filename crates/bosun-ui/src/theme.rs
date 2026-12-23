@@ -11,6 +11,46 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static DARK: AtomicBool = AtomicBool::new(true);
 
+use crate::backdrop::Backdrop;
+
+// Hover 样式由 GPUI 在布局之后求值。保留当前工作区实际生效的材质，
+// 让独立渲染的编辑器和行组件也能使用相同的色阶。
+thread_local! {
+    static CONTROLS: std::cell::Cell<(Backdrop, f32, [u32; 2])> =
+        const { std::cell::Cell::new((Backdrop::Solid, 1., [0; 2])) };
+}
+
+pub(crate) fn sync_controls(material: Backdrop, settings: &bosun_core::Settings, active: bool) {
+    let contrast = match material {
+        Backdrop::Acrylic => 1.1 + (surface_alpha() - 0.35) * 0.5,
+        Backdrop::Mica => 1.05,
+        Backdrop::Glow => 1.,
+        Backdrop::Solid => 1.,
+    };
+    CONTROLS.set((material, if active { contrast } else { contrast * 0.88 }, settings.glow_colors()));
+}
+
+fn layer(solid: Rgba, color: u32, opacity: f32) -> Rgba {
+    let (material, strength, _) = CONTROLS.get();
+    if material == Backdrop::Solid { solid } else { translucent(color, opacity * strength) }
+}
+
+fn neutral(solid: Rgba, opacity: f32) -> Rgba {
+    layer(solid, tone(0xffffff, 0x152e48), opacity)
+}
+
+pub fn field(focused: bool) -> Rgba {
+    layer(rgb(tone(0x303030, 0xfcfcfd)), 0xffffff,
+        match (is_dark(), focused) {
+            (true, false) => 0.067, (true, true) => 0.11,
+            (false, false) => 0.49, (false, true) => 0.72,
+        })
+}
+
+pub fn pressed() -> Rgba {
+    neutral(header_control_background(), 0.052)
+}
+
 pub fn is_dark() -> bool { DARK.load(Ordering::Relaxed) }
 
 pub(crate) fn set_dark(dark: bool) { DARK.store(dark, Ordering::Relaxed); }
@@ -279,6 +319,172 @@ fn material_overlay(
     }
 }
 
+// 纹理按主题复用。光晕覆盖整个窗口，圆角则交给 GPU 在目标分辨率下采样，
+// 避免尺寸或 DPI 改变时拉伸已经栅格化的圆弧。
+fn glow_texture(dark: bool, colors: [u32; 2]) -> std::sync::Arc<gpui::RenderImage> {
+    use std::{cell::RefCell, sync::Arc};
+    // 每个主题只保留最近使用的一组颜色，避免连续试色时积累纹理。
+    type Cached = Option<([u32; 2], Arc<gpui::RenderImage>)>;
+    thread_local! {
+        static MAPS: RefCell<[Cached; 2]> = const { RefCell::new([None, None]) };
+    }
+    MAPS.with_borrow_mut(|maps| {
+        let slot = &mut maps[dark as usize];
+        if let Some((_, texture)) = slot.as_ref().filter(|(palette, _)| *palette == colors) {
+            return texture.clone();
+        }
+        let base = if dark { [26., 29., 35.] } else { [247., 248., 251.] };
+        // 色值作为光源而非底色，在极亮、极暗的自选色下也保持文字对比度。
+        let [primary, secondary] = colors.map(|color| {
+            let rgb = rgb(color);
+            [rgb.r, rgb.g, rgb.b].map(|c| if dark { c * 34. } else { (c - 1.) * 36. })
+        });
+        let mut seed = 0x7241_50a3u32;
+        let pixels = image::RgbaImage::from_fn(768, 512, |x, y| {
+            let u = x as f32 / 768.;
+            let v = y as f32 / 512.;
+            let bloom = |x: f32, y: f32| (1. - x*x - y*y).max(0.).powi(3);
+            let weights = [
+                bloom((u - 0.14) / 0.83, (v + 0.06) / 1.14),
+                bloom((u - 0.87) / 0.71, (v - 0.29) / 0.96),
+                bloom((u - 0.56) / 0.73, (v - 1.04) / 0.82),
+                bloom((u + 0.08) / 0.62, (v - 0.97) / 0.82),
+            ];
+            // 各通道共享微小抖动，打散低对比度渐变的色带，不引入彩噪或帧间闪动。
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let grain = (seed >> 24) as f32 / 85. - 1.5;
+            let channel = |i: usize| {
+                let c = base[i] + primary[i] * (weights[0] + 0.60 * weights[2])
+                    + secondary[i] * (weights[1] + 0.48 * weights[3]);
+                (c + grain).round() as u8
+            };
+            image::Rgba([channel(2), channel(1), channel(0), 255])
+        });
+        let texture = Arc::new(gpui::RenderImage::new(vec![image::Frame::new(pixels)]));
+        *slot = Some((colors, texture.clone()));
+        texture
+    })
+}
+
+// 菜单越出主窗体时延续最外侧的纹理列，避免透明缺口或挪动窗内的光斑。
+fn glow_strip(
+    source: std::sync::Arc<gpui::RenderImage>, (left, right): (f32, f32),
+) -> std::sync::Arc<gpui::RenderImage> {
+    use std::{cell::RefCell, sync::Arc};
+    type Strip = (Arc<gpui::RenderImage>, i32, i32, Arc<gpui::RenderImage>);
+    thread_local! {
+        static LAST: RefCell<Option<Strip>> = const { RefCell::new(None) };
+    }
+    let size = source.size(0);
+    let width = size.width.0;
+    let start = (left * width as f32).round() as i32;
+    let span = ((right * width as f32).round() as i32 - start).max(1);
+    let len = span.min(width * 2) as u32;
+    LAST.with_borrow_mut(|last| {
+        if let Some((image, x, w, strip)) = last.as_ref() {
+            if Arc::ptr_eq(image, &source) && *x == start && *w == span {
+                return strip.clone();
+            }
+        }
+        let bytes = source.as_bytes(0).expect("柔光纹理包含一帧");
+        let pixels = image::RgbaImage::from_fn(len, size.height.0 as u32, |x, y| {
+            let column = (start + (x as i64 * span as i64 / len as i64) as i32).clamp(0, width - 1);
+            let i = (y as usize * width as usize + column as usize) * 4;
+            image::Rgba([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]])
+        });
+        let strip = Arc::new(gpui::RenderImage::new(vec![image::Frame::new(pixels)]));
+        *last = Some((source, start, span, strip.clone()));
+        strip
+    })
+}
+
+fn glow_image_bounds(mut bounds: gpui::Bounds<Pixels>, left: f32, right: f32) -> gpui::Bounds<Pixels> {
+    bounds.size.width = bounds.size.width / (right - left);
+    bounds.origin.x -= bounds.size.width * left;
+    bounds
+}
+
+#[cfg(test)]
+#[test]
+fn menu_glow_tracks_owner_columns() {
+    use gpui::{point, size, Bounds};
+    for scale in [1., 1.25, 1.5, 2.] {
+        let menu = Bounds::new(point(px(0.), px(3.)), size(px(320. * scale), px(450.)));
+        let image = glow_image_bounds(menu, 0.5, 0.75);
+        assert_eq!(image.origin, point(px(-640. * scale), px(3.)));
+        assert_eq!(image.size, size(px(1280. * scale), px(450.)));
+    }
+    let pixels = image::RgbaImage::from_fn(4, 1, |x, _| image::Rgba([x as u8, 0, 0, 255]));
+    let texture = std::sync::Arc::new(gpui::RenderImage::new(vec![image::Frame::new(pixels)]));
+    for (span, expected) in [((-0.25, 0.5), [0, 0, 1]), ((0.5, 1.25), [2, 3, 3])] {
+        let strip = glow_strip(texture.clone(), span);
+        let columns: Vec<_> = strip.as_bytes(0).unwrap().iter().step_by(4).copied().collect();
+        assert_eq!(columns, expected);
+    }
+}
+
+pub(crate) trait MaterialSurface: gpui::Styled + gpui::ParentElement + Sized {
+    // 同一 HWND 内的浮层要遮住下方文字；柔光直接取主窗口纹理对应区域。
+    fn floating_surface(self, radius: f32) -> Self {
+        use gpui::Styled;
+        let (material, _, colors) = CONTROLS.get();
+        if material != Backdrop::Glow { return self.bg(palette_card()); }
+        let texture = glow_texture(is_dark(), colors);
+        self.child(gpui::canvas(|_,_,_| (), move |bounds, _, window, _| {
+            let viewport = gpui::Bounds::new(gpui::Point::default(), window.viewport_size());
+            let _ = window.paint_image(bounds, viewport, px(radius).into(), texture, 0, false);
+        }).absolute().inset_0())
+    }
+    // 只对独立工作窗口跟踪激活状态。右键菜单、哈希浮窗本身可以不激活，
+    // 不能把它们的 WS_EX_NOACTIVATE 当成用户已经切走。
+    fn window_material(
+        self, material: crate::backdrop::Backdrop, base: Rgba, settings: &bosun_core::Settings,
+        inactive: &mut crate::motion::Reveal, window: &gpui::Window, cx: &gpui::App,
+    ) -> Self {
+        use crate::motion::Pace;
+        use gpui::Styled;
+        if material != crate::backdrop::Backdrop::Glow {
+            *inactive = Default::default();
+            return self.bg(base);
+        }
+        let pace = if cx.reduce_motion() { Pace::Off } else { Pace::from_settings(settings) };
+        inactive.update(!window.is_window_active(), pace, std::time::Instant::now(), window);
+        let surface = self.material_surface(material, base, 0., settings);
+        if inactive.value <= 0. {
+            return surface;
+        }
+        // 在材质与内容之间混入中性底色，保留少量原色。过渡只改变混合量，
+        // 不重新生成纹理，也不改变文字、图标或选中项的不透明度。
+        let tint = translucent(tone(0x161719, 0xdadce0), 0.80 * inactive.value);
+        surface.child(gpui::div().absolute().inset_0().bg(tint))
+    }
+
+    fn material_surface(self, material: crate::backdrop::Backdrop, base: Rgba, radius: f32, settings: &bosun_core::Settings) -> Self {
+        self.material_slice(material, base, radius, settings, None)
+    }
+
+    fn material_slice(self, material: crate::backdrop::Backdrop, base: Rgba, radius: f32, settings: &bosun_core::Settings, span: Option<(f32, f32)>) -> Self {
+        use gpui::Styled;
+        if material != crate::backdrop::Backdrop::Glow {
+            return self.bg(base);
+        }
+        let texture = glow_texture(is_dark(), settings.glow_colors());
+        // 窗内直接裁切同一张 GPU 纹理；仅越界时需要补齐两侧像素。
+        let (texture, span) = match span {
+            Some((left, right)) if left < 0. || right > 1. => (glow_strip(texture, (left, right)), None),
+            _ => (texture, span),
+        };
+        self.relative().child(gpui::canvas(|_, _, _| (), move |bounds, _, window, _| {
+            let image = span.map_or(bounds, |(left, right)| glow_image_bounds(bounds, left, right));
+            let _ = window.paint_image(bounds, image, px(radius).into(), texture, 0, false);
+        }).absolute().inset_0())
+    }
+}
+
+impl<T: gpui::Styled + gpui::ParentElement> MaterialSurface for T {}
+
 pub fn window_background(material: crate::backdrop::Backdrop, settings: &bosun_core::Settings) -> Rgba {
     use crate::backdrop::Backdrop;
     if material == Backdrop::Solid { return rgb(tone(0x191919, 0xf1f3f5)); }
@@ -357,23 +563,31 @@ pub fn text_hidden() -> Rgba {
 }
 
 pub fn row_selected_background() -> Rgba {
-    rgb(tone(0x303b43, 0xdcecf7))
+    layer(rgb(tone(0x303b43, 0xdcecf7)), tone(0x75cfff, 0x0076c8), 0.175)
 }
 
 pub fn row_hover_background() -> Rgba {
-    rgba(tone(0xffffff10, 0x172b4010))
+    neutral(rgba(tone(0xffffff10, 0x172b4010)), 0.072)
 }
 
 pub fn list_row_hover() -> Rgba {
-    rgb(tone(0x2d2d2d, 0xe9ebed))
+    neutral(rgb(tone(0x2d2d2d, 0xe9ebed)), 0.075)
 }
 
 pub fn row_selected_inactive() -> Rgba {
-    rgb(tone(0x363636, 0xe4e7eb))
+    neutral(rgb(tone(0x363636, 0xe4e7eb)), 0.115)
 }
 
 pub fn accent() -> Rgba {
     rgb(tone(0x60cdff, 0x005e9c))
+}
+
+pub fn accent_hover() -> Rgba {
+    rgb(tone(0x88daff, 0x075384))
+}
+
+pub fn on_accent() -> Rgba {
+    rgb(tone(0x101010, 0xffffff))
 }
 
 pub fn divider() -> Rgba {
@@ -381,15 +595,19 @@ pub fn divider() -> Rgba {
 }
 
 pub fn input_border() -> Rgba {
-    rgb(tone(0x414141, 0xbfc6cc))
+    neutral(rgb(tone(0x414141, 0xbfc6cc)), if is_dark() { 0.12 } else { 0.18 })
 }
 
 pub fn band_fill() -> Rgba {
-    rgba(tone(0x60cdff30, 0x0066b335))
+    layer(rgba(tone(0x60cdff30, 0x0066b335)), tone(0x60cdff, 0x0066b3), 0.19)
+}
+
+pub fn selection_border() -> Rgba {
+    rgba(tone(0x60cdff55, 0x005e9c55))
 }
 
 pub fn view_mode_active_background() -> Rgba {
-    rgba(tone(0x60cdff22, 0x0066b322))
+    layer(rgba(tone(0x60cdff22, 0x0066b322)), tone(0x60cdff, 0x0066b3), 0.14)
 }
 
 pub fn danger() -> Rgba {
@@ -409,7 +627,11 @@ pub fn file_icon() -> Rgba {
 }
 
 pub fn hover_background() -> Rgba {
-    rgba(tone(0xffffff15, 0x172b4015))
+    neutral(rgba(tone(0xffffff15, 0x172b4015)), 0.095)
+}
+
+pub fn header_control_background() -> Rgba {
+    neutral(rgba(tone(0xffffff0c, 0x172b400c)), 0.055)
 }
 
 pub fn caption_glyph_color() -> Rgba {
@@ -437,7 +659,8 @@ pub fn palette_backdrop() -> Rgba {
 }
 
 pub fn palette_card() -> Rgba {
-    rgb(tone(0x282828, 0xf8f9fa))
+    let color = tone(0x282828, 0xf8f9fa);
+    if CONTROLS.get().0 == Backdrop::Solid { rgb(color) } else { translucent(color, 0.97) }
 }
 
 pub fn palette_selected() -> Rgba {
@@ -477,10 +700,11 @@ pub fn settings_column(material: bool) -> Rgba {
 }
 
 pub fn settings_card() -> Rgba {
-    rgb(tone(0x303030, 0xfcfcfd))
+    layer(rgb(tone(0x303030, 0xfcfcfd)), 0xffffff, if is_dark() { 0.082 } else { 0.56 })
 }
 
 pub fn settings_item(strength: f32) -> Rgba {
+    if CONTROLS.get().0 != Backdrop::Solid && strength > 0.0 { return settings_card(); }
     backdrop_overlay(tone(0x303030, 0xfcfcfd), surface_alpha() + 0.05, strength)
 }
 
@@ -530,6 +754,22 @@ pub fn settings_risk() -> Rgba {
 mod tests {
     use super::*;
     use crate::backdrop::Backdrop;
+
+    #[test]
+    fn material_controls_keep_selection_distinct_and_solid_opaque() {
+        let settings = bosun_core::Settings::defaults();
+        for material in [Backdrop::Glow, Backdrop::Mica, Backdrop::Acrylic, Backdrop::Solid] {
+            for active in [false, true] {
+                sync_controls(material, &settings, active);
+                for color in [field(false), field(true), settings_card(), row_selected_background(), list_row_hover(), row_selected_inactive()] {
+                    assert_eq!(color.a == 1., material == Backdrop::Solid);
+                    assert!(color.a > 0.);
+                }
+                assert_ne!(row_selected_background(), row_selected_inactive());
+                assert_ne!(list_row_hover(), row_selected_inactive());
+            }
+        }
+    }
 
     #[test]
     fn acrylic_brightness_changes_the_overlay_without_making_it_opaque() {

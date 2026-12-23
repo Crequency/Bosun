@@ -1,13 +1,15 @@
 # Bosun 交接文档
 
+> 历史资料。当前 Rust 版的开发、构建和发布步骤请查阅[开发指南](development.md)。
+
 > 写于 2026-12-11，对应提交 `560a9c9`（main），最新发布 tag `v0.3.1`。
 > 读这份文档的人应该能在半小时内接手：知道现在做到哪、为什么这么做、哪里还不能用、下一步该干什么。
 
 > **状态变更（2026-12-11 下午）**：本 Qt 线**已冻结**，不再加功能，只留一个 commit 做冻结标记。
 > 当前 Rust 线的工作区布局见 [ADR 0015](adr/0015-vscode-shell-layout.md)。本文档保留为交互、预览和外壳的历史规格。
 > 项目转入 Rust + GPUI 全量重写：决策见 [ADR 0014](adr/0014-rust-gpui-rewrite.md)，实施见
-> [plan-rust-rewrite.md](plan-rust-rewrite.md)，Qt 线的最后一份可运行产物与验收基线归档在
-> `.meta\special\archive\bosun\v0.3.1-qt\`（不在仓库内）。下文关于 Qt 实现的描述仍然有效，
+> [plan-rust-rewrite.md](plan-rust-rewrite.md)；Qt 线的最后一份可运行产物与验收基线保存在
+> 内部归档中（不随仓库发布）。下文关于 Qt 实现的描述仍然有效，
 > 作为重写的规格来源（产品决策不重来）。
 
 ---
@@ -270,9 +272,9 @@ WebView2 常驻约 +300 MB（渲染进程独立），且关掉文档后 Chromium
 
 ## 11. 环境相关（不在仓库里）
 
-以下内容涉及本机与内网细节，放在工作区辅助目录，**不进仓库**：
+以下内容涉及本机与内网细节，只保存在维护者的私有归档中，**不进仓库**：
 
-- `D:\Projects\.meta\special\verify\bosun\` —— 验证截图、WebView2 评测数据、远程探针脚本
-- `D:\Projects\.meta\special\handoff\bosun\` —— 本交接文档的完整版（含内网地址、远程开发机、事故记录）
+- 验证截图、WebView2 评测数据、远程探针脚本
+- 本交接文档的完整版（含内网地址、远程开发机、事故记录）
 
 测试夹具：`D:\Temp\Bosun-Test\`（约 700 MB，含 10 万文件目录、真实 PDF、ffmpeg 生成的 mp4）

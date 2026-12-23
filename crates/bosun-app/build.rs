@@ -29,7 +29,14 @@ fn main() {
         return;
     }
 
-    let version = env::var("CARGO_PKG_VERSION").unwrap();
+    println!("cargo:rerun-if-env-changed=BOSUN_MANAGED_LAB_VERSION");
+    let version = if env::var_os("CARGO_FEATURE_MANAGED_LAB").is_some() {
+        env::var("BOSUN_MANAGED_LAB_VERSION").unwrap_or_else(|_| env::var("CARGO_PKG_VERSION").unwrap())
+    } else {
+        env::var("CARGO_PKG_VERSION").unwrap()
+    };
+    assert!(!version.contains(['\r', '\n']), "invalid version");
+    println!("cargo:rustc-env=BOSUN_APP_VERSION={version}");
     let (major, minor, patch, build) = numeric_version(&version);
 
     let mut res = WindowsResource::new();

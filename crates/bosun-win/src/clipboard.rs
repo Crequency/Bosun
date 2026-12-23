@@ -21,7 +21,9 @@ use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT};
+use windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+};
 use windows::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY, DROPEFFECT_MOVE};
 use windows::Win32::UI::Shell::{DragQueryFileW, DROPFILES, HDROP};
 
@@ -93,23 +95,71 @@ impl Default for ClipEffect {
     }
 }
 
-/// 打开剪贴板：带重试，且必须保证有配对的 CloseClipboard。
+// EmptyClipboard 会把所有权交给 OpenClipboard 的窗口。传 NULL 会留下
+// 无主剪贴板，尤其在没有主窗口的自检和 Shell 同步软件同时运行时不可靠。
+struct Owner(windows::Win32::Foundation::HWND);
+impl Drop for Owner {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0);
+        }
+    }
+}
+
+thread_local! {
+    static OWNER: Result<Owner, u32> = {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        unsafe {
+            CreateWindowExW(WINDOW_EX_STYLE::default(), windows::core::w!("STATIC"), None,
+                WINDOW_STYLE::default(), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None)
+                .map(Owner).map_err(|err| err.code().0 as u32)
+        }
+    };
+}
+
+struct Clipboard;
+impl Drop for Clipboard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseClipboard();
+        }
+    }
+}
+
+struct Block(HGLOBAL);
+impl Drop for Block {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = GlobalFree(Some(self.0));
+        }
+    }
+}
+impl Block {
+    fn publish(self, format: u32) -> Result<(), String> {
+        unsafe { SetClipboardData(format, Some(HANDLE(self.0 .0))) }
+            .map_err(|err| format!("写入剪贴板格式 {format} 失败: {err}"))?;
+        std::mem::forget(self);
+        Ok(())
+    }
+}
+
 /// 打开剪贴板（带退避）。失败返回**最后一次 Win32 错误码**，供上层区分语义。
-fn open_clipboard_code() -> Result<(), u32> {
+fn open_clipboard_code() -> Result<Clipboard, u32> {
+    let owner = OWNER.with(|owner| owner.as_ref().map(|o| o.0).map_err(|e| *e))?;
     let mut last = 0u32;
     for delay in std::iter::once(0u64).chain(OPEN_RETRY_DELAYS_MS.iter().copied()) {
         if delay > 0 {
             std::thread::sleep(std::time::Duration::from_millis(delay));
         }
-        match unsafe { OpenClipboard(None) } {
-            Ok(()) => return Ok(()),
+        match unsafe { OpenClipboard(Some(owner)) } {
+            Ok(()) => return Ok(Clipboard),
             Err(err) => last = err.code().0 as u32,
         }
     }
     Err(last)
 }
 
-fn open_clipboard() -> Result<(), String> {
+fn open_clipboard() -> Result<Clipboard, String> {
     open_clipboard_code().map_err(|code| {
         format!(
             "剪贴板被其他程序占用（OpenClipboard {} 次尝试均失败，最后一次 Win32 错误 0x{code:08X}）",
@@ -123,11 +173,7 @@ fn open_clipboard() -> Result<(), String> {
 /// 打开成功立刻关掉，**不清空**——不能为了探测把用户的剪贴板洗掉。
 /// 返回 Err(错误码) 表示当前环境里剪贴板被别的进程长期持有（远控软件做剪贴板同步时很常见）。
 pub fn can_open() -> Result<(), u32> {
-    open_clipboard_code()?;
-    unsafe {
-        let _ = CloseClipboard();
-    }
-    Ok(())
+    open_clipboard_code().map(drop)
 }
 
 /// CF_HDROP 的 HGLOBAL 内容：DROPFILES 头 + UTF-16 路径列表（双 NUL 结尾）。
@@ -195,34 +241,22 @@ pub fn set_files(paths: &[String], effect: ClipEffect) -> Result<usize, String> 
     if paths.is_empty() {
         return Err("剪贴板：没有要复制的项目".to_string());
     }
-    let hdrop = hglobal_from(&dropfiles_bytes(paths))?;
+    let hdrop = Block(hglobal_from(&dropfiles_bytes(paths))?);
     let effect_bytes = effect.dropeffect().to_ne_bytes();
-    let hdrop_effect = match hglobal_from(&effect_bytes) {
-        Ok(memory) => memory,
-        Err(err) => {
-            unsafe { let _ = GlobalFree(Some(hdrop)); }
-            return Err(err);
+    let hdrop_effect = Block(hglobal_from(&effect_bytes)?);
+    let format = preferred_drop_effect_format();
+    if format == 0 {
+        return Err("无法注册 Preferred DropEffect".into());
+    }
+    let _guard = open_clipboard()?;
+    unsafe { EmptyClipboard() }.map_err(|err| format!("EmptyClipboard 失败: {err}"))?;
+    hdrop.publish(CF_HDROP.0 as u32)?;
+    if let Err(err) = hdrop_effect.publish(format) {
+        unsafe {
+            let _ = EmptyClipboard();
         }
-    };
-
-    open_clipboard()?;
-    let result = (|| -> Result<(), String> {
-        unsafe { EmptyClipboard() }.map_err(|err| format!("EmptyClipboard 失败: {err}"))?;
-        // 两个格式都要写成功才算数：先写 CF_HDROP，再写效果。任何一步失败都撤空剪贴板，
-        // 避免留下"半份剪贴板"（Explorer 粘出来会是复制而不是剪切）。
-        unsafe { SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hdrop.0))) }
-            .map_err(|err| format!("SetClipboardData(CF_HDROP) 失败: {err}"))?;
-        let format = preferred_drop_effect_format();
-        if format == 0 {
-            return Err("RegisterClipboardFormatW(Preferred DropEffect) 返回 0".to_string());
-        }
-        unsafe { SetClipboardData(format, Some(HANDLE(hdrop_effect.0))) }
-            .map_err(|err| format!("SetClipboardData(Preferred DropEffect) 失败: {err}"))?;
-        Ok(())
-    })();
-    // 无论成功失败都关：不关会让整个系统剪贴板一直锁在本进程，用户复制任何东西都失败。
-    unsafe { let _ = CloseClipboard(); }
-    result?;
+        return Err(err);
+    }
     Ok(paths.len())
 }
 
@@ -234,22 +268,16 @@ pub fn set_files(paths: &[String], effect: ClipEffect) -> Result<usize, String> 
 pub fn set_text(text: &str) -> Result<usize, String> {
     let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let bytes: Vec<u8> = units.iter().flat_map(|unit| unit.to_ne_bytes()).collect();
-    let memory = hglobal_from(&bytes)?;
-    open_clipboard()?;
-    let result = (|| -> Result<(), String> {
-        unsafe { EmptyClipboard() }.map_err(|err| format!("EmptyClipboard 失败: {err}"))?;
-        unsafe { SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(memory.0))) }
-            .map_err(|err| format!("SetClipboardData(CF_UNICODETEXT) 失败: {err}"))?;
-        Ok(())
-    })();
-    unsafe { let _ = CloseClipboard(); }
-    result?;
+    let memory = Block(hglobal_from(&bytes)?);
+    let _guard = open_clipboard()?;
+    unsafe { EmptyClipboard() }.map_err(|err| format!("EmptyClipboard 失败: {err}"))?;
+    memory.publish(CF_UNICODETEXT.0 as u32)?;
     Ok(text.encode_utf16().count())
 }
 
 /// 读剪贴板里的纯文本（copyPath 的验收用：写完回读，证明字节真的进了系统剪贴板）。
 pub fn read_text() -> Result<String, String> {
-    open_clipboard()?;
+    let _guard = open_clipboard()?;
     let outcome = (|| -> Result<String, String> {
         if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.0 as u32) }.is_err() {
             return Ok(String::new());
@@ -260,12 +288,11 @@ pub fn read_text() -> Result<String, String> {
         if pointer.is_null() {
             return Err("GlobalLock(CF_UNICODETEXT) 失败".to_string());
         }
-        let mut length = 0usize;
-        unsafe {
-            while *pointer.add(length) != 0 {
-                length += 1;
-            }
-        }
+        let capacity = unsafe { windows::Win32::System::Memory::GlobalSize(HGLOBAL(handle.0)) } / 2;
+        let length = unsafe { std::slice::from_raw_parts(pointer, capacity) }
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(capacity);
         let slice = unsafe { std::slice::from_raw_parts(pointer, length) };
         let text = String::from_utf16_lossy(slice);
         unsafe {
@@ -273,14 +300,13 @@ pub fn read_text() -> Result<String, String> {
         }
         Ok(text)
     })();
-    unsafe { let _ = CloseClipboard(); }
     outcome
 }
 
 /// 读剪贴板里的文件列表与效果。
 pub fn read_files() -> Result<ClipPayload, String> {
     let started = Instant::now();
-    open_clipboard()?;
+    let _guard = open_clipboard()?;
     let outcome = (|| -> Result<ClipPayload, String> {
         let mut payload = ClipPayload::default();
         // 没有 CF_HDROP：不是错误，是"剪贴板里没有文件"（Ctrl+V 应当静默无动作）。
@@ -299,12 +325,19 @@ pub fn read_files() -> Result<ClipPayload, String> {
             if written == 0 {
                 continue;
             }
-            payload.paths.push(String::from_utf16_lossy(&buffer[..written]));
+            payload
+                .paths
+                .push(String::from_utf16_lossy(&buffer[..written]));
         }
 
         let format = preferred_drop_effect_format();
         if format != 0 && unsafe { IsClipboardFormatAvailable(format) }.is_ok() {
             if let Ok(effect_handle) = unsafe { GetClipboardData(format) } {
+                if unsafe { windows::Win32::System::Memory::GlobalSize(HGLOBAL(effect_handle.0)) }
+                    < 4
+                {
+                    return Err("剪贴板文件操作标记不完整".into());
+                }
                 let target = unsafe { GlobalLock(HGLOBAL(effect_handle.0)) };
                 if !target.is_null() {
                     let mut value = [0u8; 4];
@@ -320,7 +353,6 @@ pub fn read_files() -> Result<ClipPayload, String> {
         }
         Ok(payload)
     })();
-    unsafe { let _ = CloseClipboard(); }
     let mut payload = outcome?;
     payload.ms = started.elapsed().as_millis() as u64;
     Ok(payload)

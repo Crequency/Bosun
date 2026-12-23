@@ -6,13 +6,16 @@ members = [
     "crates/bosun-core",
     "crates/bosun-win",
     "crates/bosun-preview",
+    "crates/bosun-compare",
+    "crates/bosun-archive",
+    "crates/bosun-update",
     "crates/bosun-ui",
     "crates/bosun-app",
 ]
 
 [workspace.package]
 # 发布版本号唯一来源：package.ps1 / CI release 都从这里读，build.rs 把它写进 exe 的版本资源。
-version = "1.0.0-alpha.1"
+version = "1.2.3"
 edition = "2021"
 # 另见根目录 LICENSE 与 README 的 License 段（含商业授权的说明）。
 license = "GPL-3.0-or-later"
@@ -49,6 +52,7 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_Security_Credentials",
     "Win32_Storage_FileSystem",
     "Win32_Storage_Xps",
     # Shell 图标/缩略图（crates/bosun-win/src/shell_icons.rs）：SHGetFileInfoW、
@@ -106,6 +110,9 @@ bosun-core = { path = "crates/bosun-core" }
 bosun-win = { path = "crates/bosun-win" }
 bosun-ui = { path = "crates/bosun-ui" }
 bosun-preview = { path = "crates/bosun-preview" }
+bosun-update = { path = "crates/bosun-update" }
+bosun-compare = { path = "crates/bosun-compare" }
+bosun-archive = { path = "crates/bosun-archive" }
 
 # GPUI 依赖树在 debug 下未优化会慢到不可用（官方示例同样设 1）；debug 仍保留符号与断言的可用性。
 [profile.dev]

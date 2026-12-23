@@ -98,6 +98,8 @@ impl WindowState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TabState {
+    #[serde(default)]
+    pub pinned: bool,
     pub location: String,
     pub view_mode: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -116,6 +118,7 @@ pub struct TabState {
 impl Default for TabState {
     fn default() -> Self {
         Self {
+            pinned: false,
             location: "thispc:".to_string(),
             view_mode: "details".to_string(),
             file_zoom_level: None,
@@ -207,6 +210,7 @@ impl TabState {
             return tab;
         };
         // 位置优先级：locationUri > location > path（v0.3.0 只有裸路径）。
+        tab.pinned = object.get("pinned").and_then(Value::as_bool).unwrap_or(false);
         let location = object
             .get("locationUri")
             .and_then(Value::as_str)
@@ -627,7 +631,13 @@ impl Session {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let text = serde_json::to_string_pretty(self)?;
+        let text = if self.has_batch_rename_drafts() {
+            let mut persistent = self.clone();
+            persistent.drop_batch_rename_drafts();
+            serde_json::to_string_pretty(&persistent)?
+        } else {
+            serde_json::to_string_pretty(self)?
+        };
         let temp = temp_path(path);
         std::fs::write(&temp, text)?;
         std::fs::rename(&temp, path)
@@ -635,6 +645,34 @@ impl Session {
 
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    pub fn has_batch_rename_drafts(&self) -> bool {
+        let draft = |uri: &str| uri.starts_with("batch-rename:") || uri.starts_with("compare:");
+        self.panes.iter().any(|pane| draft(&pane.location) || pane.tabs.iter().any(|tab| {
+            draft(&tab.location) || tab.history.iter().any(|uri| draft(uri))
+        }))
+    }
+
+    pub fn drop_batch_rename_drafts(&mut self) {
+        let draft = |uri: &str| uri.starts_with("batch-rename:") || uri.starts_with("compare:");
+        for pane in &mut self.panes {
+            let active = pane.active_tab;
+            pane.active_tab = pane.tabs.iter().take(active).filter(|tab| !draft(&tab.location)).count();
+            pane.tabs.retain(|tab| !draft(&tab.location));
+            if pane.tabs.is_empty() && draft(&pane.location) {
+                pane.tabs.push(TabState::default());
+            }
+            pane.active_tab = pane.active_tab.min(pane.tabs.len().saturating_sub(1));
+            for tab in &mut pane.tabs {
+                if tab.history.iter().any(|uri| draft(uri)) {
+                    let index = tab.history_index.max(0) as usize;
+                    tab.history_index = tab.history.iter().take(index + 1).filter(|uri| !draft(uri)).count() as i64 - 1;
+                    tab.history.retain(|uri| !draft(uri));
+                }
+            }
+            pane.sync_active_tab();
+        }
     }
 
     /// 恢复后统一收口：树与窗格对齐、比例夹取、外壳宽度夹取。
@@ -1026,6 +1064,7 @@ mod tests {
             TabState::new("fs:D:/Temp/Bosun-Test/big10w"),
         );
         let mut tab = TabState::new("fs:D:/Temp/Bosun-Test");
+        tab.pinned = true;
         tab.push_history("fs:D:/Temp/Bosun-Test");
         tab.push_history("fs:D:/Temp/Bosun-Test/big10w");
         tab.set_view_mode("icons");

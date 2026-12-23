@@ -51,9 +51,9 @@ try {
 
     if ($SelfTest) {
         Write-Host '[rust-build] --self-test' -ForegroundColor Cyan
-        & $exe --self-test
-        if ($LASTEXITCODE -ne 0) {
-            throw "--self-test 失败（exit $LASTEXITCODE）"
+        $test = Start-Process -FilePath $exe -ArgumentList '--self-test' -NoNewWindow -Wait -PassThru
+        if ($test.ExitCode -ne 0) {
+            throw "--self-test 失败（exit $($test.ExitCode)）"
         }
     }
 } finally {

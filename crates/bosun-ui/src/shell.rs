@@ -32,7 +32,7 @@ pub const LEFT_VIEWS: [(&str, &str); 3] = [
     ("thispc", "此电脑"),
 ];
 /// 下栏的两个页签。
-pub const BOTTOM_TABS: [(&str, &str); 2] = [("output", "输出"), ("queue", "队列")];
+pub const BOTTOM_TABS: [(&str, &str); 2] = [("output", "输出"), ("queue", "任务中心")];
 
 /// 右侧工具的标识、标题和图标。
 pub const RIGHT_TOOLS: [(&str, &str, &str); 2] = [
@@ -264,7 +264,7 @@ fn preview_surface(mica: bool, ready: bool) -> AnyElement {
 ///
 /// 与 Qt 一致的点击语义：点**已激活**的页签收起整条左栏，点别的页签切换并展开。
 /// 所以这里没有独立的折叠按钮——那个按钮会让"图标/页签就是开关"这条设计出现两个入口。
-pub fn left_sidebar(root: &mut RootView, width: f32, scale: f32, cx: &mut Context<RootView>) -> AnyElement {
+pub fn left_sidebar(root: &mut RootView, width: f32, window: &gpui::Window, cx: &mut Context<RootView>) -> AnyElement {
     let mica = root.mica();
 
     // 当前视图的高亮来自 shell.left.view（会话里的槽位值），
@@ -333,10 +333,15 @@ pub fn left_sidebar(root: &mut RootView, width: f32, scale: f32, cx: &mut Contex
     header = header.child(div().flex_1());
 
     // 正文交给左栏模块按当前视图渲染；三个视图各自的滚动位置由它持有。
-    let body = crate::left_sidebar::render(root, scale, cx);
+    let body = crate::left_sidebar::render(root, window, cx);
 
     div()
         .id("left-sidebar")
+        .track_focus(&root.shell_focus[0])
+        .capture_any_mouse_down(cx.listener(|root, _, window, cx| {
+            RootView::focus_host(window);
+            window.focus(&root.shell_focus[0], cx);
+        }))
         .w(px(width))
         .h_full()
         .flex_shrink_0()
@@ -345,7 +350,10 @@ pub fn left_sidebar(root: &mut RootView, width: f32, scale: f32, cx: &mut Contex
         .overflow_hidden()
         .bg(theme::sidebar_background(mica))
         .child(header)
-        .child(body)
+        .child(crate::motion::rise(
+            div().flex_1().min_h(px(0.)).flex().flex_col().child(body),
+            SharedString::from(format!("left-tool-{current}")), root.motion_pace(), 135.,
+        ))
         .into_any_element()
 }
 
@@ -421,7 +429,7 @@ pub fn right_sidebar(
         .bg(theme::sidebar_background(mica));
     for index in root.shell.tab_order.right {
         let (key, title, icon) = RIGHT_TOOLS[index];
-        rail = rail.child(rail_button(index, key, title, icon, active_tool == key, expanded, cx));
+        rail = rail.child(rail_button(index, key, title, icon, active_tool == key, root.shell.right.visible, cx));
     }
 
     let content = if expanded {
@@ -440,9 +448,11 @@ pub fn right_sidebar(
                     .child(SharedString::from(active_title)),
             );
         let body = if active_tool == "git" {
-            crate::git_workspace::render(root, cx)
+            let body = crate::git_workspace::render(root, cx);
+            crate::motion::enter(div().flex_1().min_h(px(0.)).flex().flex_col().child(body),
+                "right-git-reveal", root.motion_pace(), 120., 0.78)
         } else {
-            preview_surface(mica, root.preview.as_ref().is_some_and(|preview| preview.is_ready()))
+            preview_surface(mica, root.preview.as_ref().is_some_and(|preview| preview.preview_painted()))
         };
         div()
             .id("right-sidebar-content")
@@ -462,6 +472,11 @@ pub fn right_sidebar(
 
     div()
         .id("right-sidebar")
+        .track_focus(&root.shell_focus[1])
+        .capture_any_mouse_down(cx.listener(|root, _, window, cx| {
+            RootView::focus_host(window);
+            window.focus(&root.shell_focus[1], cx);
+        }))
         .h_full()
         .flex_shrink_0()
         .flex()
@@ -546,11 +561,16 @@ pub fn bottom_panel(root: &mut RootView, height: f32, cx: &mut Context<RootView>
     let body = if active == 0 {
         output_view(root)
     } else {
-        queue_view()
+        queue_view(cx)
     };
 
     div()
         .id("bottom-panel")
+        .track_focus(&root.shell_focus[2])
+        .capture_any_mouse_down(cx.listener(|root, _, window, cx| {
+            RootView::focus_host(window);
+            window.focus(&root.shell_focus[2], cx);
+        }))
         .h(px(height))
         .w_full()
         .flex_shrink_0()
@@ -559,7 +579,10 @@ pub fn bottom_panel(root: &mut RootView, height: f32, cx: &mut Context<RootView>
         .overflow_hidden()
         .bg(theme::sidebar_background(mica))
         .child(tabs)
-        .child(body)
+        .child(crate::motion::enter(
+            div().flex_1().min_h(px(0.)).flex().flex_col().child(body),
+            ("bottom-tool-reveal", active), root.motion_pace(), 120., 0.78,
+        ))
         .into_any_element()
 }
 
@@ -596,10 +619,27 @@ fn output_view(root: &RootView) -> AnyElement {
 }
 
 /// 队列页签：直接读 IFileOperation 队列的快照（与 fileOpState 探针同源）。
-fn queue_view() -> AnyElement {
+fn queue_view(cx: &Context<RootView>) -> AnyElement {
+    use gpui::AppContext;
+    use bosun_win::file_ops as ops;
+    use crate::tasks;
+    use bosun_core::entry::format_size;
+    let controls = ops::controls();
+    let button = |id: String, text: String| div().id(SharedString::from(id))
+        .px(px(9.)).py(px(4.)).rounded(px(5.)).border_1().border_color(theme::input_border())
+        .text_color(theme::text_primary()).cursor_pointer().whitespace_nowrap().flex_shrink_0()
+        .hover(|s|s.bg(theme::row_hover_background())).child(text);
+    let row = || div().flex().items_center().flex_shrink_0().gap(px(7.)).py(px(3.)).w_full();
+    let locate = |id: String, path: String| button(id, "定位".into()).on_click(cx.listener(move |root,_,_,cx| {
+        if let Err(e) = root.open_location_tab(&format!("fs:{}",path.replace('\\',"/")),false,cx) {
+            root.show_toast(e,crate::status_bar::ToastKind::Error,cx);
+        }
+    }));
     let snapshot = bosun_win::file_ops::snapshot();
+    let (active,done,failed,cancelled)=tasks::counts();
     let mut column = div()
         .id("queue-list")
+        .text_size(px(12.))
         .flex_1()
         .min_h(px(0.0))
         .flex()
@@ -608,16 +648,43 @@ fn queue_view() -> AnyElement {
         .overflow_y_scroll()
         .px(px(12.0))
         .py(px(6.0))
-        .child(line(
+        .child(row().child(line(
             format!(
-                "待处理 {} · 完成 {} · 失败 {} · 取消 {}",
-                snapshot.pending,
-                snapshot.done,
-                snapshot.failed.saturating_sub(snapshot.cancelled),
-                snapshot.cancelled
+                "未完成 {} · 完成 {} · 失败 {} · 取消 {}",
+                snapshot.pending as usize+usize::from(snapshot.running.is_some())+active,
+                snapshot.done as usize+done,
+                snapshot.failed.saturating_sub(snapshot.cancelled) as usize+failed,
+                snapshot.cancelled as usize+cancelled
             ),
             theme::text_secondary(),
-        ));
+        )).child(div().flex_1())
+        .child(button("task-conflict".into(), if ops::ask_on_conflict(){"同名：询问"}else{"同名：自动改名"}.into())
+            .on_click(cx.listener(|_,_,_,cx| { ops::toggle_conflict();cx.notify(); })))
+        .child(button("task-limit".into(), format!("归档并发 {}",tasks::limit()))
+            .on_click(cx.listener(|_,_,_,cx| { tasks::cycle_limit(); cx.notify(); })))
+        .child(button("task-suspend".into(), if controls.suspended { "恢复队列" } else { "暂停排队" }.into())
+            .on_click(cx.listener(move |_,_,_,cx| { ops::suspend_queue(!controls.suspended);cx.notify(); })))
+        .child(button("task-clear".into(),"清空记录".into())
+            .on_click(cx.listener(|_,_,_,cx| { ops::clear_history();tasks::clear();cx.notify(); }))));
+    for (i, (key, kind, target, count)) in ops::recovery::interrupted().into_iter().enumerate() {
+        let retry_key = key.clone();
+        column = column.child(row()
+            .child(line(format!("{kind}中断 · {count} 个文件 · {target}"), theme::danger()))
+            .child(locate(format!("interrupted-{i}"), target))
+            .child(button(format!("resume-{i}"), "仅补复制缺失文件".into())
+                .on_click(cx.listener(move |_,_,_,cx| {
+                    let key = retry_key.clone();
+                    cx.spawn(async move |root,cx| {
+                        let result = cx.background_spawn(async move { ops::recovery::resume(&key) }).await;
+                        let _ = root.update(cx, |root,cx| match result {
+                            Ok(n) => root.show_toast(format!("已加入 {n} 个文件，保留源文件"), crate::status_bar::ToastKind::Success,cx),
+                            Err(e) => root.show_toast(e,crate::status_bar::ToastKind::Error,cx),
+                        });
+                    }).detach();
+                })))
+            .child(button(format!("dismiss-{i}"), "移除记录".into())
+                .on_click(cx.listener(move |_,_,_,cx| { ops::recovery::dismiss(&key); cx.notify(); }))));
+    }
     if let Some(progress) = snapshot.running.as_ref() {
         let total = progress.total_items.max(1);
         let index = progress.current_index.min(total);
@@ -626,7 +693,17 @@ fn queue_view() -> AnyElement {
         } else {
             index as f32 / total as f32
         };
-        column = column
+        let id = progress.op_id;
+        let speed = tasks::file_rate(progress.op_id, progress.bytes_done, controls.paused);
+        let eta = progress.bytes_total.saturating_sub(progress.bytes_done).div_ceil(speed.max(1));
+        let detail = if controls.paused { "暂停中".into() } else if speed > 0 {
+            format!("{} / {} · {}/s · 剩余约 {} 秒",format_size(progress.bytes_done),format_size(progress.bytes_total),format_size(speed),eta)
+        } else { "正在处理".into() };
+        column = column.child(row().child(line(detail,theme::text_secondary())).child(div().flex_1())
+            .when(matches!(progress.kind.as_str(),"copy"|"move"),|r| r.child(
+                button("task-pause".into(),if controls.paused {"继续"}else{"暂停"}.into())
+                    .on_click(cx.listener(move |_,_,_,cx| { ops::pause_current(id,!controls.paused);cx.notify(); }))))
+            .child(button("task-cancel".into(),"取消".into()).on_click(cx.listener(move |_,_,_,_|ops::cancel_current(id)))))
             .child(line(
                 format!(
                     "{} {}/{} · {}",
@@ -650,16 +727,48 @@ fn queue_view() -> AnyElement {
                     ),
             );
     }
+    for (id,title,changeable) in controls.waiting {
+        column = column.child(row().child(line(format!("#{id} · 等待中 · {title}"),theme::text_secondary()))
+            .child(div().flex_1()).when(changeable,|r|r
+                .child(button(format!("top-{id}"),"置顶".into()).on_click(cx.listener(move |_,_,_,cx|{ops::change_pending(id,false);cx.notify();})))
+                .child(button(format!("cancel-{id}"),"取消".into()).on_click(cx.listener(move |_,_,_,cx|{ops::change_pending(id,true);cx.notify();})))));
+    }
+    for (id,title,folder,action,error,retryable) in tasks::rows() {
+        column = column.child(row().child(div().flex_1().min_w(px(0.)).truncate()
+            .text_color(if error {theme::danger()} else {theme::text_primary()}).child(title))
+            .when_some(action,|r,a|r
+                .child(button(format!("arch-state-{id}"),a.into()).on_click(cx.listener(move |_,_,_,cx|{tasks::control(id,a);cx.notify();})))
+                .child(button(format!("arch-cancel-{id}"),"取消".into()).on_click(cx.listener(move |_,_,_,cx|{tasks::control(id,"取消");cx.notify();}))))
+            .when(retryable,|r|r.child(button(format!("arch-retry-{id}"),"重试".into())
+                .on_click(cx.listener(move|root,_,window,cx|{
+                    if let Some((action,paths))=tasks::take_retry(id){root.quick_archive(action,paths,window,cx);}
+                }))))
+            .when(!folder.is_empty(),|r|r.child(locate(format!("arch-locate-{id}"),folder))));
+    }
     for result in snapshot.recent.iter().rev() {
+        let id = result.op_id;
         let status = crate::file_panel::file_op_status(result);
-        column = column.child(line(
-            format!("#{} · {status} · {}", result.op_id, result.target),
+        column = column.child(row().child(line(
+            format!("#{} · {status} · {} · {:.1} 秒", result.op_id, result.target, result.elapsed_ms as f64 / 1000.),
             if result.ok || result.cancelled {
                 theme::text_secondary()
             } else {
                 theme::danger()
             },
-        ));
+        )).child(div().flex_1()).when(!result.folder.is_empty(),|r|r.child(locate(format!("file-locate-{id}"),result.folder.clone()))));
+        if let Some((count,failed)) = controls.retryable.get(&id) {
+            let retry = |i: Option<usize>| {
+                let path=i.map(|n|failed[n].clone());
+                button(format!("retry-{id}-{i:?}"),if i.is_some(){"重试"}else{"重试全部失败项"}.into())
+                .on_click(cx.listener(move |root,_,_,cx| {
+                    if let Err(e) = ops::retry_failed(id,path.as_deref()) { root.show_toast(e,crate::status_bar::ToastKind::Error,cx); }
+                    cx.notify();
+                }))};
+            column = column.child(row().child(retry(None)).child(format!("{count} 项失败 · 重试时保留同名文件")));
+            for (i,path) in failed.iter().enumerate().take(50) {
+                column = column.child(row().child(retry(Some(i))).child(line(path.clone(),theme::danger())));
+            }
+        }
     }
     column.into_any_element()
 }

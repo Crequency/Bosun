@@ -23,7 +23,7 @@
 mod popup;
 mod runtime;
 
-pub use popup::PopupMaterial;
+pub use popup::{PopupMaterial, PopupMica};
 pub use runtime::available as composition_available;
 
 use std::sync::OnceLock;
@@ -31,7 +31,8 @@ use std::sync::OnceLock;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
     DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
+    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWA_TRANSITIONS_FORCEDISABLED, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
     DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -170,6 +171,23 @@ pub fn accent_acrylic_allowed(build: u32) -> bool {
 pub fn set_dark(raw: isize, dark: bool) {
     let hwnd = HWND(raw as *mut _);
     let _ = attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, i32::from(dark));
+}
+
+/// DWM 的材质属性作用于整个 HWND。实色和辉光由不透明客户区覆盖，
+/// 此时可单独露出原生标题栏的 Mica；透明客户区则沿用已选的系统材质。
+pub fn apply_native_caption(raw: isize, opaque_client: bool) {
+    if !popup_materials_enabled() || backdrop_type(raw).is_none() {
+        return;
+    }
+    let _ = attribute(HWND(raw as *mut _), DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT as i32);
+    if opaque_client {
+        enable_system_backdrop(raw, DWMSBT_MAINWINDOW.0);
+    }
+}
+
+/// 去掉 DWM 默认的 1px 窗口描边；浮层顶部那条亮线来自它。
+pub fn set_border_none(raw: isize) {
+    let _ = attribute(HWND(raw as *mut _), DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE as i32);
 }
 
 pub fn reset(raw: isize) {
