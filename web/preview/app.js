@@ -967,6 +967,10 @@
       });
       render();
       host.postMessage({ type: "pageReady" });
+      // pageReady 用于重放选择；再给浏览器一次绘制机会才展示原生窗口。
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        host.postMessage({ type: "previewPainted" });
+      }));
     }
     // 只有 **非宿主**（mock / 直接打开页面）才用假数据初始化。
     // 宿主模式绝不能在这里 setSelection([])：宿主可能在脚本执行时就已经把 selection 消息排队并送达，

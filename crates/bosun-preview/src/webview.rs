@@ -194,6 +194,7 @@ pub struct Stats {
     pub nav_error: String,
     pub msg_count: u64,
     pub page_ready: bool,
+    pub preview_painted: bool,
     pub monaco_ready: bool,
     pub viewer_content_ready: bool,
     pub focus_probe: String,
@@ -434,6 +435,10 @@ impl WebViewHost {
 
     pub fn page_ready(&self) -> bool {
         self.stats.lock().is_ok_and(|stats| stats.page_ready)
+    }
+
+    pub fn preview_painted(&self) -> bool {
+        self.stats.lock().is_ok_and(|stats| stats.preview_painted)
     }
 
     pub fn monaco_ready(&self) -> bool {
@@ -1074,6 +1079,7 @@ impl Inner {
             "navError": snapshot.nav_error,
             "msgCount": snapshot.msg_count,
             "pageReady": snapshot.page_ready,
+            "previewPainted": snapshot.preview_painted,
             "focusProbe": snapshot.focus_probe,
             "lastMsg": snapshot.last_msg,
             "hostPostCount": snapshot.host_post_count,
@@ -1524,6 +1530,11 @@ fn register_handlers(
                 }
                 // 页面 → 宿主的命令（copyPath / open / reveal）。剪贴板与 Shell 调用只能在
                 // UI 线程做（要和用户的其它线程共用 STA 语义），这里只排队。
+                "previewPainted" if !central => {
+                    if let Ok(mut stats) = stats_for_msg.lock() {
+                        stats.preview_painted = true;
+                    }
+                }
                 "previewFocus" if !central => {
                     if let Ok(mut state) = resources_for_msg.lock() {
                         state.preview_focused_by_pointer = value["value"].as_bool().unwrap_or(false);

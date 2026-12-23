@@ -500,7 +500,8 @@ impl RootView {
             total_width,
         );
         let header = f32::from(theme::shell_header_height());
-        let width = widths.preferred * self.right_reveal.value;
+        // 原生子窗口始终按最终尺寸排版，展开动画由 GPUI 绘制。
+        let width = widths.preferred;
         let height = (content_height - header).max(0.0);
         let x = total_width - theme::SHELL_RAIL_WIDTH - width;
         let y = theme::TITLEBAR_HEIGHT + header;
@@ -704,7 +705,7 @@ impl RootView {
                 dark_mode: self.theme_override(),
                 diff: None,
             };
-            let initial_rect = if visible { rect } else { RectPx::default() };
+            let initial_rect = if visible { rect.parked() } else { RectPx::default() };
             self.preview = Some(WebViewHost::spawn(hwnd, initial_rect, scale, config));
             // 新宿主手里没有任何选择集：下一次必然重放。
             self.preview_pushed_revision = 0;
@@ -713,7 +714,10 @@ impl RootView {
         let motion_ms = if cx.reduce_motion() { 0 } else { self.motion_pace().duration(120.).as_millis() as u32 };
         let escape = match self.preview.as_mut() {
             Some(host) => {
-                host.sync(rect, scale, visible);
+                // 初始化和展开期间在父窗口裁剪区外合成，避免暴露窄条或空白首帧。
+                let present = self.shell.right.visible && self.right_reveal.value >= 1.
+                    && host.preview_painted();
+                host.sync(if visible && !present { rect.parked() } else { rect }, scale, visible);
                 host.set_motion_duration(motion_ms);
                 host.set_allowed_roots(roots);
                 if self.preview_pushed_revision != self.preview_revision {
@@ -2065,7 +2069,7 @@ impl RootView {
         if self.recycle.poll() {
             cx.notify();
         }
-        let preview_ready = self.preview.as_ref().is_some_and(|host| host.is_ready());
+        let preview_ready = self.preview.as_ref().is_some_and(|host| host.preview_painted());
         if self.preview.as_ref().is_some_and(|host| host.has_unhandled_activity()) {
             cx.notify();
         }

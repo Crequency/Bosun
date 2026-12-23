@@ -5328,6 +5328,7 @@ pub fn render_pane(
             ("folder-open", "此文件夹为空")
         };
         div()
+            .when(error.is_none() && root.panel_for(pid).filter_text.is_empty(), |empty| empty.pt(px(56.)))
             .flex_1()
             .flex()
             .flex_col()
@@ -5522,6 +5523,8 @@ pub fn render_pane(
         .child(
             div()
                 .id(SharedString::from(format!("file-list-area-{pid}")))
+                // 连同命中检测和框选原点一起下移，保持虚拟列表行高一致。
+                .when(!recursive && row_count > 0, |area| area.mt(px(6.)))
                 .relative()
                 .flex_1()
                 .min_h(px(0.0))

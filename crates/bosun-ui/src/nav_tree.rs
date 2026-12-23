@@ -948,6 +948,20 @@ fn render_rows(
     .track_scroll(&scroll)
     .size_full();
     let handle = scroll.0.borrow().base_handle.clone();
+    let viewport = div().id(SharedString::from(format!("{list_id}-viewport")))
+        .relative().flex_1().min_h(px(0.))
+        .on_scroll(cx.listener(move |root, _: &gpui::ScrollEvent, _, _| {
+            root.left.cancel_scroll_restore(scroll_key);
+        }))
+        .child(list).child(navigation_scrollbar(list_id, handle, Some(scroll_key), cx));
+    div().flex().flex_col().flex_1().min_h(px(0.)).children(before)
+        .child(viewport).children(after).into_any_element()
+}
+
+pub(crate) fn navigation_scrollbar(
+    list_id: &str, handle: gpui::ScrollHandle, scroll_key: Option<&'static str>, cx: &Context<RootView>,
+) -> AnyElement {
+    let drag_handle = handle.clone();
     let rail = gpui::canvas(|bounds, _, _| bounds, move |_, bounds, window, _| {
         let height = f32::from(bounds.size.height);
         let total = height + f32::from(handle.max_offset().y);
@@ -960,17 +974,11 @@ fn render_rows(
             ));
         }
     }).size_full();
-    let handle = scroll.0.borrow().base_handle.clone();
-    let viewport = div().id(SharedString::from(format!("{list_id}-viewport")))
-        .relative().flex_1().min_h(px(0.))
-        .on_scroll(cx.listener(move |root, _: &gpui::ScrollEvent, _, _| {
-            root.left.cancel_scroll_restore(scroll_key);
-        }))
-        .child(list).child(
-        div().id(SharedString::from(format!("{list_id}-scrollbar"))).absolute()
+    let handle = drag_handle;
+    div().id(SharedString::from(format!("{list_id}-scrollbar"))).absolute()
             .top(px(0.)).right(px(0.)).bottom(px(0.)).w(px(8.))
             .on_mouse_down(MouseButton::Left, cx.listener(move |root, event: &gpui::MouseDownEvent, _, cx| {
-                root.left.cancel_scroll_restore(scroll_key);
+                if let Some(key) = scroll_key { root.left.cancel_scroll_restore(key); }
                 let height = f32::from(handle.bounds().size.height);
                 let max = f32::from(handle.max_offset().y);
                 let offset = -f32::from(handle.offset().y);
@@ -985,10 +993,7 @@ fn render_rows(
                 }
                 cx.stop_propagation();
                 cx.notify();
-            })).child(rail)
-    );
-    div().flex().flex_col().flex_1().min_h(px(0.)).children(before)
-        .child(viewport).children(after).into_any_element()
+            })).child(rail).into_any_element()
 }
 
 fn tree_motion_row(row: AnyElement, offset: f32, alpha: f32) -> AnyElement {

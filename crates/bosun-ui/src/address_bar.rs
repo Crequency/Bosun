@@ -443,11 +443,15 @@ impl RootView {
 
 pub(crate) fn render_crumb_menu(root: &RootView, cx: &mut Context<RootView>) -> Option<AnyElement> {
     let menu = root.crumb_menu.as_ref()?;
-    let mut body = div().id("crumb-menu").w(px(260.)).max_h(px(300.)).p(px(4.))
+    // 柔光纹理按窗口坐标采样，必须留在滚动视口之外。
+    let frame = div().id("crumb-menu").w(px(260.)).p(px(4.))
         .rounded(px(8.)).border_1().border_color(theme::input_border())
         .floating_surface(7.).shadow_lg().text_size(px(13.))
-        .overflow_y_scroll().track_scroll(&menu.scroll).occlude()
+        .occlude()
         .on_mouse_down_out(cx.listener(|root, _, _, cx| root.dismiss_crumb_menu(cx)));
+    let overflow = matches!(&menu.entries, Some(Ok(entries)) if entries.len() > 10);
+    let mut body = div().id("crumb-rows").max_h(px(290.)).overflow_y_scroll()
+        .track_scroll(&menu.scroll).when(overflow, |list| list.pr(px(8.)));
     let status = match &menu.entries {
         None => Some("正在读取子目录…".to_owned()),
         Some(Err(error)) => Some(error.clone()),
@@ -484,8 +488,11 @@ pub(crate) fn render_crumb_menu(root: &RootView, cx: &mut Context<RootView>) -> 
     };
     body = body.children(status.map(|text| div().px(px(8.)).py(px(6.))
         .text_color(theme::text_secondary()).child(text)));
+    let viewport = div().relative().child(body).when(overflow, |view| {
+        view.child(crate::nav_tree::navigation_scrollbar("crumb", menu.scroll.clone(), None, cx))
+    });
     Some(div().absolute().top(px(0.)).left(px(0.))
-        .child(anchored().position(menu.at).snap_to_window().child(body)).into_any_element())
+        .child(anchored().position(menu.at).snap_to_window().child(frame.child(viewport))).into_any_element())
 }
 
 /// 先尝试完整路径。需要折叠时，保留当前目录和尽可能多的上级。

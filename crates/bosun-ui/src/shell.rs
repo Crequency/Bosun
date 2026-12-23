@@ -452,7 +452,7 @@ pub fn right_sidebar(
             crate::motion::enter(div().flex_1().min_h(px(0.)).flex().flex_col().child(body),
                 "right-git-reveal", root.motion_pace(), 120., 0.78)
         } else {
-            preview_surface(mica, root.preview.as_ref().is_some_and(|preview| preview.is_ready()))
+            preview_surface(mica, root.preview.as_ref().is_some_and(|preview| preview.preview_painted()))
         };
         div()
             .id("right-sidebar-content")
