@@ -75,7 +75,7 @@ pub(crate) fn draggable_tab(
 ) -> gpui::Stateful<gpui::Div> {
     tab.on_drag(ShellTabDrag { strip, key, label: label.into() }, |drag, _, _, cx| {
         use gpui::AppContext;
-        cx.new(|_| crate::file_panel::ToolbarTip(drag.label.clone()))
+        cx.new(|_| crate::file_panel::ToolbarTip::plain(drag.label.clone()))
     })
     .drag_over::<ShellTabDrag>(move |style, drag, _, _| {
         if drag.strip == strip && drag.key != key {
@@ -264,6 +264,11 @@ fn preview_surface(mica: bool, ready: bool) -> AnyElement {
 ///
 /// 与 Qt 一致的点击语义：点**已激活**的页签收起整条左栏，点别的页签切换并展开。
 /// 所以这里没有独立的折叠按钮——那个按钮会让"图标/页签就是开关"这条设计出现两个入口。
+pub(crate) fn left_tools_visible(root: &RootView) -> bool {
+    let current = crate::root::view_of_session(&root.shell.left.view);
+    root.settings().choices_value(bosun_core::settings::LEFT_TOOL_PANES).iter().any(|pane| pane == current)
+}
+
 pub fn left_sidebar(root: &mut RootView, width: f32, window: &gpui::Window, cx: &mut Context<RootView>) -> AnyElement {
     let mica = root.mica();
 
@@ -334,6 +339,7 @@ pub fn left_sidebar(root: &mut RootView, width: f32, window: &gpui::Window, cx: 
 
     // 正文交给左栏模块按当前视图渲染；三个视图各自的滚动位置由它持有。
     let body = crate::left_sidebar::render(root, window, cx);
+    let tools = left_tools_visible(root).then(|| crate::nav_tree::tools_footer(root, cx));
 
     div()
         .id("left-sidebar")
@@ -354,6 +360,7 @@ pub fn left_sidebar(root: &mut RootView, width: f32, window: &gpui::Window, cx: 
             div().flex_1().min_h(px(0.)).flex().flex_col().child(body),
             SharedString::from(format!("left-tool-{current}")), root.motion_pace(), 135.,
         ))
+        .children(tools)
         .into_any_element()
 }
 

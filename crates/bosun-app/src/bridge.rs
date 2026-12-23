@@ -177,6 +177,7 @@ pub enum UiCommand {
         menu_material: bool,
         env_confirm: bool,
         hash_panel: bool,
+        stash_panel: bool,
         respond: Responder,
     },
     Navigate {
@@ -429,6 +430,8 @@ pub enum UiCommand {
     /// P1：设置悬停行。
     Hover {
         row: Option<usize>,
+        stash_position: Option<[f32; 2]>,
+        window_position: Option<[f32; 2]>,
         respond: Responder,
     },
     /// 分隔条强制悬停（只改一个静态开关，真正的重绘在这里触发）。
@@ -451,6 +454,7 @@ pub enum UiCommand {
     ClickProbe {
         window_relative: bool,
         settings_window: bool,
+        stash_panel: bool,
         phase: ClickPhase,
         right: bool,
         middle: bool,
@@ -544,6 +548,8 @@ pub enum Request {
         env_confirm: bool,
         #[serde(default, rename = "hashPanel")]
         hash_panel: bool,
+        #[serde(default, rename = "stashPanel")]
+        stash_panel: bool,
     },
     Navigate {
         target: String,
@@ -870,6 +876,10 @@ pub enum Request {
     Hover {
         #[serde(default)]
         row: Option<usize>,
+        #[serde(default, rename = "stashPosition")]
+        stash_position: Option<[f32; 2]>,
+        #[serde(default, rename = "windowPosition")]
+        window_position: Option<[f32; 2]>,
     },
     /// P1：弹一条 footer toast。kind = success | error（省略按 success）。
     Toast {
@@ -922,6 +932,8 @@ pub enum Request {
         window_relative: bool,
         #[serde(default, rename = "settingsWindow")]
         settings_window: bool,
+        #[serde(default, rename = "stashPanel")]
+        stash_panel: bool,
         #[serde(default)]
         phase: ClickPhase,
         #[serde(default)]
@@ -1128,7 +1140,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 commands,
             )
         }
-        Request::Shot { path, alpha, settings_window, dropdown, file_menu, menu_material, env_confirm, hash_panel } => {
+        Request::Shot { path, alpha, settings_window, dropdown, file_menu, menu_material, env_confirm, hash_panel, stash_panel } => {
             let path = PathBuf::from(path);
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -1143,6 +1155,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                     menu_material,
                     env_confirm,
                     hash_panel,
+                    stash_panel,
                     respond,
                 },
                 commands,
@@ -1771,8 +1784,8 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 commands,
             )
         }
-        Request::Hover { row } => dispatch(
-            |respond| UiCommand::Hover { row, respond },
+        Request::Hover { row, stash_position, window_position } => dispatch(
+            |respond| UiCommand::Hover { row, stash_position, window_position, respond },
             commands,
         ),
         Request::Toast { text, kind } => {
@@ -1790,6 +1803,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
         Request::ClickProbe {
             window_relative,
             settings_window,
+            stash_panel,
             phase,
             right,
             middle,
@@ -1805,6 +1819,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
             |respond| UiCommand::ClickProbe {
                 window_relative,
                 settings_window,
+                stash_panel,
                 phase,
                 right,
             middle,
@@ -2110,12 +2125,16 @@ pub async fn pump(
                 menu_material,
                 env_confirm,
                 hash_panel,
+                stash_panel,
                 respond,
             } => {
-                if hash_panel {
-                    let reply = match run_root(cx, window, |root, _, cx| root.hash_panel_hwnd(cx)) {
+                if hash_panel || stash_panel {
+                    let panel = run_root(cx, window, |root, _, cx| {
+                        if stash_panel { root.stash_panel_hwnd(cx) } else { root.hash_panel_hwnd(cx) }
+                    });
+                    let reply = match panel {
                         Ok(Some(hwnd)) => capture_result(bosun_win::capture::capture_window_png(hwnd, &path, alpha), &path),
-                        _ => error_json("哈希面板未打开"),
+                        _ => error_json(if stash_panel { "暂存栏浮窗未打开" } else { "哈希面板未打开" }),
                     };
                     let _ = respond.send(reply);
                     continue;
@@ -2735,7 +2754,25 @@ pub async fn pump(
                         .to_string(),
                 );
             }
-            UiCommand::Hover { row, respond } => {
+            UiCommand::Hover { row, stash_position, window_position, respond } => {
+                if let Some([x, y]) = stash_position.or(window_position) {
+                    let target = if stash_position.is_some() {
+                        run_root(cx, window, |root, _, _| root.stash_panel_handle())
+                    } else {
+                        Ok(Some(window))
+                    };
+                    let reply = match target {
+                        Ok(Some(target)) => cx.update_window(target, |_, window, app| {
+                            window.dispatch_event(gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                                position: gpui::point(px(x), px(y)), ..Default::default()
+                            }), app);
+                            result_json(json!({ "dispatched": true }))
+                        }).unwrap_or_else(|error| error_json(error.to_string())),
+                        _ => error_json("暂存栏浮窗未打开"),
+                    };
+                    let _ = respond.send(reply);
+                    continue;
+                }
                 let reply = match run_root(cx, window, |root, _window, cx| root.probe_hover(row, cx)) {
                     Ok(Ok(value)) => result_json(value),
                     Ok(Err(err)) | Err(err) => error_json(err),
@@ -2767,6 +2804,7 @@ pub async fn pump(
             UiCommand::ClickProbe {
                 window_relative,
                 settings_window,
+                stash_panel,
                 phase,
                 right,
             middle,
@@ -2781,7 +2819,7 @@ pub async fn pump(
                 respond,
             } => {
                 if let (Some(feedback), Some(file_drop), false) =
-                    (native_file_drop.as_ref(), file_drop.as_ref(), settings_window)
+                    (native_file_drop.as_ref(), file_drop.as_ref(), settings_window || stash_panel)
                 {
                     use drag_drop::{DropModifiers, DropSources};
                     let started = std::time::Instant::now();
@@ -2816,8 +2854,14 @@ pub async fn pump(
                     })));
                     continue;
                 }
-                if window_relative || settings_window || file_drop.is_some() || phase != ClickPhase::Click {
-                    let target = match probe_window(cx, window, settings_window) {
+                if window_relative || settings_window || stash_panel || file_drop.is_some() || phase != ClickPhase::Click {
+                    let target = if stash_panel {
+                        run_root(cx, window, |root, _, _| root.stash_panel_handle())
+                            .and_then(|handle| handle.ok_or_else(|| "暂存栏浮窗未打开".to_string()))
+                    } else {
+                        probe_window(cx, window, settings_window)
+                    };
+                    let target = match target {
                         Ok(target) => target,
                         Err(err) => {
                             let _ = respond.send(error_json(err));

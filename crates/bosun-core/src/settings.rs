@@ -302,8 +302,10 @@ const SETTING_MICA_PANEL_OPACITY_OFFSET: SettingDef = SettingDef {
 pub const UPDATE_AUTO: &str = "updates.autoCheck";
 pub const UPDATE_CHANNEL: &str = "updates.channel";
 
+pub const LEFT_TOOL_PANES: &str = "sidebar.toolPanes";
+
 /// 设置定义表（顺序即写入顺序，与旧线 `definitions()` 一致）。
-pub const SETTING_DEFS: [SettingDef; 61] = [
+pub const SETTING_DEFS: [SettingDef; 62] = [
     SettingDef {
         key: "appearance.theme",
         page: SettingPage::Appearance,
@@ -585,6 +587,15 @@ pub const SETTING_DEFS: [SettingDef; 61] = [
         label: "在目录树顶部固定驱动器",
         hint: "滚动目录树时，盘符仍显示在上方。",
         kind: SettingKind::Bool,
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: LEFT_TOOL_PANES,
+        page: SettingPage::Sidebar,
+        label: "左栏工具列表",
+        hint: "选择在哪些左侧窗格的底部显示工具列表。",
+        kind: SettingKind::MultiChoice { options: &["tree", "quickaccess", "thispc"] },
         applied: true,
         risk_when_off: "",
     },
@@ -935,6 +946,7 @@ impl Settings {
             ("sidebar.width", 280.into()),
             ("sidebar.followActiveFolder", true.into()),
             ("sidebar.pinDrives", false.into()),
+            (LEFT_TOOL_PANES, serde_json::json!(["quickaccess"])),
             ("preview.videoFrames", true.into()),
             ("preview.backend", "web".into()),
             (DROP_SAME_VOLUME, "move".into()),

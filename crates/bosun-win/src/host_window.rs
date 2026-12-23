@@ -346,6 +346,25 @@ impl PopupFrame {
     }
 }
 
+/// Move popup content and its native backdrop in the same compositor update.
+pub fn translate_popup(raw: isize, material: Option<&crate::mica::PopupMica>, dy: i32) -> windows::core::Result<()> {
+    let hwnd = HWND(raw as *mut _);
+    let flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER | SWP_NOSIZE;
+    let mut outer = RECT::default();
+    unsafe {
+        GetWindowRect(hwnd, &mut outer)?;
+        let Some(material) = material else {
+            return SetWindowPos(hwnd, None, outer.left, outer.top + dy, 0, 0, flags);
+        };
+        let layer = HWND(material.raw_window() as *mut _);
+        let mut backdrop = RECT::default();
+        GetWindowRect(layer, &mut backdrop)?;
+        let batch = DeferWindowPos(BeginDeferWindowPos(2)?, hwnd, None, outer.left, outer.top + dy, 0, 0, flags)?;
+        let batch = DeferWindowPos(batch, layer, None, backdrop.left, backdrop.top + dy, 0, 0, flags)?;
+        EndDeferWindowPos(batch)
+    }
+}
+
 pub fn menu_animation_enabled() -> bool {
     let mut enabled = 0i32;
     unsafe {

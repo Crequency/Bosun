@@ -16,7 +16,8 @@ use windows::Win32::Graphics::Gdi::{
     OUT_DEFAULT_PRECIS, PS_SOLID, Polyline, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, IsWindowVisible, KillTimer, SW_HIDE, SW_SHOWNOACTIVATE,
+    CreateWindowExW, DestroyWindow, GetAncestor, GetCursorPos, GetWindowThreadProcessId, IsWindowVisible, KillTimer,
+    GA_ROOT, HWND_TOPMOST, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOMOVE,
     SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetTimer, SetWindowPos, ShowWindow, ULW_ALPHA,
     UpdateLayeredWindow, WS_DISABLED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TRANSPARENT, WS_POPUP, WindowFromPoint,
@@ -133,6 +134,81 @@ impl DropFeedbackWindows {
             let hit = WindowFromPoint(point);
             hit == self.target.hwnd || hit == self.caption.hwnd
         }
+    }
+}
+
+// Layered windows and their GDI surfaces stay on the thread running DoDragDrop.
+thread_local! {
+    static SOURCE_CAPTION: RefCell<Option<DragSourceCaption>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn with_drag_source_caption<T>(owner: isize, dark: bool, drag: impl FnOnce() -> T) -> T {
+    let previous = SOURCE_CAPTION.with(|slot| slot.replace(DragSourceCaption::new(owner, dark).ok()));
+    let result = drag();
+    SOURCE_CAPTION.with(|slot| slot.replace(previous));
+    result
+}
+
+pub(crate) fn update_drag_source_caption(effect: Option<DropEffect>) {
+    SOURCE_CAPTION.with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            if let Some(caption) = slot.as_mut() {
+                caption.update(effect);
+            }
+        }
+    });
+}
+
+struct DragSourceCaption {
+    owner: HWND,
+    dark: bool,
+    layer: Layer,
+}
+
+impl DragSourceCaption {
+    fn new(owner: isize, dark: bool) -> Result<Self> {
+        let owner = HWND(owner as *mut c_void);
+        let layer = Layer::new(owner)?;
+        unsafe {
+            SetWindowPos(layer.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE)?;
+        }
+        Ok(Self { owner, dark, layer })
+    }
+
+    fn update(&mut self, effect: Option<DropEffect>) {
+        let mut cursor = POINT::default();
+        if unsafe { GetCursorPos(&mut cursor) }.is_err() {
+            self.layer.hide();
+            return;
+        }
+        let mut pid = 0;
+        unsafe {
+            let target = GetAncestor(WindowFromPoint(cursor), GA_ROOT);
+            GetWindowThreadProcessId(target, Some(&mut pid));
+        }
+        let Some(effect) = effect.filter(|_| pid != std::process::id()) else {
+            self.layer.hide();
+            return;
+        };
+        let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(self.owner) }.max(96);
+        let scale = |dip: i32| (dip * dpi as i32 + 48) / 96;
+        let (surface, text_color, accent) = if self.dark {
+            ([35, 37, 42, 246], [250, 250, 250, 255], [107, 195, 243, 255])
+        } else {
+            ([249, 250, 252, 246], [24, 26, 31, 255], [0, 102, 181, 255])
+        };
+        let text = match effect { DropEffect::Copy => "复制", DropEffect::Move => "移动" };
+        let _ = self.layer.show(cursor, [scale(18), scale(22), scale(78), scale(27)], Paint {
+            border_width: 1,
+            accent,
+            fill: surface,
+            caption: Some(Caption {
+                font_size: scale(12),
+                text_color,
+                effect: Some(effect),
+                text: text.to_owned(),
+            }),
+        });
     }
 }
 

@@ -646,12 +646,11 @@ pub fn render(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
         .flex_1()
         .min_h(px(0.))
         .child(body)
-        .child(environment_footer(root, cx))
         .into_any_element()
 }
 
-/// 快速访问列表底部的固定 expander：默认展开的用户/系统环境变量入口。
-fn environment_footer(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
+/// 左侧窗格底部的工具列表。
+pub(crate) fn tools_footer(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
     let expanded = root.left.env_expanded;
     let header = div()
         .id("left-tools-toggle")

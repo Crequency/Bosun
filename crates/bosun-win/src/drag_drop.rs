@@ -932,7 +932,9 @@ unsafe fn hglobal_bytes(memory: HGLOBAL) -> Option<Vec<u8>> {
 
 /// 拖出时 OLE 回调的"该不该继续拖"。
 #[implement(IDropSource)]
-struct FileDropSource;
+struct FileDropSource {
+    caption_thread: Option<u32>,
+}
 
 impl IDropSource_Impl for FileDropSource_Impl {
     fn QueryContinueDrag(
@@ -950,8 +952,11 @@ impl IDropSource_Impl for FileDropSource_Impl {
         S_OK
     }
 
-    fn GiveFeedback(&self, _effect: DROPEFFECT) -> windows::core::HRESULT {
-        // S_OK = 让 OLE 画默认光标；拖拽影像由 IDragSourceHelper 负责。
+    fn GiveFeedback(&self, effect: DROPEFFECT) -> windows::core::HRESULT {
+        if self.caption_thread == Some(unsafe { windows::Win32::System::Threading::GetCurrentThreadId() }) {
+            crate::drop_feedback::update_drag_source_caption(DropEffect::from_dropeffect(effect));
+            return windows::Win32::Foundation::DRAGDROP_S_USEDEFAULTCURSORS;
+        }
         S_OK
     }
 }
@@ -1070,17 +1075,31 @@ pub struct DragOutcome {
 /// 拖拽影像：IDragSourceHelper::InitializeFromBitmap（第一个被拖条目的 32×32 图标，
 /// 品红做透明色键）。失败不影响拖拽本身，只是退回 OLE 默认的"光标 + 幽灵"影像。
 pub fn start_file_drag(paths: &[String]) -> Result<DragOutcome, String> {
+    run_file_drag(paths, false)
+}
+
+pub fn start_stash_drag(paths: &[String], owner: isize, dark: bool) -> Result<DragOutcome, String> {
+    crate::drop_feedback::with_drag_source_caption(owner, dark, || run_file_drag(paths, true))
+}
+
+fn run_file_drag(paths: &[String], stash: bool) -> Result<DragOutcome, String> {
     ensure_apartment();
     if paths.is_empty() {
         return Err("drag: 没有选中项".to_string());
     }
     let started = Instant::now();
-    let data = make_file_data_object(paths)?;
+    let object = FileDataObject::new(paths.to_vec());
+    if stash {
+        // 外部目标默认复制；Shift 可按系统拖放规则请求移动。
+        object.preferred.store(DROPEFFECT_COPY.0, Ordering::Relaxed);
+    }
+    let data: IDataObject = object.into();
 
     // 影像必须在 DoDragDrop 之前挂上；HBITMAP 由 helper 拷贝，拖完再删。
     // 失败不影响拖拽，只是退回 OLE 默认影像。
     let drag_image = attach_drag_image(&data, &paths[0]).ok();
-    let source: IDropSource = FileDropSource.into();
+    let caption_thread = stash.then(|| unsafe { windows::Win32::System::Threading::GetCurrentThreadId() });
+    let source: IDropSource = FileDropSource { caption_thread }.into();
     let mut effect = DROPEFFECT(0);
     let allowed = DROPEFFECT_COPY | DROPEFFECT_MOVE;
     let result = unsafe { DoDragDrop(&data, &source, allowed, &mut effect) };

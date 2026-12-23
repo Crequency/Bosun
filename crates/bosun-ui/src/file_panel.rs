@@ -4971,40 +4971,9 @@ impl RootView {
         is_dir: bool,
         cx: &mut Context<RootView>,
     ) -> AnyElement {
-        if is_dir {
-            let panel = self.panel_mut_for(pid);
-            let pixels = IconVariant::Small.pixels(panel.icon_scale);
-            if let Some(image) = panel.icons.custom_folder(&spec.path, pixels, spec.modified) {
-                return div().w(px(16.)).h(px(16.)).flex_shrink_0().mx(px(4.))
-                    .child(icons::icon_element(image, 16.)).into_any_element();
-            }
-        }
-        let choice = file_icons::match_icon(name, &spec.extension, is_dir, false);
-        if choice.source != file_icons::MatchSource::Shell {
-            if let Some(icon) = self.material_icon(pid, choice.icon, 16.0, cx) {
-                return div()
-                    .w(px(16.0))
-                    .h(px(16.0))
-                    .flex_shrink_0()
-                    .ml(px(4.0))
-                    .mr(px(4.0))
-                    .child(icon)
-                    .into_any_element();
-            }
-        }
+        let renderer = cx.svg_renderer();
         let panel = self.panel_mut_for(pid);
-        let scale = panel.icon_scale;
-        match panel.icons.request(IconVariant::Small, spec, scale) {
-            Some(image) => div()
-                .w(px(16.0))
-                .h(px(16.0))
-                .flex_shrink_0()
-                .ml(px(4.0))
-                .mr(px(4.0))
-                .child(icons::icon_element(image, 16.0))
-                .into_any_element(),
-            None => icon_block(is_dir, 16.0),
-        }
+        icons::small_file_icon(&mut panel.material, &mut panel.icons, &renderer, spec, name, is_dir, panel.icon_scale)
     }
 
     /// 大图标视图的格子图标：边长跟着档位走（32–88）。
@@ -5050,7 +5019,7 @@ impl RootView {
                 .flex_shrink_0()
                 .child(icons::icon_element(image, size))
                 .into_any_element(),
-            None => icon_block(is_dir, size * 0.62),
+            None => icons::icon_block(is_dir, size * 0.62),
         }
     }
 }
@@ -5814,28 +5783,57 @@ fn render_scrollbar(root: &mut RootView, pid: &str, cx: &mut Context<RootView>) 
         .into_any_element()
 }
 
-pub(crate) struct ToolbarTip(pub(crate) SharedString);
+pub(crate) struct ToolbarTip {
+    label: SharedString,
+    popup_surface: Option<(crate::backdrop::Backdrop, std::rc::Rc<bosun_core::Settings>)>,
+}
+
+impl ToolbarTip {
+    pub(crate) fn plain(label: SharedString) -> Self {
+        Self { label, popup_surface: None }
+    }
+}
 
 impl gpui::Render for ToolbarTip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
+        use crate::theme::MaterialSurface;
+        let tip = div()
             .px(px(9.0))
             .py(px(5.0))
             .rounded(px(5.0))
             .border_1()
             .border_color(theme::input_border())
-            .bg(theme::settings_card())
             .text_color(theme::text_primary())
             .text_size(px(12.0))
-            .shadow_lg()
-            .child(self.0.clone())
+            .shadow_lg();
+        let tip = match &self.popup_surface {
+            Some((material, settings)) => {
+                let tint = theme::popup_background(*material, settings);
+                let fill = theme::palette_card().alpha(1.).blend(tint);
+                tip.material_surface(*material, fill, 5., settings)
+            }
+            None => tip.tooltip_surface(5.),
+        };
+        tip.child(self.label.clone())
     }
 }
 
 pub(crate) fn toolbar_tip(label: impl Into<SharedString>) -> impl Fn(&mut Window, &mut gpui::App) -> gpui::AnyView {
     use gpui::AppContext;
     let label = label.into();
-    move |_, cx| cx.new(|_| ToolbarTip(label.clone())).into()
+    move |_, cx| cx.new(|_| ToolbarTip::plain(label.clone())).into()
+}
+
+pub(crate) fn popup_toolbar_tip(
+    label: impl Into<SharedString>,
+    material: crate::backdrop::Backdrop,
+    settings: std::rc::Rc<bosun_core::Settings>,
+) -> impl Fn(&mut Window, &mut gpui::App) -> gpui::AnyView {
+    use gpui::AppContext;
+    let label = label.into();
+    move |_, cx| cx.new(|_| ToolbarTip {
+        label: label.clone(), popup_surface: Some((material, settings.clone())),
+    }).into()
 }
 
 struct TabDrag { pane: String, index: usize, title: String }
@@ -7090,21 +7088,6 @@ fn render_two_column_cell(
                 .text_color(name_color)
                 .child(name),
         )
-        .into_any_element()
-}
-
-fn icon_block(is_dir: bool, size: f32) -> AnyElement {
-    let (glyph, color) = if is_dir {
-        ("folder", theme::folder_icon())
-    } else {
-        ("document", theme::file_icon())
-    };
-    div()
-        .w(px(size))
-        .h(px(size))
-        .flex_shrink_0()
-        .mx(px(4.0))
-        .child(icon_font::icon(glyph, size, color))
         .into_any_element()
 }
 

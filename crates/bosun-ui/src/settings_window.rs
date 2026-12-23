@@ -764,7 +764,12 @@ fn setting_card(
         }
         SettingKind::MultiChoice { .. } => {
             let selected = settings.choices_value(def.key);
-            let choices = crate::file_panel::file_menu::pin_choices(def.key);
+            let pane_picker = def.key == bosun_core::settings::LEFT_TOOL_PANES;
+            let choices = if pane_picker {
+                crate::shell::LEFT_VIEWS.to_vec()
+            } else {
+                crate::file_panel::file_menu::pin_choices(def.key)
+            };
             return div()
                 .id(def.key).w_full().flex_shrink_0().flex().flex_col().gap_3()
                 .p(px(14.)).rounded(px(8.)).border_1().border_color(theme::settings_card_border())
@@ -786,7 +791,10 @@ fn setting_card(
                             }
                             root.set_setting(def.key, json!(values), cx);
                         }))
-                        .child(div().w(px(13.)).children(checked.then(|| icon_font::icon("check", 13., theme::accent()))))
+                        .child(div().size(px(15.)).flex().items_center().justify_center()
+                            .when(pane_picker, |box_| box_.rounded(px(3.)).border_1()
+                                .border_color(if checked { theme::accent() } else { theme::text_tertiary() }))
+                            .children(checked.then(|| icon_font::icon("check", 12., theme::accent()))))
                         .child(label)
                 })))
                 .into_any_element();

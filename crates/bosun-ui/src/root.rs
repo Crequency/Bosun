@@ -163,6 +163,7 @@ pub struct RootView {
     /// 状态提示 toast（None = 没有）。footer 旁边浮出，2800ms 自动消失。
     toast: Option<crate::status_bar::Toast>,
     pub(crate) hash: crate::file_hash::HashController,
+    pub(crate) stash: crate::stash::Stash,
     toast_generation: u64,
     /// 首帧渲染时刻：侧栏宽度的 700ms 门从这里起算（Qt 的 sidebarWidthReady）。
     ///
@@ -249,6 +250,7 @@ impl RootView {
         updates_allowed: bool,
         cx: &mut Context<Self>,
     ) -> Self {
+        let stash = crate::stash::Stash::open(PathBuf::from(data_dir.as_ref()).join("stash.json"));
         let mut session = session.normalized();
         if let Some(dir) = session_file.as_deref().and_then(|file| file.parent()) {
             let dir = dir.join("interrupted-transfers");
@@ -409,6 +411,7 @@ impl RootView {
             env_vars: None,
             context_menu_manager: None,
             hash: crate::file_hash::HashController::default(),
+            stash,
             env_confirm_window: None,
             env_confirm_owner: None,
             env_confirm_acrylic: None,
@@ -2490,8 +2493,13 @@ impl RootView {
         self.file_drag_sources = None;
     }
 
+    pub(crate) fn accepts_file_drop(&self) -> bool {
+        self.file_menu.is_none() && self.palette.is_none() && self.window_page.is_none()
+            && bosun_win::file_ops::conflict().is_none()
+    }
+
     fn file_drop_pane_at(&self, position: Point<Pixels>) -> Option<&str> {
-        if self.file_menu.is_some() || self.palette.is_some() || self.window_page.is_some() || bosun_win::file_ops::conflict().is_some() {
+        if !self.accepts_file_drop() {
             return None;
         }
         if let Some(id) = &self.hovered_file_pane {
@@ -2539,7 +2547,12 @@ impl RootView {
         let logical = |[x, y]: [i32; 2]| gpui::point(px(x as f32 / scale), px(y as f32 / scale));
         match event {
             NativeFileDrop::Hover { sources, client, modifiers } => {
-                let next = self.archive_drop_at(logical(client), cx);
+                let position = logical(client);
+                if self.stash_hover(Some(position), cx) {
+                    self.clear_file_drag_hover(cx);
+                    return true;
+                }
+                let next = self.archive_drop_at(position, cx);
                 if self.hovered_archive != next {
                     self.clear_file_drag_hover(cx);
                     self.hovered_archive = next;
@@ -2548,10 +2561,15 @@ impl RootView {
                     }
                 }
                 if next.is_some() { return true; }
-                self.hover_file_at(&sources, logical(client), modifiers, true, cx)
+                self.hover_file_at(&sources, position, modifiers, true, cx)
             }
             NativeFileDrop::Submit { sources, client, modifiers } => {
                 let position = logical(client);
+                self.stash_hover(None, cx);
+                if self.stash_drop_hit(position) {
+                    self.clear_file_drag_hover(cx);
+                    return self.stash_add(sources.paths_for("", bosun_win::drag_drop::DropEffect::Copy), cx);
+                }
                 if let Some(id) = self.archive_drop_at(position, cx) {
                     self.clear_file_drag_hover(cx);
                     // 归档操作只读源文件，忽略普通目录的同卷移动偏好。
@@ -2572,6 +2590,7 @@ impl RootView {
                 submitted
             }
             NativeFileDrop::Exit => {
+                self.stash_hover(None, cx);
                 self.clear_file_drag_hover(cx);
                 false
             }
@@ -2604,6 +2623,10 @@ impl RootView {
 
     fn move_file_drag(&mut self, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, cx: &mut Context<Self>) {
         let Some(paths) = event.dragged_item().downcast_ref::<gpui::ExternalPaths>() else { return; };
+        if self.stash_hover(Some(event.event.position), cx) {
+            self.clear_file_drag_hover(cx);
+            return;
+        }
         let sources = self.file_drag_sources(paths);
         self.hover_file_at(&sources, event.event.position, bosun_win::drag_drop::current_modifiers(), false, cx);
         if self.hovered_file_pane.is_none() { return; }
@@ -3332,6 +3355,7 @@ impl RootView {
             "closeFadeMs": self.close_animation_duration().as_millis(),
             "motionPace": self.settings.text_value(bosun_core::settings::MOTION_PACE),
             "nativeFileDropInstalled": self.native_file_drop_installed,
+            "stash": self.stash.state(),
             "fileDrop": self.panes.iter().filter_map(|(id, panel)| {
                 panel.drop_visual_state().map(|state| (id, state))
             }).collect::<BTreeMap<_, _>>(),
@@ -3956,6 +3980,7 @@ impl RootView {
             key if key.starts_with("appearance.") || matches!(key,
                 bosun_core::settings::ITEM_MENU_PINS | bosun_core::settings::BACKGROUND_MENU_PINS
                 | bosun_core::settings::DRIVE_MENU_PINS | bosun_core::settings::THIS_PC_MENU_PINS) => {}
+            bosun_core::settings::LEFT_TOOL_PANES => {}
             "view.thisPcMode" => {} // 中央此电脑页直接读此值，与文件列表缩放无关。
             // 其余项要么对所有窗格生效，要么只是存值（占位项）。
             _ => self.apply_panel_settings(cx),
@@ -5594,6 +5619,7 @@ impl RootView {
         json!({
             // 左栏视图：tree / quickaccess / thispc（会话里存的是 nav/thispc/recycle）。
             "leftView": view_of_session(&self.shell.left.view),
+            "leftToolsVisible": self.shell.left.visible && crate::shell::left_tools_visible(self),
             "tabKinds": tab_kinds,
             "activeTabKind": location_kind(panel.location()),
             "navTree": {
@@ -6325,6 +6351,9 @@ impl Render for RootView {
                     if root.hash.panel_open && !root.hash_panel_is_active() {
                         root.close_hash_panel(cx);
                     }
+                    if root.stash.popup_open && !root.stash.panel_is_active() && root.stash.panel_window.is_some() {
+                        root.close_stash_panel(cx);
+                    }
                 }
             }).detach();
             // GPUI 激活状态改变也会调用 bounds_changed。焦点交给菜单时，
@@ -6334,6 +6363,7 @@ impl Render for RootView {
                 let next = (window.bounds(), window.scale_factor());
                 if geometry != next {
                     geometry = next;
+                    root.close_stash_panel(cx);
                     root.dismiss_file_menu(cx);
                     root.dismiss_crumb_menu(cx);
                     if root.palette.as_ref().is_some_and(|palette| palette.workspace_overflow.is_some()) {
@@ -6439,6 +6469,7 @@ impl Render for RootView {
         self.sync_directory_watches();
         self.sync_file_hash(cx);
         let hash_part = self.hash_status_part(cx);
+        let stash_part = self.stash_status_part(cx);
 
         let shell_status = status_bar::ShellStatus {
             path: self.status_path(),
@@ -6517,6 +6548,7 @@ impl Render for RootView {
             .flex_col()
             .on_drag_move::<gpui::ExternalPaths>(cx.listener(|root, event, _, cx| root.move_file_drag(event, cx)))
             .on_file_drop_exit(cx.listener(|root, _, _, cx| {
+                root.stash_hover(None, cx);
                 root.clear_file_drag_hover(cx);
                 root.end_file_drag();
             }))
@@ -6537,6 +6569,11 @@ impl Render for RootView {
                     cx.stop_propagation();
                     return;
                 }
+                if event.keystroke.key == "escape" && root.stash.popup_open {
+                    root.close_stash_panel(cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "escape" && root.workspace_band.is_some() {
                     root.cancel_workspace_band();
                     cx.stop_propagation();
@@ -6549,12 +6586,14 @@ impl Render for RootView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|root, _event: &MouseUpEvent, _window, cx| {
+                    root.stash_hover(None, cx);
                     root.end_shell_drag(cx);
                 }),
             )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|root, _event: &gpui::MouseDownEvent, _window, cx| {
+                    root.close_stash_panel(cx);
                     if root.hash.panel_open {
                         root.close_hash_panel(cx);
                     }
@@ -6563,6 +6602,7 @@ impl Render for RootView {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|root, _event: &gpui::MouseDownEvent, _window, cx| {
+                    root.close_stash_panel(cx);
                     if root.hash.panel_open {
                         root.close_hash_panel(cx);
                     }
@@ -6571,6 +6611,7 @@ impl Render for RootView {
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(|root, _event: &gpui::MouseDownEvent, _window, cx| {
+                    root.close_stash_panel(cx);
                     if root.hash.panel_open {
                         root.close_hash_panel(cx);
                     }
@@ -6587,6 +6628,7 @@ impl Render for RootView {
                 mica,
                 &shell_status,
                 hash_part,
+                stash_part,
                 self.shell.tab_order.status,
                 cx,
             ))
