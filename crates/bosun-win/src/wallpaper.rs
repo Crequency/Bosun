@@ -9,15 +9,14 @@
 //! 用 NTSC 权重而不是线性 sRGB 亮度是刻意的——Qt 的观感基线就是这套权重，换成
 //! 线性亮度会让同一张壁纸算出偏亮的值，透明度整体漂移。
 //!
-//! 解码分两条路：
-//! - 先用 `image` crate 直接解（workspace 显式开了 png + jpeg；本机壁纸就是 JPEG）。
-//!   这里不假设格式，能解就用；
-//! - 解不了（bmp、超大图、坏文件）走 Shell 缩略图（`IShellItemImageFactory`，32px 采样）。
-//!   不为一次启动采样把整个解码栈编进 exe。
-//! 两条都失败（纯色壁纸、权限、SPI 返回空）时回落 0.50，绝不 panic。
+//! 解码口径按后端分叉：
+//! - `composition`（26H2 进程内材质）：先用 `image` crate 直接解（workspace 显式开了
+//!   png + jpeg；本机壁纸就是 JPEG），并且受尺寸/像素上限约束；解不了（bmp、超大图、
+//!   坏文件）再走 Shell 缩略图（`IShellItemImageFactory`，32px 采样）；
+//! - `dwm`（25H2 及更早）：保持原有 Shell 缩略图路径，不改变亮度采样和启动开销。
+//! 都失败（纯色壁纸、权限、SPI 返回空）时回落 0.50，绝不 panic。
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::OnceLock;
 
 /// 亮度未知时的透明度：Qt 的 `surfaceAlphaForLuminance(-1)` 返回 0.50。
 pub const ALPHA_UNKNOWN: f32 = 0.50;
@@ -27,9 +26,15 @@ pub const ALPHA_MIN: f32 = 0.35;
 pub const ALPHA_SPAN: f32 = 0.30;
 /// 采样边长：Qt 也是缩到 16×16 再求均值。
 pub const SAMPLE_EDGE: u32 = 16;
-/// 直接解码的体积上限：4K PNG 解出来约 33 MB，超过这个体积的图不可能是壁纸常态，
+/// 直接解码的文件体积上限：4K PNG 解出来约 33 MB，超过这个体积的图不可能是壁纸常态，
 /// 宁可回落 Shell 缩略图也不要在启动路径上解一张 100 MP 的图。
 const DIRECT_DECODE_LIMIT_BYTES: u64 = 48 * 1024 * 1024;
+/// 解码前的单边像素上限，挡住极端长条/超大壁纸把解码缓冲撑爆。
+const MAX_DECODE_EDGE: u32 = 16_384;
+/// 解码前的总像素预算（64 MP）：覆盖 8K 壁纸，超过就安全回退。
+const MAX_DECODE_PIXELS: u64 = 64 * 1024 * 1024;
+/// 解码器的总分配预算：输出 RGBA 缓冲 + 解码器临时缓冲。
+const DECODE_ALLOC_LIMIT_BYTES: u64 = MAX_DECODE_PIXELS * 4 + 8 * 1024 * 1024;
 
 /// 全进程一份的 surfaceAlpha，由启动时的壁纸采样和当前设置共同决定。
 static SURFACE_ALPHA_BITS: AtomicU32 = AtomicU32::new(ALPHA_UNKNOWN.to_bits());
@@ -73,10 +78,20 @@ pub fn sample() -> Option<Sample> {
     if !std::path::Path::new(&path).is_file() {
         return None;
     }
-    let (luminance, source) = if let Some(luminance) = luminance_direct(&path) {
-        (luminance, "direct")
+    // 原图直解只给 26H2 进程内材质路径用；25H2 及以下的 DWM 路径继续只看
+    // Shell 缩略图，保持原有亮度口径与启动开销。
+    let (luminance, source) = if crate::mica::backend() == crate::mica::Backend::Composition {
+        if let Some(luminance) = luminance_direct(&path) {
+            (luminance, "direct")
+        } else {
+            // Shell 缩略图内部自己起线程 + 初始化 COM，主线程直接调没问题。
+            let bitmap = crate::shell_icons::probe_path(&path, 32).ok()?;
+            (
+                luminance_of_rgba(bitmap.width, bitmap.height, &bitmap.rgba),
+                "thumb",
+            )
+        }
     } else {
-        // Shell 缩略图内部自己起线程 + 初始化 COM，主线程直接调没问题。
         let bitmap = crate::shell_icons::probe_path(&path, 32).ok()?;
         (
             luminance_of_rgba(bitmap.width, bitmap.height, &bitmap.rgba),
@@ -126,13 +141,36 @@ pub fn wallpaper_path() -> Option<String> {
 /// 不能用 `image::open`：它只按**扩展名**选解码器，而 Windows 的壁纸文件名是
 /// `TranscodedWallpaper`（没有扩展名），于是永远报 Unsupported——本机实测亮度采样
 /// 一直是 `source: "thumb"`（走 32px 缩略图），进程内材质也因此拿不到壁纸。
+fn dimensions_within_budget(width: u32, height: u32) -> bool {
+    width > 0
+        && height > 0
+        && width <= MAX_DECODE_EDGE
+        && height <= MAX_DECODE_EDGE
+        && u64::from(width) * u64::from(height) <= MAX_DECODE_PIXELS
+}
+
+fn decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_EDGE);
+    limits.max_image_height = Some(MAX_DECODE_EDGE);
+    limits.max_alloc = Some(DECODE_ALLOC_LIMIT_BYTES);
+    limits
+}
+
 fn decode_wallpaper(path: &str) -> Option<image::RgbaImage> {
     let metadata = std::fs::metadata(path).ok()?;
     if !metadata.is_file() || metadata.len() > DIRECT_DECODE_LIMIT_BYTES {
         return None;
     }
-    let reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
-    Some(reader.decode().ok()?.into_rgba8())
+    // 先只读文件头拿尺寸，超预算的图不进入解码器，避免分配几百 MB 再丢弃。
+    let (width, height) = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_dimensions().ok()?;
+    if !dimensions_within_budget(width, height) {
+        return None;
+    }
+    let mut reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+    reader.limits(decode_limits());
+    let rgba = reader.decode().ok()?.into_rgba8();
+    dimensions_within_budget(rgba.width(), rgba.height()).then_some(rgba)
 }
 
 fn luminance_direct(path: &str) -> Option<f32> {
@@ -179,78 +217,151 @@ pub fn luminance_of_rgba(width: u32, height: u32, rgba: &[u8]) -> f32 {
 /// 单独给常量是为了不把"0.5 是亮度还是 α"混在一个字面量里。
 const ALPHA_UNKNOWN_LUMINANCE: f32 = 0.5;
 
-/// 26H2 进程内材质用的壁纸底图：整张壁纸按"覆盖虚拟桌面"缩放后模糊一次。
+/// 26H2 进程内材质用的壁纸底图：按**窗口所在显示器**做 cover 映射并模糊一次。
 ///
-/// 为什么是"整张、模糊一次"而不是"每帧按窗口裁一块再糊"：窗口拖动/缩放时如果每次
+/// 为什么是"整张模糊一次"而不是"每帧按窗口裁一块再糊"：窗口拖动/缩放时如果每次
 /// 几何变化都在 CPU 上重糊一块图，模糊耗时会直接变成掉帧，材质就"不跟手"——这正是
-/// 26H2 之前那版承载窗口方案被否掉的原因。这里只在启动时做一次，之后每帧只改图片元素
-/// 的偏移量（GPU 裁切），拖动期间是零重算。
+/// 26H2 之前那版承载窗口方案被否掉的原因。这里只在显示器拓扑变化或首次用到该
+/// 显示器时生成一次，之后每帧只改图片偏移量（GPU 裁切），拖动期间是零重算。
 ///
-/// 坐标是**屏幕物理像素**：`screen` 给出这张位图覆盖的虚拟桌面矩形，调用方按
+/// 坐标是**屏幕物理像素**：`screen` 给出这张位图覆盖的显示器矩形，调用方按
 /// `(窗口客户区原点 - screen 原点)` 换算偏移。位图分辨率低于屏幕是刻意的——模糊之后
 /// 高频信息已经没了，按 1280 宽保存既能保证内存/上传开销可控，放大绘制也看不出差别。
 #[derive(Debug)]
 pub struct Frosted {
     pub width: u32,
     pub height: u32,
-    /// RGBA8，不透明（alpha 统一写 255，见 `build_frosted`）。
+    /// RGBA8，不透明（alpha 统一写 255，见 `frost_from_source`）。
     pub rgba: Vec<u8>,
-    /// 位图覆盖的虚拟桌面物理像素矩形 `(x, y, width, height)`。
+    /// 位图覆盖的显示器物理像素矩形 `(x, y, width, height)`。
     pub screen: (i32, i32, i32, i32),
 }
 
 /// 底图最大宽度：1280 宽的模糊壁纸放大到 4K 也看不出损失，但显存只占约 3.7 MB。
 const FROST_MAX_WIDTH: u32 = 1280;
 
-/// 全进程只建一次。解不开壁纸（纯色背景 / 权限 / 格式）时返回 `None`，调用方退回纯色。
-pub fn frosted() -> Option<&'static Frosted> {
-    static FROSTED: OnceLock<Option<Frosted>> = OnceLock::new();
-    FROSTED.get_or_init(build_frosted).as_ref()
-}
-
-fn build_frosted() -> Option<Frosted> {
-    use image::imageops::FilterType;
-
+/// 为指定显示器矩形生成 cover 映射的模糊底图。解不开壁纸或尺寸超限时返回 `None`，
+/// 调用方退回纯色。
+pub fn frosted_for_monitor(monitor: (i32, i32, i32, i32)) -> Option<Frosted> {
     let path = wallpaper_path()?;
-    let screen = virtual_screen_rect();
-    if screen.2 <= 0 || screen.3 <= 0 {
+    if monitor.2 <= 0 || monitor.3 <= 0 {
         return None;
     }
     let source = decode_wallpaper(&path)?;
-    if source.width() == 0 || source.height() == 0 {
+    frost_from_source(&source, monitor)
+}
+
+/// 按目标宽高比先裁源图，再缩放到输出尺寸：极端长条壁纸不会在中间缓冲里被放大成
+/// 几十 GiB（例如 1×8192 在 16:9 下的 cover 放大）。
+fn cover_crop(source_w: u32, source_h: u32, target_w: u32, target_h: u32) -> (u32, u32, u32, u32) {
+    if source_w == 0 || source_h == 0 || target_w == 0 || target_h == 0 {
+        return (0, 0, source_w.max(1), source_h.max(1));
+    }
+    let source_ratio = u64::from(source_w) * u64::from(target_h);
+    let target_ratio = u64::from(target_w) * u64::from(source_h);
+    if source_ratio > target_ratio {
+        let crop_w = ((u64::from(source_h) * u64::from(target_w) + u64::from(target_h) / 2) / u64::from(target_h))
+            .clamp(1, u64::from(source_w)) as u32;
+        ((source_w - crop_w) / 2, 0, crop_w, source_h)
+    } else if source_ratio < target_ratio {
+        let crop_h = ((u64::from(source_w) * u64::from(target_h) + u64::from(target_w) / 2) / u64::from(target_w))
+            .clamp(1, u64::from(source_h)) as u32;
+        (0, (source_h - crop_h) / 2, source_w, crop_h)
+    } else {
+        (0, 0, source_w, source_h)
+    }
+}
+
+fn frost_from_source(source: &image::RgbaImage, monitor: (i32, i32, i32, i32)) -> Option<Frosted> {
+    use image::imageops::FilterType;
+    let (_, _, vw, vh) = monitor;
+    if source.width() == 0 || source.height() == 0 || vw <= 0 || vh <= 0 {
         return None;
     }
-
-    // 覆盖（cover）虚拟桌面：Win11 壁纸默认填充方式是"填充"，等比放大到铺满再居中裁切。
-    // "适应/平铺"等非默认方式下这里会偏一点，但底图随后被大幅模糊，位移误差在观感上
-    // 不可分辨；要精确匹配填充方式得读注册表的 WallpaperStyle 并单独处理平铺，
-    // 不值得为一张模糊底图付出那份复杂度。
-    let (vw, vh) = (screen.2 as f32, screen.3 as f32);
-    let (iw, ih) = (source.width() as f32, source.height() as f32);
-    let shrink = (FROST_MAX_WIDTH as f32 / vw).min(1.0);
-    let scale = (vw / iw).max(vh / ih) * shrink;
-    let scaled_width = ((iw * scale).round() as u32).max(1);
-    let scaled_height = ((ih * scale).round() as u32).max(1);
-    let scaled = image::imageops::resize(&source, scaled_width, scaled_height, FilterType::Triangle);
-
-    let crop_width = ((vw * shrink).round() as u32).clamp(1, scaled_width);
-    let crop_height = ((vh * shrink).round() as u32).clamp(1, scaled_height);
-    let crop_x = (scaled_width - crop_width) / 2;
-    let crop_y = (scaled_height - crop_height) / 2;
-    let cropped = image::imageops::crop_imm(&scaled, crop_x, crop_y, crop_width, crop_height).to_image();
+    let shrink = (FROST_MAX_WIDTH as f32 / vw as f32).min(1.0);
+    let out_w = ((vw as f32 * shrink).round() as u32).max(1).min(FROST_MAX_WIDTH);
+    let out_h = ((vh as f32 * shrink).round() as u32).max(1);
+    let (cx, cy, cw, ch) = cover_crop(source.width(), source.height(), out_w, out_h);
+    // 先裁出源图的目标宽高比区域，再缩放：极端长条图不会在中间缓冲里被放大。
+    let crop = image::imageops::crop_imm(source, cx, cy, cw, ch).to_image();
+    let resized = image::imageops::resize(&crop, out_w, out_h, FilterType::Triangle);
 
     // 模糊半径跟底图边长走：同一份代码在 1080p/4K 上都得到相近的"糊开程度"。
     // 0.022 是按 WinUI acrylic 的 30 物理像素观感反推的（1280 宽底图上约 16px，
     // 屏幕上约 48 物理像素）。
-    let sigma = (crop_height.min(crop_width) as f32 * 0.022).clamp(4.0, 20.0);
-    let blurred = image::imageops::blur(&cropped, sigma);
+    let sigma = (out_h.min(out_w) as f32 * 0.022).clamp(4.0, 20.0);
+    let blurred = image::imageops::blur(&resized, sigma);
     let mut rgba = blurred.into_raw();
     // 壁纸本身是 opaque 的，但 PNG 可能带 alpha；模糊会把 alpha 也糊开，这里统一不透明，
     // 免得绘制端出现"半透明白雾"。
     for pixel in rgba.chunks_exact_mut(4) {
         pixel[3] = 255;
     }
-    Some(Frosted { width: crop_width, height: crop_height, rgba, screen })
+    Some(Frosted { width: out_w, height: out_h, rgba, screen: monitor })
+}
+
+/// 显示器矩形 `(x, y, width, height)`，屏幕物理像素。
+pub type ScreenRect = (i32, i32, i32, i32);
+
+fn monitor_rect(monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> Option<ScreenRect> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool().then(|| {
+        let rect = info.rcMonitor;
+        (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top)
+    })
+}
+
+/// 窗口所在显示器的物理像素矩形；拿不到时返回 None，调用方回落到主显示器。
+pub fn monitor_rect_for_window(raw: isize) -> Option<ScreenRect> {
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+    use windows::Win32::Foundation::HWND;
+    let monitor = unsafe { MonitorFromWindow(HWND(raw as *mut _), MONITOR_DEFAULTTONEAREST) };
+    if monitor.is_invalid() { return None; }
+    monitor_rect(monitor)
+}
+
+/// 当前所有显示器矩形的排序快照（拓扑签名）；变化时调用方需要重建缓存纹理。
+pub fn monitor_rects() -> Vec<ScreenRect> {
+    use windows::Win32::Foundation::{LPARAM, RECT};
+    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
+    use windows::core::BOOL;
+    unsafe extern "system" fn collect(monitor: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        let rects = &mut *(data.0 as *mut Vec<ScreenRect>);
+        if let Some(rect) = monitor_rect(monitor) {
+            rects.push(rect);
+        }
+        BOOL(1)
+    }
+    let mut rects = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect),
+            LPARAM((&mut rects as *mut Vec<ScreenRect>) as isize),
+        );
+    }
+    rects.sort_unstable();
+    rects.dedup();
+    if rects.is_empty() {
+        let rect = virtual_screen_rect();
+        if rect.2 > 0 && rect.3 > 0 {
+            rects.push(rect);
+        }
+    }
+    rects
+}
+
+/// 主显示器矩形（`(0,0)` 所在显示器），用于没有窗口可查时的可用性判断。
+pub fn primary_monitor_rect() -> ScreenRect {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+    let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    monitor_rect(monitor).unwrap_or_else(virtual_screen_rect)
 }
 
 /// 虚拟桌面（所有显示器并集）的物理像素矩形 `(x, y, width, height)`。
@@ -269,5 +380,45 @@ pub fn virtual_screen_rect() -> (i32, i32, i32, i32) {
             GetSystemMetrics(SM_CXVIRTUALSCREEN),
             GetSystemMetrics(SM_CYVIRTUALSCREEN),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extreme_aspect_is_cropped_before_scaling() {
+        let source = image::RgbaImage::from_pixel(1, 8192, image::Rgba([200, 100, 50, 255]));
+        let monitor = (0, 0, 1920, 1080);
+        let (cx, cy, cw, ch) = cover_crop(1, 8192, 1280, 720);
+        assert_eq!((cx, cy, cw, ch), (0, 4095, 1, 1));
+        let frosted = frost_from_source(&source, monitor).expect("extreme aspect must still produce a layer");
+        assert_eq!((frosted.width, frosted.height), (1280, 720));
+        assert_eq!(frosted.rgba.len(), 1280 * 720 * 4);
+        assert_eq!(frosted.screen, monitor);
+        assert!(frosted.rgba.chunks_exact(4).all(|pixel| pixel[3] == 255));
+    }
+
+    #[test]
+    fn wide_panorama_is_cropped_to_the_monitor_aspect() {
+        let source = image::RgbaImage::from_pixel(12_000, 10, image::Rgba([20, 40, 80, 255]));
+        let (cx, cy, cw, ch) = cover_crop(12_000, 10, 1280, 720);
+        assert_eq!((cy, ch), (0, 10));
+        assert_eq!(cw, 18);
+        assert_eq!(cx, (12_000 - 18) / 2);
+        let frosted = frost_from_source(&source, (0, 0, 2560, 1440)).expect("panorama should still build");
+        assert_eq!((frosted.width, frosted.height), (1280, 720));
+    }
+
+    #[test]
+    fn decode_budget_rejects_oversized_wallpapers() {
+        assert!(dimensions_within_budget(3840, 2160));
+        assert!(dimensions_within_budget(7680, 4320));
+        assert!(!dimensions_within_budget(0, 10));
+        assert!(!dimensions_within_budget(1, MAX_DECODE_EDGE + 1));
+        assert!(!dimensions_within_budget(MAX_DECODE_EDGE + 1, 1));
+        assert!(!dimensions_within_budget(100_000, 100_000));
+        assert!(!dimensions_within_budget(16_384, 16_384));
     }
 }

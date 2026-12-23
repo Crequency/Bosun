@@ -214,6 +214,11 @@ impl PopupShape {
         true
     }
 
+    /// 没有原生材质层（26H2 进程内 frost）时只更新命中裁切；画面裁切由 GPUI 布局完成。
+    pub fn clip_hit(self, raw: isize, hidden: i32) {
+        self.hit_clip(HWND(raw as *mut _), hidden);
+    }
+
     pub fn shadow_inset(self) -> i32 {
         // 3 倍模糊半径 + 纵向偏移，再留 1 DIP 透明余量。
         (18. * self.dpi as f32 / 96.).round() as i32

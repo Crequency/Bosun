@@ -4,12 +4,11 @@
 //!
 //! - `dwm`：`DWMWA_SYSTEMBACKDROP_TYPE`（云母 / Transient 亚克力）与 accent 模糊。
 //!   25H2 及更早的默认路径，**行为必须保持原样**。
-//! - `composition`：26H2 起 DWM 不再为 DirectComposition 客户区画材质，分两处兜底：
-//!   - **主窗口与设置窗口**：不再借用系统控制器，改由界面进程内自绘模糊壁纸
-//!     （`bosun-ui/src/frost.rs`）。材质画在自己的窗口里，没有额外顶层窗口，
-//!     拖动时不存在"材质窗口追赶宿主"的问题；
-//!   - **右键菜单**：静态弹出、不跟随拖动，仍用 Windows App Runtime 的
-//!     `MicaController` / `DesktopAcrylicController` 画在承载窗口里（`popup.rs`）。
+//! - `composition`：26H2 起 DWM 不再为 DirectComposition 客户区画材质，主窗口、设置窗口
+//!   与右键菜单统一改由界面进程内自绘模糊壁纸（`bosun-ui/src/frost.rs`）。材质画在自己的
+//!   窗口里，没有额外顶层窗口，拖动时不存在"材质窗口追赶宿主"的问题。
+//!   只有 DWM 后端（25H2 及更早）的非激活浮窗仍使用 Windows App Runtime 的
+//!   `MicaController` / `DesktopAcrylicController` 承载窗口（`popup.rs`）。
 //!
 //! 为什么分叉：26H2（build 26300+）上 DWM 对 `WS_EX_NOREDIRECTIONBITMAP` 的客户区
 //! 只画平底色（浅色 #F2F2F2、深色 #202020），`SetWindowCompositionAttribute` 的
@@ -24,7 +23,6 @@ mod popup;
 mod runtime;
 
 pub use popup::{PopupMaterial, PopupMica};
-pub use runtime::available as composition_available;
 
 use std::sync::OnceLock;
 
@@ -57,7 +55,7 @@ pub const BACKEND_ENV: &str = "BOSUN_BACKDROP_BACKEND";
 pub enum Backend {
     /// DWM 属性（`DWMWA_SYSTEMBACKDROP_TYPE` + accent）。
     Dwm,
-    /// Windows App Runtime 的 SystemBackdrop 控制器。
+    /// 26H2 起的进程内材质后端（自绘模糊壁纸）。
     Composition,
 }
 
@@ -85,8 +83,8 @@ impl Material {
         }
     }
 
-    /// 控制器的 WinRT 类名。云母与亚克力只在类名上不同，挂接方式完全一致，
-    /// 菜单与窗口因此共用一套代码。
+    /// 控制器的 WinRT 类名。云母与亚克力只在类名上不同，非激活菜单浮窗的承载
+    /// 窗口共用一套挂接代码。
     fn class_name(self) -> &'static str {
         match self {
             Self::Mica => "Microsoft.UI.Composition.SystemBackdrops.MicaController",
@@ -117,7 +115,7 @@ pub fn backdrop_type(raw: isize) -> Option<i32> {
 pub fn build_number() -> u32 {
     static BUILD: OnceLock<u32> = OnceLock::new();
     *BUILD.get_or_init(|| unsafe {
-        // RTL_OSVERSIONINFOW 的布局是稳定 ABI（大小 284 = 4 + 4×4 + 128×2）。
+        // RTL_OSVERSIONINFOW 的布局是稳定 ABI（大小 276 = 4 + 4×4 + 128×2）。
         #[repr(C)]
         struct OsVersionInfoW {
             size: u32,
@@ -161,11 +159,11 @@ pub fn backend() -> Backend {
 
 /// 能不能用 accent 亚克力兜底。
 ///
-/// 22H2 起系统公开的亚克力路径是 `DWMSBT_TRANSIENTWINDOW`；accent 的
-/// `ACCENT_ENABLE_ACRYLICBLURBEHIND` 是未文档化接口，26H2 上返回成功但只画黑底。
-/// 所以从这里开始不再把它当成"成功"，失败就老实退回纯色。
+/// 25H2 及更早（build < 26300）在 DWM 公共亚克力失败时保留原 accent 兜底行为；
+/// accent 的 `ACCENT_ENABLE_ACRYLICBLURBEHIND` 是未文档化接口，26H2 上返回成功但只画
+/// 黑底，所以在 `COMPOSITION_BACKDROP_BUILD`（26300）起禁用它，失败就退回纯色。
 pub fn accent_acrylic_allowed(build: u32) -> bool {
-    build < DWM_BACKDROP_BUILD
+    build < COMPOSITION_BACKDROP_BUILD
 }
 
 pub fn set_dark(raw: isize, dark: bool) {
@@ -176,7 +174,7 @@ pub fn set_dark(raw: isize, dark: bool) {
 /// DWM 的材质属性作用于整个 HWND。实色和辉光由不透明客户区覆盖，
 /// 此时可单独露出原生标题栏的 Mica；透明客户区则沿用已选的系统材质。
 pub fn apply_native_caption(raw: isize, opaque_client: bool) {
-    if !popup_materials_enabled() || backdrop_type(raw).is_none() {
+    if !materials_enabled() || backdrop_type(raw).is_none() {
         return;
     }
     let _ = attribute(HWND(raw as *mut _), DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT as i32);
@@ -233,7 +231,7 @@ pub fn enable_acrylic(raw: isize) -> Option<&'static str> {
         return Some("dwm");
     }
     reset(raw);
-    // Windows 10 等不支持 Desktop Acrylic 的系统保留旧路径；Win11 22H2+ 不再回退，
+    // Windows 10 等不支持 Desktop Acrylic 的系统保留旧路径；26H2 起不再回退，
     // 因为 accent 亚克力在这些系统上只画黑底（26H2 实测，见模块头）。
     if accent_acrylic_allowed(build_number()) && set_accent(raw, ACCENT_ENABLE_ACRYLICBLURBEHIND, 0x0100_0000) {
         return Some("accent");
@@ -246,7 +244,8 @@ pub fn enable_popup_blur(raw: isize) -> bool {
     supports_transparent_content(raw) && set_accent(raw, ACCENT_ENABLE_BLURBEHIND, 0)
 }
 
-pub fn popup_materials_enabled() -> bool {
+/// 系统是否允许绘制透明材质：高对比度开启或「透明效果」关闭时都退回纯色。
+pub fn materials_enabled() -> bool {
     use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
     use windows::Win32::UI::WindowsAndMessaging::{
         SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
@@ -354,11 +353,14 @@ mod tests {
     }
 
     #[test]
-    fn accent_acrylic_retires_with_the_public_dwm_backdrop() {
+    fn accent_acrylic_fallback_survives_through_25h2_only() {
         assert!(accent_acrylic_allowed(19045));
         assert!(accent_acrylic_allowed(22620));
-        assert!(!accent_acrylic_allowed(22621));
+        assert!(accent_acrylic_allowed(22621));
+        assert!(accent_acrylic_allowed(26200));
+        assert!(accent_acrylic_allowed(26299));
         assert!(!accent_acrylic_allowed(26300));
+        assert!(!accent_acrylic_allowed(26410));
     }
 
     #[test]

@@ -99,6 +99,13 @@ impl Backdrop {
             Self::Acrylic | Self::Mica
                 if mica::backend() == Backend::Composition =>
             {
+                if !mica::materials_enabled() {
+                    eprintln!(
+                        "[backdrop] hwnd={hwnd:#x} {} disabled by system accessibility/transparency; using solid",
+                        self.name()
+                    );
+                    return Self::Solid;
+                }
                 if frosted && crate::frost::available() {
                     return self;
                 }
@@ -164,7 +171,7 @@ impl PopupPlan {
         if matches!(self.material, Solid | Glow) {
             return (self.material.apply_popup(window, popup), None);
         }
-        if !mica::popup_materials_enabled() {
+        if !mica::materials_enabled() {
             return (Solid.apply_popup(window, popup), None);
         }
         if self.material.in_process() {

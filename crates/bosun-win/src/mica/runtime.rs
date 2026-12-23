@@ -184,13 +184,6 @@ fn ensure_dispatcher() -> windows::core::Result<()> {
     Ok(())
 }
 
-/// 当前进程能否创建系统材质控制器（Windows App Runtime 是否可用）。
-///
-/// 只做包依赖解析，不建窗口；调用方据此决定"走合成后端"还是"退回纯色"。
-pub fn available() -> bool {
-    ensure_runtime().is_ok()
-}
-
 /// 建材质之前必须在这条线程上做完的两件事：解析运行时包、备好 DispatcherQueue。
 ///
 /// 为什么调用方要显式做：`Compositor::new()` 自己就要求当前线程已有 DispatcherQueue，

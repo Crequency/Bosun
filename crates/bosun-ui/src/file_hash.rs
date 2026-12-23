@@ -796,7 +796,7 @@ impl Render for HashPanelView {
             .map(|algorithm| (*algorithm, view.hash.result(*algorithm).cloned()))
             .collect::<Vec<_>>();
         // 26H2 的进程内材质：面板自己铺模糊壁纸 + tint；其余路径交给 material_slice（Glow / Solid / DWM）。
-        let frost = self.material.in_process().then(|| crate::frost::layer(window, (0.0, 0.0))).flatten();
+        let frost = self.material.in_process().then(|| crate::frost::layer(window, 9.0)).flatten();
         let background = if frost.is_some() {
             theme::frost_popup_background(self.material, view.settings())
         } else {
@@ -891,11 +891,16 @@ impl Render for HashPanelView {
             .size_full()
             .relative()
             .rounded(px(9.))
-            .when(frosted, |panel| panel.overflow_hidden())
             .when_else(
                 frosted,
                 |panel| {
-                    let tint = div().absolute().left(px(0.)).top(px(0.)).size_full().bg(background);
+                    let tint = div()
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(0.))
+                        .size_full()
+                        .rounded(px(9.))
+                        .bg(background);
                     panel.children(frost).child(tint)
                 },
                 |panel| panel.material_slice(self.material, background, 9., view.settings(),

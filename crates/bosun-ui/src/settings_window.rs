@@ -1165,7 +1165,7 @@ impl Render for SettingsWindow {
 
         // 与主窗口同一条 26H2 路径：材质是自己画的模糊壁纸，底图和 tint 排在内容之前，
         // 页面/栏的半透明底色透出的就是它们。
-        let frost_layer = if actual.in_process() { crate::frost::layer(window, (0.0, 0.0)) } else { None };
+        let frost_layer = if actual.in_process() { crate::frost::layer(window, 0.0) } else { None };
         let frost_tint = frost_layer.is_some().then(|| {
             div()
                 .absolute()

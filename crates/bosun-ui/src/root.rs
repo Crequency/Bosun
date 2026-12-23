@@ -1070,7 +1070,7 @@ impl RootView {
                     if hwnd != 0 {
                         bosun_win::mica::set_dark(hwnd, dark);
                         crate::backdrop::Backdrop::Solid.apply_popup(window, hwnd);
-                        acrylic = material_enabled && bosun_win::mica::popup_materials_enabled()
+                        acrylic = material_enabled && bosun_win::mica::materials_enabled()
                             && bosun_win::mica::supports_transparent_content(hwnd)
                             && bosun_win::mica::enable_popup_blur(hwnd);
                     }
@@ -6384,7 +6384,7 @@ impl Render for RootView {
         self.right_reveal.update(self.shell.right.visible, pace, now, window);
         self.bottom_reveal.update(self.shell.panel.visible, pace, now, window);
         // 26H2：材质由界面自己画（`frost`）；柔光由 GPUI 绘制；25H2 及以下走 DWM。
-        let frost_layer = if self.backdrop.in_process() { crate::frost::layer(window, (0.0, 0.0)) } else { None };
+        let frost_layer = if self.backdrop.in_process() { crate::frost::layer(window, 0.0) } else { None };
         let frost_tint = frost_layer.is_some().then(|| {
             div()
                 .absolute()
