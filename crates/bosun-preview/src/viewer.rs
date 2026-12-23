@@ -345,18 +345,22 @@ fn numbered_member(path: &str, prefix: &str) -> Option<u32> {
 fn load_container(path: &Path) -> Result<Value, String> {
     let kind = container_kind(path).ok_or("不支持此容器")?;
     let zip = open_container(path)?;
-    let mut members: Vec<&str> = match kind {
-        "zip" => zip.file_names().take(2000).collect(),
+    let mut members: Vec<String> = match kind {
+        "zip" => zip.file_names().filter_map(Result::ok).map(|name| name.into_owned()).take(2000).collect(),
         "pptx" => zip
             .file_names()
+            .filter_map(Result::ok)
             .filter(|name| numbered_member(name, "ppt/slides/slide").is_some())
+            .map(|name| name.into_owned())
             .collect(),
         "xlsx" => zip
             .file_names()
+            .filter_map(Result::ok)
             .filter(|name| numbered_member(name, "xl/worksheets/sheet").is_some())
+            .map(|name| name.into_owned())
             .collect(),
-        "docx" => vec!["word/document.xml"],
-        "odf" => vec!["content.xml"],
+        "docx" => vec!["word/document.xml".to_owned()],
+        "odf" => vec!["content.xml".to_owned()],
         _ => unreachable!(),
     };
     if kind == "pptx" || kind == "xlsx" {

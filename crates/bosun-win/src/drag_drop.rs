@@ -86,6 +86,9 @@ struct FileDropTarget {
     on_event: Box<dyn Fn(NativeFileDrop) -> bool>,
 }
 
+unsafe impl Send for FileDropTarget {}
+unsafe impl Sync for FileDropTarget {}
+
 impl FileDropTarget {
     fn pointer(&self, point: &POINTL) -> Option<[i32; 2]> {
         let mut client = POINT { x: point.x, y: point.y };
@@ -673,6 +676,9 @@ enum StoredData {
     Bytes(Vec<u8>),
     Stream(IStream),
 }
+
+unsafe impl Send for FileDataObject {}
+unsafe impl Sync for FileDataObject {}
 
 impl FileDataObject {
     fn new(paths: Vec<String>) -> Self {

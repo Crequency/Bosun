@@ -225,8 +225,8 @@ impl PopupMica {
                 .CreateDesktopWindowTarget(window.0, false)?;
             let root = compositor.CreateSpriteVisual()?;
             let mut relative_size = root.RelativeSizeAdjustment()?;
-            relative_size.X = 1.0;
-            relative_size.Y = 1.0;
+            relative_size.x = 1.0;
+            relative_size.y = 1.0;
             root.SetRelativeSizeAdjustment(relative_size)?;
             target.SetRoot(&root)?;
             let composition_target = target.cast::<ICompositionTarget>()?;
@@ -332,8 +332,8 @@ impl PopupMica {
             return root.SetClip(None::<&CompositionClip>);
         };
         let mut r = root.RelativeSizeAdjustment()?;
-        r.X = radius;
-        r.Y = radius;
+        r.x = radius;
+        r.y = radius;
         let clip = self.compositor.CreateRectangleClipWithSidesAndRadius(
             0.,
             hidden.max(0) as f32,
