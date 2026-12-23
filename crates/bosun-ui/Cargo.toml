@@ -19,6 +19,8 @@ image = { workspace = true, features = ["jpeg", "webp", "gif", "bmp"] }
 tempfile = "3"
 bosun-core = { workspace = true }
 bosun-update = { workspace = true }
+# 更新安装前要把 expected_exit 发给看门狗：更新退出绝不触发崩溃提示或重启。
+bosun-watchdog = { workspace = true }
 bosun-compare = { workspace = true }
 bosun-archive = { workspace = true }
 # Win32 包装只经 bosun-win 暴露：图标/缩略图到这里是普通 RGBA 位图，没有句柄。

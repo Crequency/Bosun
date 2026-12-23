@@ -32,6 +32,7 @@ bosun-core = { workspace = true }
 bosun-win = { workspace = true }
 bosun-ui = { workspace = true }
 bosun-update = { workspace = true }
+bosun-watchdog = { workspace = true }
 # M4：--self-test 直接覆盖虚拟主机的纯逻辑（白名单 / Range / PDF 请求解析）。
 # 这些是安全边界，必须能在不开窗口、不装 WebView2 的情况下断言。
 bosun-preview = { workspace = true }

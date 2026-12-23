@@ -37,7 +37,8 @@ input so your tests do not interfere with the desktop.
 ```
 
 The portable ZIP, installer and SHA-256 manifest appear under `dist\`. Both packages use the
-same staging directory with the executable, project license, third-party texts and source commit.
+same staging directory with the executables (`bosun.exe` and the standalone crash watchdog
+`bosun-watchdog.exe`), project license, third-party texts and source commit.
 Use `-SkipInstaller` to build the portable ZIP without Inno Setup.
 On a disposable Windows test machine without an existing Bosun installation, add `-SmokeInstall`
 to verify installation, executable self-tests and uninstallation. The tag workflow validates
@@ -52,7 +53,20 @@ the tag against the workspace version, verifies the matching artifacts, and atta
 | `crates/bosun-preview` / `web/preview` | WebView2 hosting, previews and editing |
 | `crates/bosun-ui` | GPUI workspace, file list, sidebars and settings |
 | `crates/bosun-app` | Startup, debug commands and app self-tests |
+| `crates/bosun-watchdog` | Pure Win32 crash watchdog binary, panic/UEF crash reports, rolling logs |
 | `scripts/` / `packaging/` | Development, validation and distribution |
 
 See the [architecture decisions](adr/README.md) for design history and
 [CONTRIBUTING.md](../CONTRIBUTING.md) for review expectations.
+
+## Crash watchdog
+
+`bosun.exe` starts the sibling `bosun-watchdog.exe` only on normal launches with
+`advanced.crashHelper` enabled. `--no-crash-helper`, `--self-test`, `--path`, `--debug-pipe` and
+`--session-dir` launches never start a watchdog. Logs and crash JSON live under
+`<dataDir>\logs` and `<dataDir>\crashes`; see [notes-crash-watchdog.md](notes-crash-watchdog.md).
+
+```powershell
+cargo test -p bosun-watchdog --locked -j 4 -- --test-threads=4
+.\target\debug\bosun-watchdog.exe --self-check
+```

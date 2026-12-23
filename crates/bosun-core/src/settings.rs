@@ -301,6 +301,10 @@ const SETTING_MICA_PANEL_OPACITY_OFFSET: SettingDef = SettingDef {
 
 pub const UPDATE_AUTO: &str = "updates.autoCheck";
 pub const UPDATE_CHANNEL: &str = "updates.channel";
+/// 崩溃看门狗开关（默认开）：关闭后主进程不启动看门狗，也不安装崩溃落盘 hook。
+pub const CRASH_HELPER: &str = "advanced.crashHelper";
+/// 滚动日志与崩溃报告的保留天数（1–30，默认 7）。
+pub const LOG_RETENTION_DAYS: &str = "advanced.logRetentionDays";
 
 pub const LEFT_TOOL_PANES: &str = "sidebar.toolPanes";
 
@@ -738,12 +742,12 @@ pub const SETTING_DEFS: [SettingDef; 62] = [
         risk_when_off: "",
     },
     SettingDef {
-        key: "advanced.logRetentionDays",
+        key: LOG_RETENTION_DAYS,
         page: SettingPage::Advanced,
         label: "日志保留天数",
-        hint: "超过天数的日志在启动时清理。日志模块未接入，本轮只保存取值。",
+        hint: "超过天数的滚动日志与崩溃报告在启动/看门狗写入时清理；单份日志 512 KiB，自动轮转并最多保留 3 个备份。",
         kind: num!(1.0, 30.0, 1.0, 0, "天"),
-        applied: false,
+        applied: true,
         risk_when_off: "",
     },
     SettingDef {
@@ -768,12 +772,12 @@ pub const SETTING_DEFS: [SettingDef; 62] = [
         risk_when_off: "",
     },
     SettingDef {
-        key: "advanced.crashHelper",
+        key: CRASH_HELPER,
         page: SettingPage::Advanced,
         label: "崩溃看门狗",
-        hint: "程序异常退出时自动重新拉起并记录崩溃信息。M6 才实现，本轮只保存取值。",
+        hint: "程序异常退出时记录崩溃报告并弹原生对话框（重启/打开日志/退出）；关闭后不启动看门狗。自检、--no-crash-helper 与 --path/--debug-pipe/--session-dir 隔离模式本来就不启动。",
         kind: SettingKind::Bool,
-        applied: false,
+        applied: true,
         risk_when_off: "",
     },
     SettingDef {
@@ -960,8 +964,8 @@ impl Settings {
             (DRIVE_MENU_PINS, serde_json::json!(["copy", "paste", "rename"])),
             (THIS_PC_MENU_PINS, serde_json::json!([])),
             ("search.resultLimit", DEFAULT_SEARCH_LIMIT.into()),
-            ("advanced.logRetentionDays", 7.into()),
-            ("advanced.crashHelper", true.into()),
+            (LOG_RETENTION_DAYS, 7.into()),
+            (CRASH_HELPER, true.into()),
             (UPDATE_AUTO, true.into()),
             (UPDATE_CHANNEL, "stable".into()),
             (ADDRESS_NAVIGATE, ADDRESS_DEFAULTS[0].into()),

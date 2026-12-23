@@ -4189,6 +4189,9 @@ impl RootView {
                 self.updates.installing = true;
                 self.close_settings_window(cx);
                 bosun_win::context_menu::close();
+                // 看门狗：更新退出是 expected exit —— 立刻预告并随后的 clean_exit 一起
+                // 表明原因，绝不弹崩溃提示、绝不抢着重启。
+                bosun_watchdog::client::notify_expected_exit("update");
                 cx.quit();
             }
             Err(error) => {
@@ -4221,6 +4224,7 @@ impl RootView {
                 self.updates.installing = true;
                 self.close_settings_window(cx);
                 bosun_win::context_menu::close();
+                bosun_watchdog::client::notify_expected_exit("update");
                 cx.quit();
             }
             Err(error) => {
@@ -6657,4 +6661,3 @@ impl Render for RootView {
             .into_any_element()
     }
 }
-

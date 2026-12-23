@@ -19,7 +19,7 @@ pub struct AppArgs {
     /// `--session-dir <dir>`：会话落盘目录。配合 `--path` 时用它把会话写进测试目录，
     /// 而不是用户的 `%LOCALAPPDATA%\Bosun`。
     pub session_dir: Option<String>,
-    /// `--no-crash-helper`：M0 只接受，不实现（崩溃守护排在 M6）。
+    /// `--no-crash-helper`：本次启动不拉起 bosun-watchdog（自检/隔离模式同样不拉起）。
     pub no_crash_helper: bool,
     /// `--help` / `-h`。
     pub help: bool,
@@ -144,7 +144,7 @@ impl AppArgs {
          --debug-pipe <name>     启动命名管道调试接口（\\\\.\\pipe\\<name>）\n\
          --skip-clipboard-test   自检时跳过系统剪贴板往返\n\
          --self-test             不建窗口，跑自检并退出\n\
-         --no-crash-helper       接受但 M6 才实现\n\
+         --no-crash-helper       不启动崩溃看门狗（自检/隔离模式本来就不启动）\n\
          --help, -h             显示本帮助\n"
     }
 }

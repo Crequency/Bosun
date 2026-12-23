@@ -541,6 +541,7 @@ dependencies = [
  "bosun-preview",
  "bosun-ui",
  "bosun-update",
+ "bosun-watchdog",
  "bosun-win",
  "futures",
  "gpui",
@@ -623,6 +624,7 @@ dependencies = [
  "bosun-core",
  "bosun-preview",
  "bosun-update",
+ "bosun-watchdog",
  "bosun-win",
  "futures",
  "gpui",
@@ -650,6 +652,16 @@ dependencies = [
  "tough",
  "windows-sys 0.61.2",
  "winreg",
+]
+
+[[package]]
+name = "bosun-watchdog"
+version = "1.2.3"
+dependencies = [
+ "serde",
+ "serde_json",
+ "windows 0.101.0",
+ "winres",
 ]
 
 [[package]]

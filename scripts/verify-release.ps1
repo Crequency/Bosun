@@ -26,7 +26,7 @@ if ($verified.Count -ne 2) { throw 'Both the installer and the portable ZIP must
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zip = [IO.Compression.ZipFile]::OpenRead($verified[$archives[0]])
 $contents = @(
-    'bosun.exe', 'LICENSE', 'THIRD-PARTY-NOTICES.md', 'BUILD.txt',
+    'bosun.exe', 'bosun-watchdog.exe', 'LICENSE', 'THIRD-PARTY-NOTICES.md', 'BUILD.txt',
     'licenses/monaco/LICENSE', 'licenses/monaco/ThirdPartyNotices.txt',
     'licenses/mpegts/LICENSE', 'licenses/material-icons/LICENSE', 'licenses/fluent-icons/LICENSE.txt',
     'licenses/cargo/index.csv'

@@ -120,6 +120,34 @@ fn main() -> ExitCode {
         session_file
     );
 
+    // 日志：<dataDir>/logs/bosun.log，大小轮转 + 保留天数；自检已提前返回，不会在这里写盘。
+    let log_retention_days = settings
+        .int_value(bosun_core::settings::LOG_RETENTION_DAYS)
+        .clamp(1, 30) as u32;
+    bosun_watchdog::logging::init(
+        &PathBuf::from(&data_dir).join("logs"),
+        log_retention_days,
+    );
+    bosun_watchdog::logging::info(&format!("app start version={}", runtime::VERSION));
+
+    // 看门狗：只在真正的常态化启动里拉起（AGENTS.md §1 的 --path 自动化隔离、
+    // --debug-pipe 探针、--session-dir 会话测试、--self-test 与 --no-crash-helper 都不拉起）。
+    // 更新 worker 已在文件顶部提前返回；managed::startup 的 Exit 也已提前返回。
+    let watchdog_enabled = settings.bool_value(bosun_core::settings::CRASH_HELPER)
+        && !args.no_crash_helper
+        && !args.self_test
+        && args.debug_pipe.is_none()
+        && args.session_dir.is_none()
+        && args.data_dir.is_none();
+    if watchdog_enabled {
+        match bosun_watchdog::client::start(&data_dir, runtime::VERSION, log_retention_days) {
+            Ok(()) => bosun_watchdog::logging::info("watchdog launched"),
+            Err(error) => bosun_watchdog::logging::warn(&format!("watchdog unavailable: {error}")),
+        }
+    } else {
+        bosun_watchdog::logging::info("watchdog disabled for this launch");
+    }
+
     let runtime = Arc::new(runtime::RuntimeState::new(&args, data_dir.clone()));
     let updates_allowed = !cfg!(debug_assertions)
         && cfg!(target_arch = "x86_64")
@@ -188,6 +216,11 @@ fn main() -> ExitCode {
             cx.activate(true);
         });
 
+    // GPUI 事件循环返回：正常关闭窗口、探针 quit、更新 cx.quit() 都会走到这里。
+    // 给看门狗发 clean_exit（若之前 notify_expected_exit("update") 过则带 update 原因），
+    // 它据此不弹崩溃框、不重启。即使这条没送达，退出码 0 也会被判为正常退出。
+    bosun_watchdog::client::finish_clean_exit();
+    bosun_watchdog::logging::info("app exit");
     ExitCode::SUCCESS
 }
 
