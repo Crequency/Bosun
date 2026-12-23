@@ -11,7 +11,7 @@ publish = false
 # webview2-com 0.39.1 的 COM 类型来自 windows 0.62；这里固定配套的
 # windows/windows-core 0.62，与工作区的 windows 0.101 分开。混用两份会得到
 # 不兼容的 HWND/IStream，因此不要改成 workspace 版本。
-windows = { version = "=0.62.2", features = [
+windows = { version = "=0.101.0", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
