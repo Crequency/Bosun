@@ -25,7 +25,7 @@
     collapsed: new Set(),
     wrapText: true,
     revision: 0,
-    image: { rotation: 0, flipH: false, flipV: false, zoom: 1 },
+    image: { rotation: 0, flipH: false, flipV: false, zoom: 1, x: 0, y: 0 },
     /// PDF：fullscreen 是"预览窗格内覆盖层"，不是浏览器全屏；embed 只在打开时才创建。
     pdf: { fullscreen: false, pages: 0 }
   };
@@ -151,9 +151,15 @@
 
   /// 当前的工具列表：第一段永远是 info（空选也显示），其余按固定顺序。
   function tools() {
+    const summary = state.items[0];
+    if (summary?.archiveSummary) {
+      return [{ kind: "info", count: summary.selectionTotal, index: 0, height: state.heights.info || 128,
+        expanded: state.expanded === "info", info: { total: summary.selectionTotal, size: summary.selectionBytes,
+          folders: summary.folders, archiveSummary: true } }];
+    }
     const buckets = groupItems();
-    const total = state.items.length;
-    const totalSize = state.items.reduce(function (sum, item) { return sum + (Number(item.size) || 0); }, 0);
+    const total = state.items[0]?.selectionTotal || state.items.length;
+    const totalSize = state.items[0]?.selectionBytes ?? state.items.reduce(function (sum, item) { return sum + (Number(item.size) || 0); }, 0);
     const kinds = Object.keys(buckets).filter(function (kind) { return buckets[kind].length > 0; });
     const distribution = KIND_ORDER.filter(function (k) { return kinds.includes(k); })
       .map(function (k) { return KIND_TITLE[k] + " × " + buckets[k].length; }).join(" · ");
@@ -232,7 +238,16 @@
     const rotation = state.image.rotation;
     const x = state.image.flipH ? -state.image.zoom : state.image.zoom;
     const y = state.image.flipV ? -state.image.zoom : state.image.zoom;
-    img.style.transform = "rotate(" + rotation + "deg) scale(" + x + ", " + y + ")";
+    const stage = img.parentElement;
+    if (stage?.isConnected) {
+      const rotated = rotation % 180 !== 0;
+      const limitX = Math.max(0, ((rotated ? img.offsetHeight : img.offsetWidth) * state.image.zoom - stage.clientWidth) / 2);
+      const limitY = Math.max(0, ((rotated ? img.offsetWidth : img.offsetHeight) * state.image.zoom - stage.clientHeight) / 2);
+      state.image.x = Math.max(-limitX, Math.min(limitX, state.image.x));
+      state.image.y = Math.max(-limitY, Math.min(limitY, state.image.y));
+      img.classList.toggle("pannable", limitX > 0 || limitY > 0);
+    }
+    img.style.transform = `translate(${state.image.x}px, ${state.image.y}px) rotate(${rotation}deg) scale(${x}, ${y})`;
     const level = stack.querySelector(".image-zoom-level");
     if (level) { level.textContent = Math.round(state.image.zoom * 100) + "%"; }
   }
@@ -255,19 +270,46 @@
     let img = media.image && media.image.node;
     if (!img) {
       img = el("img");
-      img.addEventListener("load", function () { img.classList.remove("load-failed"); });
-      img.addEventListener("error", function () { img.classList.add("load-failed"); });
-      media.image = { node: img, path: "" };
+      img.draggable = false;
+      img.addEventListener("load", () => {
+        img.classList.remove("loading", "load-failed");
+        applyImageTransform();
+      });
+      img.addEventListener("error", () => {
+        img.classList.remove("loading");
+        img.classList.add("load-failed");
+      });
+      let drag;
+      img.addEventListener("pointerdown", event => {
+        if (event.button !== 0 || !img.classList.contains("pannable")) return;
+        img.setPointerCapture(event.pointerId);
+        drag = { x: event.clientX - state.image.x, y: event.clientY - state.image.y };
+        img.classList.add("panning");
+      });
+      img.addEventListener("pointermove", event => {
+        if (!drag || !img.hasPointerCapture(event.pointerId)) return;
+        state.image.x = event.clientX - drag.x;
+        state.image.y = event.clientY - drag.y;
+        applyImageTransform();
+      });
+      img.addEventListener("lostpointercapture", () => { drag = null; img.classList.remove("panning"); });
+      img.addEventListener("dblclick", () => transform("reset"));
+      const observer = new ResizeObserver(applyImageTransform);
+      observer.observe(img);
+      media.image = { node: img, path: "", dispose() { observer.disconnect(); img.removeAttribute("src"); } };
     }
     img.alt = item.name;
     const imageKey = contentKey(item);
     if (media.image.path !== imageKey) {
       media.image.path = imageKey;
+      transform("reset");
       img.classList.remove("load-failed");
+      img.classList.add("loading");
       assignSrc(img, fileUrl(item), "image");
     }
     wrap.appendChild(img);
-    wrap.appendChild(el("div", "image-error", "无法预览图片，可用默认程序打开"));
+    wrap.appendChild(el("div", "image-error", item.archiveMember ? "无法预览图片，请解压后查看" : "无法预览图片，可用默认程序打开"));
+    wrap.appendChild(el("div", "image-loading", "正在读取图片…"));
     applyImageTransform();
     return wrap;
   }
@@ -291,13 +333,17 @@
       preview.node.style.removeProperty("--preview-scale");
       requests.srcSets += 1;
       preview.failed = false;
+      bar.textContent = "正在读取媒体信息…";
+      preview.node.onloadedmetadata = () => {
+        if (preview.path === key && !preview.failed) preview.bar.textContent = item.name;
+      };
       preview.dispose = BosunMedia.attach(preview.node, fileUrl(item), item.name, () => {
         preview.failed = true;
-        if (preview.bar) preview.bar.textContent = "无法播放此编码，可用默认程序打开";
+        if (preview.bar) preview.bar.textContent = item.archiveMember ? "无法播放此编码，请解压后查看" : "无法播放此编码，可用默认程序打开";
       });
     }
     preview.bar = bar;
-    if (preview.failed) bar.textContent = "无法播放此编码，可用默认程序打开";
+    if (preview.failed) bar.textContent = item.archiveMember ? "无法播放此编码，请解压后查看" : "无法播放此编码，可用默认程序打开";
     const viewport = el("div", "playback-viewport");
     viewport.append(preview.node);
     wrap.append(viewport, bar);
@@ -343,7 +389,12 @@
         const bytes = new Uint8Array(data);
         const encoding = bytes[0] === 255 && bytes[1] === 254 ? "utf-16le"
           : bytes[0] === 254 && bytes[1] === 255 ? "utf-16be" : "utf-8";
-        show(new TextDecoder(encoding).decode(bytes, { stream: item.size > bytes.length }));
+        const options = { stream: item.size > bytes.length };
+        try {
+          show(new TextDecoder(encoding, { fatal: encoding === "utf-8" }).decode(bytes, options));
+        } catch {
+          show(new TextDecoder("gb18030").decode(bytes, options));
+        }
       })
       .catch(function (error) {
         if (error.name !== "AbortError") { wrap.textContent = "无法读取文本预览"; }
@@ -362,10 +413,12 @@
     cover.addEventListener("load", function () {
       cover.classList.remove("placeholder-cover");
       state.pdf.coverState = "ok";
+      card.querySelector(".pdf-hint").textContent = node.pdf?.item.archiveMember ? "在预览窗格中阅读" : "在内容区查看";
     });
     cover.addEventListener("error", function () {
       cover.classList.add("placeholder-cover");
       state.pdf.coverState = "failed";
+      card.querySelector(".pdf-hint").textContent = "封面加载失败，点击尝试阅读";
     });
     card.appendChild(cover);
 
@@ -421,8 +474,8 @@
     if (!pdf) { return; }
     const key = contentKey(item);
     pdf.item = item;
-    pdf.card.querySelector(".pdf-hint").textContent = item.archiveMember ? "在预览窗格中阅读" : "在内容区查看";
     if (pdf.path !== key) {
+      pdf.card.querySelector(".pdf-hint").textContent = "正在读取 PDF…";
       pdf.path = key;
       pdf.cover.style.removeProperty("--preview-scale");
       state.pdf.coverState = "loading";
@@ -509,6 +562,12 @@
   function renderInfoBody(tool) {
     const wrap = el("div", "info-wrap");
     const info = tool.info || { total: 0, size: 0, kindCount: 0, distribution: "" };
+    if (info.archiveSummary) {
+      wrap.appendChild(el("div", "info-summary", `包内已选 ${info.total} 项`));
+      wrap.appendChild(el("div", "info-dist", `文件 ${info.total - info.folders} 个 · 文件夹 ${info.folders} 个`));
+      wrap.appendChild(el("div", "info-dist", `文件大小 ${prettySize(info.size)}（不含文件夹内容）`));
+      return wrap;
+    }
     if (info.total === 0) {
       wrap.appendChild(el("div", "info-empty-title", "选择文件以查看预览"));
       wrap.appendChild(el("p", "info-empty", "图片、视频、文本和 PDF 会在这里显示。"));
@@ -530,8 +589,13 @@
       wrap.appendChild(meta);
       return wrap;
     }
-    wrap.appendChild(el("div", "info-summary", info.total + " 项 · " + prettySize(info.size)));
-    if (info.distribution) { wrap.appendChild(el("div", "info-dist", info.distribution)); }
+    const partial = info.total > state.items.length;
+    const size = partial && state.items[0].selectionBytes == null ? "" : " · " + prettySize(info.size);
+    wrap.appendChild(el("div", "info-summary", info.total + " 项" + size));
+    if (info.distribution) {
+      const scope = partial ? `预览其中 ${state.items.length} 项：` : "";
+      wrap.appendChild(el("div", "info-dist", scope + info.distribution));
+    }
     const rows = el("div", "info-rows");
     const shown = Math.min(state.items.length, INFO_ROW_LIMIT);
     for (let i = 0; i < shown; i += 1) {
@@ -545,8 +609,8 @@
       rows.appendChild(row);
     }
     wrap.appendChild(rows);
-    if (state.items.length > INFO_ROW_LIMIT) {
-      wrap.appendChild(el("div", "info-more", "还有 " + (state.items.length - INFO_ROW_LIMIT) + " 项"));
+    if (info.total > INFO_ROW_LIMIT) {
+      wrap.appendChild(el("div", "info-more", "还有 " + (info.total - INFO_ROW_LIMIT) + " 项"));
     }
     return wrap;
   }
@@ -716,7 +780,7 @@
     const kinds = new Set(list.map(tool => tool.kind));
     Object.keys(nodes).forEach(function (kind) {
       if (kinds.has(kind)) { return; }
-      if (kind === "video" || kind === "audio") { media[kind]?.dispose?.(); }
+      media[kind]?.dispose?.();
       if (kind === "pdf") { closePdfFullscreen(); nodes.pdf.pdf?.metadataRequest?.abort(); }
       if (kind === "text" && textRequest) { textRequest.abort(); textRequest = null; }
       nodes[kind].section.remove();
@@ -857,7 +921,7 @@
     else if (action === "flipV") { state.image.flipV = !state.image.flipV; }
     else if (action === "zoomIn") { state.image.zoom = Math.min(4, state.image.zoom * 1.25); }
     else if (action === "zoomOut") { state.image.zoom = Math.max(0.25, state.image.zoom / 1.25); }
-    else { state.image.rotation = 0; state.image.flipH = false; state.image.flipV = false; state.image.zoom = 1; }
+    else { state.image.rotation = 0; state.image.flipH = false; state.image.flipV = false; state.image.zoom = 1; state.image.x = state.image.y = 0; }
     applyImageTransform();
     return Object.assign({}, state.image);
   }

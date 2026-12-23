@@ -98,6 +98,8 @@ impl WindowState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct TabState {
+    #[serde(default)]
+    pub pinned: bool,
     pub location: String,
     pub view_mode: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -116,6 +118,7 @@ pub struct TabState {
 impl Default for TabState {
     fn default() -> Self {
         Self {
+            pinned: false,
             location: "thispc:".to_string(),
             view_mode: "details".to_string(),
             file_zoom_level: None,
@@ -207,6 +210,7 @@ impl TabState {
             return tab;
         };
         // 位置优先级：locationUri > location > path（v0.3.0 只有裸路径）。
+        tab.pinned = object.get("pinned").and_then(Value::as_bool).unwrap_or(false);
         let location = object
             .get("locationUri")
             .and_then(Value::as_str)
@@ -1060,6 +1064,7 @@ mod tests {
             TabState::new("fs:D:/Temp/Bosun-Test/big10w"),
         );
         let mut tab = TabState::new("fs:D:/Temp/Bosun-Test");
+        tab.pinned = true;
         tab.push_history("fs:D:/Temp/Bosun-Test");
         tab.push_history("fs:D:/Temp/Bosun-Test/big10w");
         tab.set_view_mode("icons");

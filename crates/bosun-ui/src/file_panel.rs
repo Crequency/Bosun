@@ -973,10 +973,9 @@ pub(crate) fn collect_drop_paths(paths: &ExternalPaths) -> drag_drop::DropSource
 
 /// F2 重命名浮层：一个自绘单行输入框。
 ///
-/// 刻意只有"文本 + 光标在末尾"：完整文本编辑（选区、光标移动、IME 组合）是另一个量级的
-/// 工作，而 F2 的日常用法就是"改个名字回车"。中文输入依赖 IME，本期不支持 —— 这是
-/// 已知限制（docs/notes-rust-m2.md 里如实写了），不是"顺手漏掉"。
+/// 与文件列表共用焦点，组合输入交由 GPUI 的文本编辑器处理。
 struct RenameBox {
+    editor: gpui::Entity<address_bar::Editor>,
     /// 正在编辑的新名字。
     text: String,
     /// 原名字：Esc 取消、空名字回退、以及"没改就别提交"都要用它。
@@ -1110,6 +1109,8 @@ pub struct FilePanel {
     error: Option<String>,
     /// 载入完成后要恢复的选中路径（会话恢复）。
     restore_selection: Vec<String>,
+    folder_selections: std::collections::VecDeque<(String, Vec<String>)>,
+    reveal_parent_entry: bool,
     /// 载入完成后要恢复的滚动位置（逻辑像素）。
     restore_scroll: Option<f32>,
     /// 已经在 render 里排好队、等列表按全量行数布局后再设置一次的滚动位置。
@@ -1143,6 +1144,7 @@ pub struct FilePanel {
     /// 外部文件拖入时的悬停状态（高亮层与状态栏提示都用它）。
     drop_overlay: gpui::Entity<DropOverlay>,
     drop_hover: Option<DropHover>,
+    hover_folder_since: Option<Instant>,
     incoming_drop: Option<IncomingDrop>,
     list_ready_at: Option<Instant>,
     load_animation: usize,
@@ -1256,6 +1258,8 @@ impl FilePanel {
             load_ms: 0,
             error: None,
             restore_selection: init.selected,
+            folder_selections: Default::default(),
+            reveal_parent_entry: false,
             restore_scroll: if init.scroll_offset > 0.0 {
                 Some(init.scroll_offset)
             } else {
@@ -1278,6 +1282,7 @@ impl FilePanel {
             dragging: false,
             drop_overlay: gpui::AppContext::new(cx, |_| DropOverlay::default()),
             drop_hover: None,
+            hover_folder_since: None,
             incoming_drop: None,
             load_animation: 0,
             list_ready_at: None,
@@ -1330,6 +1335,7 @@ impl FilePanel {
     fn begin_load(&mut self, location: &Location) {
         self.watched_refresh_pending = false;
         self.drop_hover = None;
+        self.hover_folder_since = None;
         self.incoming_drop = None;
         self.load_animation = self.load_animation.wrapping_add(1);
         self.list_ready_at = None;
@@ -1374,6 +1380,7 @@ impl FilePanel {
         self.first_batch_ms = 0;
         self.load_ms = 0;
         self.restore_selection.clear();
+        self.reveal_parent_entry = false;
         // 旧目录的图标还在排队时结果已经没有意义；作废掉，别让它们占住 4 个线程。
         self.icons.abandon();
         self.loader = Some(spawn_loader(path.clone()));
@@ -1433,9 +1440,27 @@ impl FilePanel {
     }
 
     fn navigate_to(&mut self, location: &Location) {
+        let previous = self.path.clone();
+        if previous.is_some() && self.loader.is_none() {
+            self.folder_selections.retain(|(uri, _)| uri != &self.location);
+            if let Some(paths) = self.model.selection_for_session(128).filter(|p| !p.is_empty()) {
+                self.folder_selections.push_front((self.location.clone(), paths));
+                self.folder_selections.truncate(32);
+            }
+        }
         self.remember_folder_view();
         self.begin_load(location);
         self.restore_folder_view();
+        if let Some((_, paths)) = self.folder_selections.iter().find(|(uri, _)| uri == &self.location) {
+            self.restore_selection.clone_from(paths);
+        }
+        if let Some(child) = previous.filter(|p| self.path.is_some() && p.parent() == self.path.as_deref()) {
+            let child = child.to_string_lossy().replace('/', "\\");
+            if !self.restore_selection.iter().any(|path| path.eq_ignore_ascii_case(&child)) {
+                self.restore_selection = vec![child];
+            }
+            self.reveal_parent_entry = true;
+        }
     }
 
     pub(crate) fn directory_path(&self) -> Option<&std::path::Path> {
@@ -1519,6 +1544,17 @@ impl FilePanel {
             if !self.restore_selection.is_empty() {
                 self.model.select_paths(&self.restore_selection);
                 self.restore_selection.clear();
+            }
+            if std::mem::take(&mut self.reveal_parent_entry) {
+                if let Some(row) = self.model.current_row() {
+                    let height = if self.view_mode == "icons" { self.icon_cell_height } else { theme::ROW_HEIGHT };
+                    let y = self.list_item_for_row(row) as f32 * height;
+                    let view = self.list_height().max(height);
+                    let offset = self.restore_scroll.unwrap_or_default();
+                    if y < offset || y + height > offset + view {
+                        self.restore_scroll = Some((y - (view - height) / 2.).max(0.));
+                    }
+                }
             }
             if let Some(offset) = self.restore_scroll.take() {
                 // 这里只排队；真正 set_offset 放在下一帧 render 里——那一帧列表已经
@@ -1711,7 +1747,7 @@ impl FilePanel {
         true
     }
 
-    fn sync_active_tab(&mut self) {
+    pub(crate) fn sync_active_tab(&mut self) {
         self.remember_folder_view();
         let spec = self.model.sort_spec();
         let scroll = self.unfiltered_scroll.unwrap_or_else(|| self.restorable_scroll()) as f64;
@@ -1930,7 +1966,7 @@ impl FilePanel {
         self.switch_tab(prev, cx)
     }
 
-    fn apply_active_tab(&mut self, cx: &mut Context<RootView>) {
+    pub(crate) fn apply_active_tab(&mut self, cx: &mut Context<RootView>) {
         let tab = self.active_tab_state();
         let zoom = tab.file_zoom_level.unwrap_or_else(|| {
             if tab.view_mode() == "icons" { theme::ZOOM_DEFAULT } else { -1 }
@@ -3305,10 +3341,21 @@ impl FilePanel {
         };
         let accepted = hover.blocked.is_none();
         if self.drop_hover.as_ref() != Some(&hover) {
+            self.hover_folder_since = (accepted && row.is_some()).then(Instant::now);
             self.drop_hover = Some(hover);
             self.publish_drop_overlay(cx);
         }
         accepted
+    }
+
+    pub(crate) fn enter_hovered_folder(&mut self, cx: &mut Context<RootView>) {
+        let Some(since) = self.hover_folder_since else { return };
+        if since.elapsed() < Duration::from_millis(900) || self.drop_autoscroll_speed() != 0. { return }
+        self.hover_folder_since = None;
+        let (Some(hover), Some(position)) = (&self.drop_hover, self.drop_pointer()) else { return };
+        let Some((Some(row), target)) = self.drop_destination(position) else { return };
+        if hover.blocked.is_some() || hover.destination.as_deref() != Some(target.as_ref()) { return }
+        self.open_row(row, cx);
     }
 
     pub(crate) fn drop_pointer(&self) -> Option<Point<Pixels>> {
@@ -3524,6 +3571,7 @@ impl FilePanel {
     }
 
     pub(crate) fn clear_drop_hover(&mut self, cx: &mut Context<RootView>) {
+        self.hover_folder_since = None;
         self.incoming_drop = None;
         if self.drop_hover.take().is_some() {
             self.publish_drop_overlay(cx);
@@ -3677,7 +3725,9 @@ impl FilePanel {
         let filter = self.filter_text.clone();
         let unfiltered_scroll = self.unfiltered_scroll;
         let recorded_view = self.recorded_view.take();
+        let rename = self.rename_box.take();
         self.begin_load(&location);
+        self.rename_box = rename;
         self.unfiltered_scroll = unfiltered_scroll;
         self.recorded_view = recorded_view;
         // begin_load 会清空过滤并重置模型；批次到达时 append 只认模型自己的 filter。
@@ -3879,7 +3929,13 @@ impl FilePanel {
 
     pub(crate) fn list_key_down(&mut self, event: &KeyDownEvent, probe: bool, window: &mut Window, cx: &mut Context<RootView>) -> bool {
         let stroke = &event.keystroke;
-        if self.confirm_delete.is_some() || self.rename_box.is_some() || self.path.is_none() {
+        if self.rename_box.is_some() {
+            let typed = if probe && stroke.key == "space" { Some(" ") } else if probe { stroke.key_char.as_deref() } else { None };
+            let handled = self.rename_key(&stroke.key, stroke.modifiers, typed, cx);
+            if handled { cx.stop_propagation(); }
+            return handled;
+        }
+        if self.confirm_delete.is_some() || self.path.is_none() {
             return self.key_down(event, cx);
         }
         if stroke.key == "escape" && (self.search_open || !self.filter_text.is_empty()) {
@@ -4259,23 +4315,21 @@ impl FilePanel {
         cx.notify();
     }
 
-    /// F2：打开重命名浮层，预填当前名字（光标在末尾）。
+    /// 文件默认选中主名；文件夹即使包含点号也选中全名。
     fn open_rename_box(&mut self, cx: &mut Context<RootView>) {
-        let Some(path) = self.action_paths().into_iter().next() else {
+        use gpui::AppContext;
+        let Some(entry) = self.model.selected_rows(1).first().and_then(|i| self.model.entry_at(*i)) else {
             self.status_message = Some("重命名：没有选中项".to_string());
             cx.notify();
             return;
         };
-        let Some(name) = PathBuf::from(&path)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-        else {
-            self.status_message = Some(format!("重命名：{path} 没有名字"));
-            cx.notify();
-            return;
-        };
+        let path = entry.path.to_string();
+        let name = entry.name.to_string();
+        let directory = entry.is_dir();
         self.status_message = None;
+        let editor = cx.new(|_| address_bar::Editor::rename(self.list_focus.clone(), &name, directory));
         self.rename_box = Some(RenameBox {
+            editor,
             text: name.clone(),
             original: name,
             path,
@@ -4286,8 +4340,10 @@ impl FilePanel {
     }
 
     fn rename_drive(&mut self, drive: bosun_win::drives::DriveInfo, cx: &mut Context<RootView>) {
+        use gpui::AppContext;
         let label = drive.label.clone();
         self.rename_box = Some(RenameBox {
+            editor: cx.new(|_| address_bar::Editor::rename(self.list_focus.clone(), &label, true)),
             text: label.clone(),
             original: label,
             path: drive.root.clone(),
@@ -4296,7 +4352,6 @@ impl FilePanel {
         cx.notify();
     }
 
-    /// 重命名浮层的按键。不做光标移动/选区/IME —— 见 RenameBox 的注释。
     fn rename_key(
         &mut self,
         key: &str,
@@ -4307,33 +4362,45 @@ impl FilePanel {
         let Some(mut rename) = self.rename_box.take() else {
             return true;
         };
+        if rename.editor.read(cx).has_composition() {
+            self.rename_box = Some(rename);
+            return false;
+        }
         match key {
             "escape" => {
                 self.status_message = Some("已取消重命名".to_string());
             }
-            "enter" => {
-                let message = self.commit_rename(&rename, cx);
-                self.status_message = Some(message);
-            }
-            "backspace" => {
-                rename.text.pop();
-                self.rename_box = Some(rename);
-            }
-            _ => {
-                if !modifiers.control && !modifiers.alt {
-                    match text {
-                        Some(chars) => rename.text.push_str(chars),
-                        None => {
-                            // 探针没有 key_char：单字符键名（"a"、"1"）就是字符本身。
-                            // 中文/IME 走不了这条路，这是本期已知限制。
-                            let mut chars = key.chars();
-                            if let (Some(ch), None) = (chars.next(), chars.next()) {
-                                rename.text.push(ch);
-                            }
-                        }
+            "enter" | "tab" => {
+                rename.text = rename.editor.read(cx).committed_search_text().unwrap_or_default().to_owned();
+                let message = match self.commit_rename(&rename, cx) {
+                    Ok(message) => message,
+                    Err(error) => {
+                        self.status_message = Some(format!("重命名失败：{error}"));
+                        self.rename_box = Some(rename);
+                        cx.notify();
+                        return true;
+                    }
+                };
+                if key == "tab" && rename.drive.is_none() {
+                    let step = if modifiers.shift { -1 } else { 1 };
+                    if let Some(next) = self.model.current_row().and_then(|row| row.checked_add_signed(step))
+                        .filter(|&i| i < self.model.row_count()) {
+                        self.select_only(next, cx);
+                        self.scroll_to_model_row(next);
+                        self.open_rename_box(cx);
                     }
                 }
+                self.status_message = Some(message);
+            }
+            _ => {
+                let handled = rename.editor.update(cx, |editor, cx| {
+                    let handled = editor.search_key(key, modifiers, text).unwrap_or(true);
+                    if handled { cx.notify(); }
+                    handled
+                });
+                rename.text = rename.editor.read(cx).committed_search_text().unwrap_or_default().to_owned();
                 self.rename_box = Some(rename);
+                return handled || modifiers.control || modifiers.alt;
             }
         }
         self.dirty = true;
@@ -4342,16 +4409,16 @@ impl FilePanel {
     }
 
     /// 回车提交：先做本地校验，能被 Shell 直接拒绝的形状不要变成一条失败记录。
-    fn commit_rename(&mut self, rename: &RenameBox, cx: &mut Context<RootView>) -> String {
+    fn commit_rename(&mut self, rename: &RenameBox, cx: &mut Context<RootView>) -> Result<String, String> {
         let name = rename.text.trim().to_string();
         if name.is_empty() && rename.drive.is_none() {
-            return "重命名失败：名字不能为空".to_string();
+            return Err("名字不能为空".into());
         }
         if name == rename.original {
-            return "名字没有变化".to_string();
+            return Ok("名字没有变化".into());
         }
         if name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
-            return format!("重命名失败：名字里有非法字符（{name}）");
+            return Err(format!("名字里有非法字符（{name}）"));
         }
         if let Some(drive) = rename.drive.clone() {
             use gpui::AppContext;
@@ -4372,22 +4439,17 @@ impl FilePanel {
                     Err(err) => root.show_toast(err, crate::status_bar::ToastKind::Error, cx),
                 });
             }).detach();
-            return "正在重命名驱动器…".into();
+            return Ok("正在重命名驱动器…".into());
         }
-        match file_ops::submit(file_ops::Op::rename(rename.path.clone(), name.clone())) {
-            Ok(_) => format!("重命名已加入队列：{name}"),
-            Err(err) => format!("重命名失败：{err}"),
+        if name.ends_with('.') || name.chars().any(char::is_control) {
+            return Err("文件名不能以点结尾或包含控制字符".into());
         }
+        file_ops::submit(file_ops::Op::rename(rename.path.clone(), name.clone()))?;
+        Ok(format!("重命名已加入队列：{name}"))
     }
 
     pub(crate) fn accept_rename(&mut self, cx: &mut Context<RootView>) {
-        let Some(rename) = self.rename_box.take() else {
-            return;
-        };
-        let message = self.commit_rename(&rename, cx);
-        self.status_message = Some(message);
-        self.dirty = true;
-        cx.notify();
+        self.rename_key("enter", Modifiers::default(), None, cx);
     }
 
     pub(crate) fn cancel_rename(&mut self, cx: &mut Context<RootView>) {
@@ -5134,8 +5196,7 @@ fn render_virtual_pane(
             let panel = root.panel_mut_for(rename_pane.as_ref());
             if panel.rename_box.is_some() {
                 let key = &event.keystroke;
-                panel.rename_key(&key.key, key.modifiers, key.key_char.as_deref(), cx);
-                cx.stop_propagation();
+                if panel.rename_key(&key.key, key.modifiers, None, cx) { cx.stop_propagation(); }
             } else if panel.location().starts_with("recycle:") && event.keystroke.key == "space"
                 && panel.list_focus.is_focused(window)
             {
@@ -5840,6 +5901,7 @@ fn render_tab_bar(root: &mut RootView, pid: &str, window: &Window, cx: &mut Cont
             _ => None,
         };
         let active = active_tab && root.is_active_pane(pid);
+        let pinned = root.panel_for(pid).tabs.get(index).is_some_and(|tab| tab.pinned);
         let icon = div().w(px(16.0)).h(px(16.0)).flex_shrink_0().child(match folder {
             Some(image) => file_icons::icon_element(image, 16.0),
             None => icon_font::icon(glyph, 16.0, if active { theme::accent() } else { theme::icon_color() }),
@@ -5935,7 +5997,7 @@ fn render_tab_bar(root: &mut RootView, pid: &str, window: &Window, cx: &mut Cont
                         .items_center()
                         .justify_center()
                         .rounded(px(4.0))
-                        .tooltip(toolbar_tip("关闭标签页"))
+                        .tooltip(toolbar_tip(if pinned { "取消固定 (Ctrl+Alt+P)" } else { "关闭标签页 (Ctrl+W) · 固定 Ctrl+Alt+P" }))
                         .cursor_pointer()
                         .hover(|style| style.bg(theme::hover_background()))
                         .on_click(cx.listener({
@@ -5943,13 +6005,21 @@ fn render_tab_bar(root: &mut RootView, pid: &str, window: &Window, cx: &mut Cont
                             move |root, _event: &ClickEvent, window, cx| {
                                 // 关闭字形在页签里面：不掐断冒泡会连带触发外层页签的切换。
                                 cx.stop_propagation();
+                                if pinned {
+                                    if let Some(tab) = root.panel_mut_for(&pid).tabs.get_mut(index) {
+                                        tab.pinned = false;
+                                    }
+                                    root.save_session();
+                                    cx.notify();
+                                    return;
+                                }
                                 if root.close_tab(pid.as_ref(), index, cx) {
                                     root.focus_active_list(window, cx);
                                 }
                             }
                         }))
                         .child(icon_font::icon(
-                            "close",
+                            if pinned { "pin" } else { "close" },
                             icon_font::SIZE_TAB_CLOSE,
                             theme::icon_color(),
                         )),
@@ -6357,7 +6427,7 @@ fn rename_overlay(
                 .child(
                     div()
                         .id("rename-input")
-                        .bg(theme::panel_background(false))
+                        .bg(theme::field(true))
                         .h(px(34.0))
                         .flex()
                         .items_center()
@@ -6369,9 +6439,10 @@ fn rename_overlay(
                         .text_color(theme::text_primary())
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .child(SharedString::from(rename.text.clone()))
-                        .child(div().w(px(1.0)).h(px(16.0)).bg(theme::accent())),
+                        .child(rename.editor.clone()),
                 )
+                .when(rename.drive.is_none(), |dialog| dialog.child(div().text_size(px(12.))
+                    .text_color(theme::text_secondary()).child("Tab 下一项 · Shift+Tab 上一项 · Ctrl+A 选择全名")))
                 .child(
                     div()
                         .flex()

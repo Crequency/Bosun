@@ -13,12 +13,32 @@ use std::time::Instant;
 use crate::entry::Entry;
 use crate::sort::{compute_filtered_order, FilenameFilter, SortKey, SortSpec};
 
+// 预览签名和状态栏每帧都会读总大小。选中集的所有写操作统一使缓存失效；
+// 目录快照替换时也会先清空选中集，再按路径恢复。
+#[derive(Debug, Default)]
+struct Selection {
+    ids: HashSet<u32>,
+    bytes: std::sync::OnceLock<u64>,
+}
+
+impl std::ops::Deref for Selection {
+    type Target = HashSet<u32>;
+    fn deref(&self) -> &Self::Target { &self.ids }
+}
+
+impl std::ops::DerefMut for Selection {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.bytes.take();
+        &mut self.ids
+    }
+}
+
 /// 目录模型。
 #[derive(Debug)]
 pub struct DirModel {
     entries: Vec<Entry>,
     visible: Vec<u32>,
-    selected: HashSet<u32>,
+    selected: Selection,
     filter: String,
     matcher: FilenameFilter,
     show_hidden: bool,
@@ -37,7 +57,7 @@ impl DirModel {
         Self {
             entries: Vec::new(),
             visible: Vec::new(),
-            selected: HashSet::new(),
+            selected: Selection::default(),
             filter: String::new(),
             matcher: FilenameFilter::new(""),
             show_hidden,
@@ -194,12 +214,12 @@ impl DirModel {
     }
 
     pub fn selected_bytes(&self) -> u64 {
-        self.selected
+        *self.selected.bytes.get_or_init(|| self.selected
             .iter()
             .filter_map(|index| self.entries.get(*index as usize))
             .filter(|entry| !entry.is_dir())
             .map(|entry| entry.size)
-            .sum()
+            .fold(0, u64::saturating_add))
     }
 
     pub fn is_selected_row(&self, row: usize) -> bool {
@@ -511,7 +531,7 @@ impl DirModel {
 
     /// 把选中集恢复成某个基线（框选矩形没有覆盖任何行时用）。
     pub fn set_selection_base(&mut self, base: &HashSet<u32>) {
-        self.selected = base.clone();
+        self.selected.clone_from(base);
         self.current = self.current.filter(|id| base.contains(id));
         self.anchor = self.anchor.filter(|id| base.contains(id));
     }
@@ -520,7 +540,7 @@ impl DirModel {
     /// 一次屏幕大小框选最多几百个格子，代价可接受；与旧线 `selectRowsInRect` 的
     /// 网格分支一致（网格不做增量差集）。
     pub fn select_band_indices(&mut self, indices: &[u32], base: &HashSet<u32>) {
-        self.selected = base.clone();
+        self.selected.clone_from(base);
         for index in indices {
             self.selected.insert(*index);
         }
@@ -541,7 +561,7 @@ impl DirModel {
     ) -> (usize, usize, usize) {
         let count = self.visible.len();
         if count == 0 {
-            self.selected = base.clone();
+            self.selected.clone_from(base);
             return (0, 0, self.selected.len());
         }
         let first = first.min(count - 1);
@@ -573,7 +593,7 @@ impl DirModel {
             }
         }
 
-        self.selected = base.clone();
+        self.selected.clone_from(base);
         for row in first..=last {
             if let Some(index) = self.visible.get(row) {
                 self.selected.insert(*index);
@@ -601,6 +621,21 @@ mod tests {
             is_reparse: false,
             extension: name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("").into(),
         }
+    }
+
+    #[test]
+    fn selection_bytes_follow_changes_and_reloads() {
+        let mut model = DirModel::new(false, SortSpec::default());
+        model.append(vec![file("a", 3), file("b", 4)]);
+        model.finish_load();
+        model.select_only(0);
+        assert_eq!(model.selected_bytes(), 3);
+        model.select_only(1);
+        assert_eq!(model.selected_bytes(), 4);
+        model.refresh_entries(vec![file("b", 12)]);
+        assert_eq!(model.selected_bytes(), 12);
+        model.set_selection_base(&HashSet::new());
+        assert_eq!(model.selected_bytes(), 0);
     }
 
     #[test]

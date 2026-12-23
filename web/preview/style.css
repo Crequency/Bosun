@@ -421,10 +421,17 @@ button svg { display: block; margin: auto; width: 14px; height: 14px; pointer-ev
 .info-meta dt { color: var(--muted); }
 .info-meta dd { margin: 0; overflow-wrap: anywhere; user-select: text; }
 .image-error { display: none; color: var(--muted); margin: 8px; }
+.image-stage img.pannable { cursor: grab; touch-action: none; }
+.image-stage img.panning { cursor: grabbing; transition: none; }
+.image-loading { display: none; color: var(--muted); }
+.image-stage img.loading { display: none; }
+.image-stage img.loading ~ .image-loading { display: block; }
 .image-stage img.load-failed { display: none; }
 .image-stage img.load-failed + .image-error { display: block; }
 .splitter { touch-action: none; }
 
 .audio-wrap { display: flex; flex-direction: column; justify-content: center; gap: 5px; height: 100%; padding: 8px; }
 .audio-wrap audio { display: block; width: calc(100% * var(--preview-scale, 1)); }
-\n@media (prefers-reduced-motion: reduce) {\n  :root { --bosun-quick-motion: 0ms !important; }\n}\n
+@media (prefers-reduced-motion: reduce) {
+  :root { --bosun-quick-motion: 0ms !important; }
+}

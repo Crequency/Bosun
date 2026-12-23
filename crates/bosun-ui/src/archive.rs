@@ -164,7 +164,7 @@ enum Outcome {
         backup: Option<PathBuf>,
         message: String,
     },
-    Nested(Listing, tempfile::TempDir),
+    Nested(Listing, engine::Scratch),
     Notice(String),
 }
 
@@ -246,7 +246,7 @@ pub(crate) struct Page {
     visible: Vec<usize>,
     browser: browser::Browser,
     list_focus: FocusHandle,
-    parents: Vec<(Arc<Listing>, String, String, String, tempfile::TempDir)>,
+    parents: Vec<(Arc<Listing>, String, String, String, engine::Scratch)>,
     selected: Option<usize>,
     confirm: Option<Confirm>,
     job: Option<Arc<Job>>,
@@ -289,7 +289,12 @@ impl RootView {
         }
         let directory = PathBuf::from(self.data_dir().as_ref());
         let page = cx.new(|cx| Page::new(paths, force_create, directory, cx));
-        cx.observe(&page, |_, _, cx| cx.notify()).detach();
+        cx.observe(&page, move |root, _, cx| {
+            if root.archive_summary.as_ref().is_some_and(|(page, ..)| *page == id) {
+                root.archive_summary = None;
+            }
+            cx.notify();
+        }).detach();
         cx.subscribe(&page, move |root, _, action: &PreviewAction, cx| {
             if !matches!(Location::parse(root.active_panel().location()), Ok(Location::Archive(current)) if current == id) {
                 return;

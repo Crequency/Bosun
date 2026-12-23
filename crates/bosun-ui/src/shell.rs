@@ -620,6 +620,7 @@ fn output_view(root: &RootView) -> AnyElement {
 
 /// 队列页签：直接读 IFileOperation 队列的快照（与 fileOpState 探针同源）。
 fn queue_view(cx: &Context<RootView>) -> AnyElement {
+    use gpui::AppContext;
     use bosun_win::file_ops as ops;
     use crate::tasks;
     use bosun_core::entry::format_size;
@@ -665,6 +666,25 @@ fn queue_view(cx: &Context<RootView>) -> AnyElement {
             .on_click(cx.listener(move |_,_,_,cx| { ops::suspend_queue(!controls.suspended);cx.notify(); })))
         .child(button("task-clear".into(),"清空记录".into())
             .on_click(cx.listener(|_,_,_,cx| { ops::clear_history();tasks::clear();cx.notify(); }))));
+    for (i, (key, kind, target, count)) in ops::recovery::interrupted().into_iter().enumerate() {
+        let retry_key = key.clone();
+        column = column.child(row()
+            .child(line(format!("{kind}中断 · {count} 个文件 · {target}"), theme::danger()))
+            .child(locate(format!("interrupted-{i}"), target))
+            .child(button(format!("resume-{i}"), "仅补复制缺失文件".into())
+                .on_click(cx.listener(move |_,_,_,cx| {
+                    let key = retry_key.clone();
+                    cx.spawn(async move |root,cx| {
+                        let result = cx.background_spawn(async move { ops::recovery::resume(&key) }).await;
+                        let _ = root.update(cx, |root,cx| match result {
+                            Ok(n) => root.show_toast(format!("已加入 {n} 个文件，保留源文件"), crate::status_bar::ToastKind::Success,cx),
+                            Err(e) => root.show_toast(e,crate::status_bar::ToastKind::Error,cx),
+                        });
+                    }).detach();
+                })))
+            .child(button(format!("dismiss-{i}"), "移除记录".into())
+                .on_click(cx.listener(move |_,_,_,cx| { ops::recovery::dismiss(&key); cx.notify(); }))));
+    }
     if let Some(progress) = snapshot.running.as_ref() {
         let total = progress.total_items.max(1);
         let index = progress.current_index.min(total);

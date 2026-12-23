@@ -519,7 +519,7 @@ async function boot(preserveEditor = false) {
     loading = false;
     header.inert = false;
     stage.inert = false;
-    post("viewerContentReady");
+    requestAnimationFrame(() => requestAnimationFrame(() => post("viewerContentReady")));
     if (restoreFocus && document.hasFocus()) editor?.focus();
     refreshFromDisk();
   }

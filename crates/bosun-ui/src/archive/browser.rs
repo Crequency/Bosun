@@ -313,7 +313,7 @@ impl Page {
             return false;
         }
         match key {
-            "space" | " " if self.preview_target(cx).is_some() => cx.emit(PreviewAction::Toggle),
+            "space" | " " if self.browser.marked.len() > 1 || self.preview_target(cx).is_some() => cx.emit(PreviewAction::Toggle),
             "space" | " " | "enter" => self.preview_selected(cx),
             "backspace" => self.up(cx),
             "up" | "down" if !self.visible.is_empty() => {

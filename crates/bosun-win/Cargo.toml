@@ -29,5 +29,5 @@ image = { workspace = true }
 # 这里只负责把逆操作变成 IFileOperation 调用。bosun-core 不回头依赖本 crate，无环。
 bosun-core = { workspace = true }
 
-[dev-dependencies]
+serde_json = { workspace = true }
 tempfile = "3"

@@ -683,6 +683,7 @@ dependencies = [
  "image",
  "raw-window-handle",
  "regex",
+ "serde_json",
  "tempfile",
  "uuid",
  "windows 0.61.3",

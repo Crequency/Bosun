@@ -45,7 +45,7 @@ pub struct UndoRestoreItem {
 }
 
 /// 仅记录 Shell 回调确认的新副本。文件 ID 防止同路径替换，变更时间用于拒绝事后编辑。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UndoCopyItem {
     pub path: String,
     pub volume: u32,

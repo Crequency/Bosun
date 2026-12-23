@@ -750,6 +750,17 @@ pub(crate) struct Editor {
 }
 
 impl Editor {
+    pub(super) fn rename(focus: FocusHandle, name: &str, directory: bool) -> Self {
+        let mut editor = Self::text_field(focus);
+        editor.buffer = Buffer::selected(name.to_owned());
+        if !directory {
+            if let Some(stem) = std::path::Path::new(name).file_stem().and_then(|s| s.to_str()) {
+                editor.buffer.anchor = 0;
+                editor.buffer.cursor = stem.len();
+            }
+        }
+        editor
+    }
     pub(crate) fn text_field(focus: FocusHandle) -> Self {
         let mut editor = Self::search(focus, "");
         editor.search = false;

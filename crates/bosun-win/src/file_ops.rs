@@ -539,6 +539,7 @@ enum Job {
         /// 是否记一条逆操作（撤销自己发起的逆操作时必须为 false）。
         record: bool,
         copies: Vec<UndoCopyItem>,
+        recovery: Option<Vec<UndoCopyItem>>,
     },
     Restore {
         op_id: u64,
@@ -579,7 +580,7 @@ impl FileOpQueue {
     fn submit(&self, op: Op, record: bool, copies: Vec<UndoCopyItem>) -> Result<u64, String> {
         op.validate()?;
         let op_id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        self.enqueue(Job::Op { op_id, op, record, copies })?;
+        self.enqueue(Job::Op { op_id, op, record, copies, recovery: None })?;
         Ok(op_id)
     }
 
@@ -723,7 +724,7 @@ fn worker_loop(rx: Receiver<()>, shared: Arc<Shared>) {
                 };
                 let result = match job {
                     Job::BatchRename { op_id, items, record } => run_batch_rename(&shared, op_id, items, record),
-                    Job::Op { op_id, op, record, copies } => run_op(&shared, op_id, op, record, copies),
+                    Job::Op { op_id, op, record, copies, recovery } => run_op(&shared, op_id, op, record, copies, recovery),
                     Job::Restore { op_id, items } => run_restore(&shared, op_id, items),
                 };
                 // 取消请求只对"当前/下一次"操作有效：操作一结束就清账，
@@ -815,7 +816,9 @@ struct SinkCounters {
     recycled: Mutex<Vec<String>>,
 }
 
-fn run_op(shared: &Arc<Shared>, op_id: u64, op: Op, record: bool, copies: Vec<UndoCopyItem>) -> OpResult {
+pub mod recovery;
+
+fn run_op(shared: &Arc<Shared>, op_id: u64, op: Op, record: bool, copies: Vec<UndoCopyItem>, recovery: Option<Vec<UndoCopyItem>>) -> OpResult {
     let started = Instant::now();
     let kind = op.kind.as_str().to_string();
     let target_text = op.target.clone().unwrap_or_default();
@@ -839,10 +842,13 @@ fn run_op(shared: &Arc<Shared>, op_id: u64, op: Op, record: bool, copies: Vec<Un
     });
     shared.dequeue();
 
-    let prepared = match prepare(&op,shared) {
+    let prepared = match recovery::validate(&op, recovery.as_deref()).and_then(|_| prepare(&op,shared)).and_then(|prepared| {
+        if !pre_abort && record { recovery::check_space(&op, &prepared)?; }
+        Ok(prepared)
+    }) {
         Ok(prepared) => prepared,
         Err(err) => {
-            if record && matches!(op.kind, OpKind::Move | OpKind::Copy) {
+            if record && recovery.is_none() && matches!(op.kind, OpKind::Move | OpKind::Copy) {
                 shared.save_retry(op_id,&op,&op.items);
             }
             return OpResult {
@@ -902,6 +908,7 @@ fn run_op(shared: &Arc<Shared>, op_id: u64, op: Op, record: bool, copies: Vec<Un
         None
     };
 
+    let _journal = if record && !pre_abort { recovery::start(&op, &prepared) } else { None };
     let mut prepared = prepared;
     let mut op = op;
     let outcome = if !pre_abort && record && op.collision == Collision::Ask

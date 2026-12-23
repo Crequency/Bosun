@@ -98,6 +98,7 @@ pub struct RootView {
     center_area: Option<Rect>,
     active_pane: String,
     workspace_empty: bool,
+    closed_tabs: Vec<bosun_core::TabState>,
     workspaces: Workspaces,
     /// 左右侧栏 + 下栏的宽度/可见性/页签。
     pub(crate) shell: ShellLayout,
@@ -208,6 +209,7 @@ pub struct RootView {
     preview_items: Value,
     preview_paths: Vec<String>,
     pub(crate) archive_preview: Option<crate::archive::ArchivePreview>,
+    pub(crate) archive_summary: Option<(u64, usize, usize, u64)>,
     preview_index: usize,
     preview_kind: String,
     /// 选择集 revision：变了才重新下发（每帧比对签名，不是每帧序列化）。
@@ -248,6 +250,16 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut session = session.normalized();
+        if let Some(dir) = session_file.as_deref().and_then(|file| file.parent()) {
+            let dir = dir.join("interrupted-transfers");
+            cx.spawn(async move |root, cx| {
+                cx.background_spawn(async move { bosun_win::file_ops::recovery::init(dir) }).await;
+                if !bosun_win::file_ops::recovery::interrupted().is_empty() {
+                    let _ = root.update(cx, |root, cx| root.show_toast(
+                        "上次传输中断，请在任务中心核对目标文件", crate::status_bar::ToastKind::Error, cx));
+                }
+            }).detach();
+        }
         // 旧会话的精确右栏宽度保存在 shell.json，迁移时一并读入。
         if let Some(width) = session_file.as_deref().and_then(read_shell_sidecar) {
             session.shell.right.width = width;
@@ -304,6 +316,7 @@ impl RootView {
             });
         }).detach();
 
+        cx.background_spawn(async { bosun_archive::clean_stale_scratch() }).detach();
         let (directory_watch, mut file_events) = crate::directory_watch::DirectoryWatch::new();
         cx.spawn(async move |this, cx| {
             use futures::StreamExt;
@@ -365,6 +378,7 @@ impl RootView {
             center_area: None,
             active_pane,
             workspace_empty: session.workspace_empty,
+            closed_tabs: Vec::new(),
             workspaces,
             shell: session.shell,
             output: Vec::new(),
@@ -444,6 +458,7 @@ impl RootView {
             preview_items: json!([]),
             preview_paths: Vec::new(),
             archive_preview: None,
+            archive_summary: None,
             preview_index: 0,
             preview_kind: String::new(),
             preview_revision: 0,
@@ -753,6 +768,7 @@ impl RootView {
         if self.active_panel().location().starts_with("archive:") {
             self.active_panel().location().hash(&mut hasher);
             self.archive_preview.as_ref().and_then(|p| p.path()).hash(&mut hasher);
+            self.archive_summary.hash(&mut hasher);
             return hasher.finish();
         }
         model.selected_count().hash(&mut hasher);
@@ -771,7 +787,10 @@ impl RootView {
     /// 从活动窗格取一份完整的 selection 快照（只在签名变化时调用）。
     fn refresh_preview_selection(&mut self, signature: u64) {
         let (items, paths, index, kind) = if self.active_panel().location().starts_with("archive:") {
-            if let Some((preview, path)) = self.archive_preview.as_ref().and_then(|p| p.path().map(|path| (p, path))) {
+            if let Some((_, total, folders, bytes)) = self.archive_summary {
+                (json!([{"archiveSummary":true,"selectionTotal":total,"selectionBytes":bytes,"folders":folders}]),
+                    Vec::new(), 0, String::new())
+            } else if let Some((preview, path)) = self.archive_preview.as_ref().and_then(|p| p.path().map(|path| (p, path))) {
                 let name = std::path::Path::new(path).file_name().unwrap_or_default().to_string_lossy();
                 let kind = bosun_preview::route::kind_for(&name);
                 let entry = preview.entry();
@@ -782,7 +801,12 @@ impl RootView {
             }
         } else {
             let model = &self.active_panel().model;
-            let rows = model.selected_rows(PREVIEW_SELECTION_LIMIT);
+            let mut rows = model.selected_rows(PREVIEW_SELECTION_LIMIT);
+            if rows.len() == PREVIEW_SELECTION_LIMIT {
+                if let Some(row) = model.current_row().filter(|&row| model.is_selected_row(row) && !rows.contains(&row)) {
+                    rows[PREVIEW_SELECTION_LIMIT - 1] = row;
+                }
+            }
             let mut items = Vec::with_capacity(rows.len());
             let mut paths = Vec::with_capacity(rows.len());
             for row in &rows {
@@ -804,6 +828,15 @@ impl RootView {
                     "modified": entry.modified_text(),
                 }));
                 paths.push(path);
+            }
+            if model.selected_count() > rows.len() && rows.len() == PREVIEW_SELECTION_LIMIT {
+                let count = model.visible_selected_count();
+                if count > rows.len() {
+                    items[0]["selectionTotal"] = json!(count);
+                    if count == model.selected_count() {
+                        items[0]["selectionBytes"] = json!(model.selected_bytes());
+                    }
+                }
             }
             let index = model
                 .current_row()
@@ -830,6 +863,7 @@ impl RootView {
     /// 这是预览唯一允许读磁盘的范围。**不要**在这里加"按需放宽"的兜底
     /// （比如"同盘符都允许"）：那等于把 ADR 0013 的安全边界拆掉。
     fn preview_allowed_roots(&self) -> Vec<String> {
+        if self.archive_summary.is_some() { return Vec::new(); }
         // 包内条目仅授权当前解出的单个文件，不授权临时目录。
         if let Some(preview) = &self.archive_preview {
             return preview.path().map(str::to_owned).into_iter().collect();
@@ -1275,7 +1309,7 @@ impl RootView {
     }
 
     pub(crate) fn viewer_ready(&self, pid: &str, location: &str) -> bool {
-        self.viewers.get(&(pid.to_owned(), location.to_owned())).is_some_and(WebViewHost::is_ready)
+        self.viewers.get(&(pid.to_owned(), location.to_owned())).is_some_and(WebViewHost::viewer_content_ready)
     }
 
     pub(crate) fn viewer_initial_text(&self, pid: &str, location: &str) -> Option<std::sync::Arc<str>> {
@@ -1365,7 +1399,7 @@ impl RootView {
                         host.bind_warm_viewer(path.clone(), diff);
                         host
                     } else {
-                        WebViewHost::spawn(hwnd, if show_initial_text { rect.parked() } else { rect }, scale, WebViewConfig {
+                        WebViewHost::spawn(hwnd, rect.parked(), scale, WebViewConfig {
                             user_data_dir: PathBuf::from(self.data_dir.as_ref()).join("webview2"),
                             url: bosun_preview::webview::VIEWER_URL.to_owned(),
                             viewer_path: Some(path.clone()),
@@ -1383,9 +1417,8 @@ impl RootView {
                     }
                     host
                 });
-                // Let the controller render at its final size while GPUI shows the text.
-                // Keeping it clipped also avoids flashing the browser's loading page.
-                let display_rect = if show_initial_text && !host.viewer_content_ready() { rect.parked() } else { rect };
+                // 所有类型共用首帧保护；启动时只显示 GPUI 占位或首屏文字。
+                let display_rect = if host.viewer_content_ready() { rect } else { rect.parked() };
                 host.sync(display_rect, scale, true);
             }
         }
@@ -2017,6 +2050,9 @@ impl RootView {
             }
         }
         for (id, panel) in self.panes.iter_mut() {
+            if self.hovered_file_pane.as_ref() == Some(id) {
+                panel.enter_hovered_folder(cx);
+            }
             panel.poll_loader(self.workspace_band.is_some(), cx);
             panel.poll_icons(cx);
             if panel.poll_everything() { cx.notify(); }
@@ -2618,10 +2654,52 @@ impl RootView {
         }
     }
 
+    fn tab_action(&mut self, action: &str, cx: &mut Context<Self>) {
+        let tab = match action {
+            "tab.reopen" => self.closed_tabs.pop(),
+            "tab.duplicate" if !self.workspace_empty && self.active_panel().directory_path().is_some() => {
+                let panel = self.active_panel_mut();
+                panel.sync_active_tab();
+                let mut tab = panel.active_tab_state().clone();
+                tab.pinned = false;
+                Some(tab)
+            }
+            "tab.pin" if !self.workspace_empty => {
+                let panel = self.active_panel_mut();
+                let index = panel.active_tab_index();
+                panel.tabs[index].pinned = !panel.tabs[index].pinned;
+                self.persist_after_action();
+                cx.notify();
+                return;
+            }
+            _ => None,
+        };
+        let Some(tab) = tab else {
+            self.show_toast(if action == "tab.reopen" { "没有可恢复的文件夹页签" } else { "请先打开文件夹" },
+                crate::status_bar::ToastKind::Error, cx);
+            return;
+        };
+        if self.workspace_empty {
+            self.workspace_empty = false;
+            self.departing_last_tab = None;
+            let panel = self.active_panel_mut();
+            panel.tabs[0] = tab;
+            panel.apply_active_tab(cx);
+        } else {
+            self.active_panel_mut().receive_tab(tab, cx);
+        }
+        self.persist_after_action();
+        cx.notify();
+    }
+
     pub(crate) fn close_tab(&mut self, pid: &str, index: usize, cx: &mut Context<Self>) -> bool {
         if self.workspace_empty { return false; }
         let Some(panel) = self.panes.get(pid) else { return false };
         if index >= panel.tab_count() {
+            return false;
+        }
+        if panel.tabs[index].pinned {
+            self.show_toast("请先取消固定页签（Ctrl+Alt+P）", crate::status_bar::ToastKind::Error, cx);
             return false;
         }
         if let Some(location) = panel.tab_location(index) {
@@ -2630,11 +2708,20 @@ impl RootView {
                 return false;
             }
         }
-        if panel.tab_count() == 1 {
+        let last = panel.tab_count() == 1;
+        // 工具页依赖运行中的实体，不能只凭 URI 重建。
+        if panel.tab_location(index).is_some_and(|uri| uri.starts_with("fs:")) {
+            let panel = self.panel_mut_for(pid);
+            panel.sync_active_tab();
+            let tab = panel.tabs[index].clone();
+            if self.closed_tabs.len() == 20 { self.closed_tabs.remove(0); }
+            self.closed_tabs.push(tab);
+        }
+        if last {
             if self.pane_count() > 1 {
                 return self.close_pane(pid, cx).is_ok();
             }
-            let title = panel.tab_entries().into_iter().next().map(|(_, title, _)| title);
+            let title = self.panel_for(pid).tab_entries().into_iter().next().map(|(_, title, _)| title);
             self.begin_pointer_gesture();
             self.departing_last_tab = title.map(|title| (title, Instant::now()));
             self.active_panel_mut().reset_for_empty_workspace(cx);
@@ -3503,6 +3590,7 @@ impl RootView {
     }
 
     fn restore_workspace(&mut self, creating: bool, scale: f32, cx: &mut Context<Self>) {
+        self.closed_tabs.clear();
         let session = workspaces::restored_session(&self.workspaces.current().session);
         self.begin_pointer_gesture();
         self.dismiss_file_menu(cx);
@@ -4555,6 +4643,10 @@ impl RootView {
             "pane.close" => {
                 self.close_pane(&active, cx)?;
                 Ok(json!({ "command": id, "paneCount": self.pane_count() }))
+            }
+            "tab.reopen" | "tab.duplicate" | "tab.pin" => {
+                self.tab_action(id, cx);
+                Ok(json!({"command":id,"tabCount":self.active_panel().tab_count()}))
             }
             "tab.new" => {
                 self.new_tab(&active, cx);
@@ -5924,9 +6016,14 @@ impl RootView {
             ("p", true, true, _) => {
                 self.open_palette(PaletteMode::Commands, None, window, cx)
             }
-            ("p", true, false, _) => self.open_palette(PaletteMode::Goto, None, window, cx),
+            ("p", true, false, true) => self.tab_action("tab.pin", cx),
+            ("p", true, false, false) => self.open_palette(PaletteMode::Goto, None, window, cx),
             ("e", true, false, false) => self.open_palette(PaletteMode::Everything, None, window, cx),
-            ("t", true, false, _) => {
+            ("t", true, true, false) | ("t", true, false, true) => {
+                self.tab_action(if modifiers.shift { "tab.reopen" } else { "tab.duplicate" }, cx);
+                self.focus_active_list(window, cx);
+            }
+            ("t", true, false, false) => {
                 let pid = self.active_pane.clone();
                 self.new_tab(&pid, cx);
             }

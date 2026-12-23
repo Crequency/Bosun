@@ -31,14 +31,14 @@ pub(super) fn extract_member(
     i: usize,
     password: &str,
     job: &Job,
-) -> anyhow::Result<(tempfile::TempDir, PathBuf)> {
+) -> anyhow::Result<(engine::Scratch, PathBuf)> {
     let entry = &list.entries()[i];
     anyhow::ensure!(!entry.link && !entry.directory, "只能预览普通文件");
     anyhow::ensure!(
         entry.size <= 128 * 1024 * 1024,
         "预览文件超过 128 MiB，请先解压"
     );
-    let temp = tempfile::tempdir()?;
+    let temp = engine::Scratch::new()?;
     let dir = temp.path().join("preview");
     engine::extract(list, &[i], &dir, password, job)?;
     let file = dir.join(entry.name.replace('/', "\\"));
@@ -55,7 +55,7 @@ pub(crate) struct ArchivePreview {
     list: Arc<Listing>,
     index: usize,
     job: Arc<Job>,
-    file: Option<(tempfile::TempDir, String)>,
+    file: Option<(engine::Scratch, String)>,
 }
 
 impl ArchivePreview {
@@ -113,11 +113,40 @@ impl RootView {
                 .parse::<u64>()
                 .ok()?;
             let page = self.archive_pages.get(&id)?.read(cx);
+            if !page.create && page.browser.marked.len() > 1 {
+                // 多选只读取目录索引；不为汇总批量解包，也不授权任何临时路径。
+                if self
+                    .archive_summary
+                    .as_ref()
+                    .is_none_or(|(old, ..)| *old != id)
+                {
+                    let entries = page.listing.as_ref()?.entries();
+                    let mut folders = 0;
+                    let mut bytes = 0u64;
+                    for &i in &page.browser.marked {
+                        match entries.get(i) {
+                            Some(entry) if !entry.directory => {
+                                bytes = bytes.saturating_add(entry.size)
+                            }
+                            _ => folders += 1,
+                        }
+                    }
+                    self.archive_summary = Some((id, page.browser.marked.len(), folders, bytes));
+                }
+                return None;
+            }
+            self.archive_summary = None;
             let (list, index) = page.preview_target(cx)?;
             Some((page, list, index))
         })();
         let Some((page, list, index)) = target else {
             self.archive_preview = None;
+            if !self.shell.right.visible
+                || self.shell.right.view != "preview"
+                || !self.active_panel().location().starts_with("archive:")
+            {
+                self.archive_summary = None;
+            }
             return;
         };
         if self

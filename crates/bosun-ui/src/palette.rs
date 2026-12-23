@@ -283,6 +283,9 @@ pub const COMMANDS: &[Command] = &[
         label: "新建页签",
         shortcut: "Ctrl+T",
     },
+    Command { id: "tab.reopen", label: "恢复关闭的文件夹页签", shortcut: "Ctrl+Shift+T" },
+    Command { id: "tab.duplicate", label: "复制当前文件夹页签", shortcut: "Ctrl+Alt+T" },
+    Command { id: "tab.pin", label: "固定 / 取消固定当前页签", shortcut: "Ctrl+Alt+P" },
     Command {
         id: "tab.close",
         label: "关闭当前页签",

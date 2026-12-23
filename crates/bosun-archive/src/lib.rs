@@ -15,6 +15,8 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use tempfile::{NamedTempFile, TempDir};
+mod scratch;
+pub use scratch::{Scratch, clean_stale_scratch};
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 mod formats;
@@ -1137,12 +1139,15 @@ pub fn edit_with_password(
     let mut verify = Vec::new();
     if seven || encrypted {
         // 加密包完整读取（包括将要删除的条目），避免错误密码或混合密码导致数据丢失。
-        let scratch = if encrypted {
-            TempDir::new()?
+        let private;
+        let local;
+        let tree = if encrypted {
+            private = Scratch::new()?;
+            private.path()
         } else {
-            TempDir::new_in(&parent)?
-        };
-        let tree = scratch.path().join("tree");
+            local = TempDir::new_in(&parent)?;
+            local.path()
+        }.join("tree");
         extract(list, &[], &tree, password, job)?;
         let mut files = Vec::new();
         for (index, name) in names.into_iter().enumerate() {
