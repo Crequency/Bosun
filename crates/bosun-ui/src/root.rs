@@ -71,6 +71,8 @@ pub struct RootView {
     pub(crate) batch_renames: std::collections::HashMap<u64, gpui::Entity<crate::batch_rename::Page>>,
     pub(crate) compare_pages: std::collections::HashMap<u64, gpui::Entity<crate::compare::Page>>,
     pub(crate) archive_pages: std::collections::HashMap<u64, gpui::Entity<crate::archive::Page>>,
+    downloads: gpui::Entity<crate::downloads::Service>,
+    download_pages: std::collections::HashMap<String, gpui::Entity<crate::downloads::Page>>,
     pub(crate) env_vars: Option<gpui::Entity<crate::env_vars::Page>>,
     pub(crate) context_menu_manager: Option<gpui::Entity<crate::context_menu_manager::Page>>,
     /// 环境变量删除确认的模态弹窗（独立 HWND，亚克力材质位于其后）。
@@ -355,7 +357,17 @@ impl RootView {
         // 预览白名单的静态部分：快速访问六个标准目录 + 左栏固定项。
         // 放在构造期查一次：SHGetKnownFolderPath 是注册表访问，每帧调 6 次太贵；
         // 固定项只在用户 pin/unpin 时变，那之后由 preview_allowed_roots 现取 tree.pinned()。
-        let mut preview_static_roots: Vec<String> = bosun_win::places::quick_access_map()
+        let places = bosun_win::places::quick_access_map();
+        let download_destination = if session_file.is_none() {
+            Some(PathBuf::from(data_dir.as_ref()))
+        } else {
+            places.iter().find(|(key, _)| *key == "downloads").map(|(_, path)| PathBuf::from(path))
+        };
+        let mut forbidden = vec![PathBuf::from(data_dir.as_ref()).join("updates")];
+        if let Some(install) = std::env::current_exe().ok().and_then(|path| path.parent().map(PathBuf::from)) {
+            forbidden.push(install);
+        }
+        let mut preview_static_roots: Vec<String> = places
             .into_iter()
             .map(|(_, path)| path)
             .collect();
@@ -408,6 +420,8 @@ impl RootView {
             batch_renames: Default::default(),
             compare_pages: Default::default(),
             archive_pages: Default::default(),
+            downloads: cx.new(|_| crate::downloads::Service::new(download_destination, forbidden)),
+            download_pages: Default::default(),
             env_vars: None,
             context_menu_manager: None,
             hash: crate::file_hash::HashController::default(),
@@ -953,6 +967,33 @@ impl RootView {
             self.dirty = true;
         } else if let Err(error) = self.open_location_tab(&location, false, cx) {
             self.show_toast(error, crate::status_bar::ToastKind::Error, cx);
+        }
+    }
+
+    pub(crate) fn download_page(&mut self, pane: &str, cx: &mut Context<Self>) -> gpui::Entity<crate::downloads::Page> {
+        let service = self.downloads.clone();
+        let root = cx.weak_entity();
+        self.download_pages.entry(pane.to_owned())
+            .or_insert_with(|| cx.new(|cx| crate::downloads::Page::new(service, root, cx))).clone()
+    }
+
+    pub(crate) fn open_downloads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = Location::Downloads.to_uri();
+        if !self.workspace_empty {
+            let existing = std::iter::once(self.active_pane.as_str())
+                .chain(self.panes.keys().map(String::as_str).filter(|pane| *pane != self.active_pane))
+                .find(|pane| (0..self.panel_for(pane).tab_count())
+                    .any(|i| self.panel_for(pane).tab_location(i) == Some(&target)))
+                .map(str::to_owned);
+            if let Some(pane) = existing {
+                self.activate_pane(&pane, cx);
+            }
+        }
+        self.open_viewer(Location::Downloads, cx);
+        let pane = self.active_pane.clone();
+        if self.active_panel().location() == target {
+            let page = self.download_page(&pane, cx);
+            window.focus(&page.read(cx).focus(), cx);
         }
     }
 
@@ -2765,6 +2806,9 @@ impl RootView {
     }
 
     fn prune_batch_rename_pages(&mut self) {
+        self.download_pages.retain(|pane, _| self.panes.get(pane).is_some_and(|panel| {
+            (0..panel.tab_count()).any(|index| panel.tab_location(index).is_some_and(|location| location == "downloads:"))
+        }));
         if self.batch_renames.is_empty() && self.compare_pages.is_empty() && self.archive_pages.is_empty() { return; }
         let mut open = std::collections::HashSet::new();
         let mut open_compare = std::collections::HashSet::new();
@@ -3253,6 +3297,10 @@ impl RootView {
     ///
     /// 三宽度直接来自 `shell::sidebar_widths`（渲染同一条公式），所以「收起时宽度 0」
     /// 不可能只在 state 里成立、界面上却留着空条。
+    pub fn download_state(&self, cx: &gpui::App) -> Value {
+        self.downloads.read(cx).probe()
+    }
+
     pub fn shell_state(&self) -> Value {
         let window_width = self.window_width();
         let left = shell::sidebar_widths(
@@ -3607,6 +3655,7 @@ impl RootView {
         self.workspaces = next;
         if switching {
             self.remember_workspace_folder_views();
+            self.download_pages.clear();
             self.restore_workspace(creating, window.scale_factor(), cx);
             self.sync_theme(window, cx);
         }
@@ -5033,6 +5082,13 @@ impl RootView {
                 }
             }
         }
+        if self.active_panel().location() == "downloads:" {
+            if let Some(page) = self.download_pages.get(&self.active_pane) {
+                if page.update(cx, |page, cx| page.key(&normalized, modifiers, typed, window, cx)) {
+                    return Ok(json!({"handled": true}));
+                }
+            }
+        }
         if self.active_panel().location() == "context-menu-manager:" {
             if let Some(page) = self.context_menu_manager.as_ref()
                 .filter(|page| page.read(cx).focus_handle().is_focused(window))
@@ -5439,6 +5495,7 @@ impl RootView {
             "batch-rename" => "批量重命名".to_string(),
             "compare" => "比较工具".to_string(),
             "archive" => "压缩工具".to_string(),
+            "downloads" => "下载管理器".to_string(),
             "env" => "环境变量".to_string(),
             "context-menu-manager" => "右键菜单管理".to_string(),
             "preview" => location.strip_prefix("preview:").unwrap_or(location).to_string(),
@@ -6246,6 +6303,7 @@ pub fn location_kind(location: &str) -> &'static str {
         Ok(Location::Compare(_)) => "compare",
         Ok(Location::Archive(_)) => "archive",
         Ok(Location::Environment) => "env",
+        Ok(Location::Downloads) => "downloads",
         Ok(Location::ContextMenuManager) => "context-menu-manager",
         Err(_) => "unknown",
     }

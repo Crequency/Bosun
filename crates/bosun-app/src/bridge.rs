@@ -2081,6 +2081,7 @@ pub async fn pump(
                 // P3 的侧栏/窗口观感快照：state.sidebar / widthReady / captionHover 走这里。
                 if let Ok(shell) = run_root(cx, window, |root, window, cx| {
                     let mut shell = root.shell_state();
+                    shell["downloads"] = root.download_state(cx);
                     shell["batchRename"] = root.batch_rename_probe(window, cx);
                     shell["envVars"] = root.env_vars_probe(cx);
                 shell["envConfirm"] = root.env_confirm_probe();

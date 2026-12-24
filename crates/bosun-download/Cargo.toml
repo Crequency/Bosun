@@ -1,0 +1,13 @@
+[package]
+name = "bosun-download"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+url = "2"
+percent-encoding = "2"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "system-proxy"] }
+tempfile = "3"

@@ -599,6 +599,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bosun-download"
+version = "1.2.3"
+dependencies = [
+ "percent-encoding",
+ "reqwest",
+ "tempfile",
+ "url",
+]
+
+[[package]]
 name = "bosun-preview"
 version = "1.2.3"
 dependencies = [
@@ -622,6 +632,7 @@ dependencies = [
  "bosun-archive",
  "bosun-compare",
  "bosun-core",
+ "bosun-download",
  "bosun-preview",
  "bosun-update",
  "bosun-watchdog",
@@ -4474,7 +4485,9 @@ checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
 dependencies = [
  "base64 0.23.1",
  "bytes",
+ "futures-channel",
  "futures-core",
+ "futures-util",
  "http",
  "http-body",
  "http-body-util",
