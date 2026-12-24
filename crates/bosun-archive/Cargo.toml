@@ -15,7 +15,7 @@ tar = { version = "0.4", default-features = false }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 bzip2 = "0.6"
 lzma-rust2 = { version = "0.26", features = ["xz", "encoder"] }
-zstd = "0.13"
+zstd = "0.14"
 lz4_flex = "0.14"
 brotli = "9"
 
