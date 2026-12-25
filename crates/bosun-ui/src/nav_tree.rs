@@ -814,6 +814,15 @@ pub(crate) fn tools_footer(root: &mut RootView, cx: &mut Context<RootView>) -> A
                 .child(icon_font::icon("archive", 14., theme::icon_color()))
                 .child("压缩工具"),
         );
+        footer = footer.child(
+            div().id("left-downloads-tool").h(px(26.)).flex_shrink_0()
+                .pl(px(22.)).pr(px(6.)).flex().items_center().gap_1().rounded(px(5.))
+                .text_size(px(12.)).text_color(theme::text_secondary()).cursor_pointer()
+                .hover(|style| style.bg(theme::row_hover_background()).text_color(theme::text_primary()))
+                .on_click(cx.listener(|root, _, window, cx| root.open_downloads(window, cx)))
+                .child(icon_font::icon("download", 14., theme::icon_color()))
+                .child("下载管理器"),
+        );
     }
     footer.into_any_element()
 }

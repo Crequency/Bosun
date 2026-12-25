@@ -161,6 +161,11 @@ fn main() -> ExitCode {
         });
     let (command_tx, command_rx) = unbounded::<bridge::UiCommand>();
     let pipe_name = args.debug_pipe.clone();
+    let browser_pipe_enabled = if cfg!(debug_assertions) {
+        pipe_name.is_some()
+    } else {
+        args.data_dir.is_none() && args.session_dir.is_none() && pipe_name.is_none()
+    };
 
     application()
         .with_quit_mode(QuitMode::LastWindowClosed)
@@ -209,6 +214,19 @@ fn main() -> ExitCode {
                     }
                 };
 
+                if browser_pipe_enabled {
+                    let result = bosun_app::native_download::start(
+                        pipe_name.as_deref(),
+                        move |request, deadline, reply| {
+                            command_tx.unbounded_send(bridge::UiCommand::BrowserDownload {
+                                request, deadline, reply,
+                            }).is_ok()
+                        },
+                    );
+                    if let Err(error) = result {
+                        bosun_watchdog::logging::warn(&format!("browser download bridge unavailable: {error}"));
+                    }
+                }
                 bridge::pump(cx, window, runtime.clone(), command_rx).await;
             })
             .detach();

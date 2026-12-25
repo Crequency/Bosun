@@ -60,8 +60,8 @@ fn last_error_code() -> u32 {
     unsafe { GetLastError().0 }
 }
 
-/// 当前用户 SID → `D:P(A;;GA;;;<sid>)`：唯一一条 ACE 只给当前用户，保护 DACL、不继承。
-fn current_user_sddl() -> Result<String, String> {
+/// 当前进程令牌中的用户 SID。
+pub fn current_user_sid() -> Result<String, String> {
     unsafe {
         let mut token = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)
@@ -96,8 +96,7 @@ fn current_user_sddl() -> Result<String, String> {
             let _ = LocalFree(Some(HLOCAL(sid_wide.0 as *mut core::ffi::c_void)));
         }
         let _ = CloseHandle(token);
-        let sid = sid?;
-        Ok(format!("D:P(A;;GA;;;{sid})"))
+        sid
     }
 }
 
@@ -112,7 +111,7 @@ fn create_pipe_server(name: &str) -> Result<HANDLE, String> {
     if !pipe_name_is_valid(name) {
         return Err("管道名不合法".to_string());
     }
-    let sddl = current_user_sddl()?;
+    let sddl = format!("D:P(A;;GA;;;{})", current_user_sid()?);
     let sddl_wide = wide(&sddl);
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
     unsafe {

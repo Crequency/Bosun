@@ -160,6 +160,11 @@ pub enum ClickPhase {
 
 /// 需要主线程执行的命令。
 pub enum UiCommand {
+    BrowserDownload {
+        request: bosun_app::native_download::Request,
+        deadline: std::time::Instant,
+        reply: std::sync::mpsc::SyncSender<bosun_app::native_download::Reply>,
+    },
     State {
         respond: Responder,
     },
@@ -466,6 +471,11 @@ pub enum UiCommand {
         double: bool,
         ctrl: bool,
         shift: bool,
+        respond: Responder,
+    },
+    DownloadClipboard {
+        action: String,
+        text: Option<String>,
         respond: Responder,
     },
     /// M5a：设置窗口与设置（open/close/page/set/get/defaults）。
@@ -952,6 +962,11 @@ pub enum Request {
         ctrl: bool,
         #[serde(default)]
         shift: bool,
+    },
+    #[serde(rename = "downloadClipboard")]
+    DownloadClipboard {
+        action: String,
+        text: Option<String>,
     },
     /// M5a：设置。
     ///
@@ -1857,6 +1872,10 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 commands,
             )
         }
+        Request::DownloadClipboard { action, text } => dispatch(
+            |respond| UiCommand::DownloadClipboard { action, text, respond },
+            commands,
+        ),
         Request::Settings {
             action,
             page,
@@ -2059,6 +2078,55 @@ pub async fn pump(
 
     while let Some(command) = commands.next().await {
         match command {
+            UiCommand::BrowserDownload { request, deadline, reply } => {
+                use bosun_app::native_download::{Reply, Request, Status};
+                use bosun_ui::{BrowserOffer, TicketState};
+                let response = if std::time::Instant::now() >= deadline {
+                    Reply::new(Status::Unavailable)
+                } else {
+                    match request {
+                        Request::OfferLink { url, offer_id, .. } => {
+                            match run_root(cx, window, |root, window, cx| {
+                                root.offer_browser_download(&url, offer_id.as_deref(), window, cx)
+                            }) {
+                                Ok(BrowserOffer::Offered { ticket }) => Reply::offered(ticket),
+                                Ok(BrowserOffer::Accepted) => Reply::new(Status::Accepted),
+                                Ok(BrowserOffer::Declined) => Reply::new(Status::Declined),
+                                Ok(BrowserOffer::Expired) => Reply::new(Status::Expired),
+                                Ok(BrowserOffer::AlreadyQueued) => Reply::new(Status::AlreadyQueued),
+                                Ok(BrowserOffer::Busy) => Reply::new(Status::Busy),
+                                Ok(BrowserOffer::Disabled) => Reply::new(Status::Disabled),
+                                Ok(BrowserOffer::Invalid) => Reply::new(Status::Invalid),
+                                Ok(BrowserOffer::Unavailable) | Err(_) => Reply::new(Status::Unavailable),
+                            }
+                        }
+                        Request::PollDownload { ticket, .. } => {
+                            match run_root(cx, window, |root, _, cx| {
+                                root.poll_browser_download(&ticket, cx)
+                            }) {
+                                Ok(TicketState::Pending) => Reply::new(Status::Pending),
+                                Ok(TicketState::Accepted) => Reply::new(Status::Accepted),
+                                Ok(TicketState::Declined) => Reply::new(Status::Declined),
+                                Ok(TicketState::Expired) => Reply::new(Status::Expired),
+                                Ok(TicketState::Unknown) | Err(_) => Reply::new(Status::Unknown),
+                            }
+                        }
+                        Request::WithdrawDownload { ticket, .. } => {
+                            match run_root(cx, window, |root, _, cx| {
+                                root.withdraw_browser_download(&ticket, cx)
+                            }) {
+                                Ok(TicketState::Accepted) => Reply::new(Status::Accepted),
+                                Ok(TicketState::Pending) | Ok(TicketState::Declined) => {
+                                    Reply::new(Status::Declined)
+                                }
+                                Ok(TicketState::Expired) => Reply::new(Status::Expired),
+                                Ok(TicketState::Unknown) | Err(_) => Reply::new(Status::Unknown),
+                            }
+                        }
+                    }
+                };
+                let _ = reply.send(response);
+            }
             UiCommand::State { respond } => {
                 refresh_metrics(cx, window, &runtime);
                 if let Ok(metrics) = run_root(cx, window, |root, _window, _cx| root.panel_metrics()) {
@@ -2081,6 +2149,7 @@ pub async fn pump(
                 // P3 的侧栏/窗口观感快照：state.sidebar / widthReady / captionHover 走这里。
                 if let Ok(shell) = run_root(cx, window, |root, window, cx| {
                     let mut shell = root.shell_state();
+                    shell["downloads"] = root.download_state(cx);
                     shell["batchRename"] = root.batch_rename_probe(window, cx);
                     shell["envVars"] = root.env_vars_probe(cx);
                 shell["envConfirm"] = root.env_confirm_probe();
@@ -2927,6 +2996,15 @@ pub async fn pump(
                 }) {
                     Ok(Ok(value)) => result_json(value),
                     Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::DownloadClipboard { action, text, respond } => {
+                let reply = match run_root(cx, window, |root, window, cx| {
+                    root.probe_download_clipboard(&action, text.as_deref(), window, cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(error)) | Err(error) => error_json(error),
                 };
                 let _ = respond.send(reply);
             }

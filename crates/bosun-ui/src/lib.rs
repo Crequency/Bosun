@@ -44,5 +44,9 @@ mod compare;
 mod env_vars;
 mod context_menu_manager;
 mod archive;
+mod downloads;
+mod download_clipboard;
 mod tasks;
 mod conflict;
+
+pub use download_clipboard::{BrowserOffer, TicketState};

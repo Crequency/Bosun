@@ -41,6 +41,7 @@ pub enum Location {
     Compare(u64),
     Archive(u64),
     Environment,
+    Downloads,
     ContextMenuManager,
 }
 
@@ -111,6 +112,7 @@ impl Location {
             "archive" => rest.parse().map(Location::Archive)
                 .map_err(|_| LocationError::MissingPath(text.to_string())),
             "env" => Ok(Location::Environment),
+            "downloads" => Ok(Location::Downloads),
             "context-menu-manager" => Ok(Location::ContextMenuManager),
             "thispc" => Ok(Location::ThisPc),
             "recycle" => Ok(Location::RecycleBin),
@@ -144,6 +146,7 @@ impl Location {
             Location::Compare(id) => format!("compare:{id}"),
             Location::Archive(id) => format!("archive:{id}"),
             Location::Environment => "env:".to_string(),
+            Location::Downloads => "downloads:".to_string(),
             Location::ContextMenuManager => "context-menu-manager:".to_string(),
             Location::ThisPc => "thispc:".to_string(),
             Location::RecycleBin => "recycle:".to_string(),
@@ -164,6 +167,7 @@ impl Location {
             Location::Compare(_) => "compare",
             Location::Archive(_) => "archive",
             Location::Environment => "env",
+            Location::Downloads => "downloads",
             Location::ContextMenuManager => "context-menu-manager",
         }
     }
