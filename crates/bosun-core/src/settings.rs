@@ -32,19 +32,21 @@ pub enum SettingPage {
     Sidebar,
     Files,
     Search,
+    Downloads,
     Updates,
     Advanced,
 }
 
 impl SettingPage {
     /// 左栏从上到下的顺序。设置窗口与探针的 `settingsPage` 都按它枚举。
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Appearance,
         Self::View,
         Self::Scroll,
         Self::Sidebar,
         Self::Files,
         Self::Search,
+        Self::Downloads,
         Self::Updates,
         Self::Advanced,
     ];
@@ -58,6 +60,7 @@ impl SettingPage {
             Self::Sidebar => "sidebar",
             Self::Files => "files",
             Self::Search => "search",
+            Self::Downloads => "downloads",
             Self::Updates => "updates",
             Self::Advanced => "advanced",
         }
@@ -71,6 +74,7 @@ impl SettingPage {
             Self::Sidebar => "侧栏",
             Self::Files => "文件操作",
             Self::Search => "搜索",
+            Self::Downloads => "下载",
             Self::Updates => "更新",
             Self::Advanced => "高级",
         }
@@ -84,6 +88,7 @@ impl SettingPage {
             Self::Sidebar => "侧栏宽度与目录树行为",
             Self::Files => "删除、确认与哈希校验",
             Self::Search => "Everything 全局与目录搜索",
+            Self::Downloads => "下载链接与剪贴板隐私",
             Self::Updates => "版本通道与检查频率",
             Self::Advanced => "管理和重置设置",
         }
@@ -98,6 +103,7 @@ impl SettingPage {
             "sidebar" | "preview" | "侧栏" | "侧栏与预览" => Some(Self::Sidebar),
             "files" | "文件操作" => Some(Self::Files),
             "search" | "搜索" => Some(Self::Search),
+            "downloads" | "下载" => Some(Self::Downloads),
             "updates" | "更新" => Some(Self::Updates),
             "advanced" | "高级" => Some(Self::Advanced),
             _ => None,
@@ -309,7 +315,11 @@ pub const LOG_RETENTION_DAYS: &str = "advanced.logRetentionDays";
 pub const LEFT_TOOL_PANES: &str = "sidebar.toolPanes";
 
 /// 设置定义表（顺序即写入顺序，与旧线 `definitions()` 一致）。
-pub const SETTING_DEFS: [SettingDef; 62] = [
+pub const DOWNLOAD_CLIPBOARD_MODE: &str = "downloads.clipboardMode";
+
+pub const DOWNLOAD_BROWSER_PROMPTS: &str = "downloads.browserPrompts";
+
+pub const SETTING_DEFS: [SettingDef; 64] = [
     SettingDef {
         key: "appearance.theme",
         page: SettingPage::Appearance,
@@ -751,6 +761,24 @@ pub const SETTING_DEFS: [SettingDef; 62] = [
         risk_when_off: "",
     },
     SettingDef {
+        key: DOWNLOAD_CLIPBOARD_MODE,
+        page: SettingPage::Downloads,
+        label: "复制下载链接时询问",
+        hint: "开启后仅读取新复制的单个 HTTP(S) 纯文本链接。确认才会加入下载，忽略的内容不留历史。",
+        kind: SettingKind::Choice { options: &["off", "prompt"], labels: &["关闭", "询问后下载"] },
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: DOWNLOAD_BROWSER_PROMPTS,
+        page: SettingPage::Downloads,
+        label: "接收浏览器发送的链接",
+        hint: "安装并注册 Bosun 浏览器扩展后，可从链接右键菜单发送。每次都需要确认。",
+        kind: SettingKind::Bool,
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
         key: UPDATE_AUTO,
         page: SettingPage::Updates,
         label: "自动检查更新",
@@ -966,6 +994,8 @@ impl Settings {
             ("search.resultLimit", DEFAULT_SEARCH_LIMIT.into()),
             (LOG_RETENTION_DAYS, 7.into()),
             (CRASH_HELPER, true.into()),
+            (DOWNLOAD_CLIPBOARD_MODE, "off".into()),
+            (DOWNLOAD_BROWSER_PROMPTS, true.into()),
             (UPDATE_AUTO, true.into()),
             (UPDATE_CHANNEL, "stable".into()),
             (ADDRESS_NAVIGATE, ADDRESS_DEFAULTS[0].into()),

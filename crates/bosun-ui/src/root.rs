@@ -71,7 +71,8 @@ pub struct RootView {
     pub(crate) batch_renames: std::collections::HashMap<u64, gpui::Entity<crate::batch_rename::Page>>,
     pub(crate) compare_pages: std::collections::HashMap<u64, gpui::Entity<crate::compare::Page>>,
     pub(crate) archive_pages: std::collections::HashMap<u64, gpui::Entity<crate::archive::Page>>,
-    downloads: gpui::Entity<crate::downloads::Service>,
+    pub(crate) downloads: gpui::Entity<crate::downloads::Service>,
+    pub(crate) download_clipboard: crate::download_clipboard::Controller,
     download_pages: std::collections::HashMap<String, gpui::Entity<crate::downloads::Page>>,
     pub(crate) env_vars: Option<gpui::Entity<crate::env_vars::Page>>,
     pub(crate) context_menu_manager: Option<gpui::Entity<crate::context_menu_manager::Page>>,
@@ -363,7 +364,8 @@ impl RootView {
         } else {
             places.iter().find(|(key, _)| *key == "downloads").map(|(_, path)| PathBuf::from(path))
         };
-        let mut forbidden = vec![PathBuf::from(data_dir.as_ref()).join("updates")];
+        let download_store = PathBuf::from(data_dir.as_ref()).join("downloads");
+        let mut forbidden = vec![PathBuf::from(data_dir.as_ref()).join("updates"), download_store.clone()];
         if let Some(install) = std::env::current_exe().ok().and_then(|path| path.parent().map(PathBuf::from)) {
             forbidden.push(install);
         }
@@ -420,7 +422,8 @@ impl RootView {
             batch_renames: Default::default(),
             compare_pages: Default::default(),
             archive_pages: Default::default(),
-            downloads: cx.new(|_| crate::downloads::Service::new(download_destination, forbidden)),
+            downloads: cx.new(|_| crate::downloads::Service::new(download_destination, forbidden, download_store)),
+            download_clipboard: Default::default(),
             download_pages: Default::default(),
             env_vars: None,
             context_menu_manager: None,
@@ -4029,6 +4032,11 @@ impl RootView {
             key if key.starts_with("appearance.") || matches!(key,
                 bosun_core::settings::ITEM_MENU_PINS | bosun_core::settings::BACKGROUND_MENU_PINS
                 | bosun_core::settings::DRIVE_MENU_PINS | bosun_core::settings::THIS_PC_MENU_PINS) => {}
+            bosun_core::settings::DOWNLOAD_CLIPBOARD_MODE => {
+                if applied.as_str() == Some("off") {
+                    self.stop_download_clipboard(cx);
+                }
+            }
             bosun_core::settings::LEFT_TOOL_PANES => {}
             "view.thisPcMode" => {} // 中央此电脑页直接读此值，与文件列表缩放无关。
             // 其余项要么对所有窗格生效，要么只是存值（占位项）。
@@ -4045,6 +4053,7 @@ impl RootView {
     pub fn reset_settings(&mut self, cx: &mut Context<Self>) {
         let previous_channel = self.update_channel();
         self.settings.reset_to_defaults();
+        self.stop_download_clipboard(cx);
         if previous_channel != self.update_channel() { self.updates.reset_channel(); }
         self.schedule_update_check(cx);
         theme::set_dark(theme::resolve_dark(self.theme_override(), cx.window_appearance()));
@@ -6374,6 +6383,7 @@ pub fn probe_keystroke(key: &str, modifier: &str) -> gpui::Keystroke {
 
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_download_clipboard(window, cx);
         if let Some(hwnd)=bosun_win::host_window::hwnd_of(window){
             bosun_win::file_ops::update_taskbar(hwnd,crate::tasks::aggregate());
         }

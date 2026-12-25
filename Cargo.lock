@@ -544,6 +544,7 @@ dependencies = [
  "bosun-watchdog",
  "bosun-win",
  "futures",
+ "getrandom 0.4.4",
  "gpui",
  "gpui_platform",
  "raw-window-handle",
@@ -604,6 +605,9 @@ version = "1.2.3"
 dependencies = [
  "percent-encoding",
  "reqwest",
+ "same-file",
+ "serde",
+ "serde_json",
  "tempfile",
  "url",
 ]

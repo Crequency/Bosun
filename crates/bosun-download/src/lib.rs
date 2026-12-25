@@ -1,6 +1,7 @@
 //! In-process download queue and a deterministic simulated transfer engine.
 
 pub mod http;
+pub mod store;
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -11,10 +12,19 @@ pub const MAX_ACTIVE: usize = 3;
 const TRANSFER_TIME: Duration = Duration::from_secs(12);
 const URL_LIMIT: usize = 8192;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Source(Url);
 
 impl Source {
+    /// Query parameters can carry signed URLs or session tokens.
+    pub fn recoverable_url(&self) -> Option<&str> {
+        self.0.query().is_none().then_some(self.0.as_str())
+    }
+
+    pub fn host(&self) -> &str {
+        self.0.host_str().unwrap_or_default()
+    }
+
     pub fn name(&self) -> String {
         let name = self
             .0
@@ -79,18 +89,28 @@ pub fn parse_batch(text: &str) -> Vec<Draft> {
         .collect()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub fn clipboard_link(text: &str) -> Option<Source> {
+    let text = text.trim_matches([' ', '\t']);
+    if text.len() > 8192 || text.contains(['\r', '\n']) {
+        return None;
+    }
+    parse_batch(text).pop()?.result.ok()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum State {
     Queued,
     Running,
     Paused,
     Completed,
     Failed,
+    NeedsLink,
 }
 
 pub struct Download {
     pub id: u64,
-    pub source: Source,
+    pub source: Option<Source>,
     pub name: String,
     pub state: State,
     pub progress: f32,
@@ -107,6 +127,26 @@ pub struct Queue {
 }
 
 impl Queue {
+    pub fn restore(
+        &mut self,
+        id: u64,
+        name: String,
+        source: Option<Source>,
+        state: State,
+        progress: f32,
+    ) {
+        self.next_id = self.next_id.max(id);
+        self.tasks.push(Download {
+            id,
+            name,
+            source,
+            state,
+            progress,
+            spent: Duration::ZERO,
+            started: None,
+        });
+    }
+
     pub fn http() -> Self {
         Self {
             real: true,
@@ -137,7 +177,7 @@ impl Queue {
             let name = source.name();
             self.tasks.push(Download {
                 id: self.next_id,
-                source,
+                source: Some(source),
                 name,
                 state: State::Queued,
                 progress: 0.,
@@ -283,5 +323,23 @@ mod tests {
                 .collect::<Vec<_>>(),
             [true, false, true, true, false]
         );
+    }
+    #[test]
+    fn clipboard_requires_one_http_link() {
+        assert_eq!(
+            clipboard_link(" https://example.test/a?token=one ")
+                .unwrap()
+                .host(),
+            "example.test"
+        );
+        for text in [
+            "https://a.test\n",
+            "https://a.test\nhttps://b.test",
+            "See https://a.test",
+            "file:///tmp/a",
+            "https://user@a.test",
+        ] {
+            assert!(clipboard_link(text).is_none());
+        }
     }
 }

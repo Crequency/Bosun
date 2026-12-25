@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 description = "Bosun 可执行入口：参数解析、窗口创建、debug bridge、self-test"
 publish = false
+default-run = "bosun"
 
 [features]
 managed-lab = ["bosun-update/managed-lab"]
@@ -13,6 +14,10 @@ managed-lab = ["bosun-update/managed-lab"]
 [[bin]]
 name = "bosun"
 path = "src/main.rs"
+
+[[bin]]
+name = "bosun-native-host"
+path = "src/bin/bosun-native-host.rs"
 
 [build-dependencies]
 # exe 的图标与版本资源（build.rs）：winres 生成 .rc 并调用 rc.exe 编进二进制。
@@ -25,8 +30,9 @@ futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
+getrandom = "0.4"
 raw-window-handle = { workspace = true }
-windows = { workspace = true }
+windows = { workspace = true, features = ["Win32_System_RemoteDesktop"] }
 
 bosun-core = { workspace = true }
 bosun-win = { workspace = true }

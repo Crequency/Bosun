@@ -160,6 +160,11 @@ pub enum ClickPhase {
 
 /// 需要主线程执行的命令。
 pub enum UiCommand {
+    BrowserDownload {
+        url: String,
+        deadline: std::time::Instant,
+        reply: std::sync::mpsc::SyncSender<bosun_app::native_download::Status>,
+    },
     State {
         respond: Responder,
     },
@@ -466,6 +471,11 @@ pub enum UiCommand {
         double: bool,
         ctrl: bool,
         shift: bool,
+        respond: Responder,
+    },
+    DownloadClipboard {
+        action: String,
+        text: Option<String>,
         respond: Responder,
     },
     /// M5a：设置窗口与设置（open/close/page/set/get/defaults）。
@@ -952,6 +962,11 @@ pub enum Request {
         ctrl: bool,
         #[serde(default)]
         shift: bool,
+    },
+    #[serde(rename = "downloadClipboard")]
+    DownloadClipboard {
+        action: String,
+        text: Option<String>,
     },
     /// M5a：设置。
     ///
@@ -1857,6 +1872,10 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 commands,
             )
         }
+        Request::DownloadClipboard { action, text } => dispatch(
+            |respond| UiCommand::DownloadClipboard { action, text, respond },
+            commands,
+        ),
         Request::Settings {
             action,
             page,
@@ -2059,6 +2078,23 @@ pub async fn pump(
 
     while let Some(command) = commands.next().await {
         match command {
+            UiCommand::BrowserDownload { url, deadline, reply } => {
+                use bosun_app::native_download::Status;
+                use bosun_ui::BrowserOffer;
+                let status = if std::time::Instant::now() >= deadline {
+                    Status::Unavailable
+                } else {
+                    match run_root(cx, window, |root, window, cx| root.offer_browser_download(&url, window, cx)) {
+                        Ok(BrowserOffer::Offered) => Status::Offered,
+                        Ok(BrowserOffer::AlreadyQueued) => Status::AlreadyQueued,
+                        Ok(BrowserOffer::Busy) => Status::Busy,
+                        Ok(BrowserOffer::Disabled) => Status::Disabled,
+                        Ok(BrowserOffer::Invalid) => Status::Invalid,
+                        Ok(BrowserOffer::Unavailable) | Err(_) => Status::Unavailable,
+                    }
+                };
+                let _ = reply.send(status);
+            }
             UiCommand::State { respond } => {
                 refresh_metrics(cx, window, &runtime);
                 if let Ok(metrics) = run_root(cx, window, |root, _window, _cx| root.panel_metrics()) {
@@ -2928,6 +2964,15 @@ pub async fn pump(
                 }) {
                     Ok(Ok(value)) => result_json(value),
                     Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::DownloadClipboard { action, text, respond } => {
+                let reply = match run_root(cx, window, |root, window, cx| {
+                    root.probe_download_clipboard(&action, text.as_deref(), window, cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(error)) | Err(error) => error_json(error),
                 };
                 let _ = respond.send(reply);
             }

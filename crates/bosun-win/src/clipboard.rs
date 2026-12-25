@@ -13,6 +13,8 @@
 //! 剪贴板是**独占**资源：OpenClipboard 失败说明别的进程正开着它（Office 保存时很常见），
 //! 这里重试约 300ms 再放弃 —— 不重试会让一次 Ctrl+C 莫名其妙地什么都没复制。
 
+pub mod watch;
+
 use std::time::Instant;
 
 use windows::core::{BOOL, PCWSTR};

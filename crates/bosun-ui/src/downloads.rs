@@ -6,8 +6,10 @@ use std::{
 };
 
 use bosun_download::{
-    http::{self, Outcome, Partial, Progress},
-    parse_batch, Draft, Queue, State, MAX_ACTIVE,
+    http::{self, Outcome, Partial, Progress, Recovery},
+    parse_batch,
+    store::{Record, Snapshot, Store},
+    Draft, Queue, State, MAX_ACTIVE,
 };
 use gpui::{
     div, prelude::*, px, uniform_list, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
@@ -20,6 +22,9 @@ pub(crate) struct Service {
     queue: Queue,
     ticker: Option<Task<()>>,
     destination: Option<PathBuf>,
+    storage: Option<Arc<Store>>,
+    storage_notice: Option<&'static str>,
+    destinations: HashMap<u64, PathBuf>,
     forbidden: Arc<Vec<PathBuf>>,
     active: HashMap<u64, Arc<Progress>>,
     partials: HashMap<u64, Partial>,
@@ -28,25 +33,154 @@ pub(crate) struct Service {
 }
 
 impl Service {
-    pub(crate) fn new(destination: Option<PathBuf>, forbidden: Vec<PathBuf>) -> Self {
-        Self {
-            queue: if destination.is_some() {
-                Queue::http()
-            } else {
-                Queue::default()
-            },
+    pub(crate) fn new(
+        destination: Option<PathBuf>,
+        forbidden: Vec<PathBuf>,
+        directory: PathBuf,
+    ) -> Self {
+        let mut service = Self {
+            queue: Queue::http(),
             ticker: None,
             destination,
+            storage: None,
+            storage_notice: None,
+            destinations: HashMap::new(),
             forbidden: Arc::new(forbidden),
             active: HashMap::new(),
             partials: HashMap::new(),
             results: HashMap::new(),
             indeterminate: Default::default(),
+        };
+        let Ok((store, snapshot)) = Store::open(directory) else {
+            service.storage_notice = Some("下载记录暂不可用，可能由另一个 Bosun 实例占用");
+            return service;
+        };
+        let store = Arc::new(store);
+        service.queue.set_paused(snapshot.paused, Instant::now());
+        let mut cleanup = Vec::new();
+        for task in snapshot.tasks {
+            let journal = store.journal(task.id);
+            let source = task.source.as_deref().and_then(|url| {
+                parse_batch(url)
+                    .into_iter()
+                    .next()
+                    .and_then(|draft| draft.result.ok())
+            });
+            let mut state = task.state;
+            let mut progress = 0.;
+            if state == State::Completed {
+                if let Some(output) = task.output {
+                    service.results.insert(task.id, Ok(output));
+                }
+                cleanup.push((journal, task.destination.clone()));
+                progress = 1.;
+            } else {
+                state = if source.is_none() {
+                    State::NeedsLink
+                } else if state == State::Failed {
+                    State::Failed
+                } else {
+                    State::Paused
+                };
+                match http::recover(&journal, &task.destination) {
+                    Ok(Recovery::Partial(partial)) => {
+                        progress = partial.progress();
+                        service.partials.insert(task.id, partial);
+                    }
+                    Ok(Recovery::Published(output)) => {
+                        state = State::Completed;
+                        progress = 1.;
+                        service.results.insert(task.id, Ok(output));
+                        cleanup.push((journal, task.destination.clone()));
+                    }
+                    Ok(Recovery::Empty) => (),
+                    Err(_) => {
+                        if state != State::NeedsLink {
+                            state = State::Failed;
+                        }
+                        service.results.insert(task.id, Err("无法读取下载恢复记录"));
+                    }
+                }
+            }
+            service.destinations.insert(task.id, task.destination);
+            service
+                .queue
+                .restore(task.id, task.name, source, state, progress);
+        }
+        service.storage = Some(store);
+        if !cleanup.is_empty() && service.persist() {
+            for (journal, dest) in cleanup {
+                let _ = http::cleanup(&journal, &dest);
+            }
+        }
+        service
+    }
+
+    fn persist(&mut self) -> bool {
+        let Some(store) = &self.storage else {
+            return false;
+        };
+        let snapshot = Snapshot::new(
+            self.queue.is_paused(),
+            self.queue
+                .tasks()
+                .iter()
+                .filter_map(|task| {
+                    let destination = self.destinations.get(&task.id)?.clone();
+                    Some(Record {
+                        id: task.id,
+                        name: task.name.clone(),
+                        state: task.state,
+                        destination,
+                        source: (task.state != State::Completed)
+                            .then(|| {
+                                task.source
+                                    .as_ref()
+                                    .and_then(|source| source.recoverable_url())
+                                    .map(str::to_owned)
+                            })
+                            .flatten(),
+                        output: self
+                            .results
+                            .get(&task.id)
+                            .and_then(|value| value.as_ref().ok())
+                            .cloned(),
+                    })
+                })
+                .collect(),
+        );
+        self.storage_notice = store.save(&snapshot).err().map(|_| "无法保存下载队列");
+        self.storage_notice.is_none()
+    }
+
+    pub(crate) fn contains_unfinished(&self, source: &bosun_download::Source) -> bool {
+        self.queue.tasks().iter().any(|task| task.state != State::Completed && task.source.as_ref() == Some(source))
+    }
+
+    pub(crate) fn destination(&self) -> Option<&std::path::Path> {
+        self.destination.as_deref()
+    }
+
+    pub(crate) fn accepts_downloads(&self) -> bool {
+        self.destination.is_some() && self.storage.is_some() && self.storage_notice.is_none()
+    }
+
+    pub(crate) fn enqueue(&mut self, sources: Vec<bosun_download::Source>, cx: &mut Context<Self>) {
+        if self.destination.is_some() && self.storage.is_some() {
+            self.update_queue(cx, |queue, now| queue.enqueue(sources, now));
         }
     }
 
     fn update_queue(&mut self, cx: &mut Context<Self>, update: impl FnOnce(&mut Queue, Instant)) {
         update(&mut self.queue, Instant::now());
+        if let Some(dest) = self.destination.as_ref() {
+            for task in self.queue.tasks() {
+                self.destinations
+                    .entry(task.id)
+                    .or_insert_with(|| dest.clone());
+            }
+        }
+        self.persist();
         self.dispatch(cx);
         cx.notify();
         if self.ticker.is_none() && (self.queue.has_running() || !self.active.is_empty()) {
@@ -89,7 +223,7 @@ impl Service {
     }
 
     fn dispatch(&mut self, cx: &mut Context<Self>) {
-        let Some(dest) = &self.destination else {
+        let Some(store) = &self.storage else {
             return;
         };
         for task in self.queue.tasks() {
@@ -99,23 +233,33 @@ impl Service {
                 }
             }
         }
+        if self.storage_notice.is_some() {
+            return;
+        }
         let slots = MAX_ACTIVE.saturating_sub(self.active.len());
         let ready: Vec<_> = self
             .queue
             .tasks()
             .iter()
             .filter(|task| task.state == State::Running && !self.active.contains_key(&task.id))
+            .filter_map(|task| {
+                Some((
+                    task.id,
+                    task.source.clone()?,
+                    self.destinations.get(&task.id)?.clone(),
+                ))
+            })
             .take(slots)
-            .map(|task| (task.id, task.source.clone()))
             .collect();
-        for (id, source) in ready {
+        for (id, source, dest) in ready {
             let progress = Arc::new(Progress::default());
             progress.total.store(u64::MAX, Relaxed);
             self.active.insert(id, progress.clone());
             self.results.remove(&id);
             self.indeterminate.insert(id);
             let partial = self.partials.remove(&id);
-            let dest = dest.clone();
+            let store = store.clone();
+            let journal = store.journal(id);
             let forbidden = self.forbidden.clone();
             cx.spawn(async move |service, cx| {
                 let outcome = cx
@@ -137,7 +281,20 @@ impl Service {
                         {
                             return Outcome::Failed(partial, "下载目录不能位于更新或安装目录");
                         }
-                        http::transfer(&source, &dest, partial, &progress)
+                        // Hold the data directory lease until the worker has closed its files.
+                        let _lease = store;
+                        let partial = match partial {
+                            Some(partial) => Some(partial),
+                            None => match http::recover(&journal, &dest) {
+                                Ok(Recovery::Partial(partial)) => Some(partial),
+                                Ok(Recovery::Published(output)) => {
+                                    return Outcome::Complete(output)
+                                }
+                                Ok(Recovery::Empty) => None,
+                                Err(_) => return Outcome::Failed(None, "无法读取下载恢复记录"),
+                            },
+                        };
+                        http::transfer(&source, &dest, partial, &progress, Some(journal))
                     })
                     .await;
                 let _ = service.update(cx, |service, cx| service.finish(id, outcome, cx));
@@ -155,6 +312,13 @@ impl Service {
         match outcome {
             Outcome::Paused(partial) => {
                 self.partials.insert(id, partial);
+            }
+            Outcome::NeedsLink(partial) => {
+                self.partials.insert(id, partial);
+                self.queue.update_task(id, |task| {
+                    task.state = State::NeedsLink;
+                    task.source = None;
+                });
             }
             Outcome::Failed(partial, reason) => {
                 if let Some(partial) = partial {
@@ -175,6 +339,41 @@ impl Service {
             }
         }
         self.update_queue(cx, |queue, now| queue.tick(now));
+        if self.storage_notice.is_none() && self.results.get(&id).is_some_and(Result::is_ok) {
+            if let Some((store, dest)) = self.storage.as_ref().zip(self.destinations.get(&id)) {
+                let _ = http::cleanup(&store.journal(id), dest);
+            }
+        }
+    }
+
+    fn replace_source(&mut self, id: u64, source: bosun_download::Source, cx: &mut Context<Self>) {
+        let Some((store, dest)) = self.storage.as_ref().zip(self.destinations.get(&id)) else {
+            return;
+        };
+        if !self
+            .queue
+            .tasks()
+            .iter()
+            .any(|task| task.id == id && task.state == State::NeedsLink)
+        {
+            return;
+        }
+        if http::cleanup(&store.journal(id), dest).is_err() {
+            self.results.insert(id, Err("无法清理旧的暂存记录"));
+            cx.notify();
+            return;
+        }
+        self.partials.remove(&id);
+        self.results.remove(&id);
+        self.update_queue(cx, |queue, now| {
+            queue.update_task(id, |task| {
+                task.name = source.name();
+                task.source = Some(source);
+                task.state = State::Queued;
+                task.progress = 0.;
+            });
+            queue.tick(now);
+        });
     }
 
     pub(crate) fn probe(&self) -> serde_json::Value {
@@ -195,6 +394,7 @@ pub(crate) struct Page {
     input: Entity<Editor>,
     draft: Vec<Draft>,
     composing: bool,
+    replacement: Option<u64>,
     notice: Option<SharedString>,
     _changes: gpui::Subscription,
 }
@@ -216,6 +416,7 @@ impl Page {
             input,
             draft: Vec::new(),
             composing: false,
+            replacement: None,
             notice: None,
             _changes: changes,
         }
@@ -223,6 +424,7 @@ impl Page {
 
     fn begin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.composing = true;
+        self.replacement = None;
         window.focus(&self.input_focus, cx);
         cx.notify();
     }
@@ -285,9 +487,20 @@ impl Page {
             cx.notify();
             return;
         }
-        self.service.update(cx, |service, cx| {
-            service.update_queue(cx, |queue, now| queue.enqueue(sources, now))
-        });
+        if let Some(id) = self.replacement {
+            if sources.len() != 1 {
+                self.notice = Some("请只提供一个有效链接".into());
+                cx.notify();
+                return;
+            }
+            let source = sources.into_iter().next().unwrap();
+            self.service
+                .update(cx, |service, cx| service.replace_source(id, source, cx));
+            self.replacement = None;
+        } else {
+            self.service
+                .update(cx, |service, cx| service.enqueue(sources, cx));
+        }
         self.draft.retain(|row| row.result.is_err());
         self.notice = None;
         self.composing = !self.draft.is_empty();
@@ -479,9 +692,19 @@ impl Page {
                     .flex()
                     .flex_wrap()
                     .gap(px(6.))
-                    .child(button("download-submit", "加入队列").on_click(
-                        cx.listener(|page, _, window, cx| page.submit(false, window, cx)),
-                    ))
+                    .child(
+                        button(
+                            "download-submit",
+                            if self.replacement.is_some() {
+                                "更新并继续"
+                            } else {
+                                "加入队列"
+                            },
+                        )
+                        .on_click(
+                            cx.listener(|page, _, window, cx| page.submit(false, window, cx)),
+                        ),
+                    )
                     .children((invalid > 0 && count > invalid).then(|| {
                         button("download-submit-valid", "仅添加有效项").on_click(
                             cx.listener(|page, _, window, cx| page.submit(true, window, cx)),
@@ -490,6 +713,7 @@ impl Page {
                     .child(button("download-close-form", "取消").on_click(cx.listener(
                         |page, _, window, cx| {
                             page.composing = false;
+                            page.replacement = None;
                             page.draft.clear();
                             page.notice = None;
                             page.input.update(cx, |input, cx| {
@@ -515,9 +739,11 @@ impl Render for Page {
         let state = self.service.read(cx);
         let queue = &state.queue;
         let subtitle = state.destination.as_ref().map_or_else(
-            || "下载目录不可用 · 当前为模拟模式".to_owned(),
+            || "下载目录不可用".to_owned(),
             |path| format!("保存到 {}", path.display()),
         );
+        let storage_notice = state.storage_notice;
+        let can_create = state.destination.is_some() && state.storage.is_some();
         let paused = queue.is_paused();
         let empty = queue.tasks().is_empty();
         let rows = uniform_list(
@@ -539,7 +765,7 @@ impl Render for Page {
                             format!("{:.0}%", progress * 100.)
                         };
                         let action = match state {
-                            State::Completed => None,
+                            State::Completed | State::NeedsLink => None,
                             State::Paused => Some(("继续", false)),
                             State::Failed => Some(("重试", false)),
                             State::Queued | State::Running => Some(("暂停", true)),
@@ -601,7 +827,22 @@ impl Render for Page {
                                 )
                                 .child(
                                     div()
-                                        .w(px(54.))
+                                        .w(px(76.))
+                                        .children((state == State::NeedsLink).then(|| {
+                                            button(("download-update-link", id), "更新链接")
+                                                .on_click(cx.listener(
+                                                    move |page, _, window, cx| {
+                                                        page.begin(window, cx);
+                                                        page.replacement = Some(id);
+                                                        page.draft.clear();
+                                                        page.notice = None;
+                                                        page.input.update(cx, |input, cx| {
+                                                            input.set_search_text("");
+                                                            cx.notify();
+                                                        });
+                                                    },
+                                                ))
+                                        }))
                                         .children(result.and_then(Result::ok).map(|path| {
                                             button(("locate-download", id), "定位").on_click(
                                                 move |_, window, cx| {
@@ -662,10 +903,10 @@ impl Render for Page {
                             .child("下载管理器"),
                     )
                     .child(div().flex_1())
-                    .child(
+                    .children(can_create.then(|| {
                         button("download-new", "新建下载")
-                            .on_click(cx.listener(|page, _, window, cx| page.begin(window, cx))),
-                    )
+                            .on_click(cx.listener(|page, _, window, cx| page.begin(window, cx)))
+                    }))
                     .children((!empty).then(|| {
                         button(
                             "download-toggle-queue",
@@ -684,6 +925,7 @@ impl Render for Page {
                     })),
             )
             .child(div().truncate().child(subtitle))
+            .children(storage_notice.map(|notice| div().text_color(theme::danger()).child(notice)))
             .children(self.composing.then(|| self.form(cx)))
             .children((empty && !self.composing).then(|| {
                 div()
@@ -722,5 +964,6 @@ fn label(state: State) -> &'static str {
         State::Paused => "已暂停",
         State::Completed => "已完成",
         State::Failed => "失败",
+        State::NeedsLink => "需要更新链接",
     }
 }

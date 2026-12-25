@@ -48,6 +48,7 @@ $payload = Join-Path $dist 'Bosun'
 if ($SkipZip -and $SkipInstaller) { throw 'Select at least one release archive or installer.' }
 $exe = Join-Path $repo 'target\release\bosun.exe'
 $watchdogExe = Join-Path $repo 'target\release\bosun-watchdog.exe'
+$nativeHostExe = Join-Path $repo 'target\release\bosun-native-host.exe'
 
 function Assert-True {
     param([bool]$Condition, [string]$Message)
@@ -206,6 +207,7 @@ if ($SkipBuild) {
     Write-Host ("[package] release 构建完成：{0}s" -f $buildSeconds) -ForegroundColor Green
 }
 Assert-True (Test-Path -LiteralPath $exe) "找不到 release 产物：$exe"
+Assert-True (Test-Path -LiteralPath $nativeHostExe) "找不到 release 产物：$nativeHostExe"
 Assert-True (Test-Path -LiteralPath $watchdogExe) "找不到 release 产物：$watchdogExe（workspace bin 未被构建？）"
 
 # ---------------------------------------------------------------- 2. 自检（发行门槛）
@@ -232,6 +234,12 @@ Copy-Item -LiteralPath $exe -Destination (Join-Path $payload 'bosun.exe') -Force
 Assert-True (Test-Path -LiteralPath (Join-Path $payload 'bosun.exe')) 'dist\Bosun 里没有 bosun.exe'
 Copy-Item -LiteralPath $watchdogExe -Destination (Join-Path $payload 'bosun-watchdog.exe') -Force
 Assert-True (Test-Path -LiteralPath (Join-Path $payload 'bosun-watchdog.exe')) 'dist\Bosun 里没有 bosun-watchdog.exe'
+Copy-Item -LiteralPath $nativeHostExe -Destination $payload
+$extensionDir = Join-Path $payload 'browser-extension'
+$null = New-Item -ItemType Directory -Path $extensionDir
+foreach ($file in @('manifest.json', 'background.js', 'register.ps1', 'README.md')) {
+    Copy-Item -LiteralPath (Join-Path $repo "browser-extension\$file") -Destination $extensionDir
+}
 
 # ZIP and installer consume this same, fully assembled payload.
 Copy-Item -LiteralPath (Join-Path $repo 'LICENSE'), (Join-Path $repo 'THIRD-PARTY-NOTICES.md') -Destination $payload

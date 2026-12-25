@@ -84,6 +84,13 @@ pub fn attach_popup(popup: isize, owner: isize, activate: bool) {
     }
 }
 
+pub fn put_popup_on_top(raw: isize) -> windows::core::Result<()> {
+    unsafe {
+        SetWindowPos(HWND(raw as *mut _), Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST),
+            0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER)
+    }
+}
+
 pub fn is_foreground(raw: isize) -> bool {
     raw != 0 && unsafe { GetForegroundWindow() == HWND(raw as *mut _) }
 }
