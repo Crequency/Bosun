@@ -623,7 +623,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "webview2-com",
- "windows 0.62.2",
+ "windows 0.101.0",
  "windows-core 0.62.2",
  "zip",
 ]
@@ -1794,7 +1794,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror",
- "windows 0.62.2",
+ "windows 0.57.0",
 ]
 
 [[package]]
