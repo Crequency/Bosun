@@ -49,4 +49,4 @@ mod download_clipboard;
 mod tasks;
 mod conflict;
 
-pub use download_clipboard::BrowserOffer;
+pub use download_clipboard::{BrowserOffer, TicketState};

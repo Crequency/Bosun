@@ -217,9 +217,9 @@ fn main() -> ExitCode {
                 if browser_pipe_enabled {
                     let result = bosun_app::native_download::start(
                         pipe_name.as_deref(),
-                        move |url, deadline, reply| {
+                        move |request, deadline, reply| {
                             command_tx.unbounded_send(bridge::UiCommand::BrowserDownload {
-                                url, deadline, reply,
+                                request, deadline, reply,
                             }).is_ok()
                         },
                     );

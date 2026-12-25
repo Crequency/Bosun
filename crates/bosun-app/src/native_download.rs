@@ -1,4 +1,9 @@
-//! Single-offer Native Messaging transport. Only the main window owns download state.
+//! Native Messaging transport for browser download offers.
+//!
+//! Each native-host invocation carries exactly one request frame. A confirmed browser
+//! offer is two-phase: `offerLink` returns a ticket, then the extension polls
+//! `pollDownload` (or withdraws with `withdrawDownload`) until Bosun has a final
+//! decision. Only the main window owns download state; this module is transport.
 use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Write},
@@ -42,21 +47,61 @@ pub const ORIGIN: &str = "chrome-extension://dadpdjfklbhbijehhibcbbmfbmcelmod/";
 const VERSION: u8 = 1;
 const FRAME_LIMIT: usize = 16 * 1024;
 const IPC_TIMEOUT: Duration = Duration::from_secs(2);
+/// Tickets and offer ids are opaque tokens chosen by the two ends; keep them short and
+/// URL-safe so a malformed frame cannot bloat the pipe.
+const TOKEN_LIMIT: usize = 64;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, tag = "action", rename_all = "camelCase")]
 pub enum Request {
-    OfferLink { version: u8, url: String },
+    OfferLink {
+        version: u8,
+        url: String,
+        /// Stable per browser download attempt. Re-sending the same id after a
+        /// service-worker restart must return the same ticket/decision, not a new prompt.
+        /// `rename_all` on the enum only renames variant names, not struct-variant fields.
+        #[serde(rename = "offerId", default, skip_serializing_if = "Option::is_none")]
+        offer_id: Option<String>,
+    },
+    PollDownload {
+        version: u8,
+        ticket: String,
+    },
+    WithdrawDownload {
+        version: u8,
+        ticket: String,
+    },
+}
+
+fn valid_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= TOKEN_LIMIT
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 impl Request {
     fn validate(&self) -> bool {
-        matches!(self, Self::OfferLink { version: VERSION, url }
-            if url.len() <= 8192 && !url.is_empty())
+        match self {
+            Self::OfferLink {
+                version,
+                url,
+                offer_id,
+            } => {
+                *version == VERSION
+                    && url.len() <= 8192
+                    && !url.is_empty()
+                    && offer_id.as_deref().is_none_or(valid_token)
+            }
+            Self::PollDownload { version, ticket } | Self::WithdrawDownload { version, ticket } => {
+                *version == VERSION && valid_token(ticket)
+            }
+        }
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub enum Status {
     Offered,
@@ -65,6 +110,16 @@ pub enum Status {
     Disabled,
     Invalid,
     Unavailable,
+    /// `pollDownload`: the prompt is still open and the user has not decided yet.
+    Pending,
+    /// `pollDownload` / `withdrawDownload`: Bosun has enqueued the URL.
+    Accepted,
+    /// `pollDownload` / `withdrawDownload`: rejected, withdrawn, or otherwise not taken.
+    Declined,
+    /// `pollDownload`: the confirmation prompt timed out.
+    Expired,
+    /// `pollDownload`: the ticket is unknown to this Bosun process.
+    Unknown,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -86,6 +141,9 @@ struct Hello {
 pub struct Reply {
     version: u8,
     status: Status,
+    /// Present only when `status` is `Offered`: the handle used to poll/withdraw.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ticket: Option<String>,
 }
 
 impl Reply {
@@ -93,6 +151,15 @@ impl Reply {
         Self {
             version: VERSION,
             status,
+            ticket: None,
+        }
+    }
+
+    pub fn offered(ticket: String) -> Self {
+        Self {
+            version: VERSION,
+            status: Status::Offered,
+            ticket: Some(ticket),
         }
     }
 }
@@ -229,7 +296,7 @@ fn create_server(debug_name: Option<&str>) -> io::Result<File> {
 
 pub fn start(
     debug_name: Option<&str>,
-    dispatch: impl Fn(String, Instant, mpsc::SyncSender<Status>) -> bool + Send + 'static,
+    dispatch: impl Fn(Request, Instant, mpsc::SyncSender<Reply>) -> bool + Send + 'static,
 ) -> io::Result<()> {
     let pipe = create_server(debug_name)?;
     thread::Builder::new()
@@ -248,7 +315,7 @@ pub fn start(
     Ok(())
 }
 
-fn serve(pipe: &File, dispatch: &impl Fn(String, Instant, mpsc::SyncSender<Status>) -> bool) {
+fn serve(pipe: &File, dispatch: &impl Fn(Request, Instant, mpsc::SyncSender<Reply>) -> bool) {
     let deadline = Instant::now() + IPC_TIMEOUT;
     let mut nonce = [0; 16];
     if getrandom::fill(&mut nonce).is_err()
@@ -267,24 +334,23 @@ fn serve(pipe: &File, dispatch: &impl Fn(String, Instant, mpsc::SyncSender<Statu
         file: pipe,
         deadline,
     });
-    let status = match offer {
+    let reply = match offer {
         Ok(Offer {
             nonce: echoed,
             request,
         }) if echoed == nonce && request.validate() => {
-            let Request::OfferLink { url, .. } = request;
-            let (reply, receive) = mpsc::sync_channel(1);
-            if dispatch(url, deadline, reply) {
+            let (sender, receive) = mpsc::sync_channel(1);
+            if dispatch(request, deadline, sender) {
                 receive
                     .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .unwrap_or(Status::Unavailable)
+                    .unwrap_or_else(|_| Reply::new(Status::Unavailable))
             } else {
-                Status::Unavailable
+                Reply::new(Status::Unavailable)
             }
         }
-        _ => Status::Invalid,
+        _ => Reply::new(Status::Invalid),
     };
-    if write_frame(pipe, &Reply::new(status)).is_ok() {
+    if write_frame(pipe, &reply).is_ok() {
         // DisconnectNamedPipe discards unread bytes. The client closes immediately after its read.
         let close_deadline = Instant::now() + IPC_TIMEOUT;
         while Instant::now() < close_deadline && available(pipe).is_ok() {
@@ -355,6 +421,7 @@ mod tests {
         let request = Request::OfferLink {
             version: VERSION,
             url: "https://example.org/a".into(),
+            offer_id: None,
         };
         let mut bytes = Vec::new();
         write_frame(&mut bytes, &request).unwrap();
@@ -362,7 +429,58 @@ mod tests {
         let unsupported = Request::OfferLink {
             version: 0,
             url: "https://example.org/a".into(),
+            offer_id: None,
         };
         assert!(!unsupported.validate());
+    }
+
+    #[test]
+    fn accepts_offer_ids_and_ticket_requests_but_not_malformed_tokens() {
+        let legacy: Request = serde_json::from_str(
+            r#"{"action":"offerLink","version":1,"url":"https://example.org/a"}"#,
+        )
+        .unwrap();
+        assert!(legacy.validate());
+        let offer: Request = serde_json::from_str(
+            r#"{"action":"offerLink","version":1,"url":"https://example.org/a","offerId":"8f2c1e3a-4b5c"}"#,
+        )
+        .unwrap();
+        assert!(offer.validate());
+        let poll: Request =
+            serde_json::from_str(r#"{"action":"pollDownload","version":1,"ticket":"ab12"}"#)
+                .unwrap();
+        assert!(poll.validate());
+        let withdraw: Request =
+            serde_json::from_str(r#"{"action":"withdrawDownload","version":1,"ticket":"ab12"}"#)
+                .unwrap();
+        assert!(withdraw.validate());
+        for malformed in [
+            r#"{"action":"pollDownload","version":1,"ticket":""}"#,
+            r#"{"action":"pollDownload","version":1,"ticket":"has space"}"#,
+            r#"{"action":"pollDownload","version":1}"#,
+            r#"{"action":"withdrawDownload","version":1,"ticket":"a/b"}"#,
+            r#"{"action":"offerLink","version":1,"url":"https://example.org/a","offerId":"x y"}"#,
+            r#"{"action":"pollDownload","version":1,"ticket":"ab12","extra":1}"#,
+        ] {
+            let accepted = serde_json::from_str::<Request>(malformed)
+                .map(|request| request.validate())
+                .unwrap_or(false);
+            assert!(!accepted, "{malformed}");
+        }
+    }
+
+    #[test]
+    fn reply_carries_a_ticket_only_when_offered() {
+        let offered = Reply::offered("ab12".into());
+        let text = serde_json::to_string(&offered).unwrap();
+        assert_eq!(text, r#"{"version":1,"status":"offered","ticket":"ab12"}"#);
+        let pending = serde_json::to_string(&Reply::new(Status::Pending)).unwrap();
+        assert_eq!(pending, r#"{"version":1,"status":"pending"}"#);
+        assert_eq!(
+            serde_json::to_string(&Reply::new(Status::Accepted)).unwrap(),
+            r#"{"version":1,"status":"accepted"}"#
+        );
+        let legacy: Reply = serde_json::from_str(r#"{"version":1,"status":"offered"}"#).unwrap();
+        assert!(legacy.ticket.is_none());
     }
 }

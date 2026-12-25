@@ -5,8 +5,9 @@ use std::{
     sync::{atomic::Ordering::Relaxed, Arc},
 };
 
+use bosun_core::settings::{Settings, DOWNLOAD_CONNECTIONS};
 use bosun_download::{
-    http::{self, Outcome, Partial, Progress, Recovery},
+    http::{self, Outcome, Partial, Progress, Recovery, DEFAULT_CONNECTIONS, MAX_CONNECTIONS},
     parse_batch,
     store::{Record, Snapshot, Store},
     Draft, Queue, State, MAX_ACTIVE,
@@ -30,6 +31,16 @@ pub(crate) struct Service {
     partials: HashMap<u64, Partial>,
     results: HashMap<u64, Result<PathBuf, &'static str>>,
     indeterminate: std::collections::HashSet<u64>,
+    connections: usize,
+    settings_path: Option<PathBuf>,
+}
+
+fn configured_connections(path: Option<&std::path::Path>) -> usize {
+    path.filter(|path| path.is_file())
+        .map(Settings::load)
+        .map(|settings| settings.int_value(DOWNLOAD_CONNECTIONS))
+        .map(|value| value.clamp(1, MAX_CONNECTIONS as i64) as usize)
+        .unwrap_or(DEFAULT_CONNECTIONS)
 }
 
 impl Service {
@@ -38,6 +49,8 @@ impl Service {
         forbidden: Vec<PathBuf>,
         directory: PathBuf,
     ) -> Self {
+        let settings_path = directory.parent().map(|parent| parent.join("settings.json"));
+        let connections = configured_connections(settings_path.as_deref());
         let mut service = Self {
             queue: Queue::http(),
             ticker: None,
@@ -50,6 +63,8 @@ impl Service {
             partials: HashMap::new(),
             results: HashMap::new(),
             indeterminate: Default::default(),
+            connections,
+            settings_path,
         };
         let Ok((store, snapshot)) = Store::open(directory) else {
             service.storage_notice = Some("下载记录暂不可用，可能由另一个 Bosun 实例占用");
@@ -171,7 +186,24 @@ impl Service {
         }
     }
 
+    pub(crate) fn set_connections(&mut self, connections: usize) {
+        self.connections = connections.clamp(1, MAX_CONNECTIONS);
+    }
+
+    pub(crate) fn connections(&self) -> usize {
+        self.connections
+    }
+
+    /// Settings written through any path end up in settings.json; pick up a changed
+    /// connection count when a queue operation is about to dispatch work.
+    fn sync_connections(&mut self) {
+        if let Some(path) = self.settings_path.as_deref().filter(|path| path.is_file()) {
+            self.connections = configured_connections(Some(path));
+        }
+    }
+
     fn update_queue(&mut self, cx: &mut Context<Self>, update: impl FnOnce(&mut Queue, Instant)) {
+        self.sync_connections();
         update(&mut self.queue, Instant::now());
         if let Some(dest) = self.destination.as_ref() {
             for task in self.queue.tasks() {
@@ -258,6 +290,7 @@ impl Service {
             self.results.remove(&id);
             self.indeterminate.insert(id);
             let partial = self.partials.remove(&id);
+            let connections = self.connections;
             let store = store.clone();
             let journal = store.journal(id);
             let forbidden = self.forbidden.clone();
@@ -294,7 +327,14 @@ impl Service {
                                 Err(_) => return Outcome::Failed(None, "无法读取下载恢复记录"),
                             },
                         };
-                        http::transfer(&source, &dest, partial, &progress, Some(journal))
+                        http::transfer_with_connections(
+                            &source,
+                            &dest,
+                            partial,
+                            &progress,
+                            Some(journal),
+                            connections,
+                        )
                     })
                     .await;
                 let _ = service.update(cx, |service, cx| service.finish(id, outcome, cx));
@@ -377,11 +417,27 @@ impl Service {
     }
 
     pub(crate) fn probe(&self) -> serde_json::Value {
+        let configured = self
+            .settings_path
+            .as_deref()
+            .filter(|path| path.is_file())
+            .map(|path| configured_connections(Some(path)))
+            .unwrap_or(self.connections);
         serde_json::json!({
             "paused": self.queue.is_paused(),
-            "tasks": self.queue.tasks().iter().map(|task| serde_json::json!({
-                "id": task.id, "state": label(task.state), "progress": task.progress,
-            })).collect::<Vec<_>>(),
+            "connections": configured,
+            "tasks": self.queue.tasks().iter().map(|task| {
+                let connections = self
+                    .active
+                    .get(&task.id)
+                    .map(|progress| progress.connections.load(Relaxed) as usize)
+                    .or_else(|| self.partials.get(&task.id).map(Partial::connections))
+                    .unwrap_or(0);
+                serde_json::json!({
+                    "id": task.id, "state": label(task.state), "progress": task.progress,
+                    "connections": connections,
+                })
+            }).collect::<Vec<_>>(),
         })
     }
 }
@@ -925,6 +981,10 @@ impl Render for Page {
                     })),
             )
             .child(div().truncate().child(subtitle))
+            .child(div().truncate().child(format!(
+                "并行连接：最多 {} 个（服务器不支持分段时回退单连接）",
+                state.connections()
+            )))
             .children(storage_notice.map(|notice| div().text_color(theme::danger()).child(notice)))
             .children(self.composing.then(|| self.form(cx)))
             .children((empty && !self.composing).then(|| {

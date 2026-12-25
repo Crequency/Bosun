@@ -161,9 +161,9 @@ pub enum ClickPhase {
 /// 需要主线程执行的命令。
 pub enum UiCommand {
     BrowserDownload {
-        url: String,
+        request: bosun_app::native_download::Request,
         deadline: std::time::Instant,
-        reply: std::sync::mpsc::SyncSender<bosun_app::native_download::Status>,
+        reply: std::sync::mpsc::SyncSender<bosun_app::native_download::Reply>,
     },
     State {
         respond: Responder,
@@ -2078,22 +2078,54 @@ pub async fn pump(
 
     while let Some(command) = commands.next().await {
         match command {
-            UiCommand::BrowserDownload { url, deadline, reply } => {
-                use bosun_app::native_download::Status;
-                use bosun_ui::BrowserOffer;
-                let status = if std::time::Instant::now() >= deadline {
-                    Status::Unavailable
+            UiCommand::BrowserDownload { request, deadline, reply } => {
+                use bosun_app::native_download::{Reply, Request, Status};
+                use bosun_ui::{BrowserOffer, TicketState};
+                let response = if std::time::Instant::now() >= deadline {
+                    Reply::new(Status::Unavailable)
                 } else {
-                    match run_root(cx, window, |root, window, cx| root.offer_browser_download(&url, window, cx)) {
-                        Ok(BrowserOffer::Offered) => Status::Offered,
-                        Ok(BrowserOffer::AlreadyQueued) => Status::AlreadyQueued,
-                        Ok(BrowserOffer::Busy) => Status::Busy,
-                        Ok(BrowserOffer::Disabled) => Status::Disabled,
-                        Ok(BrowserOffer::Invalid) => Status::Invalid,
-                        Ok(BrowserOffer::Unavailable) | Err(_) => Status::Unavailable,
+                    match request {
+                        Request::OfferLink { url, offer_id, .. } => {
+                            match run_root(cx, window, |root, window, cx| {
+                                root.offer_browser_download(&url, offer_id.as_deref(), window, cx)
+                            }) {
+                                Ok(BrowserOffer::Offered { ticket }) => Reply::offered(ticket),
+                                Ok(BrowserOffer::Accepted) => Reply::new(Status::Accepted),
+                                Ok(BrowserOffer::Declined) => Reply::new(Status::Declined),
+                                Ok(BrowserOffer::Expired) => Reply::new(Status::Expired),
+                                Ok(BrowserOffer::AlreadyQueued) => Reply::new(Status::AlreadyQueued),
+                                Ok(BrowserOffer::Busy) => Reply::new(Status::Busy),
+                                Ok(BrowserOffer::Disabled) => Reply::new(Status::Disabled),
+                                Ok(BrowserOffer::Invalid) => Reply::new(Status::Invalid),
+                                Ok(BrowserOffer::Unavailable) | Err(_) => Reply::new(Status::Unavailable),
+                            }
+                        }
+                        Request::PollDownload { ticket, .. } => {
+                            match run_root(cx, window, |root, _, cx| {
+                                root.poll_browser_download(&ticket, cx)
+                            }) {
+                                Ok(TicketState::Pending) => Reply::new(Status::Pending),
+                                Ok(TicketState::Accepted) => Reply::new(Status::Accepted),
+                                Ok(TicketState::Declined) => Reply::new(Status::Declined),
+                                Ok(TicketState::Expired) => Reply::new(Status::Expired),
+                                Ok(TicketState::Unknown) | Err(_) => Reply::new(Status::Unknown),
+                            }
+                        }
+                        Request::WithdrawDownload { ticket, .. } => {
+                            match run_root(cx, window, |root, _, cx| {
+                                root.withdraw_browser_download(&ticket, cx)
+                            }) {
+                                Ok(TicketState::Accepted) => Reply::new(Status::Accepted),
+                                Ok(TicketState::Pending) | Ok(TicketState::Declined) => {
+                                    Reply::new(Status::Declined)
+                                }
+                                Ok(TicketState::Expired) => Reply::new(Status::Expired),
+                                Ok(TicketState::Unknown) | Err(_) => Reply::new(Status::Unknown),
+                            }
+                        }
                     }
                 };
-                let _ = reply.send(status);
+                let _ = reply.send(response);
             }
             UiCommand::State { respond } => {
                 refresh_metrics(cx, window, &runtime);

@@ -319,7 +319,10 @@ pub const DOWNLOAD_CLIPBOARD_MODE: &str = "downloads.clipboardMode";
 
 pub const DOWNLOAD_BROWSER_PROMPTS: &str = "downloads.browserPrompts";
 
-pub const SETTING_DEFS: [SettingDef; 64] = [
+/// 单个下载任务使用的最大并行连接数（1–8，默认 4）；服务器不支持 Range 时自动回退单连接。
+pub const DOWNLOAD_CONNECTIONS: &str = "downloads.connections";
+
+pub const SETTING_DEFS: [SettingDef; 65] = [
     SettingDef {
         key: "appearance.theme",
         page: SettingPage::Appearance,
@@ -763,9 +766,12 @@ pub const SETTING_DEFS: [SettingDef; 64] = [
     SettingDef {
         key: DOWNLOAD_CLIPBOARD_MODE,
         page: SettingPage::Downloads,
-        label: "复制下载链接时询问",
-        hint: "开启后仅读取新复制的单个 HTTP(S) 纯文本链接。确认才会加入下载，忽略的内容不留历史。",
-        kind: SettingKind::Choice { options: &["off", "prompt"], labels: &["关闭", "询问后下载"] },
+        label: "监听剪贴板下载链接",
+        hint: "仅读取新复制的单个 HTTP(S) 纯文本链接（单行、≤8 KiB），不记录原文与历史。询问后下载：确认才入队；自动加入下载：不弹确认，直接进入下载队列（3 秒全局冷却，同链接短时去重）。默认关闭。",
+        kind: SettingKind::Choice {
+            options: &["off", "prompt", "queue"],
+            labels: &["关闭", "询问后下载", "自动加入下载"],
+        },
         applied: true,
         risk_when_off: "",
     },
@@ -775,6 +781,15 @@ pub const SETTING_DEFS: [SettingDef; 64] = [
         label: "接收浏览器发送的链接",
         hint: "安装并注册 Bosun 浏览器扩展后，可从链接右键菜单发送。每次都需要确认。",
         kind: SettingKind::Bool,
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: DOWNLOAD_CONNECTIONS,
+        page: SettingPage::Downloads,
+        label: "并行连接数",
+        hint: "单个下载任务最多使用的连接数（1–8）。默认 4；服务器不支持分段或文件较小时自动回退单连接。",
+        kind: num!(1.0, 8.0, 1.0, 0, " 个"),
         applied: true,
         risk_when_off: "",
     },
@@ -996,6 +1011,7 @@ impl Settings {
             (CRASH_HELPER, true.into()),
             (DOWNLOAD_CLIPBOARD_MODE, "off".into()),
             (DOWNLOAD_BROWSER_PROMPTS, true.into()),
+            (DOWNLOAD_CONNECTIONS, 4.into()),
             (UPDATE_AUTO, true.into()),
             (UPDATE_CHANNEL, "stable".into()),
             (ADDRESS_NAVIGATE, ADDRESS_DEFAULTS[0].into()),
@@ -1283,5 +1299,35 @@ mod tests {
             settings.set_clamped("view.zoomLevel", 99.into()).unwrap(),
             serde_json::json!(5)
         );
+    }
+
+    #[test]
+    fn clipboard_mode_offers_queue_but_defaults_to_off() {
+        let mut settings = Settings::defaults();
+        assert_eq!(settings.text_value(DOWNLOAD_CLIPBOARD_MODE), "off");
+        for mode in ["prompt", "queue", "off"] {
+            assert_eq!(
+                settings
+                    .set_clamped(DOWNLOAD_CLIPBOARD_MODE, mode.into())
+                    .unwrap(),
+                serde_json::json!(mode)
+            );
+        }
+        assert_eq!(
+            settings
+                .set_clamped(DOWNLOAD_CLIPBOARD_MODE, "QUEUE".into())
+                .unwrap(),
+            serde_json::json!("queue")
+        );
+        assert!(settings
+            .set_clamped(DOWNLOAD_CLIPBOARD_MODE, "auto".into())
+            .is_err());
+        let SettingKind::Choice { options, labels } =
+            definition(DOWNLOAD_CLIPBOARD_MODE).unwrap().kind
+        else {
+            panic!("clipboard mode must be a choice");
+        };
+        assert_eq!(options, &["off", "prompt", "queue"][..]);
+        assert_eq!(labels.len(), options.len());
     }
 }

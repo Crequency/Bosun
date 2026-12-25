@@ -163,9 +163,17 @@ impl SettingsWindow {
     }
 
     fn set_setting(&self, key: &str, value: serde_json::Value, cx: &mut Context<Self>) {
-        let _ = self
-            .main
-            .update(cx, |root, cx| root.set_setting(key, value, cx));
+        let _ = self.main.update(cx, |root, cx| {
+            let applied = root.set_setting(key, value, cx);
+            if applied.is_ok() && key == bosun_core::settings::DOWNLOAD_CONNECTIONS {
+                let connections = root.settings().int_value(key).max(1) as usize;
+                root.downloads.update(cx, |service, cx| {
+                    service.set_connections(connections);
+                    cx.notify();
+                });
+            }
+            applied
+        });
         cx.notify();
     }
 
@@ -307,7 +315,17 @@ impl SettingsWindow {
     }
 
     fn reset_settings(&self, cx: &mut Context<Self>) {
-        let _ = self.main.update(cx, |root, cx| root.reset_settings(cx));
+        let _ = self.main.update(cx, |root, cx| {
+            root.reset_settings(cx);
+            let connections = root
+                .settings()
+                .int_value(bosun_core::settings::DOWNLOAD_CONNECTIONS)
+                .max(1) as usize;
+            root.downloads.update(cx, |service, cx| {
+                service.set_connections(connections);
+                cx.notify();
+            });
+        });
         cx.notify();
     }
 
