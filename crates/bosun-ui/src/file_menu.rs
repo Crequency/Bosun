@@ -76,6 +76,7 @@ enum WorkspaceMenuPage {
     Material,
 }
 
+#[derive(Clone)]
 struct WorkspaceMenu {
     index: usize,
     page: WorkspaceMenuPage,
@@ -186,6 +187,7 @@ impl WorkspaceMenuPage {
                 (Workspace(Material(WorkspaceMaterial::Inherit)), "settings", "跟随全局设置", ""),
                 (Workspace(Material(WorkspaceMaterial::Mica)), "view-grid", "云母", ""),
                 (Workspace(Material(WorkspaceMaterial::Acrylic)), "view-grid", "亚克力", ""),
+                (Workspace(Material(WorkspaceMaterial::Glow)), "sun", "柔光（自绘）", ""),
                 (Workspace(Material(WorkspaceMaterial::Solid)), "view-grid", "纯色", ""),
             ],
         }
@@ -303,6 +305,7 @@ impl ShellRow {
     }
 }
 
+#[derive(Clone)]
 struct MenuParent {
     title: String,
     rows: Vec<ShellRow>,
@@ -311,6 +314,7 @@ struct MenuParent {
     error: Option<String>,
 }
 
+#[derive(Clone)]
 pub(crate) struct FileMenu {
     pid: String,
     request: Option<MenuRequest>,
@@ -336,6 +340,9 @@ pub(crate) struct FileMenu {
     loading: bool,
     error: Option<String>,
     scroll: gpui::ScrollHandle,
+    /// 菜单已经从逻辑层取走、正在播放离场淡出的时刻。只有放在 `closing_file_menu`
+    /// 的显示快照会带这个值；正常的 `file_menu` 始终为 None。
+    closing: Option<Instant>,
 }
 
 impl FileMenu {
@@ -346,7 +353,7 @@ impl FileMenu {
             popup_window: None, focus_transfer: None, opens_above: false, drive: None, workspace: None,
             commands: Vec::new(), options: None, pinned: 0, can_paste: false, screen: None, cursor: None, token,
             worker: None, prefetch_ms: None, shell: Vec::new(), parents: Vec::new(),
-            loading: false, error: None, scroll: gpui::ScrollHandle::new(),
+            loading: false, error: None, scroll: gpui::ScrollHandle::new(), closing: None,
         }
     }
 
@@ -521,7 +528,8 @@ impl RootView {
     }
 
     pub fn file_menu_window_handle(&self) -> Option<AnyWindowHandle> {
-        self.file_menu.as_ref()?.popup_window
+        // 逻辑菜单已关闭但离场快照还在时，窗口也还没销毁；调试探针据此可截到动画。
+        self.file_menu.as_ref().or(self.closing_file_menu.as_ref())?.popup_window
     }
 
     pub fn file_menu_material_window(&self, cx: &mut Context<Self>) -> Option<isize> {
@@ -552,8 +560,30 @@ impl RootView {
         Some(menu)
     }
 
+    /// 逻辑上的菜单已经关闭（`file_menu` 已取走）；把显示快照留到离场动画结束。
+    /// 交互与状态判断仍看 `file_menu`，因此离场期间不会误触已选命令，也不阻塞后续操作。
+    fn retire_file_menu(&mut self, mut menu: FileMenu, cx: &mut Context<Self>) {
+        let duration = self.motion_pace().duration(FILE_MENU_EXIT_MS);
+        if duration.is_zero() || cx.reduce_motion() || !host_window::menu_animation_enabled() {
+            return;
+        }
+        menu.closing = Some(Instant::now());
+        let popup_id = menu.popup_id;
+        self.closing_file_menu = Some(menu);
+        cx.spawn(async move |root, cx| {
+            cx.background_executor().timer(duration).await;
+            let _ = root.update(cx, |root, cx| {
+                if root.closing_file_menu.as_ref().is_some_and(|menu| menu.popup_id == popup_id) {
+                    root.closing_file_menu = None;
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
     pub(crate) fn dismiss_file_menu(&mut self, cx: &mut Context<Self>) {
-        if self.take_file_menu().is_some() {
+        if let Some(menu) = self.take_file_menu() {
+            self.retire_file_menu(menu, cx);
             cx.notify();
         }
     }
@@ -1005,6 +1035,7 @@ impl RootView {
         let Some(menu) = self.take_file_menu() else {
             return;
         };
+        self.retire_file_menu(menu.clone(), cx);
         self.invoke_shell(menu, path, id, window, cx);
     }
 
@@ -1109,6 +1140,7 @@ impl RootView {
         let Some(menu) = self.take_file_menu() else {
             return;
         };
+        self.retire_file_menu(menu.clone(), cx);
         cx.notify();
         if !menu.enabled(action) || !self.is_active_pane(&menu.pid) {
             return;
@@ -1734,6 +1766,9 @@ fn anchor(pos: f32, extent: f32, limit: f32) -> f32 {
 }
 
 const FILE_MENU_CORNER_RADIUS: f32 = host_window::PopupShape::RADIUS_DIP;
+/// 菜单卡片入场 / 离场的时长；系统关闭动画或 `motion: off` 时直接省略。
+const FILE_MENU_ENTER_MS: f32 = 106.;
+const FILE_MENU_EXIT_MS: f32 = 84.;
 
 /// 是否启用自绘无框阴影：菜单必须有材质承托（DWM 原生层，或 26H2 进程内 frost），
 /// 且用户关闭了系统阴影。把"材质存在"与"有原生承载窗口"拆开，26H2 的 frost 菜单才会
@@ -1944,10 +1979,17 @@ impl Render for FileMenuPopup {
             return div().into_any_element();
         };
         let view = root.read(cx);
-        let Some(menu) = view.file_menu.as_ref().filter(|menu| menu.popup_id == self.popup_id) else {
+        let menu = view
+            .file_menu
+            .as_ref()
+            .filter(|menu| menu.popup_id == self.popup_id)
+            .or_else(|| view.closing_file_menu.as_ref().filter(|menu| menu.popup_id == self.popup_id));
+        let Some(menu) = menu else {
             window.remove_window();
             return div().into_any_element();
         };
+        let closing = menu.closing;
+        let rendered_menu = menu.clone();
         let mut layout = self.placement.layout(menu, Some(menu.opens_above));
         let source = PopupPlan::new(view.backdrop, view.settings());
         let dark = theme::is_dark();
@@ -1976,7 +2018,11 @@ impl Render for FileMenuPopup {
                 }
             }
         }
-        let pace = view.motion_pace();
+        let pace = if cx.reduce_motion() || !host_window::menu_animation_enabled() {
+            crate::motion::Pace::Off
+        } else {
+            view.motion_pace()
+        };
         // 两种底色先算好：`view` 借的是 `cx`，而下面 `position` / `root.update` 要可变借用。
         let plain_background = theme::popup_background(actual, view.settings());
         let frost_background = theme::frost_popup_background(actual, view.settings());
@@ -1990,7 +2036,12 @@ impl Render for FileMenuPopup {
                 window.on_next_frame(move |window, cx| {
                     let _ = popup.update(cx, |popup, cx| {
                         let Some(root) = popup.root.upgrade() else { return };
-                        let Some(menu) = root.read(cx).file_menu.as_ref().filter(|m| m.popup_id == popup.popup_id) else { return };
+                        let view = root.read(cx);
+                        let Some(menu) = view.file_menu.as_ref()
+                            .filter(|m| m.popup_id == popup.popup_id)
+                            .or_else(|| view.closing_file_menu.as_ref()
+                                .filter(|m| m.popup_id == popup.popup_id))
+                        else { return };
                         let layout = popup.placement.layout(menu, Some(menu.opens_above));
                         popup.position(&layout, window, cx);
                     });
@@ -2014,33 +2065,57 @@ impl Render for FileMenuPopup {
         } else {
             None
         };
-        let menu = root.update(cx, |root, cx| render(root, &layout, owner, actual, background, frost, glow_span, cx));
+        let menu = root.update(cx, |root, cx| render(
+            root, &rendered_menu, &layout, owner, actual, background, frost, glow_span, cx,
+        ));
         let mut container = div().size_full().relative();
         if let Some(frame) = &self.removed_frame {
             let padding = px(frame.shape.shadow_inset() as f32 / self.placement.scale);
             container = container.p(padding).child(Self::shadow_layer(frame.shape, dark));
         }
-        if let Some(focus) = &self.focus {
-            if !focus.is_focused(window) {
-                window.focus(focus, cx);
+        if closing.is_none() {
+            if let Some(focus) = &self.focus {
+                if !focus.is_focused(window) {
+                    window.focus(focus, cx);
+                }
+                container = container.track_focus(focus)
+                    .on_key_down(cx.listener(|popup, event: &gpui::KeyDownEvent, _, cx| {
+                        let key = event.keystroke.key.clone();
+                        popup.dispatch(cx, move |root, window, cx| root.menu_key(&key, window, cx));
+                        cx.stop_propagation();
+                    }));
             }
-            container = container.track_focus(focus)
-                .on_key_down(cx.listener(|popup, event: &gpui::KeyDownEvent, _, cx| {
-                    let key = event.keystroke.key.clone();
-                    popup.dispatch(cx, move |root, window, cx| root.menu_key(&key, window, cx));
-                    cx.stop_propagation();
-                }));
         }
-        let content = container.child(crate::motion::enter(
-            div().size_full().child(menu), "file-menu-reveal", pace, 106., 0.79,
+        let content = container.child(crate::motion::rise(
+            div().size_full().child(menu), "file-menu-reveal", pace, FILE_MENU_ENTER_MS,
         ));
-        if hidden != 0 {
+        let content = if hidden != 0 {
             let top = if hidden > 0 { clipped } else { px(0.) };
             let height = window.viewport_size().height - clipped;
             div().size_full().relative().child(content.absolute().top(top).h(height)).into_any_element()
         } else {
             content.into_any_element()
+        };
+        let Some(started) = closing else {
+            return content;
+        };
+        let duration = pace.duration(FILE_MENU_EXIT_MS);
+        let progress = if duration.is_zero() {
+            1.
+        } else {
+            (started.elapsed().as_secs_f32() / duration.as_secs_f32()).clamp(0., 1.)
+        };
+        if progress < 1. {
+            window.request_animation_frame();
         }
+        let eased = crate::motion::ease_in_out(progress);
+        div()
+            .size_full()
+            .relative()
+            .top(px(3. * eased))
+            .opacity(1. - eased)
+            .child(content)
+            .into_any_element()
     }
 }
 
@@ -2081,14 +2156,13 @@ fn separator() -> impl IntoElement {
 }
 
 fn render(
-    root: &RootView, layout: &MenuLayout, owner: AnyWindowHandle, material: Backdrop,
+    root: &RootView, menu: &FileMenu, layout: &MenuLayout, owner: AnyWindowHandle, material: Backdrop,
     background: gpui::Rgba, frost: Option<AnyElement>,
     glow_span: Option<(f32, f32)>,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
     let tooltip_settings = std::rc::Rc::new(root.settings_snapshot());
     let tip = |label: String| crate::file_panel::popup_toolbar_tip(label, material, tooltip_settings.clone());
-    let menu = root.file_menu.as_ref().unwrap();
     let popup_id = menu.popup_id;
     let (builtin, pinned) = menu.layout();
     let at_root = menu.at_root();
@@ -2530,6 +2604,19 @@ mod tests {
         assert!(uses_custom_shadow(true, false, false));
         assert!(!uses_custom_shadow(true, false, true));
         assert!(!uses_custom_shadow(false, false, false));
+    }
+
+    #[test]
+    fn workspace_material_menu_includes_glow_material() {
+        let labels: Vec<&'static str> = WorkspaceMenuPage::Material
+            .commands()
+            .iter()
+            .map(|command| command.2)
+            .collect();
+        assert_eq!(
+            labels,
+            ["返回", "跟随全局设置", "云母", "亚克力", "柔光（自绘）", "纯色"]
+        );
     }
 
     #[test]

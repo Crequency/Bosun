@@ -114,6 +114,8 @@ pub struct RootView {
     window_page_focus: gpui::FocusHandle,
     pub(crate) shell_focus: [gpui::FocusHandle; 3],
     pub(crate) file_menu: Option<file_panel::file_menu::FileMenu>,
+    /// 已经结束逻辑生命周期、仍在播放退场动画的菜单显示快照。
+    pub(crate) closing_file_menu: Option<file_panel::file_menu::FileMenu>,
     pub(crate) prepared_file_menu: Option<file_panel::file_menu::PreparedFileMenu>,
     /// 左侧栏的快捷导航（目录树 / 快速访问 / 此电脑三个视图 + 滚动与固定项）。
     pub(crate) left: crate::left_sidebar::LeftSidebar,
@@ -404,6 +406,7 @@ impl RootView {
             window_page_focus: cx.focus_handle(),
             shell_focus: std::array::from_fn(|_| cx.focus_handle()),
             file_menu: None,
+            closing_file_menu: None,
             prepared_file_menu: None,
             left,
             git_workspace: crate::git_workspace::Workspace::new(cx),
@@ -3343,6 +3346,7 @@ impl RootView {
                 "names": self.workspaces.entries.iter().map(|workspace| &workspace.name).collect::<Vec<_>>(),
             },
             "fileMenu": self.file_menu.as_ref().map(file_panel::file_menu::FileMenu::probe),
+            "fileMenuClosing": self.closing_file_menu.is_some(),
             "contentSearch": self.active_panel().everything.probe(),
             "searchSuggestions": self.active_panel().search_suggestions(),
             "previewStandbyReady": self.preview_spare.as_ref().is_some_and(WebViewHost::page_ready),
