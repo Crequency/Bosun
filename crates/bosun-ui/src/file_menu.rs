@@ -527,7 +527,7 @@ impl RootView {
     pub fn file_menu_material_window(&self, cx: &mut Context<Self>) -> Option<isize> {
         cx.update_window(self.file_menu_window_handle()?, |view, _, app| {
             let popup = view.downcast::<FileMenuPopup>().ok()?;
-            Some(popup.read(app).native_mica.as_ref()?.raw_window())
+            Some(popup.read(app).native_material.as_ref()?.raw_window())
         }).ok().flatten()
     }
 
@@ -535,7 +535,7 @@ impl RootView {
         cx.update_window(self.file_menu_window_handle()?, |view, _, app| {
             let popup = view.downcast::<FileMenuPopup>().ok()?;
             let popup = popup.read(app);
-            Some((popup.backdrop?.1.name(), popup.native_mica.as_ref().and_then(|layer| layer.state())))
+            Some((popup.backdrop?.1.name(), popup.native_material.as_ref().and_then(|layer| layer.state())))
         }).ok().flatten()
     }
 
@@ -632,7 +632,7 @@ impl RootView {
         }, move |window, cx| {
             let dark = theme::is_dark();
             let mut backdrop = None;
-            let mut native_mica = None;
+            let mut native_material = None;
             let mut removed_frame = None;
             let focus_transfer = host_window::hwnd_of(window).zip(owner_hwnd).and_then(|(popup, owner)| {
                 let bounds = initial.bounds;
@@ -642,11 +642,11 @@ impl RootView {
                     physical(bounds.size.width), physical(bounds.size.height),
                 );
                 let (actual, layer) = source.apply(window, popup, owner, dark);
-                native_mica = layer;
+                native_material = layer;
                 backdrop = Some((source, actual, dark));
                 let activate = source.focus && matches!(actual, Backdrop::Mica | Backdrop::Acrylic);
                 host_window::attach_popup(popup, owner, activate);
-                if native_mica.is_some() && !show_shadow {
+                if uses_custom_shadow(native_material.is_some(), actual.in_process(), show_shadow) {
                     removed_frame = host_window::PopupFrame::remove(popup, scale).ok();
                 }
                 activate.then_some((owner, popup))
@@ -699,7 +699,7 @@ impl RootView {
                     reveal: None,
                     focus_transfer,
                     focus: focus_transfer.map(|_| cx.focus_handle()),
-                    native_mica,
+                    native_material,
                     removed_frame,
                     backdrop,
                 }
@@ -1734,6 +1734,14 @@ fn anchor(pos: f32, extent: f32, limit: f32) -> f32 {
 }
 
 const FILE_MENU_CORNER_RADIUS: f32 = host_window::PopupShape::RADIUS_DIP;
+
+/// 是否启用自绘无框阴影：菜单必须有材质承托（DWM 原生层，或 26H2 进程内 frost），
+/// 且用户关闭了系统阴影。把"材质存在"与"有原生承载窗口"拆开，26H2 的 frost 菜单才会
+/// 同样拿到柔和阴影和展开裁切。
+fn uses_custom_shadow(has_native_material: bool, in_process: bool, show_shadow: bool) -> bool {
+    !show_shadow && (has_native_material || in_process)
+}
+
 const ROW_HEIGHT: f32 = 32.;
 const GROUP_GAP: f32 = 9.;
 const WORK_AREA_MARGIN: f32 = 12.;
@@ -1830,15 +1838,17 @@ impl MenuReveal {
 struct FileMenuPopup {
     root: WeakEntity<RootView>,
     owner: AnyWindowHandle,
+    // 主窗口 HWND：合成材质的承载窗口以它为所有者（菜单自己的 HWND 不能当所有者，
+    // 否则承载窗口会被强制排在菜单之上）。
+    owner_hwnd: Option<isize>,
     popup_id: u64,
     placement: MenuPlacement,
     height: Pixels,
     reveal: Option<MenuReveal>,
     focus_transfer: Option<(isize, isize)>,
     focus: Option<FocusHandle>,
-    native_mica: Option<bosun_win::mica::PopupMica>,
+    native_material: Option<bosun_win::mica::PopupMaterial>,
     removed_frame: Option<host_window::PopupFrame>,
-    owner_hwnd: Option<isize>,
     backdrop: Option<(PopupPlan, Backdrop, bool)>,
 }
 
@@ -1849,7 +1859,7 @@ impl FileMenuPopup {
         let physical = (f32::from(height) * self.placement.scale).round() as i32;
         let shape = self.removed_frame.as_ref().map(|f| f.shape);
         let hidden = self.reveal.as_ref().map_or(0, |r| r.hidden(Duration::ZERO));
-        if host_window::position_popup(hwnd, self.native_mica.as_ref(), shape, physical, layout.opens_above, hidden).is_ok() {
+        if host_window::position_popup(hwnd, self.native_material.as_ref(), shape, physical, layout.opens_above, hidden).is_ok() {
             self.height = height;
             window.bounds_changed(cx);
         }
@@ -1859,10 +1869,15 @@ impl FileMenuPopup {
         let Some(reveal) = &self.reveal else { return 0 };
         let hidden = reveal.hidden(reveal.start.elapsed());
         let height = (f32::from(self.height) * self.placement.scale).round() as i32;
-        if let (Some(frame), Some(mica), Some(hwnd)) = (
-            &self.removed_frame, &self.native_mica, host_window::hwnd_of(window),
-        ) {
-            if frame.shape.reveal(hwnd, mica, hidden, height) && hidden != 0 {
+        if let (Some(frame), Some(hwnd)) = (&self.removed_frame, host_window::hwnd_of(window)) {
+            let clipped = match &self.native_material {
+                Some(mica) => frame.shape.reveal(hwnd, mica, hidden, height),
+                None => {
+                    frame.shape.clip_hit(hwnd, hidden);
+                    true
+                }
+            };
+            if clipped && hidden != 0 {
                 window.request_animation_frame();
                 return hidden;
             }
@@ -1941,11 +1956,16 @@ impl Render for FileMenuPopup {
             if let Some((hwnd, owner)) = host_window::hwnd_of(window).zip(self.owner_hwnd) {
                 let (actual, layer) = source.apply(window, hwnd, owner, dark);
                 replaced = layer.is_some();
-                self.native_mica = layer;
+                self.native_material = layer;
                 self.backdrop = Some((source, actual, dark));
             }
         }
-        let frameless = self.native_mica.is_some() && !view.settings().bool_value(MICA_MENU_SHADOW);
+        let actual = self.backdrop.map_or(Backdrop::Solid, |(_, actual, _)| actual);
+        let frameless = uses_custom_shadow(
+            self.native_material.is_some(),
+            actual.in_process(),
+            view.settings().bool_value(MICA_MENU_SHADOW),
+        );
         let was_frameless = self.removed_frame.is_some();
         if frameless != was_frameless {
             if let Some(hwnd) = host_window::hwnd_of(window) {
@@ -1957,8 +1977,9 @@ impl Render for FileMenuPopup {
             }
         }
         let pace = view.motion_pace();
-        let actual = self.backdrop.map_or(Backdrop::Solid, |(_, actual, _)| actual);
-        let background = theme::popup_background(actual, view.settings());
+        // 两种底色先算好：`view` 借的是 `cx`，而下面 `position` / `root.update` 要可变借用。
+        let plain_background = theme::popup_background(actual, view.settings());
+        let frost_background = theme::frost_popup_background(actual, view.settings());
         if replaced || was_frameless != self.removed_frame.is_some() {
             self.reveal = None;
             self.position(&layout, window, cx);
@@ -1978,6 +1999,13 @@ impl Render for FileMenuPopup {
         }
         let hidden = self.reveal_clip(window);
         let clipped = px(hidden.unsigned_abs() as f32 / self.placement.scale);
+        // 26H2：材质是菜单卡自己画的模糊壁纸，底图按窗口所在显示器定位并随卡片
+        // 圆角裁切；展开动画移动的是卡片本身，底图在窗口坐标里保持不动。
+        let frost = actual
+            .in_process()
+            .then(|| crate::frost::layer(window, FILE_MENU_CORNER_RADIUS))
+            .flatten();
+        let background = if frost.is_some() { frost_background } else { plain_background };
         layout.scroll_height = (layout.scroll_height - f32::from(clipped)).max(0.);
         let owner = self.owner;
         let glow_span = if actual == Backdrop::Glow {
@@ -1986,7 +2014,7 @@ impl Render for FileMenuPopup {
         } else {
             None
         };
-        let menu = root.update(cx, |root, cx| render(root, &layout, owner, actual, background, glow_span, cx));
+        let menu = root.update(cx, |root, cx| render(root, &layout, owner, actual, background, frost, glow_span, cx));
         let mut container = div().size_full().relative();
         if let Some(frame) = &self.removed_frame {
             let padding = px(frame.shape.shadow_inset() as f32 / self.placement.scale);
@@ -2054,7 +2082,7 @@ fn separator() -> impl IntoElement {
 
 fn render(
     root: &RootView, layout: &MenuLayout, owner: AnyWindowHandle, material: Backdrop,
-    background: gpui::Rgba,
+    background: gpui::Rgba, frost: Option<AnyElement>,
     glow_span: Option<(f32, f32)>,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
@@ -2392,6 +2420,10 @@ fn render(
     let pinned_below = at_root && layout.opens_above;
     let (top_header, bottom_header) = if pinned_below { (None, header) } else { (header, None) };
 
+    // 26H2 的进程内材质：底图与 tint 都排在内容之前，二者各自按圆角裁切；
+    // `overflow_hidden` 只能按矩形裁，不能用来裁圆角壁纸。
+    // 非进程内路径交给 upstream 的 `material_slice`（处理 Glow / Mica / Acrylic / Solid）。
+    let frosted = frost.is_some();
     div()
         .id("file-menu")
         .size_full()
@@ -2402,7 +2434,20 @@ fn render(
             |menu| menu.p(px(7.)),
             |menu| menu.p(px(6.)).border_1().border_color(theme::settings_panel_border()),
         )
-        .material_slice(material, background, FILE_MENU_CORNER_RADIUS, root.settings(), glow_span)
+        .when_else(
+            frosted,
+            |menu| {
+                let tint = div()
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(0.))
+                    .size_full()
+                    .rounded(px(FILE_MENU_CORNER_RADIUS))
+                    .bg(background);
+                menu.children(frost).child(tint)
+            },
+            |menu| menu.material_slice(material, background, FILE_MENU_CORNER_RADIUS, root.settings(), glow_span),
+        )
         .flex()
         .flex_col()
         .font_family("Segoe UI")
@@ -2478,6 +2523,15 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn frost_menu_respects_shadow_setting_without_native_material() {
+        assert!(uses_custom_shadow(false, true, false));
+        assert!(!uses_custom_shadow(false, true, true));
+        assert!(uses_custom_shadow(true, false, false));
+        assert!(!uses_custom_shadow(true, false, true));
+        assert!(!uses_custom_shadow(false, false, false));
+    }
+
     #[test]
     fn menu_flips_at_edges() {
         assert_eq!(anchor(700., 292., 800.), 408.);

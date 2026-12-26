@@ -898,13 +898,35 @@ impl StatusPanelView {
 
     fn frame(&self, settings: &bosun_core::Settings, window: &Window, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let id = match self.kind { StatusPanel::Hash => "hash-panel", StatusPanel::Stash => "stash-panel" };
+        // 26H2 的进程内材质：面板自己铺模糊壁纸 + tint；其余路径交给 material_slice（Glow / Solid / DWM）。
+        // Hash 与 Stash 共用这个 frame，两条状态面板都要走同一条材质路径。
+        let frost = self.material.in_process().then(|| crate::frost::layer(window, 9.0)).flatten();
+        let background = if frost.is_some() {
+            theme::frost_popup_background(self.material, settings)
+        } else {
+            theme::popup_background(self.material, settings)
+        };
         div()
             .id(id)
             .size_full()
+            .relative()
             .rounded(px(9.))
-            .material_slice(self.material, theme::popup_background(self.material, settings), 9.,
-                settings, self.owner_hwnd.zip(bosun_win::host_window::hwnd_of(window))
-                    .and_then(|(owner,popup)|bosun_win::host_window::popup_horizontal_span(owner,popup)))
+            .when_else(
+                frost.is_some(),
+                |panel| {
+                    let tint = div()
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(0.))
+                        .size_full()
+                        .rounded(px(9.))
+                        .bg(background);
+                    panel.children(frost).child(tint)
+                },
+                |panel| panel.material_slice(self.material, background, 9., settings,
+                    self.owner_hwnd.zip(bosun_win::host_window::hwnd_of(window))
+                        .and_then(|(owner,popup)|bosun_win::host_window::popup_horizontal_span(owner,popup))),
+            )
             .when_some(self.focus.as_ref(), |panel, focus| {
                 panel.track_focus(focus)
                     .on_key_down(cx.listener(|panel, event: &gpui::KeyDownEvent, window, cx| {

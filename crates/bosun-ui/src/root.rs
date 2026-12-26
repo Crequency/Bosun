@@ -1117,7 +1117,7 @@ impl RootView {
                     if hwnd != 0 {
                         bosun_win::mica::set_dark(hwnd, dark);
                         crate::backdrop::Backdrop::Solid.apply_popup(window, hwnd);
-                        acrylic = material_enabled && bosun_win::mica::popup_materials_enabled()
+                        acrylic = material_enabled && bosun_win::mica::materials_enabled()
                             && bosun_win::mica::supports_transparent_content(hwnd)
                             && bosun_win::mica::enable_popup_blur(hwnd);
                     }
@@ -6485,10 +6485,25 @@ impl Render for RootView {
         self.left_reveal.update(self.shell.left.visible, pace, now, window);
         self.right_reveal.update(self.shell.right.visible, pace, now, window);
         self.bottom_reveal.update(self.shell.panel.visible, pace, now, window);
-        // 柔光由 GPUI 绘制。全窗页面也需要同一层纹理，且只让内容做入场动画。
+        // 26H2：材质由界面自己画（`frost`）；柔光由 GPUI 绘制；25H2 及以下走 DWM。
+        let frost_layer = if self.backdrop.in_process() { crate::frost::layer(window, 0.0) } else { None };
+        let frost_tint = frost_layer.is_some().then(|| {
+            div()
+                .absolute()
+                .left(px(0.0))
+                .top(px(0.0))
+                .size_full()
+                .bg(theme::frost_window_background(self.backdrop, &self.settings))
+        });
+        let base_bg = if frost_tint.is_some() {
+            gpui::rgba(0)
+        } else {
+            theme::window_background(self.backdrop, &self.settings)
+        };
         let surface = div().relative().size_full()
-            .window_material(self.backdrop, theme::window_background(self.backdrop, &self.settings),
-                &self.settings, &mut self.glow_inactive, window, cx);
+            .window_material(self.backdrop, base_bg, &self.settings, &mut self.glow_inactive, window, cx)
+            .children(frost_layer)
+            .children(frost_tint);
         if let Some(page) = self.window_page {
             // WebView 不属于 GPUI 元素树；全窗页面显示时也必须隐藏原生子窗口。
             self.sync_preview(window, total_width, content_height, cx);
