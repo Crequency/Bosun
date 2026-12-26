@@ -5,6 +5,7 @@
 - [比较工具（首版）](notes-compare.md)
 - [右键菜单管理](notes-context-menu-manager.md)
 - [原生压缩工具：格式、算法与限制](notes-archive.md)
+- [下载内核：多连接分段传输与恢复](notes-download.md)
 - [Bosun Windows self-update design and deployment (中文)](plan-self-update.md)
 - [Release notes for Bosun 1.2.3](releases/v1.2.3.md)
 - [Release notes for Bosun 1.2.2](releases/v1.2.2.md)

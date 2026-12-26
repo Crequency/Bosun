@@ -84,6 +84,13 @@ pub fn attach_popup(popup: isize, owner: isize, activate: bool) {
     }
 }
 
+pub fn put_popup_on_top(raw: isize) -> windows::core::Result<()> {
+    unsafe {
+        SetWindowPos(HWND(raw as *mut _), Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST),
+            0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER)
+    }
+}
+
 pub fn is_foreground(raw: isize) -> bool {
     raw != 0 && unsafe { GetForegroundWindow() == HWND(raw as *mut _) }
 }
@@ -348,6 +355,25 @@ impl PopupFrame {
                 flags,
             )
         }
+    }
+}
+
+/// Move popup content and its native backdrop in the same compositor update.
+pub fn translate_popup(raw: isize, material: Option<&crate::mica::PopupMica>, dy: i32) -> windows::core::Result<()> {
+    let hwnd = HWND(raw as *mut _);
+    let flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER | SWP_NOSIZE;
+    let mut outer = RECT::default();
+    unsafe {
+        GetWindowRect(hwnd, &mut outer)?;
+        let Some(material) = material else {
+            return SetWindowPos(hwnd, None, outer.left, outer.top + dy, 0, 0, flags);
+        };
+        let layer = HWND(material.raw_window() as *mut _);
+        let mut backdrop = RECT::default();
+        GetWindowRect(layer, &mut backdrop)?;
+        let batch = DeferWindowPos(BeginDeferWindowPos(2)?, hwnd, None, outer.left, outer.top + dy, 0, 0, flags)?;
+        let batch = DeferWindowPos(batch, layer, None, backdrop.left, backdrop.top + dy, 0, 0, flags)?;
+        EndDeferWindowPos(batch)
     }
 }
 

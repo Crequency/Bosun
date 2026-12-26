@@ -7,6 +7,8 @@
 > 只写实测结论与"为什么这么定"，不抄计划。
 > 所有数字都来自本机（Windows 11 10.0.26200，x64，32 核）实际跑出来的结果。
 
+> **后续更新（2026-12-24）**：`crates/bosun-watchdog` 落地。release 产物现在成对：`bosun.exe` + `bosun-watchdog.exe`；`scripts/package.ps1`、`scripts/verify-release.ps1`、`packaging/bosun.iss` 与 CI 都同步校验/携带看门狗。下文 §1 的产物表是 M6a 当时的历史数字（不含看门狗），以 [notes-crash-watchdog.md](notes-crash-watchdog.md) 为准。
+
 ## 1. 本轮产物
 
 | 产物 | 体积 | 说明 |

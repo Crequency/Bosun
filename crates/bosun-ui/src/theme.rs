@@ -437,6 +437,14 @@ pub(crate) trait MaterialSurface: gpui::Styled + gpui::ParentElement + Sized {
             let _ = window.paint_image(bounds, viewport, px(radius).into(), texture, 0, false);
         }).absolute().inset_0())
     }
+    fn tooltip_surface(self, radius: f32) -> Self {
+        if CONTROLS.get().0 == Backdrop::Glow {
+            self.floating_surface(radius)
+        } else {
+            self.bg(palette_card().alpha(1.))
+        }
+    }
+
     // 只对独立工作窗口跟踪激活状态。右键菜单、哈希浮窗本身可以不激活，
     // 不能把它们的 WS_EX_NOACTIVATE 当成用户已经切走。
     fn window_material(

@@ -160,6 +160,11 @@ pub enum ClickPhase {
 
 /// 需要主线程执行的命令。
 pub enum UiCommand {
+    BrowserDownload {
+        request: bosun_app::native_download::Request,
+        deadline: std::time::Instant,
+        reply: std::sync::mpsc::SyncSender<bosun_app::native_download::Reply>,
+    },
     State {
         respond: Responder,
     },
@@ -177,6 +182,7 @@ pub enum UiCommand {
         menu_material: bool,
         env_confirm: bool,
         hash_panel: bool,
+        stash_panel: bool,
         respond: Responder,
     },
     Navigate {
@@ -429,6 +435,8 @@ pub enum UiCommand {
     /// P1：设置悬停行。
     Hover {
         row: Option<usize>,
+        stash_position: Option<[f32; 2]>,
+        window_position: Option<[f32; 2]>,
         respond: Responder,
     },
     /// 分隔条强制悬停（只改一个静态开关，真正的重绘在这里触发）。
@@ -451,6 +459,7 @@ pub enum UiCommand {
     ClickProbe {
         window_relative: bool,
         settings_window: bool,
+        stash_panel: bool,
         phase: ClickPhase,
         right: bool,
         middle: bool,
@@ -462,6 +471,11 @@ pub enum UiCommand {
         double: bool,
         ctrl: bool,
         shift: bool,
+        respond: Responder,
+    },
+    DownloadClipboard {
+        action: String,
+        text: Option<String>,
         respond: Responder,
     },
     /// M5a：设置窗口与设置（open/close/page/set/get/defaults）。
@@ -544,6 +558,8 @@ pub enum Request {
         env_confirm: bool,
         #[serde(default, rename = "hashPanel")]
         hash_panel: bool,
+        #[serde(default, rename = "stashPanel")]
+        stash_panel: bool,
     },
     Navigate {
         target: String,
@@ -870,6 +886,10 @@ pub enum Request {
     Hover {
         #[serde(default)]
         row: Option<usize>,
+        #[serde(default, rename = "stashPosition")]
+        stash_position: Option<[f32; 2]>,
+        #[serde(default, rename = "windowPosition")]
+        window_position: Option<[f32; 2]>,
     },
     /// P1：弹一条 footer toast。kind = success | error（省略按 success）。
     Toast {
@@ -922,6 +942,8 @@ pub enum Request {
         window_relative: bool,
         #[serde(default, rename = "settingsWindow")]
         settings_window: bool,
+        #[serde(default, rename = "stashPanel")]
+        stash_panel: bool,
         #[serde(default)]
         phase: ClickPhase,
         #[serde(default)]
@@ -940,6 +962,11 @@ pub enum Request {
         ctrl: bool,
         #[serde(default)]
         shift: bool,
+    },
+    #[serde(rename = "downloadClipboard")]
+    DownloadClipboard {
+        action: String,
+        text: Option<String>,
     },
     /// M5a：设置。
     ///
@@ -1128,7 +1155,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 commands,
             )
         }
-        Request::Shot { path, alpha, settings_window, dropdown, file_menu, menu_material, env_confirm, hash_panel } => {
+        Request::Shot { path, alpha, settings_window, dropdown, file_menu, menu_material, env_confirm, hash_panel, stash_panel } => {
             let path = PathBuf::from(path);
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -1143,6 +1170,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                     menu_material,
                     env_confirm,
                     hash_panel,
+                    stash_panel,
                     respond,
                 },
                 commands,
@@ -1771,8 +1799,8 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 commands,
             )
         }
-        Request::Hover { row } => dispatch(
-            |respond| UiCommand::Hover { row, respond },
+        Request::Hover { row, stash_position, window_position } => dispatch(
+            |respond| UiCommand::Hover { row, stash_position, window_position, respond },
             commands,
         ),
         Request::Toast { text, kind } => {
@@ -1790,6 +1818,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
         Request::ClickProbe {
             window_relative,
             settings_window,
+            stash_panel,
             phase,
             right,
             middle,
@@ -1805,6 +1834,7 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
             |respond| UiCommand::ClickProbe {
                 window_relative,
                 settings_window,
+                stash_panel,
                 phase,
                 right,
             middle,
@@ -1842,6 +1872,10 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 commands,
             )
         }
+        Request::DownloadClipboard { action, text } => dispatch(
+            |respond| UiCommand::DownloadClipboard { action, text, respond },
+            commands,
+        ),
         Request::Settings {
             action,
             page,
@@ -2044,6 +2078,55 @@ pub async fn pump(
 
     while let Some(command) = commands.next().await {
         match command {
+            UiCommand::BrowserDownload { request, deadline, reply } => {
+                use bosun_app::native_download::{Reply, Request, Status};
+                use bosun_ui::{BrowserOffer, TicketState};
+                let response = if std::time::Instant::now() >= deadline {
+                    Reply::new(Status::Unavailable)
+                } else {
+                    match request {
+                        Request::OfferLink { url, offer_id, .. } => {
+                            match run_root(cx, window, |root, window, cx| {
+                                root.offer_browser_download(&url, offer_id.as_deref(), window, cx)
+                            }) {
+                                Ok(BrowserOffer::Offered { ticket }) => Reply::offered(ticket),
+                                Ok(BrowserOffer::Accepted) => Reply::new(Status::Accepted),
+                                Ok(BrowserOffer::Declined) => Reply::new(Status::Declined),
+                                Ok(BrowserOffer::Expired) => Reply::new(Status::Expired),
+                                Ok(BrowserOffer::AlreadyQueued) => Reply::new(Status::AlreadyQueued),
+                                Ok(BrowserOffer::Busy) => Reply::new(Status::Busy),
+                                Ok(BrowserOffer::Disabled) => Reply::new(Status::Disabled),
+                                Ok(BrowserOffer::Invalid) => Reply::new(Status::Invalid),
+                                Ok(BrowserOffer::Unavailable) | Err(_) => Reply::new(Status::Unavailable),
+                            }
+                        }
+                        Request::PollDownload { ticket, .. } => {
+                            match run_root(cx, window, |root, _, cx| {
+                                root.poll_browser_download(&ticket, cx)
+                            }) {
+                                Ok(TicketState::Pending) => Reply::new(Status::Pending),
+                                Ok(TicketState::Accepted) => Reply::new(Status::Accepted),
+                                Ok(TicketState::Declined) => Reply::new(Status::Declined),
+                                Ok(TicketState::Expired) => Reply::new(Status::Expired),
+                                Ok(TicketState::Unknown) | Err(_) => Reply::new(Status::Unknown),
+                            }
+                        }
+                        Request::WithdrawDownload { ticket, .. } => {
+                            match run_root(cx, window, |root, _, cx| {
+                                root.withdraw_browser_download(&ticket, cx)
+                            }) {
+                                Ok(TicketState::Accepted) => Reply::new(Status::Accepted),
+                                Ok(TicketState::Pending) | Ok(TicketState::Declined) => {
+                                    Reply::new(Status::Declined)
+                                }
+                                Ok(TicketState::Expired) => Reply::new(Status::Expired),
+                                Ok(TicketState::Unknown) | Err(_) => Reply::new(Status::Unknown),
+                            }
+                        }
+                    }
+                };
+                let _ = reply.send(response);
+            }
             UiCommand::State { respond } => {
                 refresh_metrics(cx, window, &runtime);
                 if let Ok(metrics) = run_root(cx, window, |root, _window, _cx| root.panel_metrics()) {
@@ -2066,6 +2149,7 @@ pub async fn pump(
                 // P3 的侧栏/窗口观感快照：state.sidebar / widthReady / captionHover 走这里。
                 if let Ok(shell) = run_root(cx, window, |root, window, cx| {
                     let mut shell = root.shell_state();
+                    shell["downloads"] = root.download_state(cx);
                     shell["batchRename"] = root.batch_rename_probe(window, cx);
                     shell["envVars"] = root.env_vars_probe(cx);
                 shell["envConfirm"] = root.env_confirm_probe();
@@ -2110,12 +2194,16 @@ pub async fn pump(
                 menu_material,
                 env_confirm,
                 hash_panel,
+                stash_panel,
                 respond,
             } => {
-                if hash_panel {
-                    let reply = match run_root(cx, window, |root, _, cx| root.hash_panel_hwnd(cx)) {
+                if hash_panel || stash_panel {
+                    let panel = run_root(cx, window, |root, _, cx| {
+                        if stash_panel { root.stash_panel_hwnd(cx) } else { root.hash_panel_hwnd(cx) }
+                    });
+                    let reply = match panel {
                         Ok(Some(hwnd)) => capture_result(bosun_win::capture::capture_window_png(hwnd, &path, alpha), &path),
-                        _ => error_json("哈希面板未打开"),
+                        _ => error_json(if stash_panel { "暂存栏浮窗未打开" } else { "哈希面板未打开" }),
                     };
                     let _ = respond.send(reply);
                     continue;
@@ -2735,7 +2823,25 @@ pub async fn pump(
                         .to_string(),
                 );
             }
-            UiCommand::Hover { row, respond } => {
+            UiCommand::Hover { row, stash_position, window_position, respond } => {
+                if let Some([x, y]) = stash_position.or(window_position) {
+                    let target = if stash_position.is_some() {
+                        run_root(cx, window, |root, _, _| root.stash_panel_handle())
+                    } else {
+                        Ok(Some(window))
+                    };
+                    let reply = match target {
+                        Ok(Some(target)) => cx.update_window(target, |_, window, app| {
+                            window.dispatch_event(gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent {
+                                position: gpui::point(px(x), px(y)), ..Default::default()
+                            }), app);
+                            result_json(json!({ "dispatched": true }))
+                        }).unwrap_or_else(|error| error_json(error.to_string())),
+                        _ => error_json("暂存栏浮窗未打开"),
+                    };
+                    let _ = respond.send(reply);
+                    continue;
+                }
                 let reply = match run_root(cx, window, |root, _window, cx| root.probe_hover(row, cx)) {
                     Ok(Ok(value)) => result_json(value),
                     Ok(Err(err)) | Err(err) => error_json(err),
@@ -2767,6 +2873,7 @@ pub async fn pump(
             UiCommand::ClickProbe {
                 window_relative,
                 settings_window,
+                stash_panel,
                 phase,
                 right,
             middle,
@@ -2781,7 +2888,7 @@ pub async fn pump(
                 respond,
             } => {
                 if let (Some(feedback), Some(file_drop), false) =
-                    (native_file_drop.as_ref(), file_drop.as_ref(), settings_window)
+                    (native_file_drop.as_ref(), file_drop.as_ref(), settings_window || stash_panel)
                 {
                     use drag_drop::{DropModifiers, DropSources};
                     let started = std::time::Instant::now();
@@ -2816,8 +2923,14 @@ pub async fn pump(
                     })));
                     continue;
                 }
-                if window_relative || settings_window || file_drop.is_some() || phase != ClickPhase::Click {
-                    let target = match probe_window(cx, window, settings_window) {
+                if window_relative || settings_window || stash_panel || file_drop.is_some() || phase != ClickPhase::Click {
+                    let target = if stash_panel {
+                        run_root(cx, window, |root, _, _| root.stash_panel_handle())
+                            .and_then(|handle| handle.ok_or_else(|| "暂存栏浮窗未打开".to_string()))
+                    } else {
+                        probe_window(cx, window, settings_window)
+                    };
+                    let target = match target {
                         Ok(target) => target,
                         Err(err) => {
                             let _ = respond.send(error_json(err));
@@ -2883,6 +2996,15 @@ pub async fn pump(
                 }) {
                     Ok(Ok(value)) => result_json(value),
                     Ok(Err(err)) | Err(err) => error_json(err),
+                };
+                let _ = respond.send(reply);
+            }
+            UiCommand::DownloadClipboard { action, text, respond } => {
+                let reply = match run_root(cx, window, |root, window, cx| {
+                    root.probe_download_clipboard(&action, text.as_deref(), window, cx)
+                }) {
+                    Ok(Ok(value)) => result_json(value),
+                    Ok(Err(error)) | Err(error) => error_json(error),
                 };
                 let _ = respond.send(reply);
             }

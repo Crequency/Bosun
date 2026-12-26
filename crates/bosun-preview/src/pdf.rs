@@ -126,11 +126,11 @@ fn open(path: &str) -> Result<PdfDocument, String> {
     let native = winrt_path(path);
     let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(native.as_str()))
         .map_err(|err| format!("pdf: GetFileFromPathAsync: {}", err.message()))?
-        .get()
+        .join()
         .map_err(|err| format!("pdf: 打开文件失败: {}", err.message()))?;
     PdfDocument::LoadFromFileAsync(&file)
         .map_err(|err| format!("pdf: LoadFromFileAsync: {}", err.message()))?
-        .get()
+        .join()
         .map_err(|err| format!("pdf: 解析 PDF 失败: {}", err.message()))
 }
 
@@ -173,7 +173,7 @@ fn render(path: &str, page_index: u32, dest_width: u32) -> Result<PdfThumb, Stri
         .map_err(|err| format!("pdf: InMemoryRandomAccessStream: {}", err.message()))?;
     page.RenderWithOptionsToStreamAsync(&stream, &options)
         .map_err(|err| format!("pdf: RenderWithOptionsToStreamAsync: {}", err.message()))?
-        .get()
+        .join()
         .map_err(|err| format!("pdf: 渲染失败: {}", err.message()))?;
 
     let length = stream
@@ -193,7 +193,7 @@ fn render(path: &str, page_index: u32, dest_width: u32) -> Result<PdfThumb, Stri
     reader
         .LoadAsync(length as u32)
         .map_err(|err| format!("pdf: DataReader.LoadAsync: {}", err.message()))?
-        .get()
+        .join()
         .map_err(|err| format!("pdf: 读取渲染结果失败: {}", err.message()))?;
     let mut png = vec![0u8; length as usize];
     reader

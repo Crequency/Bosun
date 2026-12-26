@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bosun_core::file_hash::{self, HashAlgorithm};
 use bosun_core::settings::{HASH_AUTO_LIMIT, HASH_CONCURRENCY};
@@ -21,7 +21,7 @@ use gpui::{
 };
 
 use crate::backdrop::Backdrop;
-use crate::file_panel::toolbar_tip;
+use crate::file_panel::{popup_toolbar_tip, toolbar_tip};
 use crate::icon_font::icon;
 use crate::root::RootView;
 use crate::status_bar::ToastKind;
@@ -72,6 +72,7 @@ pub(crate) struct HashController {
     results: [Option<Result<String, String>>; HASH_TOTAL],
     completed: usize,
     pub(crate) panel_open: bool,
+    panel_ticket: u64,
     shift: bool,
     panel_window: Option<AnyWindowHandle>,
     focus_transfer: Option<(isize, isize)>,
@@ -93,6 +94,7 @@ impl Default for HashController {
             results: std::array::from_fn(|_| None),
             completed: 0,
             panel_open: false,
+            panel_ticket: 0,
             shift: false,
             panel_window: None,
             focus_transfer: None,
@@ -416,6 +418,7 @@ impl RootView {
         if matches!(self.hash.phase, HashPhase::Deferred | HashPhase::Idle) {
             self.hash.start(cx);
         }
+        self.close_stash_panel(cx);
         self.open_hash_panel(window, cx);
     }
 
@@ -426,34 +429,57 @@ impl RootView {
             }
             return;
         }
-        let Some(anchor) = self.hash.anchor.get() else {
-            return;
-        };
+        if self.hash.panel_open { return; }
+        if let Some(anchor) = self.hash.anchor.get() {
+            self.open_status_panel(StatusPanel::Hash, anchor, [500., 560.], window, cx);
+        }
+    }
+
+    pub(crate) fn open_status_panel(
+        &mut self,
+        kind: StatusPanel,
+        anchor: Bounds<Pixels>,
+        [panel_w, panel_h]: [f32; 2],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(owner_hwnd) = bosun_win::host_window::hwnd_of(window) else {
             return;
         };
-        const PANEL_W: f32 = 500.;
-        const PANEL_H: f32 = 560.;
+        let ticket = match kind {
+            StatusPanel::Hash => {
+                self.hash.panel_open = true;
+                self.hash.panel_ticket = self.hash.panel_ticket.wrapping_add(1);
+                self.hash.panel_ticket
+            }
+            StatusPanel::Stash => self.stash.popup_ticket,
+        };
         let bounds = window.bounds();
         let work = window.display(cx).map(|display| display.visible_bounds());
         let display_id = window.display(cx).map(|display| display.id());
         let anchor_x = f32::from(bounds.origin.x + anchor.origin.x + anchor.size.width / 2.0);
         let anchor_top = f32::from(bounds.origin.y + anchor.origin.y);
-        let mut x = anchor_x - PANEL_W / 2.0;
-        let mut y = anchor_top - PANEL_H - 6.0;
+        let mut x = anchor_x - panel_w / 2.0;
+        let mut y = anchor_top - panel_h - 6.0;
         if let Some(work) = work {
             let left = f32::from(work.left()) + 6.0;
-            let right = f32::from(work.right()) - PANEL_W - 6.0;
+            let right = f32::from(work.right()) - panel_w - 6.0;
             x = if right >= left { x.clamp(left, right) } else { left };
             let top = f32::from(work.top()) + 6.0;
             if y < top {
                 y = anchor_top + f32::from(anchor.size.height) + 6.0;
             }
-            let bottom = f32::from(work.bottom()) - PANEL_H - 6.0;
+            let bottom = f32::from(work.bottom()) - panel_h - 6.0;
             if bottom >= top {
                 y = y.clamp(top, bottom);
             }
         }
+        let pace = if cx.reduce_motion() || !bosun_win::host_window::menu_animation_enabled() {
+            crate::motion::Pace::Off
+        } else {
+            self.motion_pace()
+        };
+        let direction = if y < anchor_top { 1. } else { -1. };
         let plan = crate::backdrop::PopupPlan::new(self.backdrop, self.settings());
         let popup_x = x;
         let popup_y = y;
@@ -462,7 +488,7 @@ impl RootView {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
                     origin: point(px(x), px(y)),
-                    size: gpui::size(px(PANEL_W), px(PANEL_H)),
+                    size: gpui::size(px(panel_w), px(panel_h)),
                 })),
                 display_id,
                 titlebar: None,
@@ -475,11 +501,19 @@ impl RootView {
             },
             move |window, cx| {
                 window.set_background_appearance(WindowBackgroundAppearance::Opaque);
-                cx.new(|cx| HashPanelView::new(root, window, cx))
+                cx.new(|cx| StatusPanelView::new(kind, root, window, cx))
             },
         );
         cx.spawn(async move |this, cx| match task.await {
             Ok(handle) => {
+                let still_open = this.update(cx, |root, _| match kind {
+                    StatusPanel::Hash => root.hash.panel_open && root.hash.panel_ticket == ticket && root.hash.target.is_some(),
+                    StatusPanel::Stash => root.stash.popup_open && root.stash.popup_ticket == ticket,
+                }).unwrap_or(false);
+                if !still_open {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    return;
+                }
                 let dark = theme::is_dark();
                 let (material, focus_transfer) = handle
                     .update(cx, |view, window, cx| {
@@ -492,8 +526,8 @@ impl RootView {
                                 hwnd,
                                 physical(popup_x),
                                 physical(popup_y),
-                                physical(PANEL_W),
-                                physical(PANEL_H),
+                                physical(panel_w),
+                                physical(panel_h),
                             )
                             .is_ok();
                             let (actual, layer) = if prepared {
@@ -524,25 +558,36 @@ impl RootView {
                                 let _ = bosun_win::host_window::PopupFrame::remove(hwnd, scale);
                             }
                             // 去框会改变客户区尺寸，重新按目标内容区落一次，避免面板被撑大。
+                            view.travel = physical(18. * direction);
+                            view.offset = if pace == crate::motion::Pace::Off { 0 } else { view.travel };
                             let _ = bosun_win::host_window::prepare_popup(
                                 hwnd,
                                 physical(popup_x),
-                                physical(popup_y),
-                                physical(PANEL_W),
-                                physical(PANEL_H),
+                                physical(popup_y) + view.offset,
+                                physical(panel_w),
+                                physical(panel_h),
                             );
                             // 右键菜单是在窗口句柄创建、外框处理之后再 position_popup；
                             // 提前 position 会留下材质层和内容层对不齐的尺寸。
                             view.position(window, cx);
+                            view.slide(0, pace.duration(175.), window, cx);
                         }
                         (view.material.name(), focus_transfer)
                     })
                     .unwrap_or(("solid", None));
                 let _ = this.update(cx, |root, cx| {
-                    root.hash.panel_window = Some(handle.into());
-                    root.hash.focus_transfer = focus_transfer;
-                    root.hash.panel_material = Some(material);
-                    root.hash.panel_open = true;
+                    match kind {
+                        StatusPanel::Hash => {
+                            root.hash.panel_window = Some(handle.into());
+                            root.hash.focus_transfer = focus_transfer;
+                            root.hash.panel_material = Some(material);
+                            root.hash.panel_open = true;
+                        }
+                        StatusPanel::Stash => {
+                            root.stash.panel_window = Some(handle.into());
+                            root.stash.focus_transfer = focus_transfer;
+                        }
+                    }
                     if let Some((owner, popup)) = focus_transfer {
                         bosun_win::host_window::transfer_focus(owner, popup);
                     }
@@ -551,7 +596,11 @@ impl RootView {
             }
             Err(error) => {
                 let _ = this.update(cx, |root, cx| {
-                    root.hash.panel_open = false;
+                    match kind {
+                        StatusPanel::Hash if root.hash.panel_ticket == ticket => root.hash.panel_open = false,
+                        StatusPanel::Stash if root.stash.popup_ticket == ticket => root.stash.popup_open = false,
+                        _ => return,
+                    }
                     root.show_toast(error.to_string(), ToastKind::Error, cx);
                 });
             }
@@ -576,15 +625,30 @@ impl RootView {
             bosun_win::host_window::transfer_focus(popup, owner);
         }
         if let Some(handle) = self.hash.panel_window.take() {
-            let _ = handle.update(cx, |_, window, _| {
-                window.remove_window();
-                window.refresh();
-            });
+            self.retire_status_panel(handle, true, cx);
         }
         self.hash.panel_open = false;
         self.hash.panel_material = None;
         self.hash.shift = false;
         cx.notify();
+    }
+
+    pub(crate) fn retire_status_panel(&self, handle: AnyWindowHandle, animate: bool, cx: &mut Context<Self>) {
+        let duration = if animate && !cx.reduce_motion() && bosun_win::host_window::menu_animation_enabled() {
+            self.motion_pace().duration(135.)
+        } else {
+            Duration::ZERO
+        };
+        cx.defer(move |app| {
+            let Some(handle) = handle.downcast::<StatusPanelView>() else { return; };
+            let _ = handle.update(app, |view, window, cx| {
+                view.closing = true;
+                if let Some(hwnd) = bosun_win::host_window::hwnd_of(window) {
+                    bosun_win::host_window::set_enabled(hwnd, false);
+                }
+                view.slide(view.travel, duration, window, cx);
+            });
+        });
     }
 
     pub(crate) fn copy_hash(&mut self, algorithm: HashAlgorithm, cx: &mut Context<Self>) {
@@ -707,17 +771,40 @@ impl RootView {
 
 }
 
-pub(crate) struct HashPanelView {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StatusPanel {
+    Hash,
+    Stash,
+}
+
+struct HashPanelSnapshot {
+    target: HashTarget,
+    phase: HashPhase,
+    completed: usize,
+    concurrency: usize,
+    shift: bool,
+    results: Vec<(HashAlgorithm, Option<Result<String, String>>)>,
+}
+
+pub(crate) struct StatusPanelView {
+    kind: StatusPanel,
     owner_hwnd: Option<isize>,
     root: WeakEntity<RootView>,
     native_mica: Option<bosun_win::mica::PopupMica>,
     material: Backdrop,
     focus: Option<gpui::FocusHandle>,
     _observation: Option<Subscription>,
+    pub(crate) stash_icons: crate::stash::StashIcons,
+    hash_snapshot: Option<HashPanelSnapshot>,
+    closing: bool,
+    offset: i32,
+    travel: i32,
+    animation: Option<Task<()>>,
 }
 
-impl HashPanelView {
-    pub(crate) fn new(
+impl StatusPanelView {
+    fn new(
+        kind: StatusPanel,
         root: WeakEntity<RootView>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -726,23 +813,65 @@ impl HashPanelView {
             .upgrade()
             .map(|entity| cx.observe_in(&entity, window, |_, _, _, cx| cx.notify()));
         Self {
+            kind,
             root,
             native_mica: None,
             owner_hwnd: None,
             material: Backdrop::Solid,
             focus: None,
             _observation: observation,
+            stash_icons: crate::stash::StashIcons::default(),
+            hash_snapshot: None,
+            closing: false,
+            offset: 0,
+            travel: 0,
+            animation: None,
         }
+    }
+
+    fn slide(&mut self, to: i32, duration: Duration, window: &mut Window, cx: &mut Context<Self>) {
+        self.animation = None;
+        let from = self.offset;
+        if duration.is_zero() || from == to {
+            if self.closing {
+                window.remove_window();
+            }
+            return;
+        }
+        let started = Instant::now();
+        self.animation = Some(cx.spawn_in(window, async move |popup, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(12)).await;
+                let progress = (started.elapsed().as_secs_f32() / duration.as_secs_f32()).min(1.);
+                let finished = popup.update_in(cx, |view, window, _| {
+                    let eased = if view.closing { progress * progress } else { crate::motion::ease_out(progress) };
+                    let offset = from + ((to - from) as f32 * eased).round() as i32;
+                    if let Some(hwnd) = bosun_win::host_window::hwnd_of(window) {
+                        if offset != view.offset &&
+                            bosun_win::host_window::translate_popup(hwnd, view.native_mica.as_ref(), offset - view.offset).is_ok()
+                        {
+                            view.offset = offset;
+                        }
+                    }
+                    if progress >= 1. && view.closing {
+                        window.remove_window();
+                    }
+                    progress >= 1.
+                }).unwrap_or(true);
+                if finished { break; }
+            }
+        }));
     }
 
     fn dismiss(&self, window: &Window, cx: &mut Context<Self>) {
         let root = self.root.clone();
         let handle = window.window_handle();
+        let kind = self.kind;
         cx.defer(move |app| {
-            let _ = root.update(app, |root, cx| {
-                if root.hash.panel_window == Some(handle) {
-                    root.close_hash_panel(cx);
-                }
+            let _ = root.update(app, |root, cx| match kind {
+                StatusPanel::Hash if root.hash.panel_window == Some(handle) => root.close_hash_panel(cx),
+                StatusPanel::Stash if root.stash.panel_window == Some(handle) => root.close_stash_panel(cx),
+                _ => {}
             });
         });
     }
@@ -767,6 +896,51 @@ impl HashPanelView {
         }
     }
 
+    fn frame(&self, settings: &bosun_core::Settings, window: &Window, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let id = match self.kind { StatusPanel::Hash => "hash-panel", StatusPanel::Stash => "stash-panel" };
+        // 26H2 的进程内材质：面板自己铺模糊壁纸 + tint；其余路径交给 material_slice（Glow / Solid / DWM）。
+        // Hash 与 Stash 共用这个 frame，两条状态面板都要走同一条材质路径。
+        let frost = self.material.in_process().then(|| crate::frost::layer(window, 9.0)).flatten();
+        let background = if frost.is_some() {
+            theme::frost_popup_background(self.material, settings)
+        } else {
+            theme::popup_background(self.material, settings)
+        };
+        div()
+            .id(id)
+            .size_full()
+            .relative()
+            .rounded(px(9.))
+            .when_else(
+                frost.is_some(),
+                |panel| {
+                    let tint = div()
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(0.))
+                        .size_full()
+                        .rounded(px(9.))
+                        .bg(background);
+                    panel.children(frost).child(tint)
+                },
+                |panel| panel.material_slice(self.material, background, 9., settings,
+                    self.owner_hwnd.zip(bosun_win::host_window::hwnd_of(window))
+                        .and_then(|(owner,popup)|bosun_win::host_window::popup_horizontal_span(owner,popup))),
+            )
+            .when_some(self.focus.as_ref(), |panel, focus| {
+                panel.track_focus(focus)
+                    .on_key_down(cx.listener(|panel, event: &gpui::KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" {
+                            panel.dismiss(window, cx);
+                        }
+                    }))
+            })
+            .p(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+    }
+
     fn copy(&mut self, algorithm: HashAlgorithm, cx: &mut Context<Self>) {
         if let Some(root) = self.root.upgrade() {
             let _ = root.update(cx, |root, cx| root.copy_hash(algorithm, cx));
@@ -774,34 +948,42 @@ impl HashPanelView {
     }
 }
 
-impl Render for HashPanelView {
+impl Render for StatusPanelView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(root) = self.root.upgrade() else {
             window.remove_window();
             return div().into_any_element();
         };
+        if self.kind == StatusPanel::Stash {
+            let settings = Rc::new(root.read(cx).settings_snapshot());
+            let frame = self.frame(&settings, window, cx);
+            return crate::stash::render_popup(frame, root, self.owner_hwnd, self.material, settings, cx);
+        }
         let view = root.read(cx);
-        let Some(target) = view.hash.target.as_ref() else {
-            window.remove_window();
+        if !self.closing && view.hash.panel_window == Some(window.window_handle()) {
+            if let Some(target) = view.hash.target.clone() {
+                self.hash_snapshot = Some(HashPanelSnapshot {
+                    target,
+                    phase: view.hash.phase,
+                    completed: view.hash.completed,
+                    concurrency: view.hash.concurrency,
+                    shift: view.hash.shift,
+                    results: HashAlgorithm::ALL.iter()
+                        .map(|algorithm| (*algorithm, view.hash.result(*algorithm).cloned())).collect(),
+                });
+            }
+        }
+        let Some(snapshot) = self.hash_snapshot.as_ref() else {
             return div().into_any_element();
         };
-        let path = target.path.display().to_string();
-        let size = target.size;
-        let phase = view.hash.phase;
-        let completed = view.hash.completed;
-        let concurrency = view.hash.concurrency;
-        let shift = view.hash.shift;
-        let results = HashAlgorithm::ALL
-            .iter()
-            .map(|algorithm| (*algorithm, view.hash.result(*algorithm).cloned()))
-            .collect::<Vec<_>>();
-        // 26H2 的进程内材质：面板自己铺模糊壁纸 + tint；其余路径交给 material_slice（Glow / Solid / DWM）。
-        let frost = self.material.in_process().then(|| crate::frost::layer(window, 9.0)).flatten();
-        let background = if frost.is_some() {
-            theme::frost_popup_background(self.material, view.settings())
-        } else {
-            theme::popup_background(self.material, view.settings())
-        };
+        let path = snapshot.target.path.display().to_string();
+        let size = snapshot.target.size;
+        let phase = snapshot.phase;
+        let completed = snapshot.completed;
+        let concurrency = snapshot.concurrency;
+        let shift = snapshot.shift;
+        let results = snapshot.results.clone();
+        let settings = Rc::new(root.read(cx).settings_snapshot());
         let mut rows = Vec::with_capacity(HASH_TOTAL);
         for (algorithm, result) in results {
             let value = match &result {
@@ -844,7 +1026,7 @@ impl Render for HashPanelView {
                     .rounded(px(4.))
                     .cursor_pointer()
                     .hover(|style| style.bg(theme::row_hover_background()))
-                    .tooltip(toolbar_tip("复制哈希值"))
+                    .tooltip(popup_toolbar_tip("复制哈希值", self.material, settings.clone()))
                     .child(icon("copy", 13., theme::text_secondary()))
                     .on_click(cx.listener(move |view, _, _, cx| view.copy(algorithm, cx)))
             });
@@ -872,7 +1054,7 @@ impl Render for HashPanelView {
                             .font_family("Consolas")
                             .text_size(px(11.))
                             .text_color(value_color)
-                            .tooltip(toolbar_tip(value.clone()))
+                            .tooltip(popup_toolbar_tip(value.clone(), self.material, settings.clone()))
                             .child(display),
                     )
                     .children(copy),
@@ -885,43 +1067,10 @@ impl Render for HashPanelView {
             HashPhase::Failed => "计算失败".into(),
             HashPhase::Idle => "未计算".into(),
         };
-        let frosted = frost.is_some();
-        let panel = div()
-            .id("hash-panel")
-            .size_full()
-            .relative()
-            .rounded(px(9.))
-            .when_else(
-                frosted,
-                |panel| {
-                    let tint = div()
-                        .absolute()
-                        .left(px(0.))
-                        .top(px(0.))
-                        .size_full()
-                        .rounded(px(9.))
-                        .bg(background);
-                    panel.children(frost).child(tint)
-                },
-                |panel| panel.material_slice(self.material, background, 9., view.settings(),
-                    self.owner_hwnd.zip(bosun_win::host_window::hwnd_of(window))
-                        .and_then(|(owner,popup)|bosun_win::host_window::popup_horizontal_span(owner,popup))),
-            )
-            .when_some(self.focus.as_ref(), |panel, focus| {
-                panel.track_focus(focus)
-                    .on_key_down(cx.listener(|panel, event: &gpui::KeyDownEvent, window, cx| {
-                        if event.keystroke.key == "escape" {
-                            panel.dismiss(window, cx);
-                        }
-                    }))
-                    .on_modifiers_changed(cx.listener(|panel, event: &gpui::ModifiersChangedEvent, _, cx| {
-                        let _ = panel.root.update(cx, |root, cx| root.update_hash_shift(event.modifiers.shift, cx));
-                    }))
-            })
-            .p(px(12.))
-            .flex()
-            .flex_col()
-            .gap(px(6.))
+        let panel = self.frame(&settings, window, cx)
+            .on_modifiers_changed(cx.listener(|panel, event: &gpui::ModifiersChangedEvent, _, cx| {
+                let _ = panel.root.update(cx, |root, cx| root.update_hash_shift(event.modifiers.shift, cx));
+            }))
             .child(
                 div()
                     .flex()

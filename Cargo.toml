@@ -8,8 +8,10 @@ members = [
     "crates/bosun-preview",
     "crates/bosun-compare",
     "crates/bosun-archive",
+    "crates/bosun-download",
     "crates/bosun-update",
     "crates/bosun-ui",
+    "crates/bosun-watchdog",
     "crates/bosun-app",
 ]
 
@@ -35,7 +37,7 @@ anyhow = "1"
 raw-window-handle = "0.6"
 
 # Win32/COM 统一用 windows crate（plan §3：不要混用 winapi）。
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     # WGC 窗口截屏（crates/bosun-win/src/wgc.rs）：捕获字节、D3D11/DXGI 设备、
     # 以及 HWND → GraphicsCaptureItem 的 COM interop。启用 Graphics_Imaging
     # 是为了后续缩略图/编码走同一套 WinRT 图形栈，当前截屏路径本身不依赖它。
@@ -82,6 +84,12 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell_Common",
     # IFileOperation 的字节进度来自 IOperationsProgressDialog::UpdateProgress，
     # 它的 GetOperationStatus 返回 PDOPSTATUS（定义在 PropertiesSystem 里）。
+    # 崩溃看门狗（crates/bosun-watchdog）：SetUnhandledExceptionFilter / MiniDumpWriteDump
+    # 在 Diagnostics_Debug；当前用户 SID → SDDL 的管道 ACL 在 Security_Authorization。
+    "Win32_System_Diagnostics_Debug",
+    "Win32_Security_Authorization",
+    # MiniDumpWriteDump 的 MINIDUMP_EXCEPTION_INFORMATION 在 x64 下 gated 在 Kernel。
+    "Win32_System_Kernel",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
@@ -96,15 +104,10 @@ windows = { version = "0.62", features = [
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 # WebView2 的绑定：它自带 CoreWebView2* 接口与事件处理器宏，
-# 不必像 Qt 线那样手写 webview2_abi.h。
-#
-# 为什么**不用** 0.39（对齐工作区的 windows 0.62）：webview2-com 会打开
-# windows 的 Win32_System_Variant 特性，而特性是按 package 全局合并的。
-# 一旦合并进 0.62，bosun-core 的测试里 0.75.into() 就会出现第二个候选实现
-# （VARIANT: From<f64>），Into 推断直接失败 —— 编译期就炸，且 bosun-core
-# 不在 M4 的改动范围里。0.38.2 用 windows 0.61（依赖树里本来就有，
-# gpui 的 accesskit 在用），两套 windows 各自独立，特性不会外溢。
-webview2-com = "=0.38.2"
+# 不必像 Qt 线那样手写 webview2_abi.h。0.39.1 对齐 windows 0.62，
+# 因此 bosun-preview 固定使用 windows/windows-core 0.62，与工作区的
+# windows 0.101 分开；两边只在原始句柄和字符串上交互，COM 类型不混用。
+webview2-com = "=0.39.1"
 
 bosun-core = { path = "crates/bosun-core" }
 bosun-win = { path = "crates/bosun-win" }
@@ -113,6 +116,8 @@ bosun-preview = { path = "crates/bosun-preview" }
 bosun-update = { path = "crates/bosun-update" }
 bosun-compare = { path = "crates/bosun-compare" }
 bosun-archive = { path = "crates/bosun-archive" }
+bosun-download = { path = "crates/bosun-download" }
+bosun-watchdog = { path = "crates/bosun-watchdog" }
 
 # GPUI 依赖树在 debug 下未优化会慢到不可用（官方示例同样设 1）；debug 仍保留符号与断言的可用性。
 [profile.dev]

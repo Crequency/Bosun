@@ -18,7 +18,7 @@
 
 use std::time::{Duration, Instant};
 
-use windows::core::{Interface, Type, GUID, HSTRING};
+use windows::core::{Interface, GUID, HSTRING};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
@@ -71,7 +71,7 @@ impl IGraphicsCaptureItemInterop {
             )
             .ok()
             .map_err(|err| format!("CreateForWindow: {err}"))?;
-            Type::from_abi(item).map_err(|err| format!("CreateForWindow returned no item: {err}"))
+            Ok(GraphicsCaptureItem::from_raw(item))
         }
     }
 }

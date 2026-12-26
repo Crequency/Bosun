@@ -38,6 +38,10 @@ jobs:
         shell: pwsh
         run: .\scripts\rust-build.ps1 -SelfTest
 
+      - name: Watchdog binary self-check
+        shell: pwsh
+        run: .\target\debug\bosun-watchdog.exe --self-check
+
       - name: Prepare installer toolchain
         if: github.event_name == 'push'
         shell: pwsh

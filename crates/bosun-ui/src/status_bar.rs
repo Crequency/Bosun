@@ -167,6 +167,7 @@ pub fn render(
     mica: bool,
     shell: &ShellStatus,
     hash_part: Option<AnyElement>,
+    stash_part: AnyElement,
     order: [usize; 3],
     cx: &mut Context<RootView>,
 ) -> AnyElement {
@@ -184,8 +185,11 @@ pub fn render(
         .text_size(px(12.))
         .text_color(theme::text_secondary());
     let mut hash_part = hash_part;
-    let mut first_part = true;
+    let mut stash_part = Some(stash_part);
     for index in order {
+        if index == 1 {
+            bar = bar.children(hash_part.take()).children(stash_part.take());
+        }
         let item = div().id(("status-item", index)).h_full().flex().items_center().whitespace_nowrap();
         let (item, label) = match index {
             0 => (
@@ -207,17 +211,11 @@ pub fn render(
             _ => continue,
         };
         bar = bar.child(draggable_tab(item, TabStrip::Status, index, label, cx));
-        // 哈希 part 放在第一个状态项（路径）之后，让它离右边缘有余量：
-        // 锚定面板是 500 DIP 宽的，贴在最后一个 part 上会在右边缘溢出、无法居中。
-        if first_part {
-            first_part = false;
-            bar = bar.children(hash_part.take());
-        }
     }
     let (count,percent,paused)=crate::tasks::aggregate();
     let label=if count==0 {"任务中心".into()} else if paused {format!("已暂停 · {count} 项")}
         else if percent==0 {format!("任务中心 · {count} 项")} else {format!("任务中心 · {count} 项 · {percent}%")};
-    bar.children(hash_part).child(div().id("status-tasks").cursor_pointer().flex_shrink_0()
+    bar.children(hash_part).children(stash_part).child(div().id("status-tasks").cursor_pointer().flex_shrink_0()
         .px(px(6.)).hover(|s|s.bg(theme::row_hover_background())).child(label)
         .on_click(cx.listener(|root,_,_,cx|root.set_bottom_tab(1,cx)))).into_any_element()
 }

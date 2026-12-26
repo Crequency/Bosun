@@ -28,6 +28,7 @@
 .NOTES
   产物：
     dist\Bosun\                                    便携目录（zip 与安装器的共同来源）
+      bosun.exe + bosun-watchdog.exe              主程序与独立崩溃看门狗（缺一不可）
     dist\Bosun-<version>-win64-portable.zip        便携包（解压出一个 Bosun 文件夹）
     dist\Bosun-<version>-win64-setup.exe           Inno Setup 安装器
     dist\Bosun-<version>-win64-SHA256SUMS.txt      发行产物 SHA-256
@@ -46,6 +47,8 @@ $dist = Join-Path $repo 'dist'
 $payload = Join-Path $dist 'Bosun'
 if ($SkipZip -and $SkipInstaller) { throw 'Select at least one release archive or installer.' }
 $exe = Join-Path $repo 'target\release\bosun.exe'
+$watchdogExe = Join-Path $repo 'target\release\bosun-watchdog.exe'
+$nativeHostExe = Join-Path $repo 'target\release\bosun-native-host.exe'
 
 function Assert-True {
     param([bool]$Condition, [string]$Message)
@@ -176,6 +179,7 @@ $buildSeconds = 0
 if ($SkipBuild) {
     Write-Host '[package] -SkipBuild：复用 target\release\bosun.exe' -ForegroundColor Yellow
     Assert-True (Test-Path -LiteralPath $exe) "跳过构建但找不到 $exe"
+    Assert-True (Test-Path -LiteralPath $watchdogExe) "跳过构建但找不到 $watchdogExe（先 cargo build --release 整工作区）"
 } else {
     # 必须点号 source：vcvars 只影响当前进程；不导入会在链接阶段报 LNK1104 msvcrt.lib。
     . (Join-Path $PSScriptRoot 'msvc-env.ps1')
@@ -203,6 +207,8 @@ if ($SkipBuild) {
     Write-Host ("[package] release 构建完成：{0}s" -f $buildSeconds) -ForegroundColor Green
 }
 Assert-True (Test-Path -LiteralPath $exe) "找不到 release 产物：$exe"
+Assert-True (Test-Path -LiteralPath $nativeHostExe) "找不到 release 产物：$nativeHostExe"
+Assert-True (Test-Path -LiteralPath $watchdogExe) "找不到 release 产物：$watchdogExe（workspace bin 未被构建？）"
 
 # ---------------------------------------------------------------- 2. 自检（发行门槛）
 Invoke-SelfTest -Path $exe
@@ -212,7 +218,11 @@ Invoke-SelfTest -Path $exe
 $versionInfo = (Get-Item -LiteralPath $exe).VersionInfo
 Assert-True ($versionInfo.ProductName -eq 'Bosun') "exe 版本资源缺少 ProductName：'$($versionInfo.ProductName)'"
 Assert-True ($versionInfo.ProductVersion -eq $version) "exe 的 ProductVersion 是 '$($versionInfo.ProductVersion)'，期望 '$version'"
+$watchdogInfo = (Get-Item -LiteralPath $watchdogExe).VersionInfo
+Assert-True ($watchdogInfo.ProductName -eq 'Bosun') "bosun-watchdog.exe 版本资源缺少 ProductName：'$($watchdogInfo.ProductName)'"
+Assert-True ($watchdogInfo.ProductVersion -eq $version) "bosun-watchdog.exe 的 ProductVersion 是 '$($watchdogInfo.ProductVersion)'，期望 '$version'"
 Write-Host ("[package] 版本资源：ProductName={0} FileVersion={1} ProductVersion={2}" -f $versionInfo.ProductName, $versionInfo.FileVersion, $versionInfo.ProductVersion) -ForegroundColor DarkGray
+Write-Host ("[package] watchdog 版本资源：FileVersion={0} ProductVersion={1}" -f $watchdogInfo.FileVersion, $watchdogInfo.ProductVersion) -ForegroundColor DarkGray
 
 # ---------------------------------------------------------------- 3. dist\Bosun
 if (Test-Path -LiteralPath $payload) {
@@ -222,6 +232,14 @@ if (Test-Path -LiteralPath $payload) {
 New-Item -ItemType Directory -Path $payload -Force | Out-Null
 Copy-Item -LiteralPath $exe -Destination (Join-Path $payload 'bosun.exe') -Force
 Assert-True (Test-Path -LiteralPath (Join-Path $payload 'bosun.exe')) 'dist\Bosun 里没有 bosun.exe'
+Copy-Item -LiteralPath $watchdogExe -Destination (Join-Path $payload 'bosun-watchdog.exe') -Force
+Assert-True (Test-Path -LiteralPath (Join-Path $payload 'bosun-watchdog.exe')) 'dist\Bosun 里没有 bosun-watchdog.exe'
+Copy-Item -LiteralPath $nativeHostExe -Destination $payload
+$extensionDir = Join-Path $payload 'browser-extension'
+$null = New-Item -ItemType Directory -Path $extensionDir
+foreach ($file in @('manifest.json', 'background.js', 'register.ps1', 'README.md')) {
+    Copy-Item -LiteralPath (Join-Path $repo "browser-extension\$file") -Destination $extensionDir
+}
 
 # ZIP and installer consume this same, fully assembled payload.
 Copy-Item -LiteralPath (Join-Path $repo 'LICENSE'), (Join-Path $repo 'THIRD-PARTY-NOTICES.md') -Destination $payload
@@ -299,6 +317,7 @@ Write-Host "[package] SHA-256: $checksums" -ForegroundColor Green
 $swTotal.Stop()
 $rows = @(
     [pscustomobject]@{ 产物 = 'target\release\bosun.exe'; 体积 = Format-MB (Get-Item -LiteralPath $exe).Length; 路径 = $exe }
+    [pscustomobject]@{ 产物 = 'target\release\bosun-watchdog.exe'; 体积 = Format-MB (Get-Item -LiteralPath $watchdogExe).Length; 路径 = $watchdogExe }
 )
 if ($zip) { $rows += [pscustomobject]@{ 产物 = '便携 zip'; 体积 = Format-MB (Get-Item -LiteralPath $zip).Length; 路径 = $zip } }
 if ($setup) { $rows += [pscustomobject]@{ 产物 = '安装器 setup'; 体积 = Format-MB (Get-Item -LiteralPath $setup).Length; 路径 = $setup } }

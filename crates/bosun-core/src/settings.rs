@@ -32,19 +32,21 @@ pub enum SettingPage {
     Sidebar,
     Files,
     Search,
+    Downloads,
     Updates,
     Advanced,
 }
 
 impl SettingPage {
     /// 左栏从上到下的顺序。设置窗口与探针的 `settingsPage` 都按它枚举。
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Appearance,
         Self::View,
         Self::Scroll,
         Self::Sidebar,
         Self::Files,
         Self::Search,
+        Self::Downloads,
         Self::Updates,
         Self::Advanced,
     ];
@@ -58,6 +60,7 @@ impl SettingPage {
             Self::Sidebar => "sidebar",
             Self::Files => "files",
             Self::Search => "search",
+            Self::Downloads => "downloads",
             Self::Updates => "updates",
             Self::Advanced => "advanced",
         }
@@ -71,6 +74,7 @@ impl SettingPage {
             Self::Sidebar => "侧栏",
             Self::Files => "文件操作",
             Self::Search => "搜索",
+            Self::Downloads => "下载",
             Self::Updates => "更新",
             Self::Advanced => "高级",
         }
@@ -84,6 +88,7 @@ impl SettingPage {
             Self::Sidebar => "侧栏宽度与目录树行为",
             Self::Files => "删除、确认与哈希校验",
             Self::Search => "Everything 全局与目录搜索",
+            Self::Downloads => "下载链接与剪贴板隐私",
             Self::Updates => "版本通道与检查频率",
             Self::Advanced => "管理和重置设置",
         }
@@ -98,6 +103,7 @@ impl SettingPage {
             "sidebar" | "preview" | "侧栏" | "侧栏与预览" => Some(Self::Sidebar),
             "files" | "文件操作" => Some(Self::Files),
             "search" | "搜索" => Some(Self::Search),
+            "downloads" | "下载" => Some(Self::Downloads),
             "updates" | "更新" => Some(Self::Updates),
             "advanced" | "高级" => Some(Self::Advanced),
             _ => None,
@@ -301,9 +307,22 @@ const SETTING_MICA_PANEL_OPACITY_OFFSET: SettingDef = SettingDef {
 
 pub const UPDATE_AUTO: &str = "updates.autoCheck";
 pub const UPDATE_CHANNEL: &str = "updates.channel";
+/// 崩溃看门狗开关（默认开）：关闭后主进程不启动看门狗，也不安装崩溃落盘 hook。
+pub const CRASH_HELPER: &str = "advanced.crashHelper";
+/// 滚动日志与崩溃报告的保留天数（1–30，默认 7）。
+pub const LOG_RETENTION_DAYS: &str = "advanced.logRetentionDays";
+
+pub const LEFT_TOOL_PANES: &str = "sidebar.toolPanes";
 
 /// 设置定义表（顺序即写入顺序，与旧线 `definitions()` 一致）。
-pub const SETTING_DEFS: [SettingDef; 61] = [
+pub const DOWNLOAD_CLIPBOARD_MODE: &str = "downloads.clipboardMode";
+
+pub const DOWNLOAD_BROWSER_PROMPTS: &str = "downloads.browserPrompts";
+
+/// 单个下载任务使用的最大并行连接数（1–8，默认 4）；服务器不支持 Range 时自动回退单连接。
+pub const DOWNLOAD_CONNECTIONS: &str = "downloads.connections";
+
+pub const SETTING_DEFS: [SettingDef; 65] = [
     SettingDef {
         key: "appearance.theme",
         page: SettingPage::Appearance,
@@ -589,6 +608,15 @@ pub const SETTING_DEFS: [SettingDef; 61] = [
         risk_when_off: "",
     },
     SettingDef {
+        key: LEFT_TOOL_PANES,
+        page: SettingPage::Sidebar,
+        label: "左栏工具列表",
+        hint: "选择在哪些左侧窗格的底部显示工具列表。",
+        kind: SettingKind::MultiChoice { options: &["tree", "quickaccess", "thispc"] },
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
         key: "preview.videoFrames",
         page: SettingPage::Sidebar,
         label: "视频帧预览",
@@ -727,12 +755,42 @@ pub const SETTING_DEFS: [SettingDef; 61] = [
         risk_when_off: "",
     },
     SettingDef {
-        key: "advanced.logRetentionDays",
+        key: LOG_RETENTION_DAYS,
         page: SettingPage::Advanced,
         label: "日志保留天数",
-        hint: "超过天数的日志在启动时清理。日志模块未接入，本轮只保存取值。",
+        hint: "超过天数的滚动日志与崩溃报告在启动/看门狗写入时清理；单份日志 512 KiB，自动轮转并最多保留 3 个备份。",
         kind: num!(1.0, 30.0, 1.0, 0, "天"),
-        applied: false,
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: DOWNLOAD_CLIPBOARD_MODE,
+        page: SettingPage::Downloads,
+        label: "监听剪贴板下载链接",
+        hint: "仅读取新复制的单个 HTTP(S) 纯文本链接（单行、≤8 KiB），不记录原文与历史。询问后下载：确认才入队；自动加入下载：不弹确认，直接进入下载队列（3 秒全局冷却，同链接短时去重）。默认关闭。",
+        kind: SettingKind::Choice {
+            options: &["off", "prompt", "queue"],
+            labels: &["关闭", "询问后下载", "自动加入下载"],
+        },
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: DOWNLOAD_BROWSER_PROMPTS,
+        page: SettingPage::Downloads,
+        label: "接收浏览器发送的链接",
+        hint: "安装并注册 Bosun 浏览器扩展后，可从链接右键菜单发送。每次都需要确认。",
+        kind: SettingKind::Bool,
+        applied: true,
+        risk_when_off: "",
+    },
+    SettingDef {
+        key: DOWNLOAD_CONNECTIONS,
+        page: SettingPage::Downloads,
+        label: "并行连接数",
+        hint: "单个下载任务最多使用的连接数（1–8）。默认 4；服务器不支持分段或文件较小时自动回退单连接。",
+        kind: num!(1.0, 8.0, 1.0, 0, " 个"),
+        applied: true,
         risk_when_off: "",
     },
     SettingDef {
@@ -757,12 +815,12 @@ pub const SETTING_DEFS: [SettingDef; 61] = [
         risk_when_off: "",
     },
     SettingDef {
-        key: "advanced.crashHelper",
+        key: CRASH_HELPER,
         page: SettingPage::Advanced,
         label: "崩溃看门狗",
-        hint: "程序异常退出时自动重新拉起并记录崩溃信息。M6 才实现，本轮只保存取值。",
+        hint: "程序异常退出时记录崩溃报告并弹原生对话框（重启/打开日志/退出）；关闭后不启动看门狗。自检、--no-crash-helper 与 --path/--debug-pipe/--session-dir 隔离模式本来就不启动。",
         kind: SettingKind::Bool,
-        applied: false,
+        applied: true,
         risk_when_off: "",
     },
     SettingDef {
@@ -935,6 +993,7 @@ impl Settings {
             ("sidebar.width", 280.into()),
             ("sidebar.followActiveFolder", true.into()),
             ("sidebar.pinDrives", false.into()),
+            (LEFT_TOOL_PANES, serde_json::json!(["quickaccess"])),
             ("preview.videoFrames", true.into()),
             ("preview.backend", "web".into()),
             (DROP_SAME_VOLUME, "move".into()),
@@ -948,8 +1007,11 @@ impl Settings {
             (DRIVE_MENU_PINS, serde_json::json!(["copy", "paste", "rename"])),
             (THIS_PC_MENU_PINS, serde_json::json!([])),
             ("search.resultLimit", DEFAULT_SEARCH_LIMIT.into()),
-            ("advanced.logRetentionDays", 7.into()),
-            ("advanced.crashHelper", true.into()),
+            (LOG_RETENTION_DAYS, 7.into()),
+            (CRASH_HELPER, true.into()),
+            (DOWNLOAD_CLIPBOARD_MODE, "off".into()),
+            (DOWNLOAD_BROWSER_PROMPTS, true.into()),
+            (DOWNLOAD_CONNECTIONS, 4.into()),
             (UPDATE_AUTO, true.into()),
             (UPDATE_CHANNEL, "stable".into()),
             (ADDRESS_NAVIGATE, ADDRESS_DEFAULTS[0].into()),
@@ -1237,5 +1299,35 @@ mod tests {
             settings.set_clamped("view.zoomLevel", 99.into()).unwrap(),
             serde_json::json!(5)
         );
+    }
+
+    #[test]
+    fn clipboard_mode_offers_queue_but_defaults_to_off() {
+        let mut settings = Settings::defaults();
+        assert_eq!(settings.text_value(DOWNLOAD_CLIPBOARD_MODE), "off");
+        for mode in ["prompt", "queue", "off"] {
+            assert_eq!(
+                settings
+                    .set_clamped(DOWNLOAD_CLIPBOARD_MODE, mode.into())
+                    .unwrap(),
+                serde_json::json!(mode)
+            );
+        }
+        assert_eq!(
+            settings
+                .set_clamped(DOWNLOAD_CLIPBOARD_MODE, "QUEUE".into())
+                .unwrap(),
+            serde_json::json!("queue")
+        );
+        assert!(settings
+            .set_clamped(DOWNLOAD_CLIPBOARD_MODE, "auto".into())
+            .is_err());
+        let SettingKind::Choice { options, labels } =
+            definition(DOWNLOAD_CLIPBOARD_MODE).unwrap().kind
+        else {
+            panic!("clipboard mode must be a choice");
+        };
+        assert_eq!(options, &["off", "prompt", "queue"][..]);
+        assert_eq!(labels.len(), options.len());
     }
 }

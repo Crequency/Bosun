@@ -19,6 +19,10 @@
 #if !FileExists(AddBackslash(SourcePath) + '..\dist\Bosun\bosun.exe')
   #error 找不到 ..\dist\Bosun\bosun.exe：先跑 scripts\package.ps1 组装 dist
 #endif
+; 看门狗是独立 exe（不依赖 GPUI）；缺了它主程序仍能启动，但崩溃守护静默失效——发行包必须成对。
+#if !FileExists(AddBackslash(SourcePath) + '..\dist\Bosun\bosun-watchdog.exe')
+  #error 找不到 ..\dist\Bosun\bosun-watchdog.exe：先跑 scripts\package.ps1 组装 dist
+#endif
 
 #define AppName "Bosun"
 #define AppExeName "bosun.exe"
@@ -39,7 +43,7 @@ AppSupportURL={#AppUrl}/issues
 AppUpdatesURL={#AppUrl}/releases
 
 ; 运行时依赖：release 产物是**静态 CRT**（RUSTFLAGS=-C target-feature=+crt-static 构建，
-; 见 scripts\package.ps1）。暂存目录包含 bosun.exe、许可证、第三方声明和对应源码信息。
+; 见 scripts\package.ps1）。暂存目录包含 bosun.exe、bosun-watchdog.exe、许可证、第三方声明和对应源码信息。
 ; 如果改用动态 CRT，需要另行分发 VC++ 运行时。
 ; 只链系统 DLL：d3d11 / dwmapi / d3dcompiler_47 / shell32 / ole32 等，都是 Windows 自带。
 

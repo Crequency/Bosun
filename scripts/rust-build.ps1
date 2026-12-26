@@ -47,7 +47,12 @@ try {
     if (-not (Test-Path $exe)) {
         throw "构建成功但找不到产物：$exe"
     }
+    $watchdogExe = Join-Path $targetDir "$profileDir\bosun-watchdog.exe"
+    if (-not (Test-Path $watchdogExe)) {
+        throw "构建成功但找不到看门狗产物：$watchdogExe"
+    }
     Write-Host "[rust-build] 产物：$exe" -ForegroundColor Green
+    Write-Host "[rust-build] 看门狗：$watchdogExe" -ForegroundColor Green
 
     if ($SelfTest) {
         Write-Host '[rust-build] --self-test' -ForegroundColor Cyan

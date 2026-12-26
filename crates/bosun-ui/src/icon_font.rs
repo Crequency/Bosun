@@ -90,6 +90,7 @@ const CONTROLS: &[Control] = &[
     control!("chevron-up", "M3.5 10.25L8 5.75L12.5 10.25"),
     control!("chevron-left", "M10.25 3.5L5.75 8L10.25 12.5"),
     control!("chevron-right", "M5.75 3.5L10.25 8L5.75 12.5"),
+    control!("download", "M8 1.5V10.75M4.5 7.25L8 10.75L11.5 7.25M2 10.5V14.5H14V10.5"),
     control!("add", "M2.5 8H13.5M8 2.5V13.5"),
     control!("check", "M2 8L6 12L14 4"),
     control!("search", "M11.5 6.75A4.75 4.75 0 1 1 2 6.75A4.75 4.75 0 1 1 11.5 6.75ZM10.25 10.25L14 14"),

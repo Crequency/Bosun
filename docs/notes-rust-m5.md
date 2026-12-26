@@ -11,6 +11,8 @@
 占位项在设置窗口里带「占位 · 仅保存」徽标，`state.settingsApplied` 也逐项标了 `applied:false`，不存在「能改却看不见效果还不知道」的项。
 `--self-test` 从 53 条变 **56 条全过**。
 
+> **后续（2026-12-24，M6 看门狗）**：`advanced.logRetentionDays` 与 `advanced.crashHelper` 已接入真实生效点（滚动日志/崩溃看门狗，见 [notes-crash-watchdog.md](notes-crash-watchdog.md)），定义表已改为 `applied:true`；当前是 **20 项生效 / 4 项占位**（`view.rememberZoomPerFolder` / `preview.videoFrames` / `preview.backend` / `search.resultLimit`）。下表保留 M5a 当时记录，仅上面两条按最新状态更新。
+
 ## 1. 结构
 
 | 层 | 文件 | 职责 |
@@ -57,8 +59,8 @@
 | 20 | `files.confirmTrash` | 开关 | `FilePanel` 的 Delete 分支 | 开：Delete → `overlay=confirm, confirmCount=1`（不删）；Esc 取消；关：直接进回收站 |
 | 21 | `files.permanentDeleteConfirm` | 开关 | Shift+Delete 分支 + 关掉时的红字 | 关：文件被直接删除，`status=正在永久删除 1 项（不可恢复，无法从回收站还原）`（含「无法」→ 红）；开：弹同一套确认浮层 |
 | 22 | `search.resultLimit` | 步进 50–2000 | **占位**（搜索面板未接） | — |
-| 23 | `advanced.logRetentionDays` | 步进 1–30 | **占位**（日志模块未接） | — |
-| 24 | `advanced.crashHelper` | 开关 | **占位**（M6 看门狗） | — |
+| 23 | `advanced.logRetentionDays` | 步进 1–30 | **已接入**（M6：滚动日志与崩溃报告保留天数，见 notes-crash-watchdog.md） | `applied:true`，启动时清理过期日志/报告 |
+| 24 | `advanced.crashHelper` | 开关 | **已接入**（M6：`bosun-watchdog.exe` + panic/UEF 报告） | `applied:true`；关掉则不拉起看门狗、不装 crash hook |
 
 ### 2.1 视图类为什么「作用到活动窗格」
 

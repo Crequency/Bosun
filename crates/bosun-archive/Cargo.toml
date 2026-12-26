@@ -10,12 +10,12 @@ encoding_rs = "0.8"
 anyhow.workspace = true
 tempfile = "3"
 sevenz-rust2 = { version = "0.28", default-features = false, features = ["compress", "aes256", "bzip2", "ppmd", "deflate", "lz4", "brotli", "zstd"] }
-zip = { version = "4", default-features = false, features = ["deflate-flate2-zlib-rs", "deflate64", "aes-crypto", "bzip2", "zstd", "ppmd", "lzma-static", "xz-static"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs", "deflate64", "aes-crypto", "bzip2", "zstd", "ppmd", "lzma", "xz"] }
 tar = { version = "0.4", default-features = false }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 bzip2 = "0.6"
 lzma-rust2 = { version = "0.26", features = ["xz", "encoder"] }
-zstd = "0.13"
+zstd = "0.14"
 lz4_flex = "0.14"
 brotli = "9"
 

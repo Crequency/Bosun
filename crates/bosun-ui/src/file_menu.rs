@@ -2086,6 +2086,8 @@ fn render(
     glow_span: Option<(f32, f32)>,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
+    let tooltip_settings = std::rc::Rc::new(root.settings_snapshot());
+    let tip = |label: String| crate::file_panel::popup_toolbar_tip(label, material, tooltip_settings.clone());
     let menu = root.file_menu.as_ref().unwrap();
     let popup_id = menu.popup_id;
     let (builtin, pinned) = menu.layout();
@@ -2162,9 +2164,7 @@ fn render(
                     .child(icon(glyph, 17., ink))
                     .child(div().max_w_full().overflow_hidden().whitespace_nowrap().text_ellipsis()
                         .child(short_label.to_owned()))
-                    .tooltip(crate::file_panel::toolbar_tip(
-                        if hint.is_empty() { label } else { format!("{label}  {hint}") }
-                    ))
+                    .tooltip(tip(if hint.is_empty() { label } else { format!("{label}  {hint}") }))
                     .into_any_element(),
             );
         } else {
@@ -2286,7 +2286,7 @@ fn render(
             } else {
                 format!("{}   {}", shell.label, shell.shortcut)
             };
-            row = row.tooltip(crate::file_panel::toolbar_tip(title));
+            row = row.tooltip(tip(title));
         }
         // Keep each command and its separator in the same scroll child so
         // keyboard navigation always scrolls to the command's visual row.
@@ -2338,7 +2338,7 @@ fn render(
                     .rounded(px(4.))
                     .cursor_pointer()
                     .hover(|s| s.bg(theme::hover_background()))
-                    .tooltip(crate::file_panel::toolbar_tip("返回"))
+                    .tooltip(tip("返回".to_owned()))
                     .child(icon("chevron-left", 15., theme::icon_color()))
                     .on_click(cx.listener(|root, _: &ClickEvent, _, cx| root.shell_back(cx))),
             )

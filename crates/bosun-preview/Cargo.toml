@@ -8,10 +8,10 @@ description = "Bosun 预览子系统占位（WebView2 宿主 / PDF / 视频，M4
 publish = false
 
 [dependencies]
-# 这里刻意用 windows 0.61 而不是工作区的 0.62：webview2-com 0.38.2 的 COM 类型
-# 来自 0.61，混用两份会得到不兼容的 HWND/IStream。特性按 package 合并，
-# 0.61 的 Variant 特性不会污染 0.62（bosun-core 的 Into 推断靠这一点）。
-windows = { version = "0.61", features = [
+# webview2-com 0.39.1 的 COM 类型来自 windows 0.62；这里固定配套的
+# windows/windows-core 0.62，与工作区的 windows 0.101 分开。混用两份会得到
+# 不兼容的 HWND/IStream，因此不要改成 workspace 版本。
+windows = { version = "=0.62.2", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
@@ -32,10 +32,10 @@ windows = { version = "0.61", features = [
     "Storage_Streams",
 ] }
 webview2-com = { workspace = true }
-windows-core = "0.61"
+windows-core = "=0.62.2"
 serde_json = { workspace = true }
 flate2 = "1"
-zip = { version = "4", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 encoding_rs = "0.8"
 bosun-core = { workspace = true }
 bosun-win = { workspace = true }

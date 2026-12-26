@@ -24,12 +24,13 @@ use crate::root::RootView;
 use crate::{icon_font, theme};
 
 const COLUMN_WIDTH: f32 = 194.0;
-const PAGES: [SettingPage; 7] = [
+const PAGES: [SettingPage; 8] = [
     SettingPage::Appearance,
     SettingPage::View,
     SettingPage::Sidebar,
     SettingPage::Files,
     SettingPage::Search,
+    SettingPage::Downloads,
     SettingPage::Updates,
     SettingPage::Advanced,
 ];
@@ -162,9 +163,17 @@ impl SettingsWindow {
     }
 
     fn set_setting(&self, key: &str, value: serde_json::Value, cx: &mut Context<Self>) {
-        let _ = self
-            .main
-            .update(cx, |root, cx| root.set_setting(key, value, cx));
+        let _ = self.main.update(cx, |root, cx| {
+            let applied = root.set_setting(key, value, cx);
+            if applied.is_ok() && key == bosun_core::settings::DOWNLOAD_CONNECTIONS {
+                let connections = root.settings().int_value(key).max(1) as usize;
+                root.downloads.update(cx, |service, cx| {
+                    service.set_connections(connections);
+                    cx.notify();
+                });
+            }
+            applied
+        });
         cx.notify();
     }
 
@@ -306,7 +315,17 @@ impl SettingsWindow {
     }
 
     fn reset_settings(&self, cx: &mut Context<Self>) {
-        let _ = self.main.update(cx, |root, cx| root.reset_settings(cx));
+        let _ = self.main.update(cx, |root, cx| {
+            root.reset_settings(cx);
+            let connections = root
+                .settings()
+                .int_value(bosun_core::settings::DOWNLOAD_CONNECTIONS)
+                .max(1) as usize;
+            root.downloads.update(cx, |service, cx| {
+                service.set_connections(connections);
+                cx.notify();
+            });
+        });
         cx.notify();
     }
 
@@ -764,7 +783,12 @@ fn setting_card(
         }
         SettingKind::MultiChoice { .. } => {
             let selected = settings.choices_value(def.key);
-            let choices = crate::file_panel::file_menu::pin_choices(def.key);
+            let pane_picker = def.key == bosun_core::settings::LEFT_TOOL_PANES;
+            let choices = if pane_picker {
+                crate::shell::LEFT_VIEWS.to_vec()
+            } else {
+                crate::file_panel::file_menu::pin_choices(def.key)
+            };
             return div()
                 .id(def.key).w_full().flex_shrink_0().flex().flex_col().gap_3()
                 .p(px(14.)).rounded(px(8.)).border_1().border_color(theme::settings_card_border())
@@ -786,7 +810,10 @@ fn setting_card(
                             }
                             root.set_setting(def.key, json!(values), cx);
                         }))
-                        .child(div().w(px(13.)).children(checked.then(|| icon_font::icon("check", 13., theme::accent()))))
+                        .child(div().size(px(15.)).flex().items_center().justify_center()
+                            .when(pane_picker, |box_| box_.rounded(px(3.)).border_1()
+                                .border_color(if checked { theme::accent() } else { theme::text_tertiary() }))
+                            .children(checked.then(|| icon_font::icon("check", 12., theme::accent()))))
                         .child(label)
                 })))
                 .into_any_element();
@@ -860,6 +887,7 @@ fn page_column(current: SettingPage, material: bool, cx: &mut Context<SettingsWi
             SettingPage::Sidebar => "panel-right",
             SettingPage::Files => "folder",
             SettingPage::Search => "search",
+            SettingPage::Downloads => "download",
             SettingPage::Updates => "refresh",
             SettingPage::Advanced => "settings",
         };

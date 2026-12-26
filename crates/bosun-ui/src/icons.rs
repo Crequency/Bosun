@@ -12,6 +12,8 @@
 use std::sync::Arc;
 
 use bosun_core::Entry;
+
+use crate::{file_icons, icon_font, theme};
 use bosun_win::shell_icons::{
     key_for, CacheStats, IconBitmap, IconCache, IconJob, IconKey, IconVariant, IconWorkers,
     LruCache, WORKER_THREADS,
@@ -47,6 +49,49 @@ impl IconSpec {
             size: entry.size,
         }
     }
+}
+
+/// Shared 16 DIP icon for a file row, including custom folder and Shell icons.
+pub(crate) fn small_file_icon(
+    material: &mut file_icons::MaterialIcons,
+    shell: &mut IconState,
+    renderer: &gpui::SvgRenderer,
+    spec: &IconSpec,
+    name: &str,
+    is_dir: bool,
+    scale: f32,
+) -> AnyElement {
+    let image = is_dir.then(|| shell.custom_folder(&spec.path, IconVariant::Small.pixels(scale), spec.modified))
+        .flatten()
+        .map(|image| icon_element(image, 16.))
+        .or_else(|| {
+            let choice = file_icons::match_icon(name, &spec.extension, is_dir, false);
+            if choice.source == file_icons::MatchSource::Shell {
+                return None;
+            }
+            material.image(renderer, choice.icon, 16., scale)
+                .map(|image| file_icons::icon_element(image, 16.))
+        })
+        .or_else(|| shell.request(IconVariant::Small, spec, scale).map(|image| icon_element(image, 16.)));
+    match image {
+        Some(image) => div().size(px(16.)).flex_shrink_0().mx(px(4.)).child(image).into_any_element(),
+        None => icon_block(is_dir, 16.),
+    }
+}
+
+pub(crate) fn icon_block(is_dir: bool, size: f32) -> AnyElement {
+    let (glyph, color) = if is_dir {
+        ("folder", theme::folder_icon())
+    } else {
+        ("document", theme::file_icon())
+    };
+    div()
+        .w(px(size))
+        .h(px(size))
+        .flex_shrink_0()
+        .mx(px(4.0))
+        .child(icon_font::icon(glyph, size, color))
+        .into_any_element()
 }
 
 pub struct IconState {

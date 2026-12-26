@@ -33,7 +33,7 @@ fn populate(request: &DataRequest, paths: &[String]) -> Result<()> {
         };
         items.push(Some(item));
     }
-    data.SetStorageItemsReadOnly(&IIterable::<IStorageItem>::from(items))
+    data.SetStorageItemsReadOnly(&IIterable::<IStorageItem>::from_marshaled(items)?)
 }
 
 pub fn show(raw: isize, paths: Vec<String>) -> Result<()> {

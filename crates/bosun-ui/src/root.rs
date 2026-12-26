@@ -71,6 +71,9 @@ pub struct RootView {
     pub(crate) batch_renames: std::collections::HashMap<u64, gpui::Entity<crate::batch_rename::Page>>,
     pub(crate) compare_pages: std::collections::HashMap<u64, gpui::Entity<crate::compare::Page>>,
     pub(crate) archive_pages: std::collections::HashMap<u64, gpui::Entity<crate::archive::Page>>,
+    pub(crate) downloads: gpui::Entity<crate::downloads::Service>,
+    pub(crate) download_clipboard: crate::download_clipboard::Controller,
+    download_pages: std::collections::HashMap<String, gpui::Entity<crate::downloads::Page>>,
     pub(crate) env_vars: Option<gpui::Entity<crate::env_vars::Page>>,
     pub(crate) context_menu_manager: Option<gpui::Entity<crate::context_menu_manager::Page>>,
     /// 环境变量删除确认的模态弹窗（独立 HWND，亚克力材质位于其后）。
@@ -163,6 +166,7 @@ pub struct RootView {
     /// 状态提示 toast（None = 没有）。footer 旁边浮出，2800ms 自动消失。
     toast: Option<crate::status_bar::Toast>,
     pub(crate) hash: crate::file_hash::HashController,
+    pub(crate) stash: crate::stash::Stash,
     toast_generation: u64,
     /// 首帧渲染时刻：侧栏宽度的 700ms 门从这里起算（Qt 的 sidebarWidthReady）。
     ///
@@ -249,6 +253,7 @@ impl RootView {
         updates_allowed: bool,
         cx: &mut Context<Self>,
     ) -> Self {
+        let stash = crate::stash::Stash::open(PathBuf::from(data_dir.as_ref()).join("stash.json"));
         let mut session = session.normalized();
         if let Some(dir) = session_file.as_deref().and_then(|file| file.parent()) {
             let dir = dir.join("interrupted-transfers");
@@ -353,7 +358,18 @@ impl RootView {
         // 预览白名单的静态部分：快速访问六个标准目录 + 左栏固定项。
         // 放在构造期查一次：SHGetKnownFolderPath 是注册表访问，每帧调 6 次太贵；
         // 固定项只在用户 pin/unpin 时变，那之后由 preview_allowed_roots 现取 tree.pinned()。
-        let mut preview_static_roots: Vec<String> = bosun_win::places::quick_access_map()
+        let places = bosun_win::places::quick_access_map();
+        let download_destination = if session_file.is_none() {
+            Some(PathBuf::from(data_dir.as_ref()))
+        } else {
+            places.iter().find(|(key, _)| *key == "downloads").map(|(_, path)| PathBuf::from(path))
+        };
+        let download_store = PathBuf::from(data_dir.as_ref()).join("downloads");
+        let mut forbidden = vec![PathBuf::from(data_dir.as_ref()).join("updates"), download_store.clone()];
+        if let Some(install) = std::env::current_exe().ok().and_then(|path| path.parent().map(PathBuf::from)) {
+            forbidden.push(install);
+        }
+        let mut preview_static_roots: Vec<String> = places
             .into_iter()
             .map(|(_, path)| path)
             .collect();
@@ -406,9 +422,13 @@ impl RootView {
             batch_renames: Default::default(),
             compare_pages: Default::default(),
             archive_pages: Default::default(),
+            downloads: cx.new(|_| crate::downloads::Service::new(download_destination, forbidden, download_store)),
+            download_clipboard: Default::default(),
+            download_pages: Default::default(),
             env_vars: None,
             context_menu_manager: None,
             hash: crate::file_hash::HashController::default(),
+            stash,
             env_confirm_window: None,
             env_confirm_owner: None,
             env_confirm_acrylic: None,
@@ -950,6 +970,33 @@ impl RootView {
             self.dirty = true;
         } else if let Err(error) = self.open_location_tab(&location, false, cx) {
             self.show_toast(error, crate::status_bar::ToastKind::Error, cx);
+        }
+    }
+
+    pub(crate) fn download_page(&mut self, pane: &str, cx: &mut Context<Self>) -> gpui::Entity<crate::downloads::Page> {
+        let service = self.downloads.clone();
+        let root = cx.weak_entity();
+        self.download_pages.entry(pane.to_owned())
+            .or_insert_with(|| cx.new(|cx| crate::downloads::Page::new(service, root, cx))).clone()
+    }
+
+    pub(crate) fn open_downloads(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = Location::Downloads.to_uri();
+        if !self.workspace_empty {
+            let existing = std::iter::once(self.active_pane.as_str())
+                .chain(self.panes.keys().map(String::as_str).filter(|pane| *pane != self.active_pane))
+                .find(|pane| (0..self.panel_for(pane).tab_count())
+                    .any(|i| self.panel_for(pane).tab_location(i) == Some(&target)))
+                .map(str::to_owned);
+            if let Some(pane) = existing {
+                self.activate_pane(&pane, cx);
+            }
+        }
+        self.open_viewer(Location::Downloads, cx);
+        let pane = self.active_pane.clone();
+        if self.active_panel().location() == target {
+            let page = self.download_page(&pane, cx);
+            window.focus(&page.read(cx).focus(), cx);
         }
     }
 
@@ -2490,8 +2537,13 @@ impl RootView {
         self.file_drag_sources = None;
     }
 
+    pub(crate) fn accepts_file_drop(&self) -> bool {
+        self.file_menu.is_none() && self.palette.is_none() && self.window_page.is_none()
+            && bosun_win::file_ops::conflict().is_none()
+    }
+
     fn file_drop_pane_at(&self, position: Point<Pixels>) -> Option<&str> {
-        if self.file_menu.is_some() || self.palette.is_some() || self.window_page.is_some() || bosun_win::file_ops::conflict().is_some() {
+        if !self.accepts_file_drop() {
             return None;
         }
         if let Some(id) = &self.hovered_file_pane {
@@ -2539,7 +2591,12 @@ impl RootView {
         let logical = |[x, y]: [i32; 2]| gpui::point(px(x as f32 / scale), px(y as f32 / scale));
         match event {
             NativeFileDrop::Hover { sources, client, modifiers } => {
-                let next = self.archive_drop_at(logical(client), cx);
+                let position = logical(client);
+                if self.stash_hover(Some(position), cx) {
+                    self.clear_file_drag_hover(cx);
+                    return true;
+                }
+                let next = self.archive_drop_at(position, cx);
                 if self.hovered_archive != next {
                     self.clear_file_drag_hover(cx);
                     self.hovered_archive = next;
@@ -2548,10 +2605,15 @@ impl RootView {
                     }
                 }
                 if next.is_some() { return true; }
-                self.hover_file_at(&sources, logical(client), modifiers, true, cx)
+                self.hover_file_at(&sources, position, modifiers, true, cx)
             }
             NativeFileDrop::Submit { sources, client, modifiers } => {
                 let position = logical(client);
+                self.stash_hover(None, cx);
+                if self.stash_drop_hit(position) {
+                    self.clear_file_drag_hover(cx);
+                    return self.stash_add(sources.paths_for("", bosun_win::drag_drop::DropEffect::Copy), cx);
+                }
                 if let Some(id) = self.archive_drop_at(position, cx) {
                     self.clear_file_drag_hover(cx);
                     // 归档操作只读源文件，忽略普通目录的同卷移动偏好。
@@ -2572,6 +2634,7 @@ impl RootView {
                 submitted
             }
             NativeFileDrop::Exit => {
+                self.stash_hover(None, cx);
                 self.clear_file_drag_hover(cx);
                 false
             }
@@ -2604,6 +2667,10 @@ impl RootView {
 
     fn move_file_drag(&mut self, event: &gpui::DragMoveEvent<gpui::ExternalPaths>, cx: &mut Context<Self>) {
         let Some(paths) = event.dragged_item().downcast_ref::<gpui::ExternalPaths>() else { return; };
+        if self.stash_hover(Some(event.event.position), cx) {
+            self.clear_file_drag_hover(cx);
+            return;
+        }
         let sources = self.file_drag_sources(paths);
         self.hover_file_at(&sources, event.event.position, bosun_win::drag_drop::current_modifiers(), false, cx);
         if self.hovered_file_pane.is_none() { return; }
@@ -2742,6 +2809,9 @@ impl RootView {
     }
 
     fn prune_batch_rename_pages(&mut self) {
+        self.download_pages.retain(|pane, _| self.panes.get(pane).is_some_and(|panel| {
+            (0..panel.tab_count()).any(|index| panel.tab_location(index).is_some_and(|location| location == "downloads:"))
+        }));
         if self.batch_renames.is_empty() && self.compare_pages.is_empty() && self.archive_pages.is_empty() { return; }
         let mut open = std::collections::HashSet::new();
         let mut open_compare = std::collections::HashSet::new();
@@ -3230,6 +3300,10 @@ impl RootView {
     ///
     /// 三宽度直接来自 `shell::sidebar_widths`（渲染同一条公式），所以「收起时宽度 0」
     /// 不可能只在 state 里成立、界面上却留着空条。
+    pub fn download_state(&self, cx: &gpui::App) -> Value {
+        self.downloads.read(cx).probe()
+    }
+
     pub fn shell_state(&self) -> Value {
         let window_width = self.window_width();
         let left = shell::sidebar_widths(
@@ -3332,6 +3406,7 @@ impl RootView {
             "closeFadeMs": self.close_animation_duration().as_millis(),
             "motionPace": self.settings.text_value(bosun_core::settings::MOTION_PACE),
             "nativeFileDropInstalled": self.native_file_drop_installed,
+            "stash": self.stash.state(),
             "fileDrop": self.panes.iter().filter_map(|(id, panel)| {
                 panel.drop_visual_state().map(|state| (id, state))
             }).collect::<BTreeMap<_, _>>(),
@@ -3583,6 +3658,7 @@ impl RootView {
         self.workspaces = next;
         if switching {
             self.remember_workspace_folder_views();
+            self.download_pages.clear();
             self.restore_workspace(creating, window.scale_factor(), cx);
             self.sync_theme(window, cx);
         }
@@ -3956,6 +4032,12 @@ impl RootView {
             key if key.starts_with("appearance.") || matches!(key,
                 bosun_core::settings::ITEM_MENU_PINS | bosun_core::settings::BACKGROUND_MENU_PINS
                 | bosun_core::settings::DRIVE_MENU_PINS | bosun_core::settings::THIS_PC_MENU_PINS) => {}
+            bosun_core::settings::DOWNLOAD_CLIPBOARD_MODE => {
+                if applied.as_str() == Some("off") {
+                    self.stop_download_clipboard(cx);
+                }
+            }
+            bosun_core::settings::LEFT_TOOL_PANES => {}
             "view.thisPcMode" => {} // 中央此电脑页直接读此值，与文件列表缩放无关。
             // 其余项要么对所有窗格生效，要么只是存值（占位项）。
             _ => self.apply_panel_settings(cx),
@@ -3971,6 +4053,7 @@ impl RootView {
     pub fn reset_settings(&mut self, cx: &mut Context<Self>) {
         let previous_channel = self.update_channel();
         self.settings.reset_to_defaults();
+        self.stop_download_clipboard(cx);
         if previous_channel != self.update_channel() { self.updates.reset_channel(); }
         self.schedule_update_check(cx);
         theme::set_dark(theme::resolve_dark(self.theme_override(), cx.window_appearance()));
@@ -4164,6 +4247,9 @@ impl RootView {
                 self.updates.installing = true;
                 self.close_settings_window(cx);
                 bosun_win::context_menu::close();
+                // 看门狗：更新退出是 expected exit —— 立刻预告并随后的 clean_exit 一起
+                // 表明原因，绝不弹崩溃提示、绝不抢着重启。
+                bosun_watchdog::client::notify_expected_exit("update");
                 cx.quit();
             }
             Err(error) => {
@@ -4196,6 +4282,7 @@ impl RootView {
                 self.updates.installing = true;
                 self.close_settings_window(cx);
                 bosun_win::context_menu::close();
+                bosun_watchdog::client::notify_expected_exit("update");
                 cx.quit();
             }
             Err(error) => {
@@ -5004,6 +5091,13 @@ impl RootView {
                 }
             }
         }
+        if self.active_panel().location() == "downloads:" {
+            if let Some(page) = self.download_pages.get(&self.active_pane) {
+                if page.update(cx, |page, cx| page.key(&normalized, modifiers, typed, window, cx)) {
+                    return Ok(json!({"handled": true}));
+                }
+            }
+        }
         if self.active_panel().location() == "context-menu-manager:" {
             if let Some(page) = self.context_menu_manager.as_ref()
                 .filter(|page| page.read(cx).focus_handle().is_focused(window))
@@ -5410,6 +5504,7 @@ impl RootView {
             "batch-rename" => "批量重命名".to_string(),
             "compare" => "比较工具".to_string(),
             "archive" => "压缩工具".to_string(),
+            "downloads" => "下载管理器".to_string(),
             "env" => "环境变量".to_string(),
             "context-menu-manager" => "右键菜单管理".to_string(),
             "preview" => location.strip_prefix("preview:").unwrap_or(location).to_string(),
@@ -5594,6 +5689,7 @@ impl RootView {
         json!({
             // 左栏视图：tree / quickaccess / thispc（会话里存的是 nav/thispc/recycle）。
             "leftView": view_of_session(&self.shell.left.view),
+            "leftToolsVisible": self.shell.left.visible && crate::shell::left_tools_visible(self),
             "tabKinds": tab_kinds,
             "activeTabKind": location_kind(panel.location()),
             "navTree": {
@@ -6216,6 +6312,7 @@ pub fn location_kind(location: &str) -> &'static str {
         Ok(Location::Compare(_)) => "compare",
         Ok(Location::Archive(_)) => "archive",
         Ok(Location::Environment) => "env",
+        Ok(Location::Downloads) => "downloads",
         Ok(Location::ContextMenuManager) => "context-menu-manager",
         Err(_) => "unknown",
     }
@@ -6286,6 +6383,7 @@ pub fn probe_keystroke(key: &str, modifier: &str) -> gpui::Keystroke {
 
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_download_clipboard(window, cx);
         if let Some(hwnd)=bosun_win::host_window::hwnd_of(window){
             bosun_win::file_ops::update_taskbar(hwnd,crate::tasks::aggregate());
         }
@@ -6325,6 +6423,9 @@ impl Render for RootView {
                     if root.hash.panel_open && !root.hash_panel_is_active() {
                         root.close_hash_panel(cx);
                     }
+                    if root.stash.popup_open && !root.stash.panel_is_active() && root.stash.panel_window.is_some() {
+                        root.close_stash_panel(cx);
+                    }
                 }
             }).detach();
             // GPUI 激活状态改变也会调用 bounds_changed。焦点交给菜单时，
@@ -6334,6 +6435,7 @@ impl Render for RootView {
                 let next = (window.bounds(), window.scale_factor());
                 if geometry != next {
                     geometry = next;
+                    root.close_stash_panel(cx);
                     root.dismiss_file_menu(cx);
                     root.dismiss_crumb_menu(cx);
                     if root.palette.as_ref().is_some_and(|palette| palette.workspace_overflow.is_some()) {
@@ -6454,6 +6556,7 @@ impl Render for RootView {
         self.sync_directory_watches();
         self.sync_file_hash(cx);
         let hash_part = self.hash_status_part(cx);
+        let stash_part = self.stash_status_part(cx);
 
         let shell_status = status_bar::ShellStatus {
             path: self.status_path(),
@@ -6532,6 +6635,7 @@ impl Render for RootView {
             .flex_col()
             .on_drag_move::<gpui::ExternalPaths>(cx.listener(|root, event, _, cx| root.move_file_drag(event, cx)))
             .on_file_drop_exit(cx.listener(|root, _, _, cx| {
+                root.stash_hover(None, cx);
                 root.clear_file_drag_hover(cx);
                 root.end_file_drag();
             }))
@@ -6552,6 +6656,11 @@ impl Render for RootView {
                     cx.stop_propagation();
                     return;
                 }
+                if event.keystroke.key == "escape" && root.stash.popup_open {
+                    root.close_stash_panel(cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "escape" && root.workspace_band.is_some() {
                     root.cancel_workspace_band();
                     cx.stop_propagation();
@@ -6564,12 +6673,14 @@ impl Render for RootView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|root, _event: &MouseUpEvent, _window, cx| {
+                    root.stash_hover(None, cx);
                     root.end_shell_drag(cx);
                 }),
             )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|root, _event: &gpui::MouseDownEvent, _window, cx| {
+                    root.close_stash_panel(cx);
                     if root.hash.panel_open {
                         root.close_hash_panel(cx);
                     }
@@ -6578,6 +6689,7 @@ impl Render for RootView {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(|root, _event: &gpui::MouseDownEvent, _window, cx| {
+                    root.close_stash_panel(cx);
                     if root.hash.panel_open {
                         root.close_hash_panel(cx);
                     }
@@ -6586,6 +6698,7 @@ impl Render for RootView {
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(|root, _event: &gpui::MouseDownEvent, _window, cx| {
+                    root.close_stash_panel(cx);
                     if root.hash.panel_open {
                         root.close_hash_panel(cx);
                     }
@@ -6602,6 +6715,7 @@ impl Render for RootView {
                 mica,
                 &shell_status,
                 hash_part,
+                stash_part,
                 self.shell.tab_order.status,
                 cx,
             ))
@@ -6630,4 +6744,3 @@ impl Render for RootView {
             .into_any_element()
     }
 }
-

@@ -1,0 +1,25 @@
+[package]
+name = "bosun-watchdog"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Bosun 崩溃看门狗：纯 Win32、不依赖 GPUI/WebView2 的独立进程与崩溃记录"
+publish = false
+
+[lib]
+name = "bosun_watchdog"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bosun-watchdog"
+path = "src/main.rs"
+
+[build-dependencies]
+# 版本资源与 Common Controls v6 manifest（TaskDialogIndirect 需要）。
+winres = "0.1"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+windows = { workspace = true }
