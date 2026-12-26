@@ -343,6 +343,11 @@ pub(crate) struct FileMenu {
     /// 菜单已经从逻辑层取走、正在播放离场淡出的时刻。只有放在 `closing_file_menu`
     /// 的显示快照会带这个值；正常的 `file_menu` 始终为 None。
     closing: Option<Instant>,
+    /// 进入子级 / 返回上级时递增，Popup 据此触发内容切换动画并取得方向。
+    nav_seq: u64,
+    nav_forward: bool,
+    /// 页面切换动画未结束前忽略菜单动作，避免点到已经离开的旧行。
+    nav_lock_until: Option<Instant>,
 }
 
 impl FileMenu {
@@ -354,7 +359,18 @@ impl FileMenu {
             commands: Vec::new(), options: None, pinned: 0, can_paste: false, screen: None, cursor: None, token,
             worker: None, prefetch_ms: None, shell: Vec::new(), parents: Vec::new(),
             loading: false, error: None, scroll: gpui::ScrollHandle::new(), closing: None,
+            nav_seq: 0, nav_forward: false, nav_lock_until: None,
         }
+    }
+
+    fn note_navigation(&mut self, forward: bool, pace: crate::motion::Pace) {
+        self.nav_seq = self.nav_seq.wrapping_add(1);
+        self.nav_forward = forward;
+        self.nav_lock_until = Some(Instant::now() + pace.duration(FILE_MENU_NAV_MS));
+    }
+
+    fn accepting_input(&self) -> bool {
+        self.nav_lock_until.is_none_or(|until| Instant::now() >= until)
     }
 
     fn status(&self) -> Option<&str> {
@@ -647,6 +663,7 @@ impl RootView {
         };
         let initial = placement.layout(menu, None);
         menu.opens_above = initial.opens_above;
+        let initial_nav_seq = menu.nav_seq;
         let root = cx.entity();
         let owner = window.window_handle();
         let task = cx.open_window(WindowOptions {
@@ -683,27 +700,46 @@ impl RootView {
             });
             window.bounds_changed(cx);
             cx.new(|cx| {
-                // 要在 GPUI 读取本帧根布局尺寸之前提交新高度。render 里才
-                // 异步改 HWND 会把加载后的内容先挤到旧高度里显示一帧。
+                // 页面切换先确定旧快照，再按缓动曲线逐帧改窗口高度。高度变化
+                // 与内容滑动用同一 start / duration，避免结束时两套动画错拍。
                 cx.observe_in(&root, window, |popup: &mut FileMenuPopup, root, window, cx| {
-                    if let Some(menu) = root.read(cx).file_menu.as_ref()
+                    let info = root.read(cx).file_menu.as_ref()
                         .filter(|m| m.popup_id == popup.popup_id && m.popup_window.is_some())
-                    {
-                        let layout = popup.placement.layout(menu, Some(menu.opens_above));
+                        .map(|menu| {
+                            let layout = popup.placement.layout(menu, Some(menu.opens_above));
+                            (menu.nav_seq, menu.nav_forward, layout)
+                        });
+                    if let Some((nav_seq, forward, layout)) = info {
+                        let now = Instant::now();
+                        let pace = root.read(cx).motion_pace();
+                        let animate = !cx.reduce_motion() && host_window::menu_animation_enabled();
+                        let duration = if animate { pace.duration(FILE_MENU_NAV_MS) } else { Duration::ZERO };
+                        let nav_changed = nav_seq != popup.nav_seen;
+                        if nav_changed {
+                            popup.nav_seen = nav_seq;
+                            popup.nav_transition = None;
+                            if !duration.is_zero() {
+                                if let Some(from) = popup.last_menu.clone() {
+                                    popup.nav_transition = Some(MenuNavTransition {
+                                        from, start: now, duration, forward,
+                                    });
+                                }
+                            }
+                        }
                         if popup.height != layout.bounds.size.height {
-                            let duration = root.read(cx).motion_pace().duration(130.);
-                            let growth = layout.bounds.size.height - popup.height;
-                            popup.reveal = (popup.removed_frame.is_some() && menu.at_root()
-                                && !menu.loading
-                                && growth > px(ROW_HEIGHT) && !duration.is_zero() && !cx.reduce_motion()
-                                && host_window::menu_animation_enabled())
-                                .then(|| MenuReveal {
-                                    start: Instant::now(),
-                                    duration,
-                                    extra: (f32::from(growth) * popup.placement.scale).round() as i32,
-                                    above: layout.opens_above,
-                                });
-                            popup.position(&layout, window, cx);
+                            let target = layout.bounds.size.height;
+                            let same_resize = popup.resize.as_ref().is_some_and(|resize| {
+                                resize.opens_above == layout.opens_above
+                                    && (resize.to - f32::from(target)).abs() < 0.01
+                            });
+                            if nav_changed || !same_resize {
+                                if duration.is_zero() {
+                                    popup.cancel_resize();
+                                    popup.position(&layout, window, cx);
+                                } else {
+                                    popup.start_resize(target, layout.opens_above, duration, now, window, cx);
+                                }
+                            }
                         }
                     }
                     cx.notify();
@@ -726,7 +762,11 @@ impl RootView {
                     popup_id,
                     placement,
                     height: initial.bounds.size.height,
-                    reveal: None,
+                    resize: None,
+                    resize_id: 0,
+                    last_menu: None,
+                    nav_seen: initial_nav_seq,
+                    nav_transition: None,
                     focus_transfer,
                     focus: focus_transfer.map(|_| cx.focus_handle()),
                     native_material,
@@ -963,9 +1003,13 @@ impl RootView {
     }
 
     fn shell_back(&mut self, cx: &mut Context<Self>) {
+        let pace = self.motion_pace();
         let Some(menu) = self.file_menu.as_mut() else {
             return;
         };
+        if !menu.accepting_input() {
+            return;
+        }
         let Some(parent) = menu.parents.pop() else {
             return;
         };
@@ -975,13 +1019,18 @@ impl RootView {
         menu.shell = parent.rows;
         menu.scroll = parent.scroll;
         menu.cursor = Some(menu.builtins() + parent.row);
+        menu.note_navigation(false, pace);
         cx.notify();
     }
 
     fn open_submenu(&mut self, index: usize, cx: &mut Context<Self>) {
+        let pace = self.motion_pace();
         let Some(menu) = self.file_menu.as_mut() else {
             return;
         };
+        if !menu.accepting_input() {
+            return;
+        }
         if menu.parents.len() >= 16 {
             return;
         }
@@ -1012,6 +1061,7 @@ impl RootView {
         menu.cursor = None;
         menu.loading = !pending.is_empty();
         menu.token = MENU_ID.fetch_add(1, Ordering::Relaxed);
+        menu.note_navigation(true, pace);
         if menu.loading {
             Self::load_shell_items(menu.token, pending, cx);
         }
@@ -1022,6 +1072,9 @@ impl RootView {
         let Some(menu) = self.file_menu.as_ref() else {
             return;
         };
+        if !menu.accepting_input() {
+            return;
+        }
         let Some(row) = menu.shell.get(index).filter(|row| row.enabled()) else {
             return;
         };
@@ -1080,6 +1133,9 @@ impl RootView {
         let Some(menu) = self.file_menu.as_mut() else {
             return;
         };
+        if !menu.accepting_input() {
+            return;
+        }
         match key {
             "escape" | "left" if menu.options.is_some() => self.choose_menu(OptionsBack, window, cx),
             "escape" | "left" if menu.workspace.as_ref().is_some_and(|menu| menu.page != WorkspaceMenuPage::Main) => {
@@ -1119,15 +1175,22 @@ impl RootView {
     }
 
     fn choose_menu(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.file_menu.as_ref().is_some_and(FileMenu::accepting_input) {
+            return;
+        }
         if matches!(action, Options(_) | OptionsBack) {
+            let pace = self.motion_pace();
             let Some(menu) = self.file_menu.as_mut() else { return };
             let Some(MenuTarget::Selection(paths)) = menu.request.as_ref().map(|r| &r.target) else { return };
+            let was_options = menu.options.is_some();
             if let Options(extract) = action {
                 menu.options = Some(archive_options(extract, paths));
                 menu.cursor = Some(1);
+                if !was_options { menu.note_navigation(true, pace); }
             } else {
                 menu.options = None;
                 menu.cursor = menu.commands.iter().position(|c| matches!(c.0, Options(_)));
+                if was_options { menu.note_navigation(false, pace); }
             }
             menu.scroll = gpui::ScrollHandle::new();
             cx.notify();
@@ -1296,10 +1359,13 @@ impl RootView {
     }
 
     fn choose_workspace_action(&mut self, action: WorkspaceAction, window: &mut Window, cx: &mut Context<Self>) {
+        let pace = self.motion_pace();
         let Some(menu) = self.file_menu.as_mut() else { return };
         let Some(workspace) = &mut menu.workspace else { return };
         if let WorkspaceAction::Page(page) = action {
+            let changed = workspace.page != page;
             workspace.page = page;
+            if changed { menu.note_navigation(page != WorkspaceMenuPage::Main, pace); }
             menu.cursor = None;
             menu.scroll = gpui::ScrollHandle::new();
             cx.notify();
@@ -1769,6 +1835,10 @@ const FILE_MENU_CORNER_RADIUS: f32 = host_window::PopupShape::RADIUS_DIP;
 /// 菜单卡片入场 / 离场的时长；系统关闭动画或 `motion: off` 时直接省略。
 const FILE_MENU_ENTER_MS: f32 = 106.;
 const FILE_MENU_EXIT_MS: f32 = 84.;
+/// 子页切换时高度与内容滑动共用的时长；保持短促。
+pub(crate) const FILE_MENU_NAV_MS: f32 = 140.;
+/// 子页横向切换时进入 / 退出两侧的短位移，单位 DIP。
+const MENU_NAV_SLIDE: f32 = 18.;
 
 /// 是否启用自绘无框阴影：菜单必须有材质承托（DWM 原生层，或 26H2 进程内 frost），
 /// 且用户关闭了系统阴影。把"材质存在"与"有原生承载窗口"拆开，26H2 的 frost 菜单才会
@@ -1854,20 +1924,30 @@ impl MenuPlacement {
     }
 }
 
-struct MenuReveal {
+/// 同一菜单内的页面切换：高度按缓动曲线从原值过渡到目标值，逐帧提交窗口边界。
+/// 不裁内容，窗口自身负责裁切，因此展开和收缩都能走同一条路径。
+struct MenuResize {
+    id: u64,
     start: Instant,
     duration: Duration,
-    extra: i32,
-    above: bool,
+    from: f32,
+    to: f32,
+    opens_above: bool,
 }
 
-impl MenuReveal {
-    // 只展开新内容。窗口一次调整到目标尺寸，裁切边单向减速，不缩放文字。
-    fn hidden(&self, elapsed: Duration) -> i32 {
-        let t = elapsed.as_secs_f32() / self.duration.as_secs_f32();
-        let pixels = (self.extra as f32 * (1. - crate::motion::ease_out(t))).round() as i32;
-        if self.above { pixels } else { -pixels }
+impl MenuResize {
+    fn height(&self, elapsed: Duration) -> Pixels {
+        let t = (elapsed.as_secs_f32() / self.duration.as_secs_f32()).clamp(0., 1.);
+        px(self.from + (self.to - self.from) * crate::motion::ease_out(t))
     }
+}
+
+/// 子页切换时保留的旧菜单内容，用两个叠放图层做反向滑动与交叉淡入淡出。
+struct MenuNavTransition {
+    from: FileMenu,
+    start: Instant,
+    duration: Duration,
+    forward: bool,
 }
 
 struct FileMenuPopup {
@@ -1879,7 +1959,12 @@ struct FileMenuPopup {
     popup_id: u64,
     placement: MenuPlacement,
     height: Pixels,
-    reveal: Option<MenuReveal>,
+    resize: Option<MenuResize>,
+    resize_id: u64,
+    /// 最近一帧显示的菜单快照；下一次页面切换用它做离场图层。
+    last_menu: Option<FileMenu>,
+    nav_seen: u64,
+    nav_transition: Option<MenuNavTransition>,
     focus_transfer: Option<(isize, isize)>,
     focus: Option<FocusHandle>,
     native_material: Option<bosun_win::mica::PopupMaterial>,
@@ -1888,37 +1973,69 @@ struct FileMenuPopup {
 }
 
 impl FileMenuPopup {
-    fn position(&mut self, layout: &MenuLayout, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(hwnd) = host_window::hwnd_of(window) else { return };
-        let height = layout.bounds.size.height;
+    fn place_height(&mut self, height: Pixels, opens_above: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(hwnd) = host_window::hwnd_of(window) else { return false };
         let physical = (f32::from(height) * self.placement.scale).round() as i32;
         let shape = self.removed_frame.as_ref().map(|f| f.shape);
-        let hidden = self.reveal.as_ref().map_or(0, |r| r.hidden(Duration::ZERO));
-        if host_window::position_popup(hwnd, self.native_material.as_ref(), shape, physical, layout.opens_above, hidden).is_ok() {
+        if host_window::position_popup(hwnd, self.native_material.as_ref(), shape, physical, opens_above, 0).is_ok() {
             self.height = height;
             window.bounds_changed(cx);
+            true
+        } else {
+            false
         }
     }
 
-    fn reveal_clip(&mut self, window: &Window) -> i32 {
-        let Some(reveal) = &self.reveal else { return 0 };
-        let hidden = reveal.hidden(reveal.start.elapsed());
-        let height = (f32::from(self.height) * self.placement.scale).round() as i32;
-        if let (Some(frame), Some(hwnd)) = (&self.removed_frame, host_window::hwnd_of(window)) {
-            let clipped = match &self.native_material {
-                Some(mica) => frame.shape.reveal(hwnd, mica, hidden, height),
-                None => {
-                    frame.shape.clip_hit(hwnd, hidden);
-                    true
+    fn position(&mut self, layout: &MenuLayout, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.place_height(layout.bounds.size.height, layout.opens_above, window, cx);
+    }
+
+    fn cancel_resize(&mut self) {
+        self.resize = None;
+        self.resize_id = self.resize_id.wrapping_add(1);
+    }
+
+    fn start_resize(
+        &mut self, target: Pixels, opens_above: bool, duration: Duration, start: Instant,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        self.resize_id = self.resize_id.wrapping_add(1);
+        let id = self.resize_id;
+        self.resize = Some(MenuResize {
+            id,
+            start,
+            duration,
+            from: f32::from(self.height),
+            to: f32::from(target),
+            opens_above,
+        });
+        cx.spawn_in(window, async move |popup, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(12)).await;
+                let done = popup
+                    .update_in(cx, |popup, window, cx| popup.step_resize(id, window, cx))
+                    .unwrap_or(true);
+                if done {
+                    break;
                 }
-            };
-            if clipped && hidden != 0 {
-                window.request_animation_frame();
-                return hidden;
             }
+        })
+        .detach();
+    }
+
+    fn step_resize(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(resize) = self.resize.as_ref().filter(|resize| resize.id == id) else {
+            return true;
+        };
+        let elapsed = resize.start.elapsed();
+        let height = resize.height(elapsed);
+        let opens_above = resize.opens_above;
+        let done = elapsed >= resize.duration;
+        let placed = self.place_height(height, opens_above, window, cx);
+        if done || !placed {
+            self.resize = None;
         }
-        self.reveal = None;
-        0
+        done || !placed
     }
 
     fn shadow_layer(shape: host_window::PopupShape, dark: bool) -> impl IntoElement {
@@ -1990,7 +2107,8 @@ impl Render for FileMenuPopup {
         };
         let closing = menu.closing;
         let rendered_menu = menu.clone();
-        let mut layout = self.placement.layout(menu, Some(menu.opens_above));
+        self.last_menu = Some(rendered_menu.clone());
+        let layout = self.placement.layout(menu, Some(menu.opens_above));
         let source = PopupPlan::new(view.backdrop, view.settings());
         let dark = theme::is_dark();
         let mut replaced = false;
@@ -2027,7 +2145,7 @@ impl Render for FileMenuPopup {
         let plain_background = theme::popup_background(actual, view.settings());
         let frost_background = theme::frost_popup_background(actual, view.settings());
         if replaced || was_frameless != self.removed_frame.is_some() {
-            self.reveal = None;
+            self.cancel_resize();
             self.position(&layout, window, cx);
             if replaced && frameless {
                 // 新主题的控制器有时在首次显示之后才交付画刷，下一帧重新
@@ -2048,16 +2166,13 @@ impl Render for FileMenuPopup {
                 });
             }
         }
-        let hidden = self.reveal_clip(window);
-        let clipped = px(hidden.unsigned_abs() as f32 / self.placement.scale);
         // 26H2：材质是菜单卡自己画的模糊壁纸，底图按窗口所在显示器定位并随卡片
-        // 圆角裁切；展开动画移动的是卡片本身，底图在窗口坐标里保持不动。
+        // 圆角裁切。图层移动时底图仍铺满窗口，随窗口高度变化一起被裁切。
         let frost = actual
             .in_process()
             .then(|| crate::frost::layer(window, FILE_MENU_CORNER_RADIUS))
             .flatten();
         let background = if frost.is_some() { frost_background } else { plain_background };
-        layout.scroll_height = (layout.scroll_height - f32::from(clipped)).max(0.);
         let owner = self.owner;
         let glow_span = if actual == Backdrop::Glow {
             self.owner_hwnd.zip(host_window::hwnd_of(window))
@@ -2065,9 +2180,81 @@ impl Render for FileMenuPopup {
         } else {
             None
         };
-        let menu = root.update(cx, |root, cx| render(
+        let target_height = layout.bounds.size.height;
+        let transition = self.nav_transition.as_ref().and_then(|nav| {
+            let progress = if nav.duration.is_zero() {
+                1.
+            } else {
+                (nav.start.elapsed().as_secs_f32() / nav.duration.as_secs_f32()).clamp(0., 1.)
+            };
+            (progress < 1.).then(|| (nav.from.clone(), progress, nav.forward))
+        });
+        if self.nav_transition.is_some() && transition.is_none() {
+            self.nav_transition = None;
+        }
+        let new_menu = root.update(cx, |root, cx| render(
             root, &rendered_menu, &layout, owner, actual, background, frost, glow_span, cx,
         ));
+        let body = if let Some((from, progress, forward)) = transition {
+            let old_layout = self.placement.layout(&from, Some(from.opens_above));
+            let old_frost = actual
+                .in_process()
+                .then(|| crate::frost::layer(window, FILE_MENU_CORNER_RADIUS))
+                .flatten();
+            let old_menu = root.update(cx, |root, cx| render(
+                root, &from, &old_layout, owner, actual, background, old_frost, glow_span, cx,
+            ));
+            window.request_animation_frame();
+            // 先快后慢的 ease-out 让切换立刻响应、再柔和收尾；淡入淡出使用同一进度，
+            // 避免缓入阶段旧页停留过久造成双文字重影。
+            let eased = crate::motion::ease_out(progress);
+            let enter = MENU_NAV_SLIDE * (1. - eased);
+            let leave = MENU_NAV_SLIDE * eased;
+            // 透明度不按对称交叉淡化：旧页更快退场（平方），把同一份不透明度
+            // 补给新页，和恒为 1，底色不会在中段变暗；重叠的文字也不易糊成重影。
+            let old_opacity = (1. - eased) * (1. - eased);
+            let new_opacity = 1. - old_opacity;
+            let (old_left, new_left) = if forward { (-leave, enter) } else { (leave, -enter) };
+            let old_top = if layout.opens_above { self.height - old_layout.bounds.size.height } else { px(0.) };
+            let new_top = if layout.opens_above { self.height - target_height } else { px(0.) };
+            div()
+                .size_full()
+                .relative()
+                .child(
+                    div()
+                        .id("file-menu-leaving")
+                        .absolute()
+                        .left(px(old_left))
+                        .top(old_top)
+                        .w_full()
+                        .h(old_layout.bounds.size.height)
+                        .opacity(old_opacity)
+                        .child(old_menu),
+                )
+                .child(
+                    div()
+                        .id("file-menu-entering")
+                        .absolute()
+                        .left(px(new_left))
+                        .top(new_top)
+                        .w_full()
+                        .h(target_height)
+                        .opacity(new_opacity)
+                        .child(new_menu),
+                )
+                .into_any_element()
+        } else {
+            let new_box = div().size_full().child(new_menu);
+            if layout.opens_above && self.height != target_height {
+                div()
+                    .size_full()
+                    .relative()
+                    .child(new_box.absolute().top(self.height - target_height).h(target_height))
+                    .into_any_element()
+            } else {
+                new_box.into_any_element()
+            }
+        };
         let mut container = div().size_full().relative();
         if let Some(frame) = &self.removed_frame {
             let padding = px(frame.shape.shadow_inset() as f32 / self.placement.scale);
@@ -2087,15 +2274,9 @@ impl Render for FileMenuPopup {
             }
         }
         let content = container.child(crate::motion::rise(
-            div().size_full().child(menu), "file-menu-reveal", pace, FILE_MENU_ENTER_MS,
+            div().size_full().child(body), "file-menu-reveal", pace, FILE_MENU_ENTER_MS,
         ));
-        let content = if hidden != 0 {
-            let top = if hidden > 0 { clipped } else { px(0.) };
-            let height = window.viewport_size().height - clipped;
-            div().size_full().relative().child(content.absolute().top(top).h(height)).into_any_element()
-        } else {
-            content.into_any_element()
-        };
+        let content = content.into_any_element();
         let Some(started) = closing else {
             return content;
         };
@@ -2562,19 +2743,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shell_reveal_only_moves_the_far_edge_towards_its_target() {
-        for above in [true, false] {
-            let reveal = MenuReveal { start: Instant::now(), duration: Duration::from_millis(130), extra: 747, above };
-            let mut previous = reveal.hidden(Duration::ZERO);
-            assert_eq!(previous, if above { 747 } else { -747 });
-            for ms in 1..=160 {
-                let hidden = reveal.hidden(Duration::from_millis(ms));
-                assert!(hidden.abs() <= previous.abs());
-                assert!(hidden == 0 || (hidden > 0) == above);
-                previous = hidden;
+    fn menu_resize_eases_height_monotonically_for_growth_and_shrink() {
+        let duration = Duration::from_millis(140);
+        for (from, to) in [(120., 280.), (280., 120.)] {
+            let resize = MenuResize {
+                id: 0, start: Instant::now(), duration, from, to, opens_above: true,
+            };
+            assert!((f32::from(resize.height(Duration::ZERO)) - from).abs() < 0.01);
+            assert!((f32::from(resize.height(duration)) - to).abs() < 0.01);
+            let mut previous = from;
+            for ms in 1..=duration.as_millis() as u64 {
+                let current = f32::from(resize.height(Duration::from_millis(ms)));
+                if from < to { assert!(current >= previous); } else { assert!(current <= previous); }
+                previous = current;
             }
-            assert_eq!(previous, 0);
+            assert!((previous - to).abs() < 0.01);
         }
+    }
+
+    #[test]
+    fn menu_resize_uses_ease_out_curve() {
+        let resize = MenuResize {
+            id: 0, start: Instant::now(), duration: Duration::from_millis(200),
+            from: 100., to: 300., opens_above: true,
+        };
+        let quarter = f32::from(resize.height(Duration::from_millis(50)));
+        let three_quarters = f32::from(resize.height(Duration::from_millis(150)));
+        assert!((quarter - 215.625).abs() < 0.01);
+        assert!((three_quarters - 296.875).abs() < 0.01);
+        assert!((f32::from(resize.height(Duration::from_millis(100))) - 275.).abs() < 0.01);
     }
     #[test]
     fn shadow_coverage_is_smooth_and_does_not_overlap() {
