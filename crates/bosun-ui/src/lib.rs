@@ -8,6 +8,8 @@
 pub mod backdrop;
 pub mod file_icons;
 pub mod file_panel;
+// 26H2 的进程内材质：模糊壁纸底图按窗口位置裁切（见 docs/adr/0016）。
+pub mod frost;
 // 控件图标沿用语义名，统一由 GPUI 绘制内嵌矢量图。
 pub mod icon_font;
 pub mod icons;

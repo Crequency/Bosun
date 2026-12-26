@@ -994,10 +994,11 @@ impl Render for SettingsWindow {
                 self.caption_dark = Some(dark);
             }
             if backdrop_changed {
-                self.applied_backdrop = Some((backdrop, backdrop.apply(window, hwnd)));
+                self.applied_backdrop = Some((backdrop, backdrop.apply_frosted(window, hwnd)));
             }
             if theme_changed || backdrop_changed {
-                let opaque = matches!(self.applied_backdrop, Some((_, Backdrop::Solid | Backdrop::Glow)));
+                let opaque = matches!(self.applied_backdrop, Some((_, Backdrop::Solid | Backdrop::Glow)))
+                    || self.applied_backdrop.is_some_and(|(_, actual)| actual.in_process());
                 bosun_win::mica::apply_native_caption(hwnd, opaque);
             }
         }
@@ -1190,14 +1191,31 @@ impl Render for SettingsWindow {
                     ),
             );
 
+        // 与主窗口同一条 26H2 路径：材质是自己画的模糊壁纸，底图和 tint 排在内容之前，
+        // 页面/栏的半透明底色透出的就是它们。
+        let frost_layer = if actual.in_process() { crate::frost::layer(window, 0.0) } else { None };
+        let frost_tint = frost_layer.is_some().then(|| {
+            div()
+                .absolute()
+                .left(px(0.0))
+                .top(px(0.0))
+                .size_full()
+                .bg(theme::frost_settings_background(actual, &settings))
+        });
+        let base_bg = if frost_tint.is_some() {
+            gpui::rgba(0)
+        } else {
+            theme::settings_background(actual, &settings)
+        };
         let panel = div()
             .id("settings-window")
             .size_full()
             .relative()
             .flex()
             .font_family("Segoe UI")
-            .window_material(actual, theme::settings_background(actual, &settings),
-                &settings, &mut self.glow_inactive, window, cx)
+            .window_material(actual, base_bg, &settings, &mut self.glow_inactive, window, cx)
+            .children(frost_layer)
+            .children(frost_tint)
             .track_focus(&focus)
             .on_mouse_move(cx.listener(|root, event: &gpui::MouseMoveEvent, _, cx| {
                 if event.pressed_button == Some(MouseButton::Left) {
