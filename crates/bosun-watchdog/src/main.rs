@@ -220,7 +220,7 @@ fn try_restart(
     interactive: bool,
 ) -> bool {
     let Some(exe) = win::validate_restart_exe(options.exe.as_deref(), options.test_mode) else {
-        wlog(log, "ERROR", "restart target rejected: not the watchdog's sibling bosun.exe");
+        wlog(log, "ERROR", "restart target rejected: not the watchdog's sibling Bosun executable");
         if interactive {
             win::show_error_dialog("重新启动失败：未通过安全路径校验（不会执行崩溃报告里的任何路径）。");
         }

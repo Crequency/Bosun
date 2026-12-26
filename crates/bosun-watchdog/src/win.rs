@@ -85,15 +85,19 @@ impl Drop for WatchedProcess {
     }
 }
 
-/// 重启目标必须由看门狗从自身位置确认：默认是同目录的 `bosun.exe`，并 `canonicalize`
-/// 后逐项比对；**绝不**从崩溃报告或日志内容里读取任何路径。
+/// 重启目标必须由看门狗从自身位置确认：发布版是同目录的 `bosun.exe`，debug 版是
+/// `bosun-dev.exe`，并 `canonicalize` 后逐项比对；**绝不**从崩溃报告或日志内容里读取任何路径。
 /// `--test-mode` 只允许测试传入任意可执行文件（需要显式命令行开关，生产启动不传）。
+fn restart_exe_name() -> &'static str {
+    if cfg!(debug_assertions) { "bosun-dev.exe" } else { "bosun.exe" }
+}
+
 pub fn validate_restart_exe(candidate: Option<&Path>, test_mode: bool) -> Option<PathBuf> {
     let current = fs::canonicalize(std::env::current_exe().ok()?).ok()?;
     let own_dir = current.parent()?;
     let wanted = match candidate {
         Some(path) => fs::canonicalize(path).ok()?,
-        None => fs::canonicalize(own_dir.join("bosun.exe")).ok()?,
+        None => fs::canonicalize(own_dir.join(restart_exe_name())).ok()?,
     };
     if !wanted.is_file() {
         return None;
@@ -105,7 +109,7 @@ pub fn validate_restart_exe(candidate: Option<&Path>, test_mode: bool) -> Option
     let name_ok = wanted
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case("bosun.exe"));
+        .is_some_and(|name| name.eq_ignore_ascii_case(restart_exe_name()));
     (same_dir && name_ok).then_some(wanted)
 }
 
@@ -245,7 +249,7 @@ mod tests {
         // 生产模式：即便显式传入别的 exe 也不允许（只有 --test-mode 放开）。
         let candidate = if cfg!(windows) { Some(Path::new(r"C:\Windows\System32\cmd.exe")) } else { None };
         let got = validate_restart_exe(candidate, false);
-        // 当前测试可执行文件不叫 bosun.exe 且不在同目录，因此必然拒绝。
+        // 当前测试可执行文件不叫重启目标名且不在同目录，因此必然拒绝。
         assert!(got.is_none(), "unexpected safe target: {got:?}");
         // 不存在的候选/默认目标也不返回路径。
         assert!(validate_restart_exe(Some(Path::new(r"C:\definitely-missing\evil.exe")), false).is_none());

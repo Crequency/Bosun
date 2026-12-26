@@ -6,13 +6,13 @@ license.workspace = true
 rust-version.workspace = true
 description = "Bosun 可执行入口：参数解析、窗口创建、debug bridge、self-test"
 publish = false
-default-run = "bosun"
+default-run = "bosun-dev"
 
 [features]
 managed-lab = ["bosun-update/managed-lab"]
 
 [[bin]]
-name = "bosun"
+name = "bosun-dev"
 path = "src/main.rs"
 
 [[bin]]

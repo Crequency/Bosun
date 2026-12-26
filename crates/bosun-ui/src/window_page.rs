@@ -97,6 +97,7 @@ pub(crate) fn render(
 fn about(root: &RootView, cx: &mut Context<RootView>) -> AnyElement {
     let version = root.updates.managed.as_ref().map(|policy| policy.version().to_string())
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+    let dev_suffix = if cfg!(debug_assertions) { "（开发版）" } else { "" };
     div()
         .id("about-bosun")
         .flex_1()
@@ -120,7 +121,7 @@ fn about(root: &RootView, cx: &mut Context<RootView>) -> AnyElement {
                     div()
                         .text_size(px(35.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("Bosun"),
+                        .child(format!("Bosun{dev_suffix}")),
                 )
                 .child(
                     div()

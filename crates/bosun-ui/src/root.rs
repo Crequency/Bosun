@@ -4119,7 +4119,11 @@ impl RootView {
         }
         let options = gpui::WindowOptions {
             titlebar: Some(gpui::TitlebarOptions {
-                title: Some("Bosun 设置".into()), ..Default::default()
+                title: Some(if cfg!(debug_assertions) {
+                    "Bosun 设置（开发版）".into()
+                } else {
+                    "Bosun 设置".into()
+                }), ..Default::default()
             }),
             display_id: display.map(|display| display.id()),
             window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),

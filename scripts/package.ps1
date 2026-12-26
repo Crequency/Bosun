@@ -206,6 +206,12 @@ if ($SkipBuild) {
     Assert-True ($buildExit -eq 0) "cargo build --release 失败（exit $buildExit，耗时 $buildSeconds 秒）"
     Write-Host ("[package] release 构建完成：{0}s" -f $buildSeconds) -ForegroundColor Green
 }
+if (-not $SkipBuild) {
+    # Cargo 的 bin target 叫 bosun-dev；打包时再组装成发行版文件名 bosun.exe。
+    $cargoExe = Join-Path $repo 'target\release\bosun-dev.exe'
+    Assert-True (Test-Path -LiteralPath $cargoExe) "找不到 cargo release 产物：$cargoExe"
+    Copy-Item -LiteralPath $cargoExe -Destination $exe -Force
+}
 Assert-True (Test-Path -LiteralPath $exe) "找不到 release 产物：$exe"
 Assert-True (Test-Path -LiteralPath $nativeHostExe) "找不到 release 产物：$nativeHostExe"
 Assert-True (Test-Path -LiteralPath $watchdogExe) "找不到 release 产物：$watchdogExe（workspace bin 未被构建？）"

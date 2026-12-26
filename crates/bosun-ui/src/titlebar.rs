@@ -119,6 +119,11 @@ const WORKSPACE_TAB_WIDTH: f32 = 112.;
 const WORKSPACE_GAP: f32 = 4.;
 const WORKSPACE_MORE_WIDTH: f32 = 30.;
 
+/// 开发版在品牌文字后多出「（开发版）」，需要更宽的定位槽。
+fn brand_slot_width() -> f32 {
+    if cfg!(debug_assertions) { 176. } else { BRAND_WIDTH }
+}
+
 fn drag_space() -> impl IntoElement {
     div().h_full().flex_1().window_control_area(WindowControlArea::Drag)
 }
@@ -162,7 +167,7 @@ fn workspace_tab_strip(root: &mut RootView, capacity: usize, window: &Window, cx
     let hidden = root.workspace_count() - visible_tabs.len();
     let painted_width: f32 = painted.iter().filter(|tab| tab.fraction > 0.)
         .map(|tab| tab.fraction * WORKSPACE_TAB_WIDTH + WORKSPACE_GAP).sum();
-    let right_edge = BRAND_WIDTH
+    let right_edge = brand_slot_width()
         + painted_width.min(capacity as f32 * (WORKSPACE_TAB_WIDTH + WORKSPACE_GAP))
         + WORKSPACE_MORE_WIDTH;
     let more_tip = if hidden == 0 {
@@ -310,7 +315,7 @@ pub fn render(
         .text_size(px(14.))
         .font_weight(FontWeight::SEMIBOLD)
         .child(title);
-    let brand = div().w(px(BRAND_WIDTH)).flex_shrink_0().px(px(6.)).child(brand_button);
+    let brand = div().w(px(brand_slot_width())).flex_shrink_0().px(px(6.)).child(brand_button);
     let bar = div()
         .id("bosun-titlebar")
         .h(theme::titlebar_height())
@@ -320,7 +325,7 @@ pub fn render(
     let bar = if root.uses_workspace_tabs() {
         let search_width = (width * 0.24).clamp(184., 320.);
         // 保留省略按钮与一段拖动留白；整个标签放不下时由菜单接管。
-        let tabs_width = width - BRAND_WIDTH - action_width - search_width - WORKSPACE_MORE_WIDTH - 22.;
+        let tabs_width = width - brand_slot_width() - action_width - search_width - WORKSPACE_MORE_WIDTH - 22.;
         let capacity = (tabs_width / (WORKSPACE_TAB_WIDTH + WORKSPACE_GAP)).floor().max(0.) as usize;
         bar.child(brand)
             .child(workspace_tab_strip(root, capacity, window, cx))
@@ -331,7 +336,7 @@ pub fn render(
         // 预留右侧布局开关与窗口按钮的最小宽度，宽窗口中命令入口对齐窗口中心。
         let brand_width = ((width - command_width) * 0.5)
             .min(width - command_width - action_width)
-            .max(BRAND_WIDTH);
+            .max(brand_slot_width());
         let full_selector = brand_width >= 180.;
         let selector_width = if full_selector { (brand_width - 108.).min(190.) } else { 38. };
         let workspace_name = SharedString::from(root.workspace_name().to_owned());
@@ -366,7 +371,7 @@ pub fn render(
             }));
         bar.child(
             div()
-                .w(px(brand_width.max(BRAND_WIDTH + selector_width)))
+                .w(px(brand_width.max(brand_slot_width() + selector_width)))
                 .h_full()
                 .flex()
                 .items_center()

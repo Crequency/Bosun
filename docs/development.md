@@ -22,9 +22,14 @@ Run the debug executable with an isolated directory and its app-local test pipe:
 
 ```powershell
 New-Item -ItemType Directory -Force D:\Temp\Bosun-Test | Out-Null
-Start-Process .\target\debug\bosun.exe -ArgumentList '--path','D:\Temp\Bosun-Test','--debug-pipe','bosun-dev'
+Start-Process .\target\debug\bosun-dev.exe -ArgumentList '--path','D:\Temp\Bosun-Test','--debug-pipe','bosun-dev'
 .\scripts\ui.ps1 -Pipe bosun-dev -Command '{"cmd":"state"}'
 ```
+
+Debug builds produce `target\debug\bosun-dev.exe` and show `（开发版）` in the title bar and
+About page, so a debug window cannot be confused with an installed release. Release builds keep
+the public name: `scripts\rust-build.ps1 -Release` and `scripts\package.ps1` assemble
+`target\release\bosun.exe` from Cargo's `bosun-dev.exe` output.
 
 Keep file-operation tests inside the scratch directory. Use the application pipe for automated
 input so your tests do not interfere with the desktop.
@@ -61,7 +66,7 @@ See the [architecture decisions](adr/README.md) for design history and
 
 ## Crash watchdog
 
-`bosun.exe` starts the sibling `bosun-watchdog.exe` only on normal launches with
+`bosun.exe` (release) or `bosun-dev.exe` (debug) starts the sibling `bosun-watchdog.exe` only on normal launches with
 `advanced.crashHelper` enabled. `--no-crash-helper`, `--self-test`, `--path`, `--debug-pipe` and
 `--session-dir` launches never start a watchdog. Logs and crash JSON live under
 `<dataDir>\logs` and `<dataDir>\crashes`; see [notes-crash-watchdog.md](notes-crash-watchdog.md).

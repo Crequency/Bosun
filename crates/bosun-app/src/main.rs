@@ -32,6 +32,11 @@ use gpui_platform::application;
 use bosun_core::{Session, WindowState};
 use bosun_ui::RootView;
 
+/// debug 构建与安装版同时运行时，标题栏必须能一眼区分；发布版保持干净。
+fn app_title() -> &'static str {
+    if cfg!(debug_assertions) { "Bosun（开发版）" } else { "Bosun" }
+}
+
 fn main() -> ExitCode {
     if std::env::args().nth(1).is_some_and(|arg| bosun_update::managed::is_worker_argument(&arg)) {
         return match bosun_update::managed::worker(runtime::VERSION) {
@@ -180,7 +185,7 @@ fn main() -> ExitCode {
             let window_task = cx.open_window(options, move |_, cx| {
                 cx.new(move |cx| {
                     let mut root = RootView::new(
-                        "Bosun".into(),
+                        app_title().into(),
                         root_data_dir.clone().into(),
                         root_session.clone(),
                         root_session_file.clone(),
@@ -262,7 +267,7 @@ fn window_options(cx: &App, window_state: &WindowState, restored: bool) -> Windo
     WindowOptions {
         window_bounds: Some(window_bounds),
         titlebar: Some(TitlebarOptions {
-            title: Some("Bosun".into()),
+            title: Some(app_title().into()),
             appears_transparent: true,
             traffic_light_position: None,
         }),

@@ -972,7 +972,7 @@ videoPath / videoError`（由 debug_bridge 按 `objectName: "videoPreviewTool"` 
 ```powershell
 $env:RUSTUP_TOOLCHAIN='1.100.1-x86_64-pc-windows-msvc'   # 本机 stable 是 1.98，仓库要求 1.100
 $env:BOSUN_BACKDROP_BACKEND='dwm'          # 或 composition / auto（默认 auto = 按 build 判断）
-.\target\debug\bosun.exe --path D:\Temp\Bosun-Test --debug-pipe bosun-dev
+ .\target\debug\bosun-dev.exe --path D:\Temp\Bosun-Test --debug-pipe bosun-dev
 .\scripts\ui.ps1 -Pipe bosun-dev -Command @('{"cmd":"state"}','{"cmd":"shell","action":"window"}')
 ```
 

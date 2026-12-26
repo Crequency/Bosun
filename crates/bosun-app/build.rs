@@ -1,4 +1,4 @@
-//! 把图标与版本资源编进 bosun.exe（Explorer 的"文件属性"读的就是这里）。
+//! 把图标与版本资源编进 Bosun 可执行文件（Explorer 的"文件属性"读的就是这里）。
 //!
 //! 为什么不用 cargo 的 [package] metadata：Windows 的版本资源是 Win32 资源段，
 //! 只能由 rc.exe 生成 .res 再交给链接器；winres 只是替我们写 .rc 并调用 rc.exe。
@@ -35,6 +35,9 @@ fn main() {
     } else {
         env::var("CARGO_PKG_VERSION").unwrap()
     };
+    let is_release = env::var("PROFILE").as_deref() == Ok("release");
+    let exe_name = if is_release { "bosun.exe" } else { "bosun-dev.exe" };
+    let internal_name = if is_release { "bosun" } else { "bosun-dev" };
     assert!(!version.contains(['\r', '\n']), "invalid version");
     println!("cargo:rustc-env=BOSUN_APP_VERSION={version}");
     let (major, minor, patch, build) = numeric_version(&version);
@@ -57,8 +60,8 @@ fn main() {
     res.set("FileDescription", "Bosun file manager (Rust + GPUI)");
     res.set("CompanyName", "Crequency");
     res.set("LegalCopyright", "Copyright (C) 2026 Crequency");
-    res.set("OriginalFilename", "bosun.exe");
-    res.set("InternalName", "bosun");
+    res.set("OriginalFilename", exe_name);
+    res.set("InternalName", internal_name);
     // 字符串栏给人看：这里保留完整语义版本（含 -alpha.N）。
     let file_version = format!("{major}.{minor}.{patch}.{build}");
     res.set("FileVersion", &file_version);

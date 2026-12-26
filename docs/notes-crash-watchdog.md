@@ -92,7 +92,8 @@ GPUI/Qt 或 WebView2，整个 crate 只依赖 `windows` 与 `serde`/`serde_json`
 - 每次真正重启前 `try_record(now)` 并通过原子写（`.tmp` + rename）落盘；落盘失败则**取消重启**，
   防止“状态永远存不下来 → 无限重启”；
 - 重启目标只来自看门狗自身位置校验：`canonicalize` 后必须与 `bosun-watchdog.exe` 同目录、文件名
-  为 `bosun.exe`（不区分大小写）。**崩溃报告只写不读**；报告/日志内容从不决定执行路径。
+  为同目录的 `bosun.exe`（release）或 `bosun-dev.exe`（debug，按看门狗自身构建配置），不区分大小写。
+  **崩溃报告只写不读**；报告/日志内容从不决定执行路径。
   `--test-mode` 才会接受任意 `--exe`（集成测试用，生产启动不传）。
 - 重启用 `Command::new(safe_exe)`、stdout/stderr/stdin null，不等待新进程。
 
@@ -201,7 +202,7 @@ panic hook 先写报告再调用之前的 hook，随后进程以 Rust 默认的�
    `cargo:rustc-link-arg-bins=…` 只链到自己的 bin；`--self-check`、版本资源
    （ProductName=Bosun / ProductVersion=1.2.3 / FileDescription=Bosun crash watchdog）均验证正常。
 
-实机手动验证建议（未自动化，禁止模拟键鼠）：把 `target\debug\bosun.exe` 的看门狗开关保持默认，
+实机手动验证建议（未自动化，禁止模拟键鼠）：把 `target\debug\bosun-dev.exe` 的看门狗开关保持默认，
 在不带 `--path/--debug-pipe/--session-dir` 的情况下真实启动一次（会使用 `%USERPROFILE%\.dev\bosun`），
 确认 `%USERPROFILE%\.dev\bosun\logs\bosun.log` 出现 `watchdog launched`；关窗后 `watchdog.log` 出现
 `clean exit ... exiting silently`，没有弹框；异常退出后可观察 `crashes/crash-*.json` 与 TaskDialog。

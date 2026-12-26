@@ -8,9 +8,10 @@
 **用户会在每轮对话结束后亲自看界面。所以每次交付前必须做到：**
 
 1. 构建：`.\scripts\rust-build.ps1`（会先导入 MSVC 环境，再 `cargo build -j 4` 并把进程降到 BelowNormal）；
+   debug 产物是 `target\debug\bosun-dev.exe`，标题栏和关于页会显示「（开发版）」。
 2. 用 debug 产物启动开发实例，**并且不要关掉它**：
    ```powershell
-   Start-Process .\target\debug\bosun.exe -ArgumentList '--path','D:\Temp\Bosun-Test','--debug-pipe','bosun-dev'
+   Start-Process .\target\debug\bosun-dev.exe -ArgumentList '--path','D:\Temp\Bosun-Test','--debug-pipe','bosun-dev'
    ```
 3. 回复里给出**当前进程号**，并用一句话说明这轮界面上能看什么、去哪点。
 
@@ -25,7 +26,7 @@
 ## 2. UI 自动化：走应用内调试接口，不要抢鼠标
 
 ```powershell
-Start-Process .\target\debug\bosun.exe -ArgumentList @('--path','D:\Temp\Bosun-Test','--debug-pipe','bosun-dev') -PassThru
+Start-Process .\target\debug\bosun-dev.exe -ArgumentList @('--path','D:\Temp\Bosun-Test','--debug-pipe','bosun-dev') -PassThru
 .\scripts\ui.ps1 -Pipe bosun-dev -Command @('{"cmd":"state"}','{"cmd":"shot","path":"D:/Temp/Bosun-Test/x.png"}')
 ```
 
@@ -44,7 +45,7 @@ Start-Process .\target\debug\bosun.exe -ArgumentList @('--path','D:\Temp\Bosun-T
 .\scripts\rust-build.ps1                 # debug 构建（自动导入 vcvars64 + 限流）
 .\scripts\rust-build.ps1 -SelfTest       # 构建 + 自检
 .\scripts\rust-build.ps1 -Release        # release
-.\target\debug\bosun.exe --self-test     # 必须输出 SELF-TEST: ALL PASSED，退出码 0
+.\target\debug\bosun-dev.exe --self-test     # 必须输出 SELF-TEST: ALL PASSED，退出码 0
 ```
 
 - **不导入 vcvars64 就会 `LNK1104: 无法打开文件 msvcrt.lib`**。`scripts/msvc-env.ps1` 是唯一入口，不要绕过。

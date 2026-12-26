@@ -43,9 +43,26 @@ try {
 
     $profileDir = if ($Release) { 'release' } else { 'debug' }
     $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repo 'target' }
-    $exe = Join-Path $targetDir "$profileDir\bosun.exe"
-    if (-not (Test-Path $exe)) {
-        throw "构建成功但找不到产物：$exe"
+    # Cargo 的 bin target 统一叫 bosun-dev（避免 cargo build 在 debug 下又生成
+    # 一个和安装版同名的 bosun.exe）。发布构建在脚本里复制为 dist 使用的 bosun.exe。
+    $builtExe = Join-Path $targetDir "$profileDir\bosun-dev.exe"
+    if (-not (Test-Path -LiteralPath $builtExe)) {
+        throw "构建成功但找不到产物：$builtExe"
+    }
+    $exe = $builtExe
+    if ($Release) {
+        $exe = Join-Path $targetDir 'release\bosun.exe'
+        Copy-Item -LiteralPath $builtExe -Destination $exe -Force
+        if (-not (Test-Path -LiteralPath $exe)) { throw "release 产物组装失败：$exe" }
+    } else {
+        # 清理改名前的 debug 产物，避免误启动成旧名字。
+        $legacyExe = Join-Path $targetDir "$profileDir\bosun.exe"
+        if (Test-Path -LiteralPath $legacyExe) {
+            Remove-Item -LiteralPath $legacyExe -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $legacyExe) {
+                Write-Warning "旧 debug 产物无法删除（可能仍在运行）：$legacyExe"
+            }
+        }
     }
     $watchdogExe = Join-Path $targetDir "$profileDir\bosun-watchdog.exe"
     if (-not (Test-Path $watchdogExe)) {

@@ -4,7 +4,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Executable = 'target/debug/bosun.exe',
+    [string]$Executable = 'target/debug/bosun-dev.exe',
     [ValidateSet('All', 'LargeDirectory', 'Queue', 'MappedDrive', 'DriveAlias')]
     [string]$Scenario = 'All'
 )
