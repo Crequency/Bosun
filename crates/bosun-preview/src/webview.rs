@@ -41,18 +41,20 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use windows::core::{w, Interface, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{
+// WebView2 0.39.1 的 COM 类型和回调接口仍由 windows 0.62 定义；
+// 本模块经 windows-legacy 别名使用 0.62，不能与 0.101 的 HWND/IStream 混用。
+use windows_legacy::core::{w, Interface, PCWSTR, PWSTR};
+use windows_legacy::Win32::Foundation::{
     GetLastError, ERROR_CLASS_ALREADY_EXISTS, E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
-use windows::Win32::System::Com::{
+use windows_legacy::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, IStream, COINIT_APARTMENTTHREADED, STREAM_SEEK_SET,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Shell::SHCreateMemStream;
-use windows::Win32::UI::WindowsAndMessaging::{
+use windows_legacy::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_legacy::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+use windows_legacy::Win32::UI::HiDpi::GetDpiForWindow;
+use windows_legacy::Win32::UI::Shell::SHCreateMemStream;
+use windows_legacy::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowExW, GetClassNameW,
     GetClientRect, GetWindowRect, IsChild, IsWindow, MsgWaitForMultipleObjectsEx, PeekMessageW,
     RegisterClassW, SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
@@ -70,8 +72,8 @@ use webview2_com::{
     WebResourceRequestedEventHandler,
 };
 
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
-use windows::core::BOOL;
+use windows_legacy::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+use windows_legacy::core::BOOL;
 
 use crate::pdf;
 use crate::{route, viewer};
@@ -1641,7 +1643,7 @@ fn register_handlers(
 
     let boot = wide(BOOT_SCRIPT);
     let boot_handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(
-        |_hr: windows::core::Result<()>, _id: String| Ok(()),
+        |_hr: windows_legacy::core::Result<()>, _id: String| Ok(()),
     ));
     unsafe {
         webview
@@ -2010,7 +2012,7 @@ fn capture(inner: &Inner, path: &str) -> Result<Value, String> {
     let stream = unsafe { SHCreateMemStream(None) }.ok_or("SHCreateMemStream failed".to_string())?;
     let (tx, rx) = mpsc::channel();
     let handler =
-        CapturePreviewCompletedHandler::create(Box::new(move |hr: windows::core::Result<()>| {
+        CapturePreviewCompletedHandler::create(Box::new(move |hr: windows_legacy::core::Result<()>| {
             let _ = tx.send(hr.map_err(|e| e.message()));
             Ok(())
         }));

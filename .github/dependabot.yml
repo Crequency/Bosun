@@ -9,10 +9,15 @@ updates:
       # GPUI is pinned to =0.3.0 on purpose (ADR 0014); upgrades are a dedicated task.
       - dependency-name: "gpui"
       - dependency-name: "gpui_platform"
-      # bosun-preview 的 windows-core 必须保持 0.62，与 windows 0.62 及
-      # webview2-com 0.39.1 的 COM 接口和 #[implement] 宏配套；等
-      # webview2-com 支持 windows 0.101 后再作为整组升级。
+      # bosun-preview 的 WebView2 桥接通过 windows-legacy 别名固定 windows 0.62，
+      # 其 COM 接口和 #[implement] 宏必须与 webview2-com 0.39.1 配套。
+      # 暂缓 windows / windows-core 的 0.101 以上升级；等 webview2-com
+      # 支持新版本后整组升级，并移除 windows-legacy 兼容别名。
       - dependency-name: "windows-core"
+      - dependency-name: "windows"
+        versions: [">=0.101.0"]
+      - dependency-name: "windows-legacy"
+        versions: [">=0.101.0"]
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
