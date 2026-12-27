@@ -14,7 +14,7 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2-zli
 tar = { version = "0.4", default-features = false }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 bzip2 = "0.6"
-lzma-rust2 = { version = "0.26", features = ["xz", "encoder"] }
+lzma-rust2 = { version = "0.27", features = ["xz", "encoder"] }
 zstd = "0.14"
 lz4_flex = "0.14"
 brotli = "9"
