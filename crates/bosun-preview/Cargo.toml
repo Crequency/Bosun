@@ -8,10 +8,32 @@ description = "Bosun 预览子系统占位（WebView2 宿主 / PDF / 视频，M4
 publish = false
 
 [dependencies]
-# webview2-com 0.39.1 的 COM 类型来自 windows 0.62；这里固定配套的
-# windows/windows-core 0.62，与工作区的 windows 0.101 分开。混用两份会得到
-# 不兼容的 HWND/IStream，因此不要改成 workspace 版本。
-windows = { version = "=0.62.2", features = [
+# webview2-com 0.39.1 仍只支持 windows 0.62，和 0.101 的类型不兼容。
+# 预览正常模块用 windows 0.101；WebView2 桥接（webview/file_response）继续
+# 使用固定 0.62 的兼容别名，不能混用两套 HWND/IStream。等 webview2-com
+# 支持 0.101 后整组升级，同时移除这里的两套版本。
+windows = { version = "=0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    # M4：PDF 封面/页数走 WinRT。Data_Pdf 是 Windows.Data.Pdf，
+    # Storage/Storage_Streams 提供 StorageFile 与 InMemoryRandomAccessStream，
+    # Foundation 是 IAsyncOperation 与 Size 的所在命名空间。
+    "Foundation",
+    "Foundation_Collections",
+    "Data_Pdf",
+    "Storage",
+    "Storage_Streams",
+] }
+
+windows-legacy = { package = "windows", version = "=0.62.2", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",

@@ -5,7 +5,8 @@ use std::{
     os::windows::fs::FileExt,
     sync::{Arc, Mutex},
 };
-use windows::{
+// 返回值直接交给 WebView2（windows 0.62）消费，所以 IStream 也走 windows-legacy。
+use windows_legacy::{
     core::{implement, Ref, Result, HRESULT},
     Win32::{
         Foundation::{
