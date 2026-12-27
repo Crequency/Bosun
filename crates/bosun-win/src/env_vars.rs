@@ -244,6 +244,10 @@ fn decode_utf16(bytes: &[u8]) -> String {
 }
 
 /// 读一个注册表值的类型与原始字节；值不存在返回 `Ok(None)`。
+/// 单个环境变量值的解码上限。注册表值可以被别的程序写成任意大小，
+/// 不能把异常长度直接交给 `vec!` 分配或切片。
+const MAX_ENV_VALUE_BYTES: usize = 16 * 1024 * 1024;
+
 fn query_value(key: HKEY, name: &str) -> Result<Option<(REG_VALUE_TYPE, Vec<u8>)>, String> {
     let name_w = wide(name);
     let mut ty = REG_VALUE_TYPE(0);
@@ -265,6 +269,9 @@ fn query_value(key: HKEY, name: &str) -> Result<Option<(REG_VALUE_TYPE, Vec<u8>)
     if len == 0 {
         return Ok(Some((ty, Vec::new())));
     }
+    if len as usize > MAX_ENV_VALUE_BYTES {
+        return Err(format!("环境变量 {name} 的值过大（{len} 字节）"));
+    }
     let mut bytes = vec![0u8; len as usize];
     let mut actual = len;
     let code = unsafe {
@@ -278,6 +285,9 @@ fn query_value(key: HKEY, name: &str) -> Result<Option<(REG_VALUE_TYPE, Vec<u8>)
         )
     };
     check(code, &format!("读取环境变量 {name} 失败"))?;
+    if actual as usize > bytes.len() {
+        return Err(format!("环境变量 {name} 返回的长度超出已分配的缓冲区"));
+    }
     bytes.truncate(actual as usize);
     Ok(Some((ty, bytes)))
 }
@@ -313,6 +323,9 @@ fn list_at(root: HKEY, path: &str) -> Result<Vec<Variable>, String> {
             break;
         }
         check(code, &format!("枚举注册表键 {path} 的环境变量失败"))?;
+        if name_len as usize > name_buf.len() {
+            return Err(format!("枚举注册表键 {path} 返回的环境变量名超出缓冲区"));
+        }
         let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
         index += 1;
         let Some((ty, bytes)) = query_value(key.0, &name)? else {

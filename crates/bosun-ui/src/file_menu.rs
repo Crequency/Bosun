@@ -1340,7 +1340,10 @@ impl RootView {
                     Delete => ("delete", false),
                     Refresh => ("f5", false),
                     SelectAll => ("a", true),
-                    _ => unreachable!(),
+                    _ => {
+                        panel.status_message = Some("该菜单项当前不可用".into());
+                        return;
+                    }
                 };
                 panel.handle_key(
                     key,
@@ -1402,7 +1405,10 @@ impl RootView {
             self.invoke_shell(menu, path, id, window, cx);
             return;
         }
-        let drive = menu.drive.unwrap();
+        let Some(drive) = menu.drive.clone() else {
+            self.show_toast("驱动器信息已失效，请重新打开菜单", crate::status_bar::ToastKind::Error, cx);
+            return;
+        };
         let target = format!("fs:{}", drive.root.replace('\\', "/"));
         self.focus_pane_list(&menu.pid, window, cx);
         let result = match action {

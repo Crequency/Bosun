@@ -961,6 +961,9 @@ impl Page {
         match key {
             "up" | "down" | "home" | "end" => {
                 let n = menu.choices.len();
+                if n == 0 {
+                    return false;
+                }
                 menu.cursor = match key {
                     "up" => (menu.cursor + n - 1) % n,
                     "down" => (menu.cursor + 1) % n,
@@ -970,7 +973,9 @@ impl Page {
                 menu.scroll.scroll_to_item(menu.cursor);
             }
             "enter" => {
-                let choice = menu.choices[menu.cursor];
+                let Some(&choice) = menu.choices.get(menu.cursor) else {
+                    return false;
+                };
                 self.select_choice(choice, cx);
             }
             "escape" => self.menu = None,

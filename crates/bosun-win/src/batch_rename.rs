@@ -841,6 +841,9 @@ pub(crate) fn execute(
     let mut mapping = HashMap::new();
     for item in items {
         validate_name(&item.name)?;
+        if item.path.file_name().is_none() {
+            return Err(format!("无效的重命名路径：{}", item.path.display()));
+        }
         if identity(&item.path).ok() != Some(item.identity) {
             return Err(format!("源已变化：{}", item.path.display()));
         }
@@ -921,9 +924,8 @@ pub(crate) fn execute(
                 name: item
                     .path
                     .file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned(),
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| item.name.clone()),
                 identity: item.identity,
             }
         })

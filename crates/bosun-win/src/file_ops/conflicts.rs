@@ -28,12 +28,12 @@ static PROMPTS: LazyLock<Mutex<VecDeque<(Conflict, Sender<Answer>)>>> =
     LazyLock::new(Default::default);
 
 pub fn conflict() -> Option<Conflict> {
-    PROMPTS.lock().unwrap().front().map(|(c, _)| c.clone())
+    PROMPTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).front().map(|(c, _)| c.clone())
 }
 pub fn toggle_all(id: u64) {
     if let Some((c, _)) = PROMPTS
         .lock()
-        .unwrap()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .front_mut()
         .filter(|(c, _)| c.id == id)
     {
@@ -41,14 +41,15 @@ pub fn toggle_all(id: u64) {
     }
 }
 pub fn decide(id: u64, choice: ConflictChoice) {
-    let mut prompts = PROMPTS.lock().unwrap();
+    let mut prompts = PROMPTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if prompts.front().is_some_and(|(c, _)| {
         c.id == id
             && (c.replaceable
                 || !matches!(choice, ConflictChoice::Overwrite | ConflictChoice::Newer))
     }) {
-        let (c, tx) = prompts.pop_front().unwrap();
-        let _ = tx.send((choice, c.all));
+        if let Some((c, tx)) = prompts.pop_front() {
+            let _ = tx.send((choice, c.all));
+        }
     }
 }
 
@@ -85,10 +86,10 @@ pub fn compare_paths(
             all: false,
         };
         let (tx, rx) = mpsc::channel();
-        PROMPTS.lock().unwrap().push_back((request, tx));
+        PROMPTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push_back((request, tx));
         loop {
             if cancel() {
-                PROMPTS.lock().unwrap().retain(|(c, _)| c.id != id);
+                PROMPTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).retain(|(c, _)| c.id != id);
                 return Ok(Cancel);
             }
             match rx.recv_timeout(Duration::from_millis(40)) {
@@ -154,7 +155,7 @@ pub(super) fn transfer(
                 }
                 replacements.push((source.clone(), src, stamp));
             }
-            Newer => unreachable!(),
+            Newer => return Err("比较结果未转换为覆盖或跳过".into()),
         }
     }
     // IFileOperation flags apply to an entire batch. Keep all unapproved

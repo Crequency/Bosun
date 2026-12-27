@@ -422,11 +422,20 @@ impl PaneState {
     }
 
     pub fn active_tab(&self) -> &TabState {
-        debug_assert!(!self.tabs.is_empty(), "PaneState 必须先 normalize");
-        &self.tabs[self.active_tab.min(self.tabs.len().saturating_sub(1))]
+        let index = self.active_tab.min(self.tabs.len().saturating_sub(1));
+        if let Some(tab) = self.tabs.get(index) {
+            return tab;
+        }
+        // `PaneState` 是公开反序列化类型；外部绕过 normalize 传空页签时，
+        // 读方法也返回稳定的空页签，而不是在索引处 panic。
+        static EMPTY_TAB: std::sync::OnceLock<TabState> = std::sync::OnceLock::new();
+        EMPTY_TAB.get_or_init(TabState::default)
     }
 
     pub fn active_tab_mut(&mut self) -> &mut TabState {
+        if self.tabs.is_empty() {
+            self.tabs.push(TabState::default());
+        }
         let index = self.active_tab.min(self.tabs.len().saturating_sub(1));
         &mut self.tabs[index]
     }
@@ -692,6 +701,24 @@ impl Session {
                 pane.id = format!("p{}", index + 1);
             }
             pane.normalize();
+        }
+        // 损坏/手改的会话可能出现重复 pane id。面板 map 与布局树都按 id 索引，
+        // 重复会让 map 比布局少一个窗格，随后按旧 id 取面板时越界 panic。
+        // 在重建布局之前先把重复 id 改成未占用的编号。
+        let mut seen_ids = std::collections::HashSet::new();
+        for (index, pane) in session.panes.iter_mut().enumerate() {
+            if seen_ids.insert(pane.id.clone()) {
+                continue;
+            }
+            let mut suffix = index + 1;
+            let id = loop {
+                let candidate = format!("p{suffix}");
+                if seen_ids.insert(candidate.clone()) {
+                    break candidate;
+                }
+                suffix += 1;
+            };
+            pane.id = id;
         }
         reconcile(&mut session.panes, &mut session.layout);
         session.layout = session.layout.normalized();
@@ -970,6 +997,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn active_tab_handles_uninitialized_pane() {
+        let mut pane = PaneState::default();
+        pane.tabs.clear();
+        assert!(pane.tabs.is_empty());
+        let _ = pane.active_tab();
+        let _ = pane.active_tab_mut();
+        assert_eq!(pane.tabs.len(), 1);
+    }
+
+    #[test]
     fn reads_legacy_qt_layout_map() {
         let text = r#"{
             "layout": {
@@ -1017,6 +1054,27 @@ mod tests {
         // M1a 的单页签会话读进来之后要有一个页签，且顶层字段与它一致。
         assert_eq!(session.panes[0].tab_count(), 1);
         assert_eq!(session.panes[0].active_tab().location, "fs:C:/Windows");
+    }
+
+    #[test]
+    fn duplicate_pane_ids_are_made_unique_before_layout_rebuild() {
+        let text = r#"{
+            "panes": [
+                {"id": "p1", "location": "fs:C:/Windows"},
+                {"id": "p1", "location": "fs:C:/Users"},
+                {"id": "p2", "location": "fs:C:/Temp"}
+            ],
+            "activePane": "p2"
+        }"#;
+        let session = Session::from_json(text);
+        let ids: Vec<String> = session.panes.iter().map(|pane| pane.id.clone()).collect();
+        assert_eq!(ids, vec!["p1", "p2", "p3"]);
+        let leaves = session.layout.leaves();
+        assert_eq!(leaves.len(), session.panes.len());
+        let unique: std::collections::HashSet<_> = leaves.iter().collect();
+        assert_eq!(unique.len(), session.panes.len());
+        assert!(session.panes.iter().all(|pane| leaves.contains(&pane.id)));
+        assert_eq!(session.panes[1].location, "fs:C:/Users");
     }
 
     #[test]

@@ -58,7 +58,7 @@ impl DirectoryWatch {
                 let mut callback_signal = signal.clone();
                 let mut watcher = match notify::recommended_watcher(
                     move |result: notify::Result<notify::Event>| {
-                        let mut changes = callback_changes.lock().unwrap();
+                        let mut changes = callback_changes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                         match result {
                             Ok(event) if event.need_rescan() => changes.all = true,
                             Ok(event) if !matches!(event.kind, EventKind::Access(_)) => {
@@ -66,7 +66,7 @@ impl DirectoryWatch {
                                     event.kind,
                                     EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
                                 ) {
-                                    let mut paths = callback_invalidated.lock().unwrap();
+                                    let mut paths = callback_invalidated.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                                     paths.paths.extend(event.paths.iter().map(|path| key(path)));
                                 }
                                 changes.all |= event.paths.is_empty();
@@ -79,7 +79,7 @@ impl DirectoryWatch {
                                 // ReadDirectoryChangesW can give up on a disconnected
                                 // volume. A pathname that exists again is not proof the
                                 // old notification handle is still valid.
-                                let mut invalidated = callback_invalidated.lock().unwrap();
+                                let mut invalidated = callback_invalidated.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                                 invalidated.all |= error.paths.is_empty();
                                 invalidated
                                     .paths
@@ -110,8 +110,8 @@ impl DirectoryWatch {
                         Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
-                    let requested = worker_desired.lock().unwrap().clone();
-                    let invalidated = std::mem::take(&mut *invalidated.lock().unwrap());
+                    let requested = worker_desired.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+                    let invalidated = std::mem::take(&mut *invalidated.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
                     registered.retain(|path| {
                         if requested.contains(path) {
                             return true;
@@ -148,7 +148,7 @@ impl DirectoryWatch {
                         }
                     }
                     if !changed.is_empty() {
-                        let mut changes = worker_changes.lock().unwrap();
+                        let mut changes = worker_changes.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                         changes.paths.extend(changed);
                         let _ = signal.try_send(());
                     }
@@ -168,13 +168,13 @@ impl DirectoryWatch {
     pub(crate) fn update(&mut self, paths: BTreeSet<PathBuf>) {
         if self.current != paths {
             self.current = paths.clone();
-            *self.desired.lock().unwrap() = paths;
+            *self.desired.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = paths;
             let _ = self.reconfigure.try_send(());
         }
     }
 
     pub(crate) fn take(&self) -> Changes {
-        std::mem::take(&mut *self.changes.lock().unwrap())
+        std::mem::take(&mut *self.changes.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
     }
 }
 

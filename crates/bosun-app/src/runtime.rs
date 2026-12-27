@@ -6,6 +6,12 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+/// 从运行期状态锁中恢复可读数据。即使持锁线程 panic 导致锁中毒，也让后续
+/// `state` 查询和状态写入继续工作，而不是把一次异常放大成永久崩溃。
+fn state_lock<T>(lock: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 use serde_json::{json, Value};
 
 use bosun_ui::PanelMetrics;
@@ -114,11 +120,11 @@ impl RuntimeState {
 
     /// M6：记录窗口样式位快照。
     pub fn set_window_style(&self, style: Option<Value>) {
-        *self.window_style.lock().expect("runtime window_style poisoned") = style;
+        *state_lock(&self.window_style) = style;
     }
 
     pub fn set_backdrop(&self, requested: Backdrop, actual: Backdrop) {
-        *self.backdrop.lock().expect("runtime backdrop poisoned") = (requested, actual);
+        *state_lock(&self.backdrop) = (requested, actual);
     }
 
     pub fn set_dpi_scale(&self, scale: f32) {
@@ -130,16 +136,16 @@ impl RuntimeState {
     }
 
     pub fn set_window_rect(&self, rect: Option<RectPx>) {
-        *self.window_rect.lock().expect("runtime window_rect poisoned") = rect;
+        *state_lock(&self.window_rect) = rect;
     }
 
     pub fn set_logical_rect(&self, rect: Option<RectLogical>) {
-        *self.logical_rect.lock().expect("runtime logical_rect poisoned") = rect;
+        *state_lock(&self.logical_rect) = rect;
     }
 
     /// 文件面板的快照在 `state` 命令里现取（主线程），这里只做一次交接口。
     pub fn set_panel(&self, metrics: PanelMetrics) {
-        *self.panel.lock().expect("runtime panel poisoned") = Some(metrics);
+        *state_lock(&self.panel) = Some(metrics);
     }
 
     /// `layoutSummary` 与 `paneCount` 从同一份快照落地：两个字段不可能各说各话。
@@ -149,15 +155,12 @@ impl RuntimeState {
             .and_then(Value::as_u64)
             .unwrap_or(1) as usize;
         self.pane_count.store(panes, Ordering::Relaxed);
-        *self
-            .layout_summary
-            .lock()
-            .expect("runtime layout_summary poisoned") = Some(summary);
+        *state_lock(&self.layout_summary) = Some(summary);
     }
 
     /// `state.leftView` 等字段与 `layoutSummary` 同一次 State 命令落地。
     pub fn set_left_state(&self, snapshot: Value) {
-        *self.left_state.lock().expect("runtime left_state poisoned") = Some(snapshot);
+        *state_lock(&self.left_state) = Some(snapshot);
     }
 
     pub fn set_context_menu_items(&self, count: usize) {
@@ -170,7 +173,7 @@ impl RuntimeState {
 
     /// state 命令现取一次 toast 快照（与界面同源，不缓存过期值）。
     pub fn set_toast(&self, value: Value) {
-        *self.toast.lock().expect("runtime toast poisoned") = if value.is_null() {
+        *state_lock(&self.toast) = if value.is_null() {
             None
         } else {
             Some(value)
@@ -179,28 +182,23 @@ impl RuntimeState {
 
     /// P3：外壳语义快照与 layoutSummary 同一次 State 命令落地。
     pub fn set_shell_state(&self, value: Value) {
-        *self.shell_state.lock().expect("runtime shell_state poisoned") = Some(value);
+        *state_lock(&self.shell_state) = Some(value);
     }
 
     /// P3：壁纸采样结果（`sample()` 的输出）。
     pub fn set_wallpaper(&self, value: Value) {
-        *self.wallpaper.lock().expect("runtime wallpaper poisoned") = Some(value);
+        *state_lock(&self.wallpaper) = Some(value);
     }
 
     /// 当前壁纸采样结果（M5a：切回"跟随壁纸"时要从这里取回亮度，而不是重新采样）。
     pub fn wallpaper(&self) -> Option<Value> {
-        self.wallpaper
-            .lock()
-            .expect("runtime wallpaper poisoned")
+        state_lock(&self.wallpaper)
             .clone()
     }
 
     /// M5a：设置快照与其它 State 字段同一次落地。
     pub fn set_settings_state(&self, value: Value) {
-        *self
-            .settings_state
-            .lock()
-            .expect("runtime settings_state poisoned") = Some(value);
+        *state_lock(&self.settings_state) = Some(value);
     }
 
     pub fn set_wallpaper_tint(&self, enabled: bool) {
@@ -230,11 +228,8 @@ impl RuntimeState {
 
     /// 探针 `state` 的 `state` 字段。
     pub fn snapshot(&self) -> Value {
-        let rect = *self.window_rect.lock().expect("runtime window_rect poisoned");
-        let logical = *self
-            .logical_rect
-            .lock()
-            .expect("runtime logical_rect poisoned");
+        let rect = *state_lock(&self.window_rect);
+        let logical = *state_lock(&self.logical_rect);
 
         let window_rect = match rect {
             Some(r) => json!({"x": r.x, "y": r.y, "width": r.width, "height": r.height}),
@@ -254,16 +249,10 @@ impl RuntimeState {
             Some(r) => json!([r.width as f64, r.height as f64]),
             None => Value::Null,
         };
-        let panel = self
-            .panel
-            .lock()
-            .expect("runtime panel poisoned")
+        let panel = state_lock(&self.panel)
             .clone()
             .unwrap_or_default();
-        let layout_summary = self
-            .layout_summary
-            .lock()
-            .expect("runtime layout_summary poisoned")
+        let layout_summary = state_lock(&self.layout_summary)
             .clone()
             .unwrap_or(Value::Null);
         // 队列状态自己带锁，直接问它：state 与 fileOpState 于是不可能各说各话。
@@ -275,16 +264,13 @@ impl RuntimeState {
         // 这里只读：标题栏画什么、这里报什么、命中判定按什么，是同一次读取的同一个值。
         let maximized = bosun_win::window_chrome::is_maximized();
         let glyph = |slot: &str| bosun_ui::icon_font::caption_glyph(slot, maximized);
-        let window_style = self
-            .window_style
-            .lock()
-            .expect("runtime window_style poisoned")
+        let window_style = state_lock(&self.window_style)
             .clone()
             .unwrap_or(Value::Null);
 
         let icon_font_json = bosun_ui::icon_font::state_json(self.dpi_scale());
 
-        let (requested, actual) = *self.backdrop.lock().expect("runtime backdrop poisoned");
+        let (requested, actual) = *state_lock(&self.backdrop);
         let mut state = json!({
             // --- 新线字段：探针协议按这些断言 ---
             "windowRect": window_rect,
@@ -412,17 +398,11 @@ impl RuntimeState {
             "iconTheme": bosun_ui::file_icons::theme_json(),
             // splitterHover 是验收截图用的强制悬停开关：常态必须是 "none"。
             "splitterHover": bosun_ui::shell::forced_hover_name(),
-            "toast": self
-                .toast
-                .lock()
-                .expect("runtime toast poisoned")
+            "toast": state_lock(&self.toast)
                 .clone()
                 .unwrap_or(Value::Null),
             // --- P3 窗口观感：壁纸采样 → surfaceAlpha 的证据链 ---
-            "wallpaper": self
-                .wallpaper
-                .lock()
-                .expect("runtime wallpaper poisoned")
+            "wallpaper": state_lock(&self.wallpaper)
                 .clone()
                 .unwrap_or(Value::Null),
             "resizeBorderInstalled": self.resize_border_installed.load(Ordering::Relaxed),
@@ -436,10 +416,7 @@ impl RuntimeState {
         });
         // M3b 左栏字段直接挂在顶层：脚本按 state.leftView / navTree / drives 断言。
         // 合并在最后一次写，避免与上面两处同名键打架（目前没有同名键）。
-        if let Some(left) = self
-            .left_state
-            .lock()
-            .expect("runtime left_state poisoned")
+        if let Some(left) = state_lock(&self.left_state)
             .clone()
         {
             if let (Value::Object(target), Value::Object(extra)) = (&mut state, left) {
@@ -450,10 +427,7 @@ impl RuntimeState {
         }
         // P3 的外壳语义同样按顶层合并：`state.sidebar.left.width` 这类断言不该走
         // layoutSummary 那条历史路径（旧脚本还在读它）。
-        if let Some(shell) = self
-            .shell_state
-            .lock()
-            .expect("runtime shell_state poisoned")
+        if let Some(shell) = state_lock(&self.shell_state)
             .clone()
         {
             if let (Value::Object(target), Value::Object(extra)) = (&mut state, shell) {
@@ -463,10 +437,7 @@ impl RuntimeState {
             }
         }
         // M5a 的设置三项（settingsOpen / settingsPage / settings）同样挂在顶层。
-        if let Some(settings) = self
-            .settings_state
-            .lock()
-            .expect("runtime settings_state poisoned")
+        if let Some(settings) = state_lock(&self.settings_state)
             .clone()
         {
             if let (Value::Object(target), Value::Object(extra)) = (&mut state, settings) {

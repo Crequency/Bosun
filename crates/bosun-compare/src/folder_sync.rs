@@ -489,11 +489,10 @@ pub fn execute(plan: &Plan) -> Result<Receipt, String> {
             ));
         }
     }
-    let backup = plan
-        .target
-        .parent()
-        .unwrap()
-        .join(format!(".bosun-sync-{}", uuid::Uuid::new_v4()));
+    let Some(target_parent) = plan.target.parent() else {
+        return Err("目标目录没有上级目录，无法建立回滚目录".into());
+    };
+    let backup = target_parent.join(format!(".bosun-sync-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&backup).map_err(|err| io_error(&backup, err))?;
     let journal = backup.join("operations.jsonl");
     let mut file = File::create_new(&journal).map_err(|err| io_error(&journal, err))?;

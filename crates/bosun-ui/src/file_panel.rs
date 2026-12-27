@@ -3961,7 +3961,9 @@ impl FilePanel {
                         self.search_choice = (self.search_choice + step) % suggestions.len();
                     }
                     "tab" => {
-                        self.complete_search_protocol(suggestions[self.search_choice], cx);
+                        if let Some(suggestion) = suggestions.get(self.search_choice) {
+                            self.complete_search_protocol(suggestion, cx);
+                        }
                         window.notify_text_input_changed(&self.list_focus);
                     }
                     _ => {}

@@ -262,8 +262,7 @@ pub(crate) fn device_changed() {
 /// 读缓存（**不看有效期**）。UI 用这个：宁可显示 5 秒前的容量，也不在主线程碰设备。
 pub fn cached() -> Option<DriveSnapshot> {
     cache()
-        .lock()
-        .expect("drives cache poisoned")
+        .lock().unwrap_or_else(|poisoned| poisoned.into_inner())
         .as_ref()
         .map(|entry| entry.snapshot.clone())
 }
@@ -276,7 +275,7 @@ pub fn cache_generation() -> u64 {
 /// 取快照：缓存有效就复用，过期就现枚举（会碰设备 —— 只有探针与后台线程该用它）。
 pub fn snapshot() -> DriveSnapshot {
     {
-        let guard = cache().lock().expect("drives cache poisoned");
+        let guard = cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(entry) = guard.as_ref() {
             if entry.device_revision == DEVICE_REVISION.load(Ordering::Relaxed)
                 && entry.at.elapsed() < CACHE_TTL
@@ -301,7 +300,7 @@ pub fn refresh() -> DriveSnapshot {
 /// 能发现 SUBST 等不广播的增删，容量等需要访问卷的数据仍按有效期补查。
 pub fn refresh_if_needed(visible: bool) {
     let mask = if visible { unsafe { GetLogicalDrives() } } else { 0 };
-    let needs_refresh = match cache().lock().expect("drives cache poisoned").as_ref() {
+    let needs_refresh = match cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_ref() {
         Some(entry) => entry.device_revision != DEVICE_REVISION.load(Ordering::Relaxed)
             || (mask != 0 && mask != entry.drive_mask)
             || (visible && entry.at.elapsed() >= CACHE_TTL),
@@ -313,14 +312,19 @@ pub fn refresh_if_needed(visible: bool) {
 }
 
 fn store(snapshot: DriveSnapshot, revision: u64, started: Instant) {
-    let mut guard = cache().lock().expect("drives cache poisoned");
+    let mut guard = cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if revision != DEVICE_REVISION.load(Ordering::Relaxed)
         || guard.as_ref().is_some_and(|entry| entry.at > started)
     {
         return;
     }
     let drive_mask = snapshot.drives.iter().fold(0, |mask, drive| {
-        mask | (1 << (drive.letter as u32 - 'A' as u32))
+        // 盘符理论上只来自 A–Z；校验后再移位，避免异常字母在持锁时 panic。
+        let bit = (drive.letter as u32)
+            .checked_sub('A' as u32)
+            .and_then(|index| 1u32.checked_shl(index))
+            .unwrap_or(0);
+        mask | bit
     });
     *guard = Some(Cache {
         snapshot,
@@ -332,7 +336,7 @@ fn store(snapshot: DriveSnapshot, revision: u64, started: Instant) {
 }
 
 fn publish_volume(drive: DriveInfo, revision: u64, started: Instant) {
-    let mut guard = cache().lock().expect("drives cache poisoned");
+    let mut guard = cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(entry) = guard.as_mut().filter(|entry| {
         entry.device_revision == revision && revision == DEVICE_REVISION.load(Ordering::Relaxed)
     }) else {

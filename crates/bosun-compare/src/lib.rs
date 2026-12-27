@@ -487,8 +487,9 @@ fn hex_diff(left: &str, right: &str) -> Result<Report, String> {
     let mut rows = Vec::new();
     let mut blocks = 0usize;
     for offset in (0..aa.len().max(bb.len())).step_by(16) {
-        let la = &aa[offset..aa.len().min(offset + 16)];
-        let lb = &bb[offset..bb.len().min(offset + 16)];
+        // 两侧长度不同时，短的一侧在越过末尾后必须当空块处理，不能直接切片。
+        let la = aa.get(offset..).map_or(&[][..], |rest| &rest[..rest.len().min(16)]);
+        let lb = bb.get(offset..).map_or(&[][..], |rest| &rest[..rest.len().min(16)]);
         if la == lb && la.is_empty() { break; }
         let kind = if la == lb { Kind::Equal } else { Kind::Modified };
         if kind == Kind::Modified { blocks += 1; }
@@ -754,6 +755,32 @@ mod tests {
         fs::write(&b, [0u8, 1, 9, 3]).unwrap();
         let report = run(Mode::HexCompare, a.to_str().unwrap(), b.to_str().unwrap(), "").unwrap();
         assert!(report.rows.iter().any(|row| row.kind == Kind::Modified));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hex_diff_handles_different_lengths() {
+        let dir = temp_dir("hex-lengths");
+        let cases: [(Vec<u8>, Vec<u8>); 3] = [
+            (vec![], vec![0x5A; 32]),
+            (vec![1], vec![0x5A; 32]),
+            (vec![3; 17], vec![0x5A; 33]),
+        ];
+        for (index, (left, right)) in cases.into_iter().enumerate() {
+            let a = dir.join(format!("a-{index}.bin"));
+            let b = dir.join(format!("b-{index}.bin"));
+            fs::write(&a, &left).unwrap();
+            fs::write(&b, &right).unwrap();
+            let report = run(
+                Mode::HexCompare,
+                a.to_str().unwrap(),
+                b.to_str().unwrap(),
+                "",
+            )
+            .unwrap();
+            assert_eq!(report.rows.len(), left.len().max(right.len()).div_ceil(16));
+            assert!(report.rows.iter().all(|row| row.kind == Kind::Modified));
+        }
         let _ = fs::remove_dir_all(dir);
     }
 

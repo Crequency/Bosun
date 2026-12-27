@@ -33,7 +33,7 @@ fn scan(dir: &Path) {
         if let Ok(record) = serde_json::from_reader::<_, Record>((&file).take(8 << 20)) {
             INTERRUPTED
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push((entry.path(), record, file));
         }
     }
@@ -42,7 +42,7 @@ fn scan(dir: &Path) {
 pub fn interrupted() -> Vec<(PathBuf, String, String, usize)> {
     INTERRUPTED
         .lock()
-        .unwrap()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .iter()
         .map(|(key, (kind, target, files), _)| {
             (key.clone(), kind.clone(), target.clone(), files.len())
@@ -51,7 +51,7 @@ pub fn interrupted() -> Vec<(PathBuf, String, String, usize)> {
 }
 
 pub fn dismiss(key: &Path) {
-    let mut rows = INTERRUPTED.lock().unwrap();
+    let mut rows = INTERRUPTED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(i) = rows.iter().position(|(path, ..)| path == key) {
         let _ = fs::remove_file(key);
         rows.remove(i);
@@ -85,7 +85,7 @@ pub(super) fn validate(op: &Op, stamps: Option<&[UndoCopyItem]>) -> Result<(), S
 pub fn resume(key: &Path) -> Result<usize, String> {
     let (_, target, files) = INTERRUPTED
         .lock()
-        .unwrap()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .iter()
         .find(|(path, ..)| path == key)
         .map(|(_, r, _)| r.clone())
@@ -216,7 +216,7 @@ fn journal_skips_live_owner_and_revalidates_queued_files() {
     drop(journal.keep().unwrap());
     scan(dir.path());
     assert_eq!(interrupted().len(), 1);
-    let stamps = INTERRUPTED.lock().unwrap()[0].1 .2.clone();
+    let stamps = INTERRUPTED.lock().unwrap_or_else(|poisoned| poisoned.into_inner())[0].1 .2.clone();
     validate(&op, Some(&stamps)).unwrap();
     fs::write(out.join("source.txt"), "other").unwrap();
     assert!(validate(&op, Some(&stamps)).is_err());

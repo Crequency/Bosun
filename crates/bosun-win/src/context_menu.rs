@@ -852,7 +852,7 @@ impl MenuWorker {
         let (ready, pending) = mpsc::channel();
         let worker = Self { commands: send, timings: Default::default() };
         let mut job = MenuJob { source, commands, ready, timings: worker.timings.clone() };
-        let idle = IDLE_MENU_THREAD.lock().unwrap().take();
+        let idle = IDLE_MENU_THREAD.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
         if let Some(idle) = idle {
             match idle.send(job) {
                 Ok(()) => return Ok((worker, pending)),
@@ -894,7 +894,7 @@ fn menu_thread(mut job: MenuJob) {
         run_menu_job(job);
         let (send, receive) = mpsc::channel();
         {
-            let mut idle = IDLE_MENU_THREAD.lock().unwrap();
+            let mut idle = IDLE_MENU_THREAD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             if idle.is_some() { break; }
             *idle = Some(send);
         }

@@ -228,7 +228,7 @@ pub fn recover(journal: &Path, dest: &Path) -> io::Result<Recovery> {
     let synchronized = length >= record.committed;
     if record.ready && length == record.committed {
         if let Some(name) = &record.intent {
-            let destination = record.parent.parent().unwrap().join(name);
+            let destination = dest.join(name);
             if same_file::is_same_file(&staging, &destination).unwrap_or(false) {
                 return Ok(Recovery::Published(destination));
             }
@@ -315,7 +315,10 @@ fn recover_segments(journal: &Path, record: Checkpoint) -> io::Result<Recovery> 
     let ready = record.ready && all_complete && data_len == Some(total);
     if ready {
         if let Some(name) = &record.intent {
-            let destination = record.parent.parent().unwrap().join(name);
+            let Some(parent) = record.parent.parent() else {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid download checkpoint"));
+            };
+            let destination = parent.join(name);
             if same_file::is_same_file(&data, &destination).unwrap_or(false) {
                 return Ok(Recovery::Published(destination));
             }
@@ -438,7 +441,9 @@ pub fn transfer_with_connections(
                 return Outcome::Failed(None, reason);
             }
             if part.journal.is_some() {
-                part.parent = part._temporary.take().unwrap().keep();
+                if let Some(temporary) = part._temporary.take() {
+                    part.parent = temporary.keep();
+                }
             }
             part
         }
@@ -852,9 +857,10 @@ fn single_once(
         .get(source.0.clone())
         .header(header::ACCEPT_ENCODING, "identity");
     if request_range {
-        request = request
-            .header(header::RANGE, format!("bytes={length}-"))
-            .header(header::IF_RANGE, partial.validator.clone().unwrap());
+        request = request.header(header::RANGE, format!("bytes={length}-"));
+        if let Some(validator) = partial.validator.clone() {
+            request = request.header(header::IF_RANGE, validator);
+        }
     }
     let mut response = request
         .send()

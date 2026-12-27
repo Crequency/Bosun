@@ -361,7 +361,7 @@ fn load_container(path: &Path) -> Result<Value, String> {
             .collect(),
         "docx" => vec!["word/document.xml".to_owned()],
         "odf" => vec!["content.xml".to_owned()],
-        _ => unreachable!(),
+        _ => return Err("不支持此容器".into()),
     };
     if kind == "pptx" || kind == "xlsx" {
         let prefix = if kind == "pptx" {

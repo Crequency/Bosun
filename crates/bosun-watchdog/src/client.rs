@@ -205,7 +205,7 @@ pub fn start(data_dir: &str, version: &str, retention_days: u32) -> Result<(), S
     let pipe_name = format!("bosun-watchdog-{pid}-{}", util::unix_ms());
     let server = create_pipe_server(&pipe_name)?;
     let shared = Arc::new(Mutex::new(PipeShared::default()));
-    shared.lock().expect("pipe state poisoned").queue.push(protocol::hello(pid, version));
+    shared.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).queue.push(protocol::hello(pid, version));
 
     let mut command = Command::new(&watchdog);
     command

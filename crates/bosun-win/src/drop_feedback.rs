@@ -281,7 +281,8 @@ unsafe extern "system" fn scroll_timer_proc(hwnd: HWND, _: u32, _: usize, _: u32
         let mut ticks = ticks.borrow_mut();
         let tick = ticks.get_mut(&(hwnd.0 as usize))?;
         let now = Instant::now();
-        let elapsed = now - std::mem::replace(&mut tick.previous, now);
+        let previous = std::mem::replace(&mut tick.previous, now);
+        let elapsed = now.checked_duration_since(previous).unwrap_or_default();
         Some((tick.callback.clone(), elapsed))
     });
     if let Some((callback, elapsed)) = tick {

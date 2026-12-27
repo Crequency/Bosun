@@ -176,7 +176,7 @@ impl HashController {
                             .name("bosun-hash-worker".into())
                             .spawn(move || loop {
                                 let algorithm = {
-                                    let mut queue = queue.lock().unwrap();
+                                    let mut queue = queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                                     queue.pop_front()
                                 };
                                 let Some(algorithm) = algorithm else { break };
@@ -194,6 +194,11 @@ impl HashController {
                                 }
                             }),
                     );
+                }
+                // 一个工作线程都没创建成功时立即结束，避免等待永远不会到来的结果。
+                if workers.iter().all(|worker| worker.is_err()) {
+                    let _ = sender.unbounded_send(HashEvent::Finished);
+                    return;
                 }
                 for _ in 0..HASH_TOTAL {
                     let Ok((algorithm, result)) = done_receiver.recv() else {

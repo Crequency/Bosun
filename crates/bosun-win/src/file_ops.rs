@@ -566,10 +566,14 @@ impl FileOpQueue {
             transfer_reported: AtomicBool::new(false),
         });
         let worker_shared = shared.clone();
-        std::thread::Builder::new()
+        // 线程创建失败（资源耗尽等）时不能 panic：闭包被丢弃后 rx 随之断开，
+        // 之后的 submit/enqueue 会收到「文件操作队列已关闭」的 Result，界面可正常提示。
+        if let Err(error) = std::thread::Builder::new()
             .name("bosun-file-ops".to_string())
             .spawn(move || worker_loop(rx, worker_shared))
-            .expect("无法创建 file-ops 工作线程");
+        {
+            eprintln!("[file-ops] 无法创建文件操作工作线程，文件操作将不可用：{error}");
+        }
         Self {
             tx,
             shared,

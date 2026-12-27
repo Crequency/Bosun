@@ -88,7 +88,7 @@ impl Stash {
         let parent = self
             .file
             .parent()
-            .expect("stash file is inside the data directory");
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "stash file is inside the data directory"))?;
         std::fs::create_dir_all(parent)?;
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
         serde_json::to_writer(file.as_file_mut(), &next)?;

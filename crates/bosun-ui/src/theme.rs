@@ -388,7 +388,10 @@ fn glow_strip(
                 return strip.clone();
             }
         }
-        let bytes = source.as_bytes(0).expect("柔光纹理包含一帧");
+        let Some(bytes) = source.as_bytes(0) else {
+            // 纹理没有 CPU 帧时退回原图，至少不会因为一张过期/异常纹理中断渲染。
+            return source;
+        };
         let pixels = image::RgbaImage::from_fn(len, size.height.0 as u32, |x, y| {
             let column = (start + (x as i64 * span as i64 / len as i64) as i32).clamp(0, width - 1);
             let i = (y as usize * width as usize + column as usize) * 4;

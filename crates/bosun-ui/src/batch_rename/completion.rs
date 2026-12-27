@@ -236,6 +236,9 @@ impl Page {
                 let Some((_, candidates)) = suggestions else {
                     return false;
                 };
+                if candidates.is_empty() {
+                    return false;
+                }
                 let index = self.completion.selected.min(candidates.len() - 1);
                 match action {
                     KeyAction::Previous => {
@@ -244,7 +247,7 @@ impl Page {
                     KeyAction::Next => self.completion.selected = (index + 1) % candidates.len(),
                     KeyAction::Accept => self.accept_suggestion(field, index, window, cx),
                     KeyAction::Dismiss => self.dismiss_suggestions(field, cx),
-                    _ => unreachable!(),
+                    _ => return false,
                 }
                 cx.notify();
                 true
