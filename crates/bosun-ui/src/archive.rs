@@ -1962,11 +1962,7 @@ impl Page {
                                             let entry =
                                                 page.browser.entry(page.listing.as_ref()?.entries(),index)?;
                                             let selected = page.browser.marked.contains(&index);
-                                            let size = if entry.directory {
-                                                "—".into()
-                                            } else {
-                                                format_size(entry.size)
-                                            };
+                                            let size = format_size(page.browser.sizes[index]);
                                             // 固实 7z 的压缩大小可能只属于整个块。
                                             let packed = if entry.directory
                                                 || (entry.size > 0 && entry.compressed == 0)

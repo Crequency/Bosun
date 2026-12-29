@@ -158,8 +158,8 @@ macro_rules! num {
     };
 }
 
-const VIEW_MODE_OPTIONS: &[&str] = &["details", "icons"];
-const VIEW_MODE_LABELS: &[&str] = &["详细信息", "图标"];
+const VIEW_MODE_OPTIONS: &[&str] = &["details", "icons", "columns", "combined"];
+const VIEW_MODE_LABELS: &[&str] = &["详细信息", "图标", "手风琴分栏", "综合视图"];
 const PREVIEW_OPTIONS: &[&str] = &["web", "native"];
 const PREVIEW_LABELS: &[&str] = &["WebView2（默认）", "原生（回退）"];
 
@@ -322,7 +322,7 @@ pub const DOWNLOAD_BROWSER_PROMPTS: &str = "downloads.browserPrompts";
 /// 单个下载任务使用的最大并行连接数（1–8，默认 4）；服务器不支持 Range 时自动回退单连接。
 pub const DOWNLOAD_CONNECTIONS: &str = "downloads.connections";
 
-pub const SETTING_DEFS: [SettingDef; 65] = [
+pub const SETTING_DEFS: [SettingDef; 66] = [
     SettingDef {
         key: "appearance.theme",
         page: SettingPage::Appearance,
@@ -439,6 +439,18 @@ pub const SETTING_DEFS: [SettingDef; 65] = [
     SettingDef { key: MICA_LIGHT_PROFILE.panel_opacity_offset, ..SETTING_MICA_PANEL_OPACITY_OFFSET },
     SettingDef { key: ACRYLIC_LIGHT_PROFILE.wallpaper_tint, ..SETTING_MICA_WALLPAPER_TINT },
     SettingDef { key: ACRYLIC_LIGHT_PROFILE.panel_opacity_offset, ..SETTING_MICA_PANEL_OPACITY_OFFSET },
+    SettingDef {
+        key: "view.folderSizes",
+        page: SettingPage::View,
+        label: "文件夹大小",
+        hint: "自动统计仅适用于本地固定磁盘；网络和移动设备仅展示缓存。",
+        kind: SettingKind::Choice {
+            options: &["off", "cache", "visible", "all"],
+            labels: &["关闭", "仅缓存", "可见时计算", "当前目录全部"],
+        },
+        applied: true,
+        risk_when_off: "",
+    },
     SettingDef {
         key: "view.mode",
         page: SettingPage::View,
@@ -976,6 +988,7 @@ impl Settings {
             (MICA_LIGHT_PROFILE.panel_opacity_offset, 0.into()),
             (ACRYLIC_LIGHT_PROFILE.panel_opacity_offset, 0.into()),
             ("view.mode", "details".into()),
+            ("view.folderSizes", "visible".into()),
             ("view.zoomLevel", (-1).into()),
             ("view.thisPcMode", "tiles".into()),
             ("view.rememberZoomPerFolder", true.into()),

@@ -43,6 +43,7 @@ enum Action {
     Properties,
     More,
     NewFolder,
+    ConfigureView,
     Refresh,
     Paste,
     SelectAll,
@@ -108,6 +109,7 @@ impl Action {
             Properties => "properties",
             More => "more",
             NewFolder => "newFolder",
+            ConfigureView => "configureView",
             Refresh => "refresh",
             Paste => "paste",
             SelectAll => "selectAll",
@@ -211,6 +213,7 @@ const BACKGROUND: &[Command] = &[
     (Compare, "view-details", "比较…", ""),
     (Refresh, "refresh", "刷新", ""),
     (SelectAll, "view-details", "全选", "Ctrl+A"),
+    (ConfigureView, "view-columns", "选择列与分组…", ""),
     (Path, "document", "复制当前路径", "Ctrl+Shift+C"),
 ];
 const THIS_PC_BACKGROUND: &[Command] = &[
@@ -1318,6 +1321,11 @@ impl RootView {
                 Ok(())
             }
             NewFolder => panel.create_folder_here(cx).map(|_| ()),
+            ConfigureView => {
+                if !matches!(panel.view_mode(),"details"|"combined"){let _=panel.set_view_mode("details",cx);}
+                panel.content_command("view.configure",cx);
+                Ok(())
+            }
             Paste => {
                 // 单个目录上的粘贴以该目录为目标；文件和多选沿用当前目录。
                 if let MenuTarget::Selection(paths) = &request.target {

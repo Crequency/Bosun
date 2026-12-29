@@ -2097,6 +2097,7 @@ impl RootView {
     }
 
     fn poll_all(&mut self, cx: &mut Context<Self>) {
+        let size_mode=self.settings.text_value("view.folderSizes");
         if crate::tasks::busy() || bosun_win::file_ops::conflict().is_some() { cx.notify(); }
         // 状态变化既要进下栏 output，也要浮一条 footer toast：
         // 状态栏右侧那一长行里「已删除 3 项」根本看不见，而文件操作最需要即时反馈。
@@ -2115,6 +2116,7 @@ impl RootView {
                 panel.enter_hovered_folder(cx);
             }
             panel.poll_loader(self.workspace_band.is_some(), cx);
+            panel.poll_content(&size_mode,cx);
             panel.poll_icons(cx);
             if panel.poll_everything() { cx.notify(); }
             panel.poll_file_ops(version, &progress, &results, cx);
@@ -4736,8 +4738,21 @@ impl RootView {
     }
 
     fn run_command(&mut self, id: &str, window: &Window, cx: &mut Context<Self>) -> Result<Value, String> {
+        if id=="view.fit" {
+            self.active_panel_mut().fit(None,window);
+            cx.notify();
+            return Ok(json!({"command":id}));
+        }
+        if id.starts_with("view.") && self.active_panel_mut().content_command(id,cx) {
+            return Ok(json!({"command":id}));
+        }
         let active = self.active_pane.clone();
         match id {
+            "view.columns" | "view.combined" => {
+                let mode=&id[5..];
+                self.active_panel_mut().set_view_mode(mode,cx)?;
+                Ok(json!({"command":id,"viewMode":mode}))
+            }
             "view.details" => {
                 self.active_panel_mut().set_view_mode("details", cx)?;
                 Ok(json!({ "command": id, "viewMode": "details" }))
@@ -4854,7 +4869,7 @@ impl RootView {
                 if !std::path::Path::new(&path).is_dir() {
                     return Err("文件夹大小：请选择一个文件夹".to_string());
                 }
-                let cached = bosun_win::folder_size::cached_size(&path);
+                let cached = bosun_win::folder_size::estimated_size(&path);
                 let response_path = path.clone();
                 let probe = path.clone();
                 let display = path.clone();
@@ -4864,6 +4879,7 @@ impl RootView {
                     let outcome = cx.background_spawn(async move {
                         bosun_win::folder_size::wait(job_id, Duration::from_secs(60))
                     }).await;
+                    let measured=outcome.clone();
                     let (text, detail, kind) = match outcome {
                         Some(result) if result.cancelled => (
                             "文件夹大小：已取消".to_string(),
@@ -4887,6 +4903,7 @@ impl RootView {
                     };
                     let _ = root.update(cx, |root, cx| {
                         if root.folder_size_job == Some(job_id) { root.folder_size_job = None; }
+                        if let Some(v)=measured {for panel in root.panes.values_mut(){panel.measured_size(&v);}}
                         root.output.push(detail);
                         root.show_toast(text, kind, cx);
                     });
@@ -5699,7 +5716,8 @@ impl RootView {
             summary.push_str(&format!("　可见已选 {visible}　隐藏已选 {hidden}"));
         } else if visible > 0 {
             summary.push_str(&format!("　已选 {visible} 项"));
-            let bytes = model.selected_bytes();
+            let (bytes,unknown) = model.selection_total();
+            if unknown>0 {summary.push_str(&format!(" · {unknown} 个文件夹待统计"));}
             if bytes > 0 {
                 summary.push_str(&format!("　{}", bosun_core::entry::format_size(bytes)));
             }
@@ -5714,6 +5732,8 @@ impl RootView {
         let panel = self.active_panel();
         match location_kind(panel.location()) {
             "thispc" => Some(crate::this_pc_view::view_label(self).into()),
+            "fs" if panel.view_mode()=="combined" => Some("综合视图".into()),
+            "fs" if panel.view_mode()=="columns" => Some("手风琴分栏".into()),
             "fs" if !panel.everything.active() => Some(match panel.zoom_level() {
                 -2 => "双栏".into(),
                 -1 => "详细信息".into(),

@@ -97,6 +97,8 @@ const CONTROLS: &[Control] = &[
     control!("filter", "M1.5 2.5H14.5L9.5 8.5V12L6.5 14V8.5Z",
         "M1 2H15L10 8.5V12.5L6 15V8.5Z"),
     control!("view-details", "M2 3.5H3M6 3.5H14M2 8H3M6 8H14M2 12.5H3M6 12.5H14"),
+    control!("view-columns", "M1.5 2H14.5V14H1.5ZM5 2V14M9 2V14"),
+    control!("view-combined", "M1.5 2H14.5V14H1.5ZM1.5 8H14.5M6 2V8M10 2V8M4 11H12"),
     control!("view-grid", "M2 2H6.5V6.5H2ZM9.5 2H14V6.5H9.5ZM2 9.5H6.5V14H2ZM9.5 9.5H14V14H9.5Z",
         "M1.5 1.5H7V7H1.5ZM9 1.5H14.5V7H9ZM1.5 9H7V14.5H1.5ZM9 9H14.5V14.5H9Z"),
     control!("split-side-by-side", "M3 2H13Q14.5 2 14.5 3.5V12.5Q14.5 14 13 14H3Q1.5 14 1.5 12.5V3.5Q1.5 2 3 2ZM8 2V14",

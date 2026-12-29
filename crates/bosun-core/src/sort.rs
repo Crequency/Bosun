@@ -16,6 +16,10 @@ use crate::entry::Entry;
 pub enum SortKey {
     Name,
     Modified,
+    Created,
+    Accessed,
+    Path,
+    Attributes,
     Type,
     Size,
 }
@@ -27,6 +31,10 @@ impl SortKey {
             "modified" | "modifiedtime" | "date" => Some(SortKey::Modified),
             "type" | "ext" => Some(SortKey::Type),
             "size" => Some(SortKey::Size),
+            "created" => Some(Self::Created),
+            "accessed" => Some(Self::Accessed),
+            "path" => Some(Self::Path),
+            "attributes" => Some(Self::Attributes),
             _ => None,
         }
     }
@@ -37,12 +45,16 @@ impl SortKey {
             SortKey::Modified => "modified",
             SortKey::Type => "type",
             SortKey::Size => "size",
+            Self::Created => "created",
+            Self::Accessed => "accessed",
+            Self::Path => "path",
+            Self::Attributes => "attributes",
         }
     }
 
     /// 该列默认的排序方向（旧线：名称/类型升序，大小/时间降序）。
     pub fn default_descending(&self) -> bool {
-        matches!(self, SortKey::Modified | SortKey::Size)
+        matches!(self, SortKey::Modified | SortKey::Size | Self::Created | Self::Accessed)
     }
 }
 
@@ -218,6 +230,10 @@ pub(crate) fn compute_filtered_order(
         let primary = match spec.key {
             SortKey::Name => Ordering::Equal,
             SortKey::Modified => a.modified.cmp(&b.modified),
+            SortKey::Created => a.created.cmp(&b.created),
+            SortKey::Accessed => a.accessed.cmp(&b.accessed),
+            SortKey::Path => natural_cmp(&a.path, &b.path),
+            SortKey::Attributes => crate::grouping::attributes(a).cmp(&crate::grouping::attributes(b)),
             SortKey::Size => a.size.cmp(&b.size),
             SortKey::Type => a.extension.cmp(&b.extension),
         };

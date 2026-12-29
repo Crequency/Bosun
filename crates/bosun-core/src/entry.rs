@@ -60,6 +60,8 @@ pub struct Entry {
     pub size: u64,
     /// 最后写入时间，FILETIME 的 100ns 计数。0 表示未知。
     pub modified: u64,
+    pub created: u64,
+    pub accessed: u64,
     pub attrs: FileAttrs,
     /// 重解析点（符号链接 / junction / 云文件占位）。
     pub is_reparse: bool,
@@ -328,6 +330,8 @@ pub fn enumerate_fs(
                     (u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow)
                 },
                 modified: filetime_ticks(&data.ftLastWriteTime),
+                created: filetime_ticks(&data.ftCreationTime),
+                accessed: filetime_ticks(&data.ftLastAccessTime),
                 attrs: FileAttrs {
                     hidden: raw_attrs & FILE_ATTRIBUTE_HIDDEN.0 != 0,
                     system: raw_attrs & FILE_ATTRIBUTE_SYSTEM.0 != 0,
@@ -381,6 +385,8 @@ pub fn stat_entry(path: &Path) -> Result<Entry, EntryError> {
         kind: if is_dir { EntryKind::Directory } else { EntryKind::File },
         size: if is_dir { 0 } else { meta.file_size() },
         modified: meta.last_write_time(),
+        created: meta.creation_time(),
+        accessed: meta.last_access_time(),
         attrs: FileAttrs {
             hidden: raw_attrs & FILE_ATTRIBUTE_HIDDEN.0 != 0,
             system: raw_attrs & FILE_ATTRIBUTE_SYSTEM.0 != 0,

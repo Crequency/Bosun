@@ -308,6 +308,7 @@ impl RuntimeState {
             "selectedCount": panel.selected_count,
             "selectedBytes": panel.selected_bytes,
             "viewMode": panel.view_mode,
+            "contentView":panel.content_view,
             "scrollOffset": panel.scroll_offset as f64,
             "scrollRow": panel.scroll_row,
             // --- P2 滚动系统：滚动条 / 滚轮锚点 / 缩放档位 ---

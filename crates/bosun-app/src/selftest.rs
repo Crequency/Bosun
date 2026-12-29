@@ -1308,14 +1308,14 @@ fn collect(data_dir: &str, skip_clipboard_test: bool) -> Vec<Check> {
     // 38. M3a：命令面板的模糊匹配（中文、子序列、无匹配）。
     let view_entries = bosun_ui::palette::command_entries("视图");
     let ids: Vec<&str> = view_entries.iter().map(|entry| entry.id.as_str()).collect();
-    let palette_ok = view_entries.len() == 2
-        && ids == vec!["view.details", "view.icons"]
+    let palette_ok = view_entries.len() == 4
+        && ["view.details", "view.icons","view.columns","view.combined"].iter().all(|id|ids.contains(id))
         && bosun_ui::palette::command_entries("").len() == bosun_ui::palette::COMMANDS.len()
         && bosun_ui::palette::command_entries("zzzz").is_empty()
         && bosun_ui::palette::fuzzy_score("", "任意").is_some()
         && bosun_ui::palette::fuzzy_score("视图", "下栏：操作队列").is_none();
     checks.push(check(
-        "palette: 中文模糊匹配（视图 → 2 条命令）",
+        "palette: 中文模糊匹配（视图 → 4 条命令）",
         palette_ok,
         format!(
             "视图 -> {:?}；空查询 {} 条；无匹配 {} 条",
@@ -2205,6 +2205,7 @@ fn fake_entry(name: &str, is_dir: bool, size: u64) -> Entry {
         },
         size,
         modified: 133_000_000_000_000_000,
+        created: 0, accessed: 0,
         attrs: FileAttrs::default(),
         is_reparse: false,
         extension: if is_dir {

@@ -19,6 +19,7 @@ use crate::sort::{compute_filtered_order, FilenameFilter, SortKey, SortSpec};
 struct Selection {
     ids: HashSet<u32>,
     bytes: std::sync::OnceLock<u64>,
+    folders: std::sync::OnceLock<Vec<u32>>,
 }
 
 impl std::ops::Deref for Selection {
@@ -29,6 +30,7 @@ impl std::ops::Deref for Selection {
 impl std::ops::DerefMut for Selection {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.bytes.take();
+        self.folders.take();
         &mut self.ids
     }
 }
@@ -36,6 +38,11 @@ impl std::ops::DerefMut for Selection {
 /// 目录模型。
 #[derive(Debug)]
 pub struct DirModel {
+    revision:u64,
+    pub grouping: crate::grouping::Grouping,
+    pub headers: Vec<crate::grouping::Header>,
+    collapsed: Vec<u32>,
+    pub folder_bytes: std::collections::HashMap<String,u64>,
     entries: Vec<Entry>,
     visible: Vec<u32>,
     selected: Selection,
@@ -56,6 +63,11 @@ impl DirModel {
     pub fn new(show_hidden: bool, sort: SortSpec) -> Self {
         Self {
             entries: Vec::new(),
+            revision:0,
+            grouping: Default::default(),
+            headers: Vec::new(),
+            collapsed: Vec::new(),
+            folder_bytes: Default::default(),
             visible: Vec::new(),
             selected: Selection::default(),
             filter: String::new(),
@@ -75,6 +87,10 @@ impl DirModel {
 
     /// 开始新一轮载入：整表作废（包括选中集，Qt 换目录时同样清空）。
     pub fn reset(&mut self) {
+        self.revision=self.revision.wrapping_add(1);
+        self.headers.clear();
+        self.collapsed.clear();
+        self.folder_bytes.clear();
         self.entries.clear();
         self.row_by_entry.clear();
         self.visible.clear();
@@ -133,6 +149,7 @@ impl DirModel {
 
     /// 载入完成：按当前过滤/排序重建一次，之后数值才可信。
     pub fn finish_load(&mut self) {
+        self.revision=self.revision.wrapping_add(1);
         self.loading = false;
         self.loaded = true;
         self.rebuild();
@@ -174,6 +191,17 @@ impl DirModel {
     pub fn rebuild(&mut self) {
         let started = Instant::now();
         self.visible = compute_filtered_order(&self.entries, &self.matcher, self.show_hidden, &self.sort);
+        let size = |e:&Entry| if e.is_dir() { self.folder_bytes.get(e.path.as_ref()).copied() } else { Some(e.size) };
+        if self.sort.key == SortKey::Size && !self.folder_bytes.is_empty() {
+            let key = |id:&u32| {
+                let e = &self.entries[*id as usize];
+                let bytes = size(e);
+                (self.sort.folders_first && !e.is_dir(), bytes.is_none(),
+                    bytes.map(|v| if self.sort.descending { !v } else { v }))
+            };
+            self.visible.sort_by_cached_key(key);
+        }
+        (self.headers,self.collapsed) = crate::grouping::project(&self.entries,&mut self.visible,&self.grouping,size);
         self.row_by_entry.fill(u32::MAX);
         for (row, &index) in self.visible.iter().enumerate() {
             self.row_by_entry[index as usize] = row as u32;
@@ -184,6 +212,33 @@ impl DirModel {
     fn row_of(&self, index: u32) -> Option<usize> {
         let row = *self.row_by_entry.get(index as usize)?;
         (row != u32::MAX).then_some(row as usize)
+    }
+
+    pub fn row_for_entry(&self,index:u32)->Option<usize>{self.row_of(index)}
+    pub fn revision(&self)->u64 {self.revision}
+    pub fn entry_by_index(&self,index:usize)->Option<&Entry>{ self.entries.get(index) }
+    pub fn directories(&self)->impl Iterator<Item=&Entry>{
+        self.entries.iter().filter(|e|e.is_dir() && (self.show_hidden || !e.attrs.hidden))
+    }
+
+    pub fn display_count(&self) -> usize { self.visible.len()+self.headers.len() }
+
+    pub fn display_row(&self, row:usize) -> usize {
+        row + self.headers.partition_point(|h| h.start <= row)
+    }
+
+    pub fn file_row(&self, display:usize) -> Option<usize> {
+        let n = self.headers.partition_point(|h| h.display < display);
+        if display >= self.display_count() || self.headers.get(n).is_some_and(|h| h.display==display) {
+            None
+        } else { Some(display-n) }
+    }
+
+    pub fn file_range(&self, first:usize,last:usize) -> Option<(usize,usize)> {
+        let start = first - self.headers.partition_point(|h| h.display < first);
+        let end = (last+1).min(self.display_count());
+        let end = end - self.headers.partition_point(|h| h.display < end);
+        (start<end).then(|| (start,end-1))
     }
 
     pub fn visible_selected_count(&self) -> usize {
@@ -252,6 +307,20 @@ impl DirModel {
             .filter(|entry| !entry.is_dir())
             .map(|entry| entry.size)
             .fold(0, u64::saturating_add))
+    }
+
+    pub fn selection_total(&self)->(u64,usize) {
+        let mut bytes=self.selected_bytes();
+        let mut pending=0;
+        let folders=self.selected.folders.get_or_init(||self.selected.iter().copied()
+            .filter(|id|self.entries.get(*id as usize).is_some_and(Entry::is_dir)).collect());
+        if self.folder_bytes.is_empty() {return (bytes,folders.len())}
+        for id in folders {
+            let e=&self.entries[*id as usize];
+            if let Some(n)=self.folder_bytes.get(e.path.as_ref()) {bytes=bytes.saturating_add(*n);}
+            else {pending+=1;}
+        }
+        (bytes,pending)
     }
 
     pub fn is_selected_row(&self, row: usize) -> bool {
@@ -342,6 +411,7 @@ impl DirModel {
     }
 
     pub fn set_show_hidden(&mut self, enabled: bool) {
+        self.revision=self.revision.wrapping_add(1);
         if self.show_hidden == enabled {
             return;
         }
@@ -421,9 +491,19 @@ impl DirModel {
         self.anchor = self.entry_index_at(anchor);
     }
 
+    pub fn select_group(&mut self, title: &str, additive: bool) {
+        let Some(h) = self.headers.iter().find(|h| h.title == title && !h.collapsed) else { return };
+        if !additive { self.selected.clear(); }
+        let ids = &self.visible[h.start..h.start+h.count];
+        self.selected.extend(ids.iter().copied());
+        self.current = ids.first().copied();
+        self.anchor = self.current;
+    }
+
     pub fn select_all(&mut self) {
         self.selected.clear();
         self.selected.extend(self.visible.iter().copied());
+        self.selected.extend(self.collapsed.iter().copied());
         self.current = self.entry_index_at(0);
         self.anchor = self.current;
     }
@@ -649,10 +729,59 @@ mod tests {
             kind: EntryKind::File,
             size,
             modified: 0,
+            created: 0, accessed: 0,
             attrs: FileAttrs::default(),
             is_reparse: false,
             extension: name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("").into(),
         }
+    }
+
+    #[test]
+    fn group_rows_are_not_files_and_collapse_preserves_identity() {
+        let mut m=DirModel::new(false,SortSpec::default());
+        m.grouping.key="extension".into();
+        m.append(vec![file("b.txt",4),file("c.md",3),file("a.txt",2)]);
+        m.finish_load();
+        assert_eq!(m.display_count(),5);
+        assert_eq!((0..5).map(|d|m.file_row(d)).collect::<Vec<_>>(),[None,Some(0),None,Some(1),Some(2)]);
+        assert_eq!(m.file_range(1,3),Some((0,1)));
+        assert_eq!(m.file_range(2,2),None);
+        m.select_only(1);
+        m.grouping.collapsed.insert("md".into());
+        m.rebuild();
+        assert_eq!(m.display_row(0),2);
+        assert_eq!(m.file_row(2),Some(0));
+        assert_eq!(m.current_row(),Some(0));
+        m.grouping.collapsed.insert("txt".into());
+        m.rebuild();
+        assert_eq!(m.row_count(),0);
+        assert_eq!(m.display_count(),2);
+        assert_eq!(m.selected_count(),1);
+        assert!(m.selected_paths(5).is_empty());
+        m.select_all();
+        assert_eq!(m.selected_count(),3);
+        m.grouping.collapsed.clear();
+        m.rebuild();
+        assert_eq!(m.visible_selected_count(),3);
+    }
+
+
+    #[test]
+    fn known_folder_sizes_sort_ahead_of_pending_in_both_directions() {
+        let mut m=DirModel::new(false,SortSpec::default());
+        let mut dirs=vec![file("a",0),file("b",0),file("c",0)];
+        for d in &mut dirs {d.kind=EntryKind::Directory;}
+        m.folder_bytes.insert(dirs[1].path.to_string(),3);
+        m.folder_bytes.insert(dirs[2].path.to_string(),2);
+        m.append(dirs);
+        m.finish_load();
+        m.set_sort(SortKey::Size,false);
+        assert_eq!(m.entry_at(0).unwrap().name.as_ref(),"c");
+        m.set_sort(SortKey::Size,true);
+        assert_eq!(m.entry_at(0).unwrap().name.as_ref(),"b");
+        assert_eq!(m.entry_at(2).unwrap().name.as_ref(),"a");
+        m.select_all();
+        assert_eq!(m.selection_total(),(5,1));
     }
 
     #[test]

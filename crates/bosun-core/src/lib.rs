@@ -5,6 +5,7 @@
 //! 目录模型（可见行/选中/键盘/框选几何）、分栏树 + 外壳几何（M3）与会话兼容读取。
 
 pub mod entry;
+pub mod grouping;
 pub mod file_hash;
 pub mod layout;
 pub mod location;

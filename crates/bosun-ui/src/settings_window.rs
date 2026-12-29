@@ -70,7 +70,7 @@ impl Section {
             "appearance.mica" | "appearance.backdrop" | MICA_MENU_FOCUS | MICA_MENU_SHADOW
                 | GLOW_PRIMARY | GLOW_SECONDARY => Some(Self::Backdrop),
             key if is_backdrop_parameter(key) => Some(Self::Backdrop),
-            "view.mode" | "view.zoomLevel" | "view.thisPcMode" | "view.rememberZoomPerFolder" => Some(Self::Layout),
+            "view.mode" | "view.folderSizes" | "view.zoomLevel" | "view.thisPcMode" | "view.rememberZoomPerFolder" => Some(Self::Layout),
             "scroll.wheelStep" | "scroll.adaptive" | "scroll.speedLow" | "scroll.speedHigh"
             | "scroll.durationSlow" | "scroll.durationFast" => Some(Self::Wheel),
             "scroll.idleOpacity" | "scroll.fadeDelay" => Some(Self::Scrollbar),

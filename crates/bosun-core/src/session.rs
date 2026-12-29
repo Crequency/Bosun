@@ -104,6 +104,8 @@ pub struct TabState {
     pub view_mode: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_zoom_level: Option<i32>,
+    pub combined_ratio: f32,
+    pub last_icon_zoom: i32,
     /// 垂直滚动位置（逻辑像素，向下为正）。
     pub scroll_offset: f64,
     /// 选中项按完整路径持久化（排序/过滤变化不影响）。
@@ -122,6 +124,8 @@ impl Default for TabState {
             location: "thispc:".to_string(),
             view_mode: "details".to_string(),
             file_zoom_level: None,
+            combined_ratio: 0.35,
+            last_icon_zoom: 3,
             scroll_offset: 0.0,
             selected: Vec::new(),
             sort_key: "name".to_string(),
@@ -142,13 +146,16 @@ impl TabState {
 
     pub fn view_mode(&self) -> &'static str {
         match self.view_mode.as_str() {
+            "columns" => "columns",
+            "combined" => "combined",
             "icons" => "icons",
             _ => "details",
         }
     }
 
     pub fn set_view_mode(&mut self, mode: &str) {
-        self.view_mode = if mode == "icons" { "icons" } else { "details" }.to_string();
+        self.view_mode = mode.into();
+        self.view_mode = self.view_mode().into();
     }
 
     pub fn sort_spec(&self) -> SortSpec {
@@ -211,6 +218,8 @@ impl TabState {
         };
         // 位置优先级：locationUri > location > path（v0.3.0 只有裸路径）。
         tab.pinned = object.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+        tab.combined_ratio = object.get("combinedRatio").and_then(Value::as_f64).unwrap_or(0.35).clamp(0.16,0.75) as f32;
+        tab.last_icon_zoom = object.get("lastIconZoom").and_then(Value::as_i64).unwrap_or(3).clamp(0,5) as i32;
         let location = object
             .get("locationUri")
             .and_then(Value::as_str)
@@ -223,7 +232,7 @@ impl TabState {
         }
         if let Some(mode) = object.get("viewMode").and_then(Value::as_str) {
             let lower = mode.to_ascii_lowercase();
-            tab.set_view_mode(if lower.contains("icon") || lower.contains("grid") {
+            tab.set_view_mode(if matches!(lower.as_str(), "columns" | "combined") { &lower } else if lower.contains("icon") || lower.contains("grid") {
                 "icons"
             } else {
                 "details"
@@ -274,6 +283,8 @@ impl TabState {
     }
 
     fn normalize(&mut self) {
+        self.combined_ratio = self.combined_ratio.clamp(0.16,0.75);
+        self.last_icon_zoom = self.last_icon_zoom.clamp(0,5);
         if self.location.is_empty() {
             self.location = "thispc:".to_string();
         }
@@ -281,9 +292,11 @@ impl TabState {
         if let Some(zoom) = self.file_zoom_level {
             let zoom = clamp_zoom(zoom);
             self.file_zoom_level = Some(zoom);
-            self.set_view_mode(if zoom == -1 { "details" } else { "icons" });
+            if !matches!(self.view_mode(), "columns" | "combined") {
+                self.set_view_mode(if zoom == -1 { "details" } else { "icons" });
+            }
         }
-        if self.view_mode != "icons" {
+        if !matches!(self.view_mode(), "icons" | "columns" | "combined") {
             self.view_mode = "details".to_string();
         }
         if SortKey::parse(&self.sort_key).is_none() {
@@ -394,7 +407,9 @@ impl PaneState {
             self.view_mode = "details".to_string();
         }
         self.file_zoom_level = crate::session::clamp_zoom(self.file_zoom_level);
-        if self.file_zoom_level == -1 {
+        if matches!(self.view_mode(), "columns" | "combined") {
+            self.file_zoom_level = -1;
+        } else if self.file_zoom_level == -1 {
             self.set_view_mode("details");
         } else {
             self.set_view_mode("icons");
@@ -446,13 +461,16 @@ impl PaneState {
 
     pub fn view_mode(&self) -> &'static str {
         match self.view_mode.as_str() {
+            "columns" => "columns",
+            "combined" => "combined",
             "icons" => "icons",
             _ => "details",
         }
     }
 
     pub fn set_view_mode(&mut self, mode: &str) {
-        self.view_mode = if mode == "icons" { "icons" } else { "details" }.to_string();
+        self.view_mode = mode.into();
+        self.view_mode = self.view_mode().into();
     }
 
     pub fn sort_spec(&self) -> SortSpec {
@@ -498,7 +516,7 @@ impl PaneState {
 
         if let Some(mode) = object.get("viewMode").and_then(Value::as_str) {
             let lower = mode.to_ascii_lowercase();
-            pane.set_view_mode(if lower.contains("icon") || lower.contains("grid") {
+            pane.set_view_mode(if matches!(lower.as_str(), "columns" | "combined") { &lower } else if lower.contains("icon") || lower.contains("grid") {
                 "icons"
             } else {
                 "details"
@@ -1004,6 +1022,25 @@ mod tests {
         let _ = pane.active_tab();
         let _ = pane.active_tab_mut();
         assert_eq!(pane.tabs.len(), 1);
+    }
+
+    #[test]
+    fn browser_modes_survive_legacy_zoom_and_tab_round_trip() {
+        for mode in ["columns","combined"] {
+            let mut tab=TabState::new("fs:D:/Temp");
+            tab.set_view_mode(mode);
+            tab.combined_ratio=0.57;
+            tab.file_zoom_level=Some(-1);
+            tab.last_icon_zoom=5;
+            let restored=TabState::from_value(&serde_json::to_value(&tab).unwrap());
+            assert_eq!(restored.view_mode(),mode);
+            assert_eq!(restored.combined_ratio,0.57);
+            assert_eq!(restored.last_icon_zoom,5);
+            let mut pane=PaneState::default();
+            pane.tabs=vec![restored];
+            pane.normalize();
+            assert_eq!(pane.view_mode(),mode);
+        }
     }
 
     #[test]

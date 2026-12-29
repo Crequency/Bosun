@@ -10,7 +10,7 @@
 //!   {"cmd":"navigate","target":"fs:D:/Temp/x"}    -> {"ok":true,"result":{location,navigateMs,...}}
 //!   {"cmd":"select","index":0}                    -> {"ok":true,"result":{selectedCount,...}}
 //!   {"cmd":"selectByExt","ext":"png,txt"}         -> {"ok":true,"result":{...}}
-//!   {"cmd":"viewMode","mode":"details|icons"}     -> {"ok":true,"result":{viewMode}}
+//!   {"cmd":"viewMode","mode":"details|icons|columns|combined"} -> {"ok":true,"result":{viewMode}}
 //!   {"cmd":"band","region":"top|bottom"}          -> {"ok":true,"result":{hits,selectedRows,...}}
 //!   {"cmd":"clearRegion","region":"top|bottom"}   -> {"ok":true,"result":{selectedCount:0}}
 //!   {"cmd":"scroll","angle":-120,"rows":50000}    -> {"ok":true,"result":{scrollOffset,scrollRow}}
@@ -1204,8 +1204,8 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
             )
         }
         Request::ViewMode { mode } => {
-            if mode != "details" && mode != "icons" {
-                return error_json("viewMode must be details|icons");
+            if !matches!(mode.as_str(),"details"|"icons"|"columns"|"combined") {
+                return error_json("viewMode must be details|icons|columns|combined");
             }
             dispatch(
                 |respond| UiCommand::ViewMode { mode, respond },

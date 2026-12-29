@@ -39,6 +39,9 @@ struct Job {
 struct ActiveRequest {
     key: String,
     cancel: Arc<AtomicBool>,
+    manual: bool,
+    observers: usize,
+    result: Arc<OnceLock<FolderSizeResult>>,
 }
 
 #[derive(Default)]
@@ -126,8 +129,11 @@ fn worker_loop(svc: Arc<Service>) {
                 *count = count.saturating_sub(1);
                 if *count == 0 { state.active_by_volume.remove(&volume); }
             }
-            state.requests.remove(&job_id);
-            state.results.insert(job_id, result);
+            if let Some(req) = state.requests.remove(&job_id) {
+                let _ = req.result.set(result.clone());
+                if req.manual { state.results.insert(job_id, result); }
+            }
+            while state.results.len() > 1024 { state.results.pop_first(); }
         }
         svc.wake.notify_all();
     }
@@ -158,7 +164,7 @@ fn enqueue_request(state: &mut State, path: &str) -> u64 {
     state.next_id += 1;
     let id = state.next_id;
     let cancel = Arc::new(AtomicBool::new(false));
-    state.requests.insert(id, ActiveRequest { key, cancel: cancel.clone() });
+    state.requests.insert(id, ActiveRequest { key, cancel: cancel.clone(), manual:false, observers:0, result:Default::default() });
     state.queue.push_back(Job { id, path: path.to_string(), volume: volume_key(path), cancel, walk: None });
     id
 }
@@ -167,8 +173,49 @@ pub fn request(path: &str) -> u64 {
     let svc = service();
     let mut state = svc.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let id = enqueue_request(&mut state, path);
+    state.requests.get_mut(&id).unwrap().manual = true;
+    if let Some(i) = state.queue.iter().position(|j| j.id == id) {
+        let job = state.queue.remove(i).unwrap();
+        state.queue.push_front(job);
+    }
     svc.wake.notify_all();
     id
+}
+
+/// 列表不占用等待线程；最后一个窗格离开时仅撤销无人需要的自动扫描。
+pub struct Subscription {
+    id: u64,
+    result: Arc<OnceLock<FolderSizeResult>>,
+}
+
+impl Subscription {
+    pub fn result(&self) -> Option<&FolderSizeResult> { self.result.get() }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        if self.result.get().is_some() { return }
+        let svc = service();
+        let mut state = svc.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(req) = state.requests.get_mut(&self.id) {
+            req.observers -= 1;
+            if !req.manual && req.observers == 0 {
+                cancel_request(&mut state, self.id);
+                state.results.remove(&self.id);
+                svc.wake.notify_all();
+            }
+        }
+    }
+}
+
+pub fn subscribe(path: &str) -> Subscription {
+    let svc = service();
+    let mut state = svc.state.lock().unwrap_or_else(|p| p.into_inner());
+    let id = enqueue_request(&mut state, path);
+    let req = state.requests.get_mut(&id).unwrap();
+    req.observers += 1;
+    svc.wake.notify_all();
+    Subscription { id, result:req.result.clone() }
 }
 
 /// 取消排队中或运行中的请求：先是标记 cancel flag；若仍在队列里，立刻摘除并给出 cancelled 结果。
@@ -177,10 +224,12 @@ fn cancel_request(state: &mut State, id: u64) -> bool {
     request.cancel.store(true, Ordering::Relaxed);
     let Some(position) = state.queue.iter().position(|job| job.id == id) else { return true; };
     let job = state.queue.remove(position).expect("queue position");
-    state.requests.remove(&id);
-    state.results.insert(id, FolderSizeResult {
+    let request = state.requests.remove(&id).unwrap();
+    let result = FolderSizeResult {
         id, path: job.path, bytes: 0, files: 0, dirs: 0, partial: false, cancelled: true, error: None, ms: 0,
-    });
+    };
+    let _ = request.result.set(result.clone());
+    state.results.insert(id, result);
     true
 }
 
@@ -198,8 +247,8 @@ pub fn wait(id: u64, timeout: Duration) -> Option<FolderSizeResult> {
     let deadline = Instant::now() + timeout;
     let mut state = svc.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     loop {
-        if let Some(result) = state.results.remove(&id) {
-            return Some(result);
+        if let Some(result) = state.results.get(&id) {
+            return Some(result.clone());
         }
         let now = Instant::now();
         if now >= deadline { return None; }
@@ -239,7 +288,8 @@ impl WalkState {
             visited += 1;
             match fs::read_dir(&dir) {
                 Ok(entries) => {
-                    for entry in entries.flatten() {
+                    for entry in entries {
+                        let Ok(entry) = entry else { self.partial=true; continue };
                         if cancel.load(Ordering::Relaxed) { return Some(self.finished(true)); }
                         let Ok(meta) = entry.metadata() else { self.partial = true; continue; };
                         // 重解析点可能成环（junction / symlink / 云占位）：不跟随、不算大小，标 partial。
@@ -259,6 +309,11 @@ impl WalkState {
                             self.bytes = self.bytes.saturating_add(meta.len());
                         }
                     }
+                }
+                Err(err) if self.dirs == 0 => {
+                    let mut outcome = self.finished(false);
+                    outcome.error = Some(err.to_string());
+                    return Some(outcome)
                 }
                 Err(_) => { self.partial = true; }
             }
@@ -292,7 +347,9 @@ fn cache_file() -> Option<&'static Path> {
 
 /// 每个 dataDir 的暂定值文件；只写自家缓存的根，不碰用户目录。
 pub fn init(data_dir: &Path) {
-    let _ = CACHE_FILE.set(data_dir.join("folder-size-v1.json"));
+    if CACHE_FILE.set(data_dir.join("folder-size-v1.json")).is_ok() {
+        *CACHE.lock().unwrap_or_else(|p|p.into_inner()) = read_cache_file(cache_file().unwrap());
+    }
 }
 
 fn now_stamp(path: &str) -> Option<u64> {
@@ -328,14 +385,18 @@ fn write_cache_file(path: &Path, rows: &BTreeMap<String, CacheRow>) {
     if fs::rename(&temp, path).is_err() { let _ = fs::remove_file(&temp); }
 }
 
-static CACHE_LOCK: Mutex<()> = Mutex::new(());
+static CACHE: Mutex<BTreeMap<String, CacheRow>> = Mutex::new(BTreeMap::new());
+static FLUSH_PENDING: AtomicBool = AtomicBool::new(false);
+
+pub fn estimated_size(path: &str) -> Option<u64> {
+    let rows = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    rows.get(path).filter(|r| !r.partial).map(|r|r.bytes)
+}
 
 /// 暂定缓存只在目录 mtime 未变时给一个“上次约值”；永远不等价于本轮实测。
 pub fn cached_size(path: &str) -> Option<u64> {
-    let file = cache_file()?;
     let stamp = now_stamp(path)?;
-    let _guard = CACHE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let rows = read_cache_file(file);
+    let rows = CACHE.lock().unwrap_or_else(|p|p.into_inner());
     let row = rows.get(path)?;
     (row.stamp == stamp && !row.partial).then_some(row.bytes)
 }
@@ -343,8 +404,7 @@ pub fn cached_size(path: &str) -> Option<u64> {
 fn cache_put(path: &str, bytes: u64, partial: bool) {
     let Some(file) = cache_file() else { return; };
     let stamp = now_stamp(path).unwrap_or(0);
-    let _guard = CACHE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut rows = read_cache_file(file);
+    let mut rows = CACHE.lock().unwrap_or_else(|p|p.into_inner());
     rows.insert(path.to_string(), CacheRow { stamp, bytes, partial });
     if rows.len() > MAX_CACHE_ROWS {
         let mut by_stamp: Vec<(String, u64)> = rows.iter().map(|(k, r)| (k.clone(), r.stamp)).collect();
@@ -352,13 +412,44 @@ fn cache_put(path: &str, bytes: u64, partial: bool) {
         let excess = rows.len() - MAX_CACHE_ROWS;
         for (name, _) in by_stamp.into_iter().take(excess) { rows.remove(&name); }
     }
-    write_cache_file(file, &rows);
+    if !FLUSH_PENDING.swap(true, Ordering::AcqRel) {
+        std::thread::spawn(move || {
+            static WRITE: Mutex<()> = Mutex::new(());
+            std::thread::sleep(Duration::from_millis(500));
+            let _guard = WRITE.lock().unwrap_or_else(|p|p.into_inner());
+            let snapshot = {
+                let cache = CACHE.lock().unwrap_or_else(|p|p.into_inner());
+                FLUSH_PENDING.store(false, Ordering::Release);
+                cache.clone()
+            };
+            write_cache_file(file, &snapshot);
+        });
+    }
 }
 
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_observers_receive_one_non_consuming_result() {
+        let dir=tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("file.txt"),b"abc").unwrap();
+        let path=dir.path().to_string_lossy();
+        let id=request(&path);
+        let first=wait(id,Duration::from_secs(5)).unwrap();
+        let again=wait(id,Duration::ZERO).unwrap();
+        assert_eq!((first.bytes,again.bytes),(3,3));
+        let observer=subscribe(&path);
+        let other=subscribe(&path);
+        drop(observer);
+        let started=Instant::now();
+        while other.result().is_none() && started.elapsed()<Duration::from_secs(5) {
+            std::thread::yield_now();
+        }
+        assert_eq!(other.result().unwrap().bytes,3);
+    }
 
     #[test]
     fn scan_directory_counts_nested_files_and_dirs() {

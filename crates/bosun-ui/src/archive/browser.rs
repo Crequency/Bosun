@@ -63,7 +63,7 @@ pub(super) struct Browser {
     tree_order: Vec<usize>,
     folded: Vec<String>,
     implicit: Vec<engine::Entry>,
-    sizes: Vec<u64>,
+    pub(super) sizes: Vec<u64>,
     pub marked: HashSet<usize>,
     pub shown: HashSet<usize>,
     pub anchor: Option<usize>,
@@ -98,6 +98,8 @@ fn implicit_tree_selection_search_and_sort() {
     let mut b = Browser::from_entries(&entries);
     let root = b.rows("");
     assert_eq!(root.len(), 2);
+    assert_eq!(b.sizes[root[0]],23);
+    assert_eq!(b.sizes[root[1]],4);
     b.marked.extend([root[0], 1]);
     assert_eq!(b.indices(4), [0, 1, 2]);
     b.folder = "a".into();
@@ -144,6 +146,19 @@ impl Browser {
                 });
                 path = parent(&path).to_owned();
             }
+        }
+        // 从现有索引聚合逻辑大小，不解压条目，也不重复累计显式目录记录。
+        let mut totals = std::collections::HashMap::<&str,u64>::new();
+        for (i,e) in entries.iter().enumerate().filter(|(_,e)| !e.directory && !e.link) {
+            let mut path = parent(&b.paths[i]);
+            while !path.is_empty() {
+                let sum = totals.entry(path).or_default();
+                *sum = sum.saturating_add(e.size);
+                path = parent(path);
+            }
+        }
+        for &index in &b.directories {
+            b.sizes[index] = totals.get(b.paths[index].as_str()).copied().unwrap_or(0);
         }
         b.folded = b.paths.iter().map(|p| p.to_lowercase()).collect();
         b.tree_order = b.directories.iter().copied().collect();

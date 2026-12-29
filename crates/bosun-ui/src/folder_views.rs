@@ -11,6 +11,8 @@ pub(crate) type SharedFolderViews = Rc<RefCell<FolderViews>>;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FolderView {
+    #[serde(default)]
+    pub details: crate::file_panel::content::Details,
     pub zoom: Option<i32>,
     pub sort_key: String,
     pub descending: bool,
@@ -29,13 +31,20 @@ impl FolderViews {
         let file = session_file.map(|session| session.with_file_name("folder-views.json"));
         let entries = file.as_ref()
             .and_then(|path| std::fs::read(path).ok())
-            .and_then(|json| serde_json::from_slice(&json).ok())
+            .and_then(|json| serde_json::from_slice::<BTreeMap<String,serde_json::Value>>(&json).ok())
+            .map(|rows| rows.into_iter().filter_map(|(k,v)| serde_json::from_value(v).ok().map(|v| (k,v))).collect())
             .unwrap_or_default();
         Rc::new(RefCell::new(Self { file, entries, dirty: false }))
     }
 
     pub fn get(&self, path: &Path) -> Option<&FolderView> {
         self.entries.get(&folder_key(path))
+    }
+
+    pub fn defaults(&self) -> Option<&FolderView> { self.entries.get(":default") }
+    pub fn set_defaults(&mut self, view: FolderView) {
+        self.entries.insert(":default".into(), view);
+        self.dirty = true;
     }
 
     pub fn record(&mut self, path: &Path, mut state: FolderView) {
@@ -78,6 +87,7 @@ mod tests {
         let mut store = FolderViews::default();
         let path = Path::new(r"D:\Documents");
         let state = FolderView {
+            details: Default::default(),
             zoom: Some(4),
             sort_key: "modified".into(),
             descending: true,

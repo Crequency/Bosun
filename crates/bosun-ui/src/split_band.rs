@@ -360,6 +360,7 @@ mod tests {
                     kind: EntryKind::File,
                     size: 0,
                     modified: 0,
+                    created: 0, accessed: 0,
                     attrs: FileAttrs::default(),
                     is_reparse: false,
                     extension: "".into(),

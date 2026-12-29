@@ -16,6 +16,9 @@
 //! - 框选锚点钉在**内容坐标**里，自动滚动时起点不漂。
 
 use gpui::prelude::FluentBuilder;
+pub(crate) mod content;
+mod browser;
+use content::{Column, DetailColumns};
 use crate::theme::MaterialSurface;
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -486,6 +489,7 @@ impl PanelInit {
 /// `state` 探针读的面板快照。
 #[derive(Debug, Clone)]
 pub struct PanelMetrics {
+    pub content_view:serde_json::Value,
     pub location: String,
     pub entry_count: usize,
     pub model_count: usize,
@@ -559,6 +563,7 @@ impl Default for PanelMetrics {
             location: String::new(),
             entry_count: 0,
             model_count: 0,
+            content_view:serde_json::Value::Null,
             selected_count: 0,
             selected_bytes: 0,
             view_mode: "details".to_string(),
@@ -1065,6 +1070,10 @@ pub(crate) fn is_file_shortcut(key: &str, modifiers: Modifiers) -> bool {
 }
 
 pub struct FilePanel {
+    details: content::Details,
+    controls: content::Controls,
+    sizes: content::Sizes,
+    browser: browser::Browser,
     pub(crate) selected_drive: Option<char>,
     pub model: DirModel,
     pub scroll: UniformListScrollHandle,
@@ -1078,7 +1087,7 @@ pub struct FilePanel {
     address_request: u64,
     filter_text: String,
     view_mode: &'static str,
-    /// 缩放档位（真值）：view_mode 由它派生，尺寸也由它派生。
+    /// 缩放只决定图标几何；分栏和综合视图保留各自的导航语义。
     zoom_level: i32,
     /// 图标边长的逻辑像素（随档位变，渲染直接读它）。
     icon_size: f32,
@@ -1207,13 +1216,16 @@ impl FilePanel {
             });
         }
         let active_tab = init.active_tab.min(tabs.len().saturating_sub(1));
-        // 档位是唯一真值：视图名与会话里的档位冲突时以档位为准（尺寸只能由档位推出来）。
-        // 只有"视图是网格、档位却是列表"这一种旧会话组合才用视图名兜底。
+        // 保留旧会话根据档位区分图标与详情的规则；分栏单独记录模式。
         let mut zoom_level = theme::clamp_zoom(init.zoom_level);
+        if matches!(init.view_mode.as_str(),"columns"|"combined"){ zoom_level=-1; }
         if init.view_mode == "icons" && zoom_level == -1 {
             zoom_level = theme::ZOOM_DEFAULT;
         }
-        let view_mode = if zoom_level == -1 { "details" } else { "icons" };
+        let view_mode = match init.view_mode.as_str() {
+            "columns" => "columns", "combined" => "combined",
+            _ if zoom_level == -1 => "details", _ => "icons"
+        };
         let (_cell_width, icon_size, cell_height) = theme::zoom_geometry(zoom_level);
         let tuning = init.tuning;
         let mut panel = Self {
@@ -1230,6 +1242,10 @@ impl FilePanel {
             address_request: 0,
             filter_text: String::new(),
             view_mode,
+            details: Default::default(),
+            controls: Default::default(),
+            sizes: Default::default(),
+            browser: Default::default(),
             zoom_level,
             icon_size,
             pending_zoom_anchor: None,
@@ -1327,6 +1343,7 @@ impl FilePanel {
             }
         }
         panel.restore_selection = restore_selection;
+        panel.browser.ratio=panel.active_tab_state().combined_ratio;
         panel.restore_scroll = if restore_scroll > 0.0 {
             Some(restore_scroll)
         } else {
@@ -1335,6 +1352,7 @@ impl FilePanel {
         if init.restore_folder_view {
             panel.restore_folder_view();
         } else {
+            panel.restore_details();
             panel.recorded_view = Some(panel.folder_view());
         }
         // 初始载入不是"用户动作"：不置 dirty，否则首帧会把还没恢复的选中/滚动
@@ -1346,6 +1364,11 @@ impl FilePanel {
     // ---- 载入 ----
 
     fn begin_load(&mut self, location: &Location) {
+        self.browser.focus=None;
+        self.browser.press=None;
+        self.browser.pending_drag=None;
+        self.sizes = Default::default();
+        self.controls = Default::default();
         self.watched_refresh_pending = false;
         self.drop_hover = None;
         self.hover_folder_since = None;
@@ -1403,6 +1426,7 @@ impl FilePanel {
     fn folder_view(&self) -> crate::folder_views::FolderView {
         let sort = self.model.sort_spec();
         crate::folder_views::FolderView {
+            details: self.details.clone(),
             zoom: self.remember_folder_zoom.then_some(self.zoom_level),
             sort_key: sort.key.as_str().to_owned(),
             descending: sort.descending,
@@ -1437,10 +1461,12 @@ impl FilePanel {
     }
 
     fn restore_folder_view(&mut self) {
+        self.restore_details();
         let state = self.path.as_deref().and_then(|path| self.folder_views.borrow().get(path).cloned());
         if let Some(state) = state {
-            if let Some(zoom) = state.zoom.filter(|_| self.remember_folder_zoom) {
+            if let Some(zoom) = state.zoom.filter(|_| self.remember_folder_zoom && !self.is_browser()) {
                 self.apply_zoom(zoom);
+                self.sync_groups();
             }
             if let Some(key) = SortKey::parse(&state.sort_key) {
                 self.model.set_sort(key, state.descending);
@@ -1530,6 +1556,10 @@ impl FilePanel {
             updates.push((child.to_string_lossy().into_owned(), fresh));
         }
         if updates.is_empty() { return true; }
+        for (path,_) in &updates {
+            self.sizes.invalidate(path);
+            self.model.folder_bytes.remove(path);
+        }
         if self.model.patch_children(updates) {
             self.watch_patch_count = self.watch_patch_count.saturating_add(1);
             true
@@ -1593,6 +1623,8 @@ impl FilePanel {
                 self.band = None;
                 self.drag_press = None;
                 self.hover_row = None;
+                self.sizes = Default::default();
+                self.model.folder_bytes.clear();
                 self.model.refresh_entries(entries);
             } else {
                 self.load_ms = self.load_started.elapsed().as_millis() as u64;
@@ -1604,6 +1636,11 @@ impl FilePanel {
             }
             if !self.restore_selection.is_empty() {
                 self.model.select_paths(&self.restore_selection);
+                if self.reveal_parent_entry && self.model.current_row().is_none() && self.model.selected_count()>0 {
+                    self.details.group.collapsed.clear();
+                    self.sync_groups();
+                    self.model.select_paths(&self.restore_selection);
+                }
                 self.restore_selection.clear();
             }
             if std::mem::take(&mut self.reveal_parent_entry) {
@@ -1669,6 +1706,7 @@ impl FilePanel {
             location: self.location.clone(),
             entry_count: self.model.entry_count(),
             model_count: self.model.row_count(),
+            content_view:self.content_metrics(),
             selected_count: self.model.selected_count(),
             selected_bytes: self.model.selected_bytes(),
             view_mode: self.view_mode.to_string(),
@@ -1750,7 +1788,7 @@ impl FilePanel {
         if self.view_mode == "icons" {
             row / self.icon_cols.max(1)
         } else {
-            row
+            self.model.display_row(row)
         }
     }
 
@@ -1765,7 +1803,7 @@ impl FilePanel {
         let offset = if self.view_mode == "icons" {
             ((row / self.icon_cols.max(1)) as f32) * self.icon_cell_height
         } else {
-            row as f32 * theme::ROW_HEIGHT
+            self.model.display_row(row) as f32 * theme::ROW_HEIGHT
         };
         self.set_scroll_offset(offset);
     }
@@ -1823,6 +1861,8 @@ impl FilePanel {
             tab.location = self.location.clone();
             tab.view_mode = self.view_mode.to_string();
             tab.file_zoom_level = Some(self.zoom_level);
+            tab.combined_ratio=self.browser.ratio;
+            if self.zoom_level>=0 {tab.last_icon_zoom=self.zoom_level;}
             tab.scroll_offset = scroll;
             tab.selected = selected;
             tab.sort_key = spec.key.as_str().to_string();
@@ -1851,6 +1891,8 @@ impl FilePanel {
             tab.location = pane.location.clone();
             tab.view_mode = pane.view_mode.clone();
             tab.file_zoom_level = Some(pane.file_zoom_level);
+            tab.combined_ratio=self.browser.ratio;
+            if self.zoom_level>=0 {tab.last_icon_zoom=self.zoom_level;}
             tab.scroll_offset = pane.scroll_offset;
             tab.selected = pane.selected.clone();
             tab.sort_key = pane.sort_key.clone();
@@ -1950,6 +1992,8 @@ impl FilePanel {
             location,
             view_mode: current.view_mode,
             file_zoom_level: current.file_zoom_level,
+            combined_ratio:current.combined_ratio,
+            last_icon_zoom:current.last_icon_zoom,
             sort_key: current.sort_key,
             sort_descending: current.sort_descending,
             ..TabState::default()
@@ -2036,11 +2080,16 @@ impl FilePanel {
             if tab.view_mode() == "icons" { theme::ZOOM_DEFAULT } else { -1 }
         });
         let spec = tab.sort_spec();
+        let mode = tab.view_mode();
+        let ratio = tab.combined_ratio;
         let scroll=tab.scroll_offset;
         match parse_location(&tab.location) {
             Ok(location) => {
                 self.begin_load(&location);
                 self.apply_zoom(zoom);
+                self.browser.ratio=ratio;
+                if matches!(mode,"columns"|"combined") { self.view_mode=mode; }
+                self.restore_details();
                 self.model.set_sort(spec.key, spec.descending);
                 // begin_load 清空了恢复队列，目标页签的选中/滚动要在它之后补回去。
                 self.restore_selection = self.active_tab_state().selected.clone();
@@ -2191,19 +2240,25 @@ impl FilePanel {
 
     // ---- 视图 / 排序 / 过滤 ----
 
-    /// 工具栏的两个视图按钮：走同一条档位路径（列表 = −1，网格 = 默认档 3）。
-    ///
-    /// 为什么不再单独维护 view_mode：尺寸、图标边长、列数都只能由档位推出来，
-    /// 两份状态必然出现"按钮显示网格、实际画的是列表尺寸"。
+    /// 分栏模式使用列表行高，导航时不随子目录的图标缩放设置切换。
     pub fn set_view_mode(&mut self, mode: &str, cx: &mut Context<RootView>) -> Result<(), String> {
+        if self.zoom_level>=0 {self.tabs[self.active_tab].last_icon_zoom=self.zoom_level;}
         match mode {
+            "columns" | "combined" => {
+                self.apply_zoom(-1);
+                self.view_mode = if mode=="columns" { "columns" } else { "combined" };
+                self.sync_groups();
+                self.dirty = true;
+                cx.notify();
+                Ok(())
+            }
             "details" => {
                 self.set_zoom_level(-1, cx);
                 Ok(())
             }
             "icons" => {
                 if self.zoom_level < 0 {
-                    self.set_zoom_level(theme::ZOOM_DEFAULT, cx);
+                    self.set_zoom_level(self.active_tab_state().last_icon_zoom, cx);
                 } else if self.view_mode != "icons" {
                     // 档位已经是网格、视图名却落后（只可能是会话写坏了）：对齐回来。
                     self.view_mode = "icons";
@@ -2754,11 +2809,14 @@ impl FilePanel {
     /// 算完再重新居中（Qt 的 Qt.callLater + positionViewAtIndex(anchor, Center)）。
     pub fn set_zoom_level(&mut self, level: i32, cx: &mut Context<RootView>) -> bool {
         let level = theme::clamp_zoom(level);
-        if level == self.zoom_level {
+        if level == self.zoom_level && !self.is_browser() {
             return false;
         }
         let anchor = self.anchor_row();
+        let anchor_id = self.model.entry_index_at(anchor);
         self.apply_zoom(level);
+        self.sync_groups();
+        let anchor=anchor_id.and_then(|id|self.model.row_for_entry(id)).map(|r|self.model.display_row(r)).unwrap_or(anchor);
         self.pending_zoom_anchor = Some(anchor);
         self.last_zoom_anchor = Some(anchor);
         self.dirty = true;
@@ -2779,6 +2837,7 @@ impl FilePanel {
 
     /// Ctrl+滚轮：每格 ±1 档。返回换档后的档位（到边界时不变）。
     pub fn zoom_step(&mut self, delta: i32, cx: &mut Context<RootView>) -> i32 {
+        if self.is_browser() { return self.zoom_level; }
         let step = delta.signum();
         if step != 0 {
             self.set_zoom_level(self.zoom_level + step, cx);
@@ -2803,7 +2862,8 @@ impl FilePanel {
             let cols = self.icon_cols.max(1);
             (self.scroll_offset() / cell).floor().max(0.0) as usize * cols
         } else {
-            (self.scroll_offset() / theme::ROW_HEIGHT).floor().max(0.0) as usize
+            let display = (self.scroll_offset() / theme::ROW_HEIGHT).floor().max(0.0) as usize;
+            self.model.file_range(display,self.model.display_count()).map(|(row,_)|row).unwrap_or(0)
         }
     }
 
@@ -2864,11 +2924,7 @@ impl FilePanel {
                 return None;
             }
             let row = (content_y / theme::ROW_HEIGHT).floor() as usize;
-            if row < count {
-                Some(row)
-            } else {
-                None
-            }
+            self.model.file_row(row)
         }
     }
 
@@ -2953,7 +3009,8 @@ impl FilePanel {
             return None;
         }
         let Some((first, last)) =
-            detail_band_rows(rect.1, rect.3, self.scroll_offset(), self.model.row_count())
+            detail_band_rows(rect.1, rect.3, self.scroll_offset(), self.model.display_count())
+                .and_then(|(a,b)| self.model.file_range(a,b))
         else {
             // 空白帧必须忘掉前一次区间。否则向上拖回内容时增量计算会跳过最后一行。
             self.model.set_selection_base(base);
@@ -3220,7 +3277,7 @@ impl FilePanel {
         let rows = if self.view_mode == "icons" {
             self.icon_rows()
         } else {
-            self.model.row_count()
+            self.model.display_count()
         };
         (rows as f32 * row_height - self.list_height()).max(0.0)
     }
@@ -3363,11 +3420,12 @@ impl FilePanel {
 
     pub(crate) fn accepts_file_drop(&self, position: Point<Pixels>) -> bool {
         self.path.is_some() && !self.everything.active()
-            && self.list_bounds.get().is_some_and(|bounds| bounds.contains(&position))
+            && (self.list_bounds.get().is_some_and(|bounds| bounds.contains(&position)) || self.browser_drop(position).is_some())
     }
 
     fn drop_destination(&self, position: Point<Pixels>) -> Option<(Option<usize>, std::borrow::Cow<'_, str>)> {
         if !self.accepts_file_drop(position) { return None; }
+        if let Some((target,_))=self.browser_drop(position) {return Some((None,std::borrow::Cow::Borrowed(target)))}
         if let Some(index) = self.local_point(position).and_then(|local| self.hit_test(local)) {
             if let Some(entry) = self.model.entry_at(index).filter(|entry| entry.is_dir()) {
                 return Some((Some(index), std::borrow::Cow::Borrowed(entry.path.as_ref())));
@@ -3405,7 +3463,7 @@ impl FilePanel {
         };
         let accepted = hover.blocked.is_none();
         if self.drop_hover.as_ref() != Some(&hover) {
-            self.hover_folder_since = (accepted && row.is_some()).then(Instant::now);
+            self.hover_folder_since = (accepted && (row.is_some() || self.browser_drop(position).is_some())).then(Instant::now);
             self.drop_hover = Some(hover);
             self.publish_drop_overlay(cx);
         }
@@ -3417,6 +3475,12 @@ impl FilePanel {
         if since.elapsed() < Duration::from_millis(900) || self.drop_autoscroll_speed() != 0. { return }
         self.hover_folder_since = None;
         let (Some(hover), Some(position)) = (&self.drop_hover, self.drop_pointer()) else { return };
+        if let Some((target,_))=self.browser_drop(position){
+            if hover.blocked.is_none() && hover.destination.as_deref()==Some(target) && self.path.as_deref()!=Some(Path::new(target)) {
+                self.open_item(target.to_owned(),true,cx);
+            }
+            return
+        }
         let Some((Some(row), target)) = self.drop_destination(position) else { return };
         if hover.blocked.is_some() || hover.destination.as_deref() != Some(target.as_ref()) { return }
         self.open_row(row, cx);
@@ -3428,6 +3492,7 @@ impl FilePanel {
 
     pub(crate) fn drop_autoscroll_speed(&self) -> f32 {
         let Some(position) = self.drop_pointer().filter(|position| self.accepts_file_drop(*position)) else { return 0.0; };
+        if self.browser_drop(position).is_some(){return 0.}
         let Some(local) = self.local_point(position) else { return 0.0; };
         let speed = drop_edge_scroll_speed(local.y, self.list_height());
         let offset = self.scroll_offset();
@@ -3492,8 +3557,9 @@ impl FilePanel {
     }
 
     fn drop_overlay_geometry(&self, width: f32, height: f32) -> DropOverlayGeometry {
+        let extra=self.drop_hover.as_ref().and_then(|h|h.row).map(|r|self.model.display_row(r)-r).unwrap_or(0);
         DropOverlayGeometry {
-            width, height, scroll: self.scroll_offset(),
+            width, height, scroll: self.scroll_offset()-extra as f32*theme::ROW_HEIGHT,
             grid: (self.view_mode == "icons").then_some((
                 self.icon_cols.max(1), self.icon_cell_width, self.icon_cell_height,
             )),
@@ -3502,7 +3568,7 @@ impl FilePanel {
 
     pub(crate) fn native_drop_feedback(&self, scale: f32) -> Option<bosun_win::drop_feedback::DropFeedback> {
         let hover = self.drop_hover.as_ref()?;
-        let bounds = self.list_bounds.get()?;
+        let bounds = self.drop_pointer().and_then(|pos|self.browser_drop(pos)).map(|(_,b)| b).or(self.list_bounds.get())?;
         let [width, height] = [f32::from(bounds.size.width), f32::from(bounds.size.height)];
         let geometry = self.drop_overlay_geometry(width, height);
         let target = geometry.target_rect(hover.row)?;
@@ -3544,6 +3610,11 @@ impl FilePanel {
         self.drag_press = None;
         let Some((_, target)) = self.drop_destination(position) else { return false; };
         let target = target.into_owned();
+        self.drop_into(sources,target,preference,modifiers,cx)
+    }
+
+    fn drop_into(&mut self,sources:&drag_drop::DropSources,target:String,preference:drag_drop::DropPreference,
+        modifiers:drag_drop::DropModifiers,cx:&mut Context<RootView>)->bool {
         let effect = sources.effect(&target, preference, modifiers);
         if let Some(blocked) = sources.blocked(&target, effect) {
             self.status_message = Some(blocked.into());
@@ -4002,6 +4073,18 @@ impl FilePanel {
         if self.confirm_delete.is_some() || self.path.is_none() {
             return self.key_down(event, cx);
         }
+        if self.edit_width(&stroke.key,cx){cx.stop_propagation();return true}
+        if !self.search_open && !stroke.modifiers.alt && !stroke.modifiers.control && self.browser_key(&stroke.key,cx){
+            cx.stop_propagation();
+            return true
+        }
+        if self.browser.focus.is_some() && self.view_mode=="combined" && !self.search_open {return true}
+        if stroke.modifiers.control && matches!(stroke.key.as_str(),"add"|"numpadadd"|"+") && !self.search_open {
+            self.fit(None,window);
+            cx.stop_propagation();
+            cx.notify();
+            return true
+        }
         if stroke.key == "escape" && (self.search_open || !self.filter_text.is_empty()) {
             self.search_open = false;
             self.filter_focused = false;
@@ -4141,6 +4224,21 @@ impl FilePanel {
             return self.rename_key(&key, modifiers, text, cx);
         }
         let extend = modifiers.shift;
+        if key == "escape" && (self.controls.open || self.controls.drag.is_some()) {
+            self.cancel_column_drag();
+            cx.notify();
+            return true;
+        }
+        if modifiers.control && modifiers.shift && !modifiers.alt {
+            let mode=match key.as_str() {"1"=>Some("details"),"2"=>Some("icons"),"3"=>Some("columns"),"4"=>Some("combined"),_=>None};
+            if let Some(mode)=mode { return self.set_view_mode(mode,cx).is_ok(); }
+        }
+        if self.is_browser() && !modifiers.alt && !modifiers.control && !modifiers.shift {
+            if key=="left" { return self.go_up(cx) }
+            if key=="right" && self.model.current_row().and_then(|r|self.model.entry_at(r)).is_some_and(Entry::is_dir) {
+                return self.enter_current(cx)
+            }
+        }
         let count = self.model.row_count();
         let grid = self.view_mode == "icons";
         if grid && !modifiers.alt && !modifiers.platform {
@@ -4982,9 +5080,6 @@ fn parse_location(target: &str) -> Result<Location, String> {
 /// 而 Entry 还借在 model 上（与 icons.rs 里 IconSpec 的存在理由相同）。
 pub(crate) struct RowData {
     pub name: SharedString,
-    pub modified: SharedString,
-    pub type_text: SharedString,
-    pub size_text: SharedString,
     pub hidden: bool,
     pub is_dir: bool,
     pub selected: bool,
@@ -5025,9 +5120,6 @@ impl RootView {
         let entry = panel.model.entry_at(row)?;
         Some(RowData {
             name: SharedString::from(entry.name.to_string()),
-            modified: SharedString::from(entry.modified_text()),
-            type_text: SharedString::from(entry.type_text()),
-            size_text: SharedString::from(entry.size_text()),
             hidden: entry.attrs.hidden,
             is_dir: entry.is_dir(),
             selected: panel.model.is_selected_row(row),
@@ -5351,7 +5443,7 @@ pub fn render_pane(
     let view_mode = root.panel_for(pid).view_mode;
     let error = root.panel_for(pid).error.clone();
     let sort_spec = root.panel_for(pid).model.sort_spec();
-    let row_count = root.panel_for(pid).model.row_count();
+    let row_count = root.panel_for(pid).model.display_count();
     let panel = root.panel_for(pid);
     let loading = panel.loader.as_ref().is_some_and(|loader| loader.replacement.is_none());
     let load_age = panel.load_started.elapsed();
@@ -5405,14 +5497,18 @@ pub fn render_pane(
         None
     };
 
-    let columns = DetailColumns {
-        modified: (rect.width >= 440.0).then_some(152.0),
-        kind: (rect.width >= 560.0).then_some(100.0),
-        size: (rect.width >= 250.0).then_some(88.0),
-    };
     let recursive = root.panel_for(pid).everything.active();
-    let header = if view_mode == "details" && !recursive {
-        render_header(sort_spec, columns, pid, cx)
+    let compact=view_mode=="columns" && !recursive;
+    let combined=view_mode=="combined" && !recursive;
+    let browser=(compact||combined).then(||browser::render(root.panel_mut_for(pid),pid,rect,cx));
+    let detail=matches!(view_mode,"details"|"combined") && !recursive;
+    let config=(detail && root.panel_for(pid).controls.open).then(||content::configure(root.panel_for(pid),pid,cx));
+    let columns = root.panel_mut_for(pid).details.layout(if compact {browser::active_width(rect.width)} else {rect.width},compact);
+    let horizontal=(detail && columns.total>columns.viewport).then(||content::horizontal(&columns,pid,cx));
+    let header = if detail {
+        render_header(sort_spec, &columns, pid, cx)
+    } else if compact {
+        browser::title(root.panel_for(pid).path.as_deref().unwrap_or(Path::new("")),true)
     } else {
         div().h(px(0.0)).into_any_element()
     };
@@ -5500,7 +5596,11 @@ pub fn render_pane(
                 move |root, range: std::ops::Range<usize>, _window, cx| {
                     let mut items = Vec::with_capacity(range.len());
                     for row in range {
-                        items.push(render_details_row(root, pid.as_ref(), row, columns, cx));
+                        if let Some(file)=root.panel_for(&pid).model.file_row(row) {
+                            items.push(render_details_row(root, pid.as_ref(), file, &columns, cx));
+                        } else {
+                            items.push(content::group_header(root.panel_for(&pid),&pid,row,cx));
+                        }
                     }
                     items
                 }
@@ -5615,6 +5715,32 @@ pub fn render_pane(
 
     div()
         .id(SharedString::from(format!("file-pane-{pid}")))
+        .on_mouse_move(cx.listener({
+            let pid=pid_key.clone();
+            move|root,e:&MouseMoveEvent,_,cx|{
+                let p=root.panel_mut_for(&pid);
+                p.browser_drag(&pid,e,cx);
+                p.drag_content(e,cx);
+            }
+        }))
+        .on_mouse_up(MouseButton::Left,cx.listener({
+            let pid=pid_key.clone();
+            move|root,_,_,cx|{
+                let panel=root.panel_mut_for(&pid);
+                panel.browser.press=None;
+                panel.browser.pending_drag=None;
+                if panel.controls.drag.take().is_some() && panel.controls.moved {panel.changed();root.save_session();cx.notify();}
+            }
+        }))
+        .on_mouse_up_out(MouseButton::Left,cx.listener({
+            let pid=pid_key.clone();
+            move|root,_,_,_|{
+                let p=root.panel_mut_for(&pid);
+                p.controls.drag=None;
+                p.browser.press=None;
+                p.browser.pending_drag=None;
+            }
+        }))
         .absolute()
         .left(px(rect.x))
         .top(px(rect.y))
@@ -5627,6 +5753,9 @@ pub fn render_pane(
             cx.listener({
                 let pid = pid_key.clone();
                 move |root, _event: &MouseDownEvent, window, cx| {
+                    root.panel_mut_for(&pid).browser.focus=None;
+                    root.panel_mut_for(&pid).browser.press=None;
+                    root.panel_mut_for(&pid).browser.pending_drag=None;
                     if !root.panel_for(pid.as_ref()).editing_address() {
                         root.focus_content_pane(pid.as_ref(), window, cx);
                     }
@@ -5649,6 +5778,10 @@ pub fn render_pane(
         }))
         .child(tab_bar)
         .child(toolbar)
+        .children(config)
+        .child(div().flex().flex_1().min_h(px(0.)).when(!compact,|s|s.flex_col())
+        .children(browser)
+        .child(div().flex().flex_col().flex_1().min_h(px(0.)).min_w(px(0.)).overflow_hidden()
         .child(header)
         .child(error_banner)
         .child(
@@ -5771,6 +5904,13 @@ pub fn render_pane(
                             ScrollDelta::Lines(delta) => (lines_to_angle(delta.y), 0.0),
                         };
                         let ctrl = event.modifiers.control;
+                        if event.modifiers.shift && !ctrl && detail {
+                            let p=root.panel_mut_for(&pid);
+                            p.details.offset=(p.details.offset-pixels-angle/2.).max(0.);
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
                         root.panel_mut_for(pid.as_ref())
                             .wheel_event(angle, pixels, ctrl, cx);
                         cx.stop_propagation();
@@ -5810,7 +5950,8 @@ pub fn render_pane(
                 .child(bounds_canvas)
                 .children(hidden_input),
         )
-        .children(filter)
+        .children(horizontal)
+        .children(filter)))
         .into_any_element()
 }
 
@@ -6308,7 +6449,9 @@ fn render_toolbar(
                 view_mode,
                 pid,
                 cx,
-            ));
+            ))
+            .child(view_mode_button("手风琴分栏","view-columns","columns",view_mode,pid,cx))
+            .child(view_mode_button("综合视图","view-combined","combined",view_mode,pid,cx));
     }
     toolbar.into_any_element()
 }
@@ -6790,41 +6933,30 @@ fn view_mode_button(
         .into_any_element()
 }
 
-/// 列头和行使用同一套宽度与留白，窄栏优先显示文件名。
-#[derive(Clone, Copy)]
-struct DetailColumns {
-    modified: Option<f32>,
-    kind: Option<f32>,
-    size: Option<f32>,
-}
-
 const DETAIL_RIGHT: f32 = 24.0;
 const DETAIL_ICON_SLOT: f32 = 10.0 + 24.0 + 6.0;
 
 fn render_header(
     sort_spec: SortSpec,
-    columns: DetailColumns,
+    columns: &DetailColumns,
     pid: &str,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
     let pid_key = SharedString::from(pid);
-    let column = |label: &'static str,
-                  key: SortKey,
-                  width: Option<f32>,
-                  right: bool,
-                  cx: &mut Context<RootView>| {
-        let active = sort_spec.key == key;
+    let column = |c:Column,width:f32,cx: &mut Context<RootView>| {
+        let active = Some(sort_spec.key) == c.4;
+        let right=c.right();
         // The outer cell keeps the same width as the data column. Extend the
         // button past the text anchor on its aligned side to preserve alignment.
         let padding = px(7.0);
         let gap = px(9.0);
         let mut cell = div()
-            .id(SharedString::from(format!("sort-{pid}-{}", key.as_str())))
+            .id(SharedString::from(format!("sort-{pid}-{}", c.0)))
             .absolute()
             .top(px(2.0))
             .bottom(px(2.0))
-            .left(if right { gap } else { -padding })
-            .right(if right { -padding } else { gap })
+            .left(if c.0=="name" {px(DETAIL_ICON_SLOT)-padding} else if right { gap } else { px(0.) })
+            .right(gap)
             .px(padding)
             .flex()
             .items_center()
@@ -6840,14 +6972,23 @@ fn render_header(
                 theme::text_secondary()
             })
             .whitespace_nowrap()
+            .on_mouse_down(MouseButton::Left,cx.listener({
+                let cells=columns.cells.clone();
+                let pid=pid_key.clone();
+                move|root,e:&MouseDownEvent,_,_|{
+                    root.panel_mut_for(&pid).begin_column_drag((c.0!="name").then(||content::Drag::Reorder(c.0,f32::from(e.position.x),cells.clone())));
+                }
+            }))
             .on_click(cx.listener({
                 let pid = pid_key.clone();
                 move |root, _event: &ClickEvent, _window, cx| {
-                    root.panel_mut_for(pid.as_ref()).header_sort(key, cx);
+                    let panel=root.panel_mut_for(pid.as_ref());
+                    if panel.controls.moved {return}
+                    if let Some(key)=c.4 {panel.header_sort(key,cx);}
                     root.save_session();
                 }
             }))
-            .child(label);
+            .child(c.1);
         if active {
             let glyph = if sort_spec.descending { "chevron-down" } else { "chevron-up" };
             cell = cell.child(icon_font::icon(glyph, 12.0, theme::accent()));
@@ -6855,30 +6996,58 @@ fn render_header(
         if right {
             cell = cell.justify_end();
         }
-        let column = div().relative().h_full();
-        let column = if let Some(width) = width {
-            column.w(px(width)).flex_shrink_0()
-        } else {
-            column.flex_1().min_w(px(0.0))
-        };
-        column.child(cell)
+        let id=pid_key.clone();
+        div().relative().h_full().w(px(width)).flex_shrink_0().child(cell)
+            .child(div().id(SharedString::from(format!("resize-{pid}-{}",c.0))).absolute().right(px(0.))
+                .top(px(4.)).bottom(px(4.)).w(px(9.)).cursor_ew_resize().flex().justify_center()
+                .tooltip(toolbar_tip("拖动调整列宽 · 双击自动适配 · 右键输入宽度"))
+                .on_mouse_down(MouseButton::Right,cx.listener({
+                    let id=pid_key.clone();
+                    move|root,_,_,cx|{
+                        let p=root.panel_mut_for(&id);
+                        p.controls.open=true;
+                        p.controls.editing=Some((c,String::new()));
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+                .hover(|s|s.bg(theme::view_mode_active_background()))
+                .child(div().w(px(1.)).h_full().bg(theme::divider()))
+                .on_mouse_down(MouseButton::Left,cx.listener(move|root,e:&MouseDownEvent,window,cx|{
+                    let p=root.panel_mut_for(&id);
+                    if e.click_count==2 {p.fit(Some(c),window);cx.notify();}
+                    else {p.begin_column_drag(Some(content::Drag::Width(c,f32::from(e.position.x),width)));}
+                    cx.stop_propagation();
+                })))
     };
 
     div()
-        .id("file-header")
+        .id(SharedString::from(format!("file-header-{pid}")))
+        .relative()
         .h(theme::header_height())
         .flex()
         .flex_row()
         .items_center()
         .flex_shrink_0()
-        .pl(px(theme::GUTTER_WIDTH + DETAIL_ICON_SLOT))
+        .pl(px(theme::GUTTER_WIDTH))
         .pr(px(DETAIL_RIGHT + FILE_SCROLL_GUTTER))
         .border_b_1()
         .border_color(theme::divider())
-        .child(column("名称", SortKey::Name, None, false, cx))
-        .children(columns.modified.map(|w| column("修改日期", SortKey::Modified, Some(w), false, cx)))
-        .children(columns.kind.map(|w| column("类型", SortKey::Type, Some(w), false, cx)))
-        .children(columns.size.map(|w| column("大小", SortKey::Size, Some(w), true, cx)))
+        .on_mouse_down(MouseButton::Right,cx.listener({
+            let id=pid_key.clone();
+            move|root,_,_,cx|{root.panel_mut_for(&id).content_command("view.configure",cx);cx.stop_propagation();}
+        }))
+        .child(div().id(SharedString::from(format!("column-config-{pid}"))).absolute().left(px(4.)).w(px(24.))
+            .h_full().flex().items_center().justify_center().cursor_pointer().text_color(theme::text_secondary())
+            .tooltip(toolbar_tip("选择列、分组与自动列宽")).child("⋯")
+            .on_click(cx.listener({
+                let id=pid_key.clone();
+                move|root,_,_,cx|{root.panel_mut_for(&id).content_command("view.configure",cx);}
+            })))
+        .child(column(Column("name","名称",160.,120.,Some(SortKey::Name)),columns.name,cx))
+        .child(div().h_full().w(px(columns.viewport)).overflow_hidden().child(
+            div().flex().h_full().ml(px(-columns.offset)).w(px(columns.total))
+                .children(columns.cells.iter().map(|&(c,w)|column(c,w,cx)))))
         .into_any_element()
 }
 
@@ -6886,7 +7055,7 @@ fn render_details_row(
     root: &mut RootView,
     pid: &str,
     row: usize,
-    columns: DetailColumns,
+    columns: &DetailColumns,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
     let Some(data) = root.row_data(pid, row) else {
@@ -6900,19 +7069,28 @@ fn render_details_row(
         theme::text_primary()
     };
     let icon = root.small_icon(pid, &data.spec, &data.name, data.is_dir, cx);
-    let metadata = |width: f32, value: SharedString, right: bool| {
+    let panel=root.panel_for(pid);
+    let entry=panel.model.entry_at(row).unwrap();
+    let compact=panel.view_mode=="columns";
+    let metadata = |c:Column,width: f32| {
+        let value=c.value(entry,&panel.sizes);
         let cell = div()
+            .id(SharedString::from(format!("cell-{pid}-{row}-{}",c.0)))
             .w(px(width))
+            .pl(px(7.)).pr(px(16.))
             .flex_shrink_0()
             .overflow_hidden()
             .whitespace_nowrap()
             .text_ellipsis()
             .text_size(px(12.0))
             .text_color(if hidden { theme::text_hidden() } else { theme::text_secondary() });
-        if right {
+        let cell=if entry.is_dir() && c.0=="size" {
+            if let Some(tip)=panel.sizes.tooltip(&entry.path){cell.tooltip(toolbar_tip(tip))}else{cell}
+        }else{cell};
+        if c.right() {
             cell.text_right().child(value)
         } else {
-            cell.pr(px(10.0)).child(value)
+            cell.child(value)
         }
     };
     let pid_key = SharedString::from(pid);
@@ -6942,7 +7120,9 @@ fn render_details_row(
                 .on_click(cx.listener({
                     let pid = pid_key.clone();
                     move |root, event: &ClickEvent, window, cx| {
-                        root.row_clicked_for(pid.as_ref(), row, event, window, cx);
+                        if compact && data.is_dir && event.click_count()==1 && !event.modifiers().control && !event.modifiers().shift {
+                            root.panel_mut_for(&pid).open_row(row,cx);
+                        } else {root.row_clicked_for(pid.as_ref(), row, event, window, cx);}
                     }
                 }))
                 // 悬停只记「哪一行」这一个事实（颜色由 row_chrome 推）：
@@ -6985,9 +7165,7 @@ fn render_details_row(
                         .items_center()
                         .h_full()
                         .w_full()
-                        .pl(px(10.0))
-                        .pr(px(DETAIL_RIGHT))
-                        .child(icon)
+                        .child(div().flex().items_center().flex_shrink_0().w(px(columns.name)).pl(px(10.)).child(icon)
                         .child(
                             div()
                                 .flex_1()
@@ -7001,9 +7179,10 @@ fn render_details_row(
                                 .text_color(name_color)
                                 .child(data.name),
                         )
-                        .children(columns.modified.map(|w| metadata(w, data.modified, false)))
-                        .children(columns.kind.map(|w| metadata(w, data.type_text, false)))
-                        .children(columns.size.map(|w| metadata(w, data.size_text, true))),
+                        .when(compact && data.is_dir,|s|s.child(icon_font::icon("chevron-right",13.,theme::text_secondary()))))
+                        .child(div().w(px(columns.viewport)).overflow_hidden().child(div().flex()
+                            .ml(px(-columns.offset)).w(px(columns.total))
+                            .children(columns.cells.iter().map(|&(c,w)|metadata(c,w))))),
                 ),
         )
         .into_any_element()

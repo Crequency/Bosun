@@ -264,6 +264,18 @@ pub const COMMANDS: &[Command] = &[
         shortcut: "",
     },
     Command {
+        id:"view.columns",label:"视图：手风琴分栏",shortcut:"Ctrl+Shift+3",
+    },
+    Command {
+        id:"view.combined",label:"视图：综合视图",shortcut:"Ctrl+Shift+4",
+    },
+    Command {id:"view.configure",label:"选择列与分组",shortcut:""},
+    Command {id:"view.fit",label:"自动调整所有列",shortcut:""},
+    Command {id:"view.group.modified",label:"按修改日期分组",shortcut:""},
+    Command {id:"view.group.type",label:"按类型分组",shortcut:""},
+    Command {id:"view.group.size",label:"按大小分组",shortcut:""},
+    Command {id:"view.group.none",label:"取消分组",shortcut:""},
+    Command {
         id: "split.horizontal",
         label: "分栏：左右切分",
         shortcut: "Alt+Shift+H",
