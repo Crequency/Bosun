@@ -259,6 +259,7 @@ impl RootView {
     ) -> Self {
         bosun_win::shell_icons::init_thumbnail_disk_cache(std::path::Path::new(data_dir.as_ref()));
         bosun_win::folder_size::init(std::path::Path::new(data_dir.as_ref()));
+        let safe_copy_recovery = bosun_win::file_ops::init_safe_copy_journal(std::path::Path::new(data_dir.as_ref()));
         let stash = crate::stash::Stash::open(PathBuf::from(data_dir.as_ref()).join("stash.json"));
         let mut session = session.normalized();
         if let Some(dir) = session_file.as_deref().and_then(|file| file.parent()) {
@@ -403,7 +404,7 @@ impl RootView {
             closed_tabs: Vec::new(),
             workspaces,
             shell: session.shell,
-            output: Vec::new(),
+            output: safe_copy_recovery,
             palette: None,
             crumb_menu: None,
             window_page: None,

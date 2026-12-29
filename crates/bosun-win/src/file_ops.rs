@@ -61,6 +61,8 @@ mod controls;
 pub use controls::*;
 mod conflicts;
 mod safe_copy;
+mod safe_copy_journal;
+pub use safe_copy_journal::init as init_safe_copy_journal;
 pub use conflicts::{Conflict, ConflictChoice, conflict, decide, toggle_all, compare_paths};
 /// 字节采样的间隔。150ms 对 200MB 复制够用（约 1% 粒度），也不会把磁盘读得太忙。
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(150);
@@ -1617,21 +1619,35 @@ fn perform(
             let source = Path::new(&prepared.sources[0]);
             let dest = dest_dir.join(source_name);
             if let Some(plan) = safe_copy::plan_overwrite(source, &dest) {
+                let source_stamp = copy_stamp(&source.to_string_lossy());
+                let dest_stamp = copy_stamp(&dest.to_string_lossy());
+                safe_copy_journal::record_begin(op_id, "copy-overwrite", source, &dest,
+                    source_stamp.as_ref(), dest_stamp.as_ref());
                 let mut progress = |done| shared.update_bytes(op_id, done);
                 let cancelled = || shared.abort_requests.load(Ordering::SeqCst) > 0;
                 return match safe_copy::overwrite_file(&plan, cancelled, &mut progress) {
-                    Ok(bytes) => Ok(Performed {
+                    Ok(bytes) => {
+                        safe_copy_journal::record_installed(op_id, &dest, bytes);
+                        safe_copy_journal::record_done(op_id, "copy-overwrite");
+                        Ok(Performed {
                         completed: 1,
                         bytes,
                         created: vec![source_name.to_string_lossy().into_owned()],
                         ..Performed::default()
-                    }),
-                    Err(safe_copy::AtomicCopyFailure::Cancelled { bytes }) => Ok(Performed {
+                    })
+                    }
+                    Err(safe_copy::AtomicCopyFailure::Cancelled { bytes }) => {
+                        safe_copy_journal::record_abort(op_id, "cancelled");
+                        Ok(Performed {
                         aborted: true,
                         bytes,
                         ..Performed::default()
-                    }),
-                    Err(safe_copy::AtomicCopyFailure::Failed(error)) => Err(error),
+                    })
+                    }
+                    Err(safe_copy::AtomicCopyFailure::Failed(error)) => {
+                        safe_copy_journal::record_abort(op_id, "failed");
+                        Err(error)
+                    }
                 };
             }
         }
@@ -1656,34 +1672,54 @@ fn perform(
             let dest = dest_dir.join(source_name);
             let allow_overwrite = op.collision == Collision::Overwrite;
             if let Some(plan) = safe_copy::plan_move(source, &dest, allow_overwrite) {
+                let source_stamp = copy_stamp(&source.to_string_lossy());
+                let dest_stamp = copy_stamp(&dest.to_string_lossy());
+                safe_copy_journal::record_begin(op_id, "move-cross-volume", source, &dest,
+                    source_stamp.as_ref(), dest_stamp.as_ref());
                 let mut progress = |done| shared.update_bytes(op_id, done);
                 let cancelled = || shared.abort_requests.load(Ordering::SeqCst) > 0;
                 return match safe_copy::overwrite_file(&plan, cancelled, &mut progress) {
-                    Ok(bytes) => match std::fs::remove_file(source) {
-                        Ok(()) => Ok(Performed {
+                    Ok(bytes) => {
+                        safe_copy_journal::record_installed(op_id, &dest, bytes);
+                        match std::fs::remove_file(source) {
+                        Ok(()) => {
+                            safe_copy_journal::record_done(op_id, "move-cross-volume");
+                            Ok(Performed {
                             completed: 1,
                             bytes,
                             created: vec![source_name.to_string_lossy().into_owned()],
                             ..Performed::default()
-                        }),
-                        Err(error) => Ok(Performed {
+                        })
+                        }
+                        Err(error) => {
+                            let message = format!(
+                                "已复制并验证到 {}，但删除源失败（{error}）。源仍保留：{}；未回滚目的，不会自动重试。",
+                                dest.display(), source.display()
+                            );
+                            safe_copy_journal::record_partial(op_id, &message);
+                            Ok(Performed {
                             completed: 0,
                             failed: 1,
                             bytes,
                             created: vec![source_name.to_string_lossy().into_owned()],
-                            error: Some(format!(
-                                "已复制并验证到 {}，但删除源失败（{error}）。源仍保留：{}；未回滚目的，不会自动重试。",
-                                dest.display(), source.display()
-                            )),
+                            error: Some(message),
                             ..Performed::default()
-                        }),
-                    },
-                    Err(safe_copy::AtomicCopyFailure::Cancelled { bytes }) => Ok(Performed {
+                        })
+                        }
+                        }
+                    }
+                    Err(safe_copy::AtomicCopyFailure::Cancelled { bytes }) => {
+                        safe_copy_journal::record_abort(op_id, "cancelled");
+                        Ok(Performed {
                         aborted: true,
                         bytes,
                         ..Performed::default()
-                    }),
-                    Err(safe_copy::AtomicCopyFailure::Failed(error)) => Err(error),
+                    })
+                    }
+                    Err(safe_copy::AtomicCopyFailure::Failed(error)) => {
+                        safe_copy_journal::record_abort(op_id, "failed");
+                        Err(error)
+                    }
                 };
             }
         }
