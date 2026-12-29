@@ -337,6 +337,11 @@ pub const COMMANDS: &[Command] = &[
         shortcut: "Ctrl+Z",
     },
     Command {
+        id: "edit.redo",
+        label: "重做",
+        shortcut: "Ctrl+Y",
+    },
+    Command {
         id: "settings.open",
         label: "打开设置",
         shortcut: "Ctrl+,",
@@ -509,6 +514,7 @@ pub fn render(root: &mut RootView, window_width: f32, cx: &mut Context<RootView>
                 "panel.output" => "document",
                 "settings.open" => "settings",
                 "edit.undo" => "back",
+                "edit.redo" => "forward",
                 "nav.goto" => "search",
                 "workspace.create.open" | "workspace.create" => "add",
                 "workspace.rename.open" | "workspace.rename" => "rename",

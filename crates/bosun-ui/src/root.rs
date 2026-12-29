@@ -4799,6 +4799,14 @@ impl RootView {
                 let handled = self.active_panel_mut().handle_key("z", modifiers, cx);
                 Ok(json!({ "command": id, "handled": handled }))
             }
+            "edit.redo" => {
+                let modifiers = Modifiers {
+                    control: true,
+                    ..Modifiers::default()
+                };
+                let handled = self.active_panel_mut().handle_key("y", modifiers, cx);
+                Ok(json!({ "command": id, "handled": handled }))
+            }
             "settings.open" => {
                 self.open_settings(window, cx);
                 Ok(json!({ "command": id, "settingsOpen": true }))

@@ -377,6 +377,9 @@ impl RuntimeState {
             "undoLast": undo.last,
             "undoReversible": undo.reversible,
             "undoCapacity": bosun_core::undo::UNDO_DEPTH,
+            "undoRedoDepth": undo.redo_depth,
+            "undoNextRedo": undo.next_redo,
+            "undoRedoKind": undo.next_redo_kind,
             // 浮层：F2 的重命名框 / Shift+Delete 的确认框（截图之外的可断言证据）。
             "overlay": panel.overlay,
             "renameText": panel.rename_text,

@@ -32,4 +32,4 @@ pub use session::{
 };
 pub use settings::{Settings, SettingsValue};
 pub use sort::{SortKey, SortSpec};
-pub use undo::{UndoAction, UndoEntry, UndoState, UNDO_DEPTH};
+pub use undo::{RedoAction, RedoEntry, UndoAction, UndoEntry, UndoState, UNDO_DEPTH};

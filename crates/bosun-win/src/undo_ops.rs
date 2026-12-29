@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
-use bosun_core::undo::{self, UndoAction, UndoState};
+use bosun_core::undo::{self, RedoAction, RedoEntry, UndoAction, UndoState};
 
 use crate::file_ops::{self, Op};
 
@@ -20,6 +20,8 @@ use crate::file_ops::{self, Op};
 pub struct UndoOutcome {
     /// 栈里没有东西可撤。
     pub empty: bool,
+    /// 这是 Ctrl+Y 的 Redo 结局（沿用同一回执结构）。
+    pub is_redo: bool,
     /// 这一步不可撤销（永久删除），已跳过。
     pub skipped: bool,
     /// 被跳过的原因 / 提交前的拒绝理由。
@@ -35,13 +37,16 @@ pub struct UndoOutcome {
     /// 队列里的错误原文（第一条）。
     pub error: Option<String>,
     pub waited_ms: u64,
+    /// Undo 成功且待完成时，完成后要压入 Redo 栈的条目。
+    /// Redo 自身没有这一项（它完成时会正常记录新的 Undo）。
+    pub redo: Option<RedoEntry>,
 }
 
 impl UndoOutcome {
     /// 状态栏文案：成功是"已撤销：复制 3 项"，失败带上原因。
     pub fn status(&self) -> String {
         if self.empty {
-            return "没有可撤销的操作".to_string();
+            return if self.is_redo { "没有可重做的操作" } else { "没有可撤销的操作" }.to_string();
         }
         if self.skipped {
             return format!(
@@ -51,9 +56,9 @@ impl UndoOutcome {
             );
         }
         if let Some(error) = &self.error {
-            return format!("撤销失败：{error}");
+            return if self.is_redo { format!("重做失败：{error}") } else { format!("撤销失败：{error}") };
         }
-        undo::undo_status(&self.description)
+        if self.is_redo { undo::redo_status(&self.description) } else { undo::undo_status(&self.description) }
     }
 }
 
@@ -65,6 +70,11 @@ pub fn state() -> UndoState {
 /// 栈里还有没有东西可撤。
 pub fn can_undo() -> bool {
     undo::depth() > 0
+}
+
+/// Redo 栈里还有没有东西可重做。
+pub fn can_redo() -> bool {
+    undo::redo_depth() > 0
 }
 
 /// Ctrl+Z：出栈一步并执行它的逆操作，最多等 timeout。
@@ -106,6 +116,11 @@ pub fn undo_now(timeout: Duration) -> UndoOutcome {
             .or(outcome.error)
             .or_else(|| Some("撤销结果不完整，未能确认全部操作完成".into()));
     }
+    if outcome.ok {
+        if let Some(redo) = outcome.redo.clone() {
+            undo::push_redo(redo);
+        }
+    }
     outcome
 }
 
@@ -125,6 +140,7 @@ pub fn undo_submit() -> UndoOutcome {
     let description = entry.description.clone();
     let mut outcome = UndoOutcome {
         description: description.clone(),
+        redo: entry.redo.clone(),
         ..UndoOutcome::default()
     };
 
@@ -200,7 +216,7 @@ pub fn undo_submit() -> UndoOutcome {
             if pairs.is_empty() {
                 outcome.reason = Some("原位置已经有同名条目".to_string());
             } else {
-                match file_ops::submit_restore(pairs) {
+                match file_ops::submit_restore_undo(pairs) {
                     Ok(op_id) => outcome.op_ids.push(op_id),
                     Err(err) => note = Some(err),
                 }
@@ -242,6 +258,132 @@ pub fn undo_submit() -> UndoOutcome {
     outcome.pending = true;
     outcome.ok = outcome.error.is_none();
     outcome
+}
+
+/// Ctrl+Y / 入口：弹出一条 Redo 并重放原操作。成功后会自然记入新的 Undo 条目。
+pub fn redo_submit() -> UndoOutcome {
+    let Some(entry) = undo::pop_redo() else {
+        return UndoOutcome {
+            empty: true,
+            is_redo: true,
+            description: String::new(),
+            ..UndoOutcome::default()
+        };
+    };
+    let description = entry.description.clone();
+    let mut outcome = UndoOutcome {
+        description,
+        is_redo: true,
+        ..UndoOutcome::default()
+    };
+    let started = std::time::Instant::now();
+    let submitted: Result<Vec<u64>, String> = (|| match entry.action {
+        RedoAction::Copy { sources, dest, overwrite } => {
+            ensure_redo_sources("复制", &sources)?;
+            let mut op = Op::copy(sources, dest);
+            if overwrite { op = op.with_collision(file_ops::Collision::Overwrite); }
+            Ok(vec![file_ops::submit_redo(op)?])
+        }
+        RedoAction::Move { sources, dest, overwrite } => {
+            ensure_redo_sources("移动", &sources)?;
+            let mut op = Op::move_to(sources, dest);
+            if overwrite { op = op.with_collision(file_ops::Collision::Overwrite); }
+            Ok(vec![file_ops::submit_redo(op)?])
+        }
+        RedoAction::Rename { path, name } => {
+            ensure_redo_sources("重命名", std::slice::from_ref(&path))?;
+            let target = Path::new(&path).parent().map(|parent| parent.join(&name));
+            if target.as_deref().is_some_and(|target| target.exists()) {
+                return Err(format!("重做前核对失败：{} 已存在", target.unwrap().display()));
+            }
+            Ok(vec![file_ops::submit_redo(Op::rename(path, name))?])
+        }
+        RedoAction::Delete { paths } => {
+            ensure_redo_sources("删除", &paths)?;
+            Ok(vec![file_ops::submit_redo(Op::delete(paths, false))?])
+        }
+        RedoAction::BatchRename { items } => {
+            let paths: Vec<String> = items.iter()
+                .map(|item| crate::batch_rename::display_path(&item.path))
+                .collect();
+            ensure_redo_sources("批量重命名", &paths)?;
+            Ok(vec![file_ops::submit_batch_rename_redo(items)?])
+        }
+        RedoAction::CreateFolder { paths } => {
+            let mut ops = Vec::with_capacity(paths.len());
+            for path in &paths {
+                let path_ref = Path::new(path);
+                let Some(parent) = path_ref.parent() else {
+                    return Err(format!("重做前核对失败：无效目录 {path}"));
+                };
+                let Some(name) = path_ref.file_name() else {
+                    return Err(format!("重做前核对失败：无效目录 {path}"));
+                };
+                if path_ref.exists() {
+                    return Err(format!("重做前核对失败：{} 已存在", path_ref.display()));
+                }
+                if !parent.is_dir() {
+                    return Err(format!("重做前核对失败：{} 已不在原处", parent.display()));
+                }
+                ops.push(Op::create_folder(
+                    parent.to_string_lossy().into_owned(),
+                    name.to_string_lossy().into_owned(),
+                ));
+            }
+            let mut ids = Vec::with_capacity(ops.len());
+            for op in ops { ids.push(file_ops::submit_redo(op)?); }
+            Ok(ids)
+        }
+    })();
+    outcome.waited_ms = started.elapsed().as_millis() as u64;
+    match submitted {
+        Ok(ids) => { outcome.op_ids = ids; outcome.pending = true; outcome.ok = true; }
+        Err(error) => { outcome.ok = false; outcome.error = Some(error); }
+    }
+    outcome
+}
+
+/// 同步 Redo（自检/调试）：等队列结果后再返回。
+pub fn redo_now(timeout: Duration) -> UndoOutcome {
+    let completed = file_ops::subscribe_results();
+    let mut outcome = redo_submit();
+    if !outcome.pending {
+        return outcome;
+    }
+    let started = std::time::Instant::now();
+    let mut results = Vec::new();
+    while results.len() < outcome.op_ids.len() {
+        let Ok(item) = completed.recv_timeout(timeout.saturating_sub(started.elapsed())) else {
+            break;
+        };
+        if outcome.op_ids.contains(&item.op_id) {
+            results.push(item);
+        }
+    }
+    outcome.waited_ms += started.elapsed().as_millis() as u64;
+    outcome.pending = false;
+    outcome.ok = outcome.error.is_none()
+        && results.len() == outcome.op_ids.len()
+        && results.iter().all(|result| result.ok);
+    if !outcome.ok {
+        outcome.error = results
+            .iter()
+            .find(|result| !result.ok)
+            .map(|result| result.error.clone().unwrap_or_else(|| format!("{} 项未完成", result.failed)))
+            .or(outcome.error)
+            .or_else(|| Some("重做结果不完整，未能确认全部操作完成".into()));
+    }
+    outcome
+}
+
+fn ensure_redo_sources(label: &str, paths: &[String]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err(format!("{label}：没有可重做的条目"));
+    }
+    if let Some(missing) = paths.iter().find(|path| !Path::new(path).exists()) {
+        return Err(format!("重做前核对失败：{missing} 已不在原处"));
+    }
+    Ok(())
 }
 
 fn submit(outcome: &mut UndoOutcome, note: &mut Option<String>, op: Op) {

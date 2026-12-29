@@ -45,7 +45,7 @@
 //!   {"cmd":"fileOpWait","timeoutMs":30000}        -> {"ok":true,"result":{idle,timedOut,last,recent,...}}
 //!   {"cmd":"fileOpAbort"}                         -> {"ok":true,"result":{requested,running}}
 //!   {"cmd":"undo","timeoutMs":20000}              -> {"ok":true,"result":{empty,skipped,description,status,opIds,depth}}
-//!   {"cmd":"undoState"}                           -> {"ok":true,"result":{depth,last,reversible,lastKind,capacity}}
+//!   {"cmd":"undoState"}                           -> {"ok":true,"result":{depth,last,reversible,lastKind,capacity,redoDepth,nextRedo,nextRedoKind}}
 //!   {"cmd":"clipboard","action":"set","items":[...],"effect":"copy|move"}
 //!                                                 -> {"ok":true,"result":{count,effect,paths,ms}}
 //!   {"cmd":"clipboard","action":"get"}            -> {"ok":true,"result":{count,paths,effect,effectReported,...}}
@@ -1487,6 +1487,9 @@ fn handle_line(line: &str, commands: &UnboundedSender<UiCommand>) -> String {
                 "lastKind": state.last_kind,
                 "lastReversible": state.last_reversible,
                 "capacity": bosun_core::undo::UNDO_DEPTH,
+                "redoDepth": state.redo_depth,
+                "nextRedo": state.next_redo,
+                "nextRedoKind": state.next_redo_kind,
             }))
         }
         Request::Clipboard {

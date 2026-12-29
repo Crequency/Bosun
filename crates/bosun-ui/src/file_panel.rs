@@ -4145,7 +4145,9 @@ impl FilePanel {
                 self.refresh_from_shell(cx);
                 self.status_message = Some("已刷新".to_string());
             }
-            "z" if modifiers.control => self.undo_step(cx),
+            "z" if modifiers.control && !modifiers.shift && !modifiers.alt && !modifiers.platform => self.undo_step(cx),
+            "z" if modifiers.control && modifiers.shift && !modifiers.alt && !modifiers.platform => self.redo_step(cx),
+            "y" if modifiers.control && !modifiers.shift && !modifiers.alt && !modifiers.platform => self.redo_step(cx),
             "c" if modifiers.control && modifiers.shift && !modifiers.alt && !modifiers.platform => {
                 self.copy_absolute_paths(cx);
             }
@@ -4478,6 +4480,23 @@ impl FilePanel {
         cx.notify();
     }
 
+    /// Ctrl+Y / Ctrl+Shift+Z：重做一步。和撤销共用 pending_undo 回执，
+    /// 因为 Redo 完成时会正常记录新的 Undo 条目，只是不把它再压回 Redo。
+    fn redo_step(&mut self, cx: &mut Context<RootView>) {
+        let outcome = undo_ops::redo_submit();
+        if outcome.pending {
+            self.status_message = Some(format!("重做已加入队列：{}", outcome.description));
+            let root = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = root.update(cx, |view, _| view.pending_undo.push(outcome));
+            });
+        } else {
+            self.status_message = Some(outcome.status());
+        }
+        self.dirty = true;
+        cx.notify();
+    }
+
     fn copy_absolute_paths(&mut self, cx: &mut Context<RootView>) {
         let paths = if self.everything.active() { self.everything.selected_paths() }
             else { self.model.selected_paths(usize::MAX) };
@@ -4653,9 +4672,20 @@ pub(crate) fn queue_status(
         return None;
     }
     let undo = pending.swap_remove(index);
+    let verb = if undo.is_redo { "重做" } else { "撤销" };
     match undo.error {
-        Some(error) => Some((format!("撤销未完成：{}（{error}）", undo.description), false)),
-        None => Some((bosun_core::undo::undo_status(&undo.description), true)),
+        Some(error) => Some((format!("{verb}未完成：{}（{error}）", undo.description), false)),
+        None => {
+            if let Some(redo) = undo.redo.clone() {
+                bosun_core::undo::push_redo(redo);
+            }
+            let text = if undo.is_redo {
+                bosun_core::undo::redo_status(&undo.description)
+            } else {
+                bosun_core::undo::undo_status(&undo.description)
+            };
+            Some((text, true))
+        }
     }
 }
 

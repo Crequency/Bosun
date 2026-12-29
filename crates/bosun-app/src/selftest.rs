@@ -933,6 +933,39 @@ fn collect(data_dir: &str, skip_clipboard_test: bool) -> Vec<Check> {
         ),
     ));
 
+    let redo_ready = bosun_core::undo::state();
+    let copy_redo = bosun_win::undo_ops::redo_now(Duration::from_secs(30));
+    let copy_redo_ok = redo_ready.redo_depth == 1
+        && copy_redo.is_redo
+        && copy_redo.ok
+        && copied_path.is_file()
+        && std::fs::read(&copied_path).is_ok_and(|data| data == b"undo-copy")
+        && undo_source.exists()
+        && bosun_core::undo::depth() == 1
+        && bosun_core::undo::redo_depth() == 0;
+    checks.push(check(
+        "redo: 撤销复制后可重做（重新记录 Undo）",
+        copy_redo_ok,
+        format!(
+            "redoReady={} isRedo={} ok={} error={:?} depth={} redoDepth={}",
+            redo_ready.redo_depth, copy_redo.is_redo, copy_redo.ok, copy_redo.error,
+            bosun_core::undo::depth(), bosun_core::undo::redo_depth()
+        ),
+    ));
+
+    let redo_undo = bosun_win::undo_ops::undo_now(Duration::from_secs(30));
+    let redo_undo_ok = redo_undo.ok
+        && !copied_path.exists()
+        && bosun_core::undo::depth() == 0
+        && bosun_core::undo::redo_depth() == 1;
+    checks.push(check(
+        "redo: 重做后的新 Undo 可再撤销",
+        redo_undo_ok,
+        format!("ok={} error={:?} copied={} depth={} redoDepth={}",
+            redo_undo.ok, redo_undo.error, copied_path.exists(),
+            bosun_core::undo::depth(), bosun_core::undo::redo_depth()),
+    ));
+
     // 同名冲突必须以 Shell 实际创建的文件为准，原文件即使同名也不能进入逆操作。
     let existing = std::fs::write(&copied_path, b"existing");
     let conflict = bosun_win::file_ops::submit(bosun_win::file_ops::Op::copy(
@@ -940,6 +973,12 @@ fn collect(data_dir: &str, skip_clipboard_test: bool) -> Vec<Check> {
         undo_dst_dir.to_string_lossy().into_owned(),
     ));
     let _ = bosun_win::file_ops::wait_idle(Duration::from_secs(30));
+    let conflict_cleared_redo = bosun_core::undo::state().redo_depth == 0;
+    checks.push(check(
+        "redo: 新操作清空 Redo",
+        conflict.is_ok() && conflict_cleared_redo,
+        format!("submitted={} redoDepth={}", conflict.is_ok(), bosun_core::undo::state().redo_depth),
+    ));
     let files_in_dest = || std::fs::read_dir(&undo_dst_dir).map(|dir| dir.count()).ok();
     let count_before = files_in_dest();
     let undone = bosun_win::undo_ops::undo_now(Duration::from_secs(30));
@@ -1043,6 +1082,97 @@ fn collect(data_dir: &str, skip_clipboard_test: bool) -> Vec<Check> {
             perm_undo.reason
         ),
     ));
+
+    // 35b. Redo 的真实动作覆盖：rename / move / delete / createFolder。
+    //     统一用 undo_now -> redo_now 的两步，确认不是只对 Copy 拼了特例。
+    let redo_root = TempDir::new("redo-actions");
+    let redo_src = redo_root.path.join("src");
+    let redo_dst = redo_root.path.join("dst");
+    let _ = std::fs::create_dir_all(&redo_src);
+    let _ = std::fs::create_dir_all(&redo_dst);
+
+    bosun_core::undo::clear();
+    let old_name = redo_src.join("old-name.txt");
+    let new_name = redo_src.join("new-name.txt");
+    let _ = std::fs::write(&old_name, b"rename-redo");
+    let rename_submit = bosun_win::file_ops::submit(bosun_win::file_ops::Op::rename(
+        old_name.to_string_lossy().into_owned(), "new-name.txt"));
+    let rename_idle = bosun_win::file_ops::wait_idle(Duration::from_secs(30));
+    let renamed_undo = bosun_win::undo_ops::undo_now(Duration::from_secs(30));
+    let renamed_undo_ok = renamed_undo.ok && old_name.is_file() && !new_name.exists();
+    let renamed_redo = bosun_win::undo_ops::redo_now(Duration::from_secs(30));
+    checks.push(check(
+        "redo: 重命名",
+        renamed_undo_ok && renamed_redo.ok
+            && new_name.is_file() && !old_name.exists()
+            && std::fs::read(&new_name).is_ok_and(|data| data == b"rename-redo"),
+        format!("submit={rename_submit:?} last={:?} undo(ok={} empty={} error={:?}) redo(ok={} empty={} error={:?}) old={} new={} depth={} redoDepth={}",
+            rename_idle.recent.last().map(|r| (r.ok, r.completed, r.error.clone())),
+            renamed_undo.ok, renamed_undo.empty, renamed_undo.error,
+            renamed_redo.ok, renamed_redo.empty, renamed_redo.error,
+            old_name.exists(), new_name.exists(),
+            bosun_core::undo::depth(), bosun_core::undo::redo_depth()),
+    ));
+
+    bosun_core::undo::clear();
+    let move_src = redo_src.join("move.txt");
+    let move_dst = redo_dst.join("move.txt");
+    let _ = std::fs::write(&move_src, b"move-redo");
+    let move_submit = bosun_win::file_ops::submit(bosun_win::file_ops::Op::move_to(
+        vec![move_src.to_string_lossy().into_owned()],
+        redo_dst.to_string_lossy().into_owned()));
+    let move_idle = bosun_win::file_ops::wait_idle(Duration::from_secs(30));
+    let moved_undo = bosun_win::undo_ops::undo_now(Duration::from_secs(30));
+    let moved_undo_ok = moved_undo.ok && move_src.is_file() && !move_dst.exists();
+    let moved_redo = bosun_win::undo_ops::redo_now(Duration::from_secs(30));
+    checks.push(check(
+        "redo: 移动",
+        moved_undo_ok && moved_redo.ok && move_dst.is_file() && !move_src.exists(),
+        format!("submit={move_submit:?} last={:?} undo(ok={} empty={} error={:?}) redo(ok={} empty={} error={:?}) src={} dst={} depth={} redoDepth={}",
+            move_idle.recent.last().map(|r| (r.ok, r.completed, r.error.clone())),
+            moved_undo.ok, moved_undo.empty, moved_undo.error,
+            moved_redo.ok, moved_redo.empty, moved_redo.error,
+            move_src.exists(), move_dst.exists(),
+            bosun_core::undo::depth(), bosun_core::undo::redo_depth()),
+    ));
+
+    bosun_core::undo::clear();
+    let delete_redo = redo_src.join("delete-redo.txt");
+    let _ = std::fs::write(&delete_redo, b"delete-redo");
+    let delete_submit = bosun_win::file_ops::submit(bosun_win::file_ops::Op::delete(
+        vec![delete_redo.to_string_lossy().into_owned()], false));
+    let delete_idle = bosun_win::file_ops::wait_idle(Duration::from_secs(30));
+    let deleted_undo = bosun_win::undo_ops::undo_now(Duration::from_secs(30));
+    let deleted_undo_ok = deleted_undo.ok && delete_redo.is_file();
+    let deleted_redo = bosun_win::undo_ops::redo_now(Duration::from_secs(30));
+    checks.push(check(
+        "redo: 删除到回收站",
+        deleted_undo_ok && deleted_redo.ok && !delete_redo.exists(),
+        format!("submit={delete_submit:?} last={:?} undo(ok={} empty={} error={:?}) redo(ok={} empty={} error={:?}) exists={} depth={} redoDepth={}",
+            delete_idle.recent.last().map(|r| (r.ok, r.completed, r.error.clone())),
+            deleted_undo.ok, deleted_undo.empty, deleted_undo.error,
+            deleted_redo.ok, deleted_redo.empty, deleted_redo.error, delete_redo.exists(),
+            bosun_core::undo::depth(), bosun_core::undo::redo_depth()),
+    ));
+
+    bosun_core::undo::clear();
+    let created_path = redo_root.path.join("created-redo");
+    let created_submit = bosun_win::file_ops::submit(bosun_win::file_ops::Op::create_folder(
+        redo_root.path.to_string_lossy().into_owned(), "created-redo".to_string()));
+    let created_idle = bosun_win::file_ops::wait_idle(Duration::from_secs(30));
+    let created_undo = bosun_win::undo_ops::undo_now(Duration::from_secs(30));
+    let created_undo_ok = created_undo.ok && !created_path.exists();
+    let created_redo = bosun_win::undo_ops::redo_now(Duration::from_secs(30));
+    checks.push(check(
+        "redo: 新建文件夹",
+        created_undo_ok && created_redo.ok && created_path.is_dir(),
+        format!("submit={created_submit:?} last={:?} undo(ok={} empty={} error={:?}) redo(ok={} empty={} error={:?}) exists={} depth={} redoDepth={}",
+            created_idle.recent.last().map(|r| (r.ok, r.completed, r.error.clone())),
+            created_undo.ok, created_undo.empty, created_undo.error,
+            created_redo.ok, created_redo.empty, created_redo.error, created_path.exists(),
+            bosun_core::undo::depth(), bosun_core::undo::redo_depth()),
+    ));
+    bosun_core::undo::clear();
 
     // 36. 剪贴板：CF_HDROP + Preferred DropEffect 写进去再读回来。
     //     注意副作用：自检会覆盖当前剪贴板（与 Explorer 互通必须用真剪贴板，没有替代品）。

@@ -602,7 +602,11 @@ fn queue() -> &'static FileOpQueue {
 
 /// 提一个操作，返回 `opId`。队列串行执行，后进排队。
 pub fn submit(op: Op) -> Result<u64, String> {
-    queue().submit(op, true, Vec::new())
+    let op_id = queue().submit(op, true, Vec::new())?;
+    // 新的用户操作让历史分叉：旧 Redo 全部作废。清空放在入队成功后，
+    // 验证/队列失败不误伤原来的 Redo 栈；Redo 自己走 submit_redo，不清。
+    bosun_core::undo::clear_redo();
+    Ok(op_id)
 }
 
 pub fn submit_batch_rename(items: Vec<bosun_core::undo::BatchRenameItem>, record: bool) -> Result<u64, String> {
@@ -610,6 +614,22 @@ pub fn submit_batch_rename(items: Vec<bosun_core::undo::BatchRenameItem>, record
     let queue = queue();
     let op_id = queue.next_id.fetch_add(1, Ordering::SeqCst);
     queue.enqueue(Job::BatchRename { op_id, items, record })?;
+    if record { bosun_core::undo::clear_redo(); }
+    Ok(op_id)
+}
+
+/// Redo 路径：和普通 submit 一样记录新的 Undo 条目（这样重做后还能再 Ctrl+Z），
+/// 但不发起“新操作清空 Redo”；它只是把 Redo 游标向前走一步，剩余 Redo 要保留。
+pub(crate) fn submit_redo(op: Op) -> Result<u64, String> {
+    queue().submit(op, true, Vec::new())
+}
+
+/// 批量重命名的 Redo 版本：记录新的 Undo，但不清空剩余 Redo。
+pub(crate) fn submit_batch_rename_redo(items: Vec<bosun_core::undo::BatchRenameItem>) -> Result<u64, String> {
+    if items.is_empty() { return Err("没有可重命名的项目".into()); }
+    let queue = queue();
+    let op_id = queue.next_id.fetch_add(1, Ordering::SeqCst);
+    queue.enqueue(Job::BatchRename { op_id, items, record: true })?;
     Ok(op_id)
 }
 
@@ -635,6 +655,18 @@ pub(crate) fn submit_copy_undo(items: Vec<UndoCopyItem>) -> Result<u64, String> 
 /// items = (回收站条目解析名, 原始完整路径)。解析名来自 PostDeleteItem，这里用
 /// IFileOperation::MoveItem 把条目搬回原目录。
 pub fn submit_restore(items: Vec<(String, String)>) -> Result<u64, String> {
+    let op_id = submit_restore_inner(items)?;
+    // 回收站视图的“还原”也是新的用户操作；它没有 Undo 条目，但仍应作废旧 Redo。
+    bosun_core::undo::clear_redo();
+    Ok(op_id)
+}
+
+/// 撤销“删除到回收站”时的还原入口：不清 Redo（撤销自己不是新操作）。
+pub(crate) fn submit_restore_undo(items: Vec<(String, String)>) -> Result<u64, String> {
+    submit_restore_inner(items)
+}
+
+fn submit_restore_inner(items: Vec<(String, String)>) -> Result<u64, String> {
     if items.is_empty() {
         return Err("restore: items 不能为空".to_string());
     }
@@ -759,7 +791,7 @@ fn run_batch_rename(shared: &Shared, op_id: u64, items: Vec<bosun_core::undo::Ba
                 bosun_core::undo::push(bosun_core::undo::UndoEntry::new(
                     format!("批量重命名 {total} 项"),
                     bosun_core::undo::UndoAction::BatchRenameBack { items: reverse }, op_id,
-                ));
+                ).with_redo(bosun_core::undo::RedoAction::BatchRename { items: items.clone() }));
             }
             (None, paths)
         }
@@ -997,7 +1029,7 @@ fn run_op(shared: &Arc<Shared>, op_id: u64, op: Op, record: bool, copies: Vec<Un
 /// 只在**真的成功**时记：失败/取消的半成品状态没有一条干净的逆操作，硬记一条会让
 /// Ctrl+Z 去搬一个不存在或只搬了一半的东西。
 fn record_undo(op: &Op, prepared: &Prepared, result: &OpResult, recycled: &[String], copies: Vec<UndoCopyItem>) {
-    use bosun_core::undo::{UndoAction, UndoEntry, UndoMoveItem, UndoRestoreItem};
+    use bosun_core::undo::{RedoAction, UndoAction, UndoEntry, UndoMoveItem, UndoRestoreItem};
 
     if !result.ok || result.cancelled || result.completed == 0 {
         return;
@@ -1005,7 +1037,15 @@ fn record_undo(op: &Op, prepared: &Prepared, result: &OpResult, recycled: &[Stri
     let entry = match op.kind {
         OpKind::Copy => {
             let action = copy_action(op.collision, &prepared.sources, prepared.dest.as_deref(), copies);
-            UndoEntry::new(format!("复制 {} 项", prepared.sources.len()), action, result.op_id)
+            let entry = UndoEntry::new(format!("复制 {} 项", prepared.sources.len()), action, result.op_id);
+            match prepared.dest.as_deref() {
+                Some(dest) => entry.with_redo(RedoAction::Copy {
+                    sources: prepared.sources.clone(),
+                    dest: dest.to_string_lossy().into_owned(),
+                    overwrite: op.collision == Collision::Overwrite,
+                }),
+                None => entry,
+            }
         }
         OpKind::Move => {
             let Some(dest) = prepared.dest.as_deref() else {
@@ -1043,6 +1083,11 @@ fn record_undo(op: &Op, prepared: &Prepared, result: &OpResult, recycled: &[Stri
                 UndoAction::MoveBack { items },
                 result.op_id,
             )
+            .with_redo(RedoAction::Move {
+                sources: prepared.sources.clone(),
+                dest: dest_text.clone(),
+                overwrite: op.collision == Collision::Overwrite,
+            })
         }
         OpKind::Rename => {
             let Some(source) = prepared.sources.first() else {
@@ -1067,6 +1112,10 @@ fn record_undo(op: &Op, prepared: &Prepared, result: &OpResult, recycled: &[Stri
                 },
                 result.op_id,
             )
+            .with_redo(RedoAction::Rename {
+                path: source.clone(),
+                name: new_name.to_string(),
+            })
         }
         OpKind::Delete => {
             let count = prepared.sources.len().max(result.completed as usize);
@@ -1100,11 +1149,13 @@ fn record_undo(op: &Op, prepared: &Prepared, result: &OpResult, recycled: &[Stri
                     )
                 } else {
                     let count = items.len();
+                    let redo_paths = items.iter().map(|item| item.original.clone()).collect();
                     UndoEntry::new(
                         format!("删除 {count} 项到回收站"),
                         UndoAction::RestoreRecycled { items },
                         result.op_id,
                     )
+                    .with_redo(RedoAction::Delete { paths: redo_paths })
                 }
             }
         }
@@ -1124,9 +1175,10 @@ fn record_undo(op: &Op, prepared: &Prepared, result: &OpResult, recycled: &[Stri
             };
             UndoEntry::new(
                 description,
-                UndoAction::RemoveFolder { paths },
+                UndoAction::RemoveFolder { paths: paths.clone() },
                 result.op_id,
             )
+            .with_redo(RedoAction::CreateFolder { paths })
         }
     };
     bosun_core::undo::push(entry);
