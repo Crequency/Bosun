@@ -35,12 +35,18 @@ struct Job {
     cancel: Arc<AtomicBool>,
 }
 
+struct ActiveRequest {
+    key: String,
+    cancel: Arc<AtomicBool>,
+}
+
 #[derive(Default)]
 struct State {
     queue: VecDeque<Job>,
     active_by_volume: BTreeMap<String, usize>,
     running: usize,
     results: BTreeMap<u64, FolderSizeResult>,
+    requests: BTreeMap<u64, ActiveRequest>,
     next_id: u64,
 }
 
@@ -104,6 +110,7 @@ fn worker_loop(svc: Arc<Service>) {
                 *count = count.saturating_sub(1);
                 if *count == 0 { state.active_by_volume.remove(&job.volume); }
             }
+            state.requests.remove(&job.id);
             state.results.insert(job.id, result);
         }
         svc.wake.notify_all();
@@ -120,15 +127,53 @@ struct Outcome {
     ms: u64,
 }
 
-pub fn request(path: &str) -> u64 {
-    let volume = volume_key(path);
-    let svc = service();
-    let mut state = svc.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+fn path_key(path: &str) -> String {
+    bosun_core::normalize_path(path).to_lowercase()
+}
+
+/// 入队；同一路径若仍有未取消的排队/运行中请求，直接复用它（请求去重）。
+fn enqueue_request(state: &mut State, path: &str) -> u64 {
+    let key = path_key(path);
+    if let Some((id, _)) = state.requests.iter().find(|(_, request)| {
+        request.key == key && !request.cancel.load(Ordering::Relaxed)
+    }) {
+        return *id;
+    }
     state.next_id += 1;
     let id = state.next_id;
-    state.queue.push_back(Job { id, path: path.to_string(), volume, cancel: Arc::new(AtomicBool::new(false)) });
+    let cancel = Arc::new(AtomicBool::new(false));
+    state.requests.insert(id, ActiveRequest { key, cancel: cancel.clone() });
+    state.queue.push_back(Job { id, path: path.to_string(), volume: volume_key(path), cancel });
+    id
+}
+
+pub fn request(path: &str) -> u64 {
+    let svc = service();
+    let mut state = svc.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let id = enqueue_request(&mut state, path);
     svc.wake.notify_all();
     id
+}
+
+/// 取消排队中或运行中的请求：先是标记 cancel flag；若仍在队列里，立刻摘除并给出 cancelled 结果。
+fn cancel_request(state: &mut State, id: u64) -> bool {
+    let Some(request) = state.requests.get(&id) else { return false; };
+    request.cancel.store(true, Ordering::Relaxed);
+    let Some(position) = state.queue.iter().position(|job| job.id == id) else { return true; };
+    let job = state.queue.remove(position).expect("queue position");
+    state.requests.remove(&id);
+    state.results.insert(id, FolderSizeResult {
+        id, path: job.path, bytes: 0, files: 0, dirs: 0, partial: false, cancelled: true, error: None, ms: 0,
+    });
+    true
+}
+
+pub fn cancel(id: u64) -> bool {
+    let svc = service();
+    let mut state = svc.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let changed = cancel_request(&mut state, id);
+    if changed { svc.wake.notify_all(); }
+    changed
 }
 
 /// 在后台等待结果（不要在主线程调用）。超时返回 None，不伪造大小。
@@ -167,6 +212,9 @@ fn scan_directory(root: &Path, cancel: &AtomicBool) -> Outcome {
             Err(_) => { partial = true; continue; }
         };
         for entry in entries.flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                return Outcome { bytes, files, dirs, partial, cancelled: true, error: None, ms: started.elapsed().as_millis() as u64 };
+            }
             let Ok(meta) = entry.metadata() else { partial = true; continue; };
             // 重解析点可能成环（junction / symlink / 云占位）：不跟随、不算大小，标 partial。
             #[cfg(windows)]
@@ -305,6 +353,22 @@ mod tests {
         write_cache_file(&file, &rows);
         let rows = read_cache_file(&file);
         assert_eq!(rows.get(target.to_string_lossy().as_ref()).map(|r| r.bytes), Some(42));
+    }
+
+    #[test]
+    fn same_path_requests_dedupe_and_cancel_takes_queued_job_out() {
+        let mut state = State::default();
+        let first = enqueue_request(&mut state, r"D:\Temp\folder-size-dedupe");
+        let second = enqueue_request(&mut state, r"D:\Temp\folder-size-dedupe");
+        assert_eq!(first, second);
+        assert_eq!(state.queue.len(), 1);
+        assert!(cancel_request(&mut state, first));
+        let result = state.results.remove(&first).expect("cancelled result immediately");
+        assert!(result.cancelled);
+        assert!(!cancel_request(&mut state, first));
+        let third = enqueue_request(&mut state, r"D:\Temp\folder-size-dedupe");
+        assert_ne!(third, first, "cancelled request must not be reused");
+        assert_eq!(state.queue.len(), 1);
     }
 
     #[test]

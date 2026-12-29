@@ -143,6 +143,8 @@ pub struct RootView {
     pub(crate) pending_undo: Vec<bosun_win::undo_ops::UndoOutcome>,
     /// 已提醒过的“引擎启动 60 秒无信号”的 opId；同一次操作只浮一次错误 toast。
     engine_watch_warned_op: Option<u64>,
+    /// 当前文件夹大小计算 jobId（取消命令用；完成/取消后清掉）。
+    folder_size_job: Option<u64>,
     shell_drag: Option<ShellDrag>,
     pane_drag: Option<pane_splitter::PaneDrag>,
     /// 布局/外壳/页签变化：下一帧节流落盘。
@@ -442,6 +444,7 @@ impl RootView {
             env_confirm_acrylic: None,
             pending_undo: Vec::new(),
             engine_watch_warned_op: None,
+            folder_size_job: None,
             shell_drag: None,
             pane_drag: None,
             dirty: false,
@@ -4855,13 +4858,19 @@ impl RootView {
                 let response_path = path.clone();
                 let probe = path.clone();
                 let display = path.clone();
+                let job_id = bosun_win::folder_size::request(&probe);
+                self.folder_size_job = Some(job_id);
                 cx.spawn(async move |root, cx| {
-                    let id = bosun_win::folder_size::request(&probe);
                     let outcome = cx.background_spawn(async move {
-                        bosun_win::folder_size::wait(id, Duration::from_secs(60))
+                        bosun_win::folder_size::wait(job_id, Duration::from_secs(60))
                     }).await;
                     let (text, detail, kind) = match outcome {
-                        Some(result) if result.cancelled || result.error.is_some() => (
+                        Some(result) if result.cancelled => (
+                            "文件夹大小：已取消".to_string(),
+                            format!("文件夹大小 {display}: 已取消（{} ms）", result.ms),
+                            crate::status_bar::ToastKind::Success,
+                        ),
+                        Some(result) if result.error.is_some() => (
                             "文件夹大小：计算未完成".to_string(),
                             format!("文件夹大小 {display}: {:?}", result.error),
                             crate::status_bar::ToastKind::Error,
@@ -4877,11 +4886,22 @@ impl RootView {
                         None => ("文件夹大小：计算超时".to_string(), format!("文件夹大小 {display}: 超时（未修改缓存）"), crate::status_bar::ToastKind::Error),
                     };
                     let _ = root.update(cx, |root, cx| {
+                        if root.folder_size_job == Some(job_id) { root.folder_size_job = None; }
                         root.output.push(detail);
                         root.show_toast(text, kind, cx);
                     });
                 }).detach();
-                Ok(json!({ "command": id, "path": response_path, "pending": true }))
+                Ok(json!({ "command": id, "path": response_path, "jobId": job_id, "pending": true }))
+            }
+            "file.folderSizeCancel" => {
+                let Some(job_id) = self.folder_size_job else {
+                    return Err("文件夹大小：没有正在计算的任务".to_string());
+                };
+                if !bosun_win::folder_size::cancel(job_id) {
+                    self.folder_size_job = None;
+                    return Err("文件夹大小：任务已经结束".to_string());
+                }
+                Ok(json!({ "command": id, "jobId": job_id, "cancelled": true }))
             }
             "edit.undo" => {
                 let modifiers = Modifiers {
