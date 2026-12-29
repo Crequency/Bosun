@@ -337,6 +337,7 @@ impl RuntimeState {
             "filter": panel.filter,
             "watchPatches": panel.watch_patches,
             "watchFullReloads": panel.watch_full_reloads,
+            "watchLastFallback": panel.watch_last_fallback,
             // --- M2a 图标/缩略图：命中率与在途数量是"10 万项不卡死"的判据 ---
             "iconCache": {
                 "hits": panel.icon_cache.hits,

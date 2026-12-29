@@ -522,6 +522,7 @@ pub struct PanelMetrics {
     pub filter: String,
     pub watch_patches: u64,
     pub watch_full_reloads: u64,
+    pub watch_last_fallback: String,
     /// 图标缓存统计（`state.iconCache`）。
     pub icon_cache: CacheStats,
     /// 缩略图是否启用（`state.thumbsEnabled`）。
@@ -582,6 +583,7 @@ impl Default for PanelMetrics {
             filter: String::new(),
             watch_patches: 0,
             watch_full_reloads: 0,
+            watch_last_fallback: String::new(),
             icon_cache: CacheStats::default(),
             thumbs_enabled: true,
             status_message: None,
@@ -1108,6 +1110,8 @@ pub struct FilePanel {
     watched_refresh_pending: bool,
     watch_patch_count: u64,
     watch_reload_count: u64,
+    /// 最后一次没走按名 patch 的原因（诊断探针，只在失败分支写）。
+    watch_last_fallback: String,
     load_started: Instant,
     first_batch_seen: bool,
     first_batch_ms: u64,
@@ -1260,6 +1264,7 @@ impl FilePanel {
             watched_refresh_pending: false,
             watch_patch_count: 0,
             watch_reload_count: 0,
+            watch_last_fallback: String::new(),
             load_started: Instant::now(),
             first_batch_seen: false,
             first_batch_ms: 0,
@@ -1492,33 +1497,35 @@ impl FilePanel {
     /// 返回 false 让 RootView 走原来的整目录 reload。
     pub(crate) fn apply_watch_changes(&mut self, changes: &crate::directory_watch::Changes) -> bool {
         let Some(directory) = self.path.clone() else { return false; };
-        if changes.all()
-            || self.loader.is_some()
-            || self.model.loading()
-            || !self.model.loaded()
-            || self.everything.active()
-            || !self.filter_text.is_empty()
-            || !self.model.filter().is_empty()
-        {
-            return false;
+        if changes.all() { self.watch_last_fallback = "changes-all".into(); return false; }
+        if self.loader.is_some() { self.watch_last_fallback = "loader-active".into(); return false; }
+        if self.model.loading() { self.watch_last_fallback = "model-loading".into(); return false; }
+        if !self.model.loaded() { self.watch_last_fallback = "model-not-loaded".into(); return false; }
+        if self.everything.active() { self.watch_last_fallback = "everything-active".into(); return false; }
+        if !self.filter_text.is_empty() || !self.model.filter().is_empty() {
+            self.watch_last_fallback = "filter-active".into(); return false;
         }
         let raw = changes.raw_paths();
-        if raw.is_empty() || raw.len() > 128 { return false; }
+        if raw.is_empty() { self.watch_last_fallback = "raw-empty".into(); return false; }
+        if raw.len() > 128 { self.watch_last_fallback = format!("raw-overflow:{}", raw.len()); return false; }
         let dir_key = bosun_core::normalize_path(&directory.to_string_lossy()).to_lowercase();
         let mut seen = HashSet::new();
         let mut updates: Vec<(String, Option<Entry>)> = Vec::with_capacity(raw.len());
         for path in raw {
-            let Some(parent) = path.parent() else { return false; };
+            let raw_key = bosun_core::normalize_path(&path.to_string_lossy()).to_lowercase();
+            // 被监视目录自身的 mtime 变化不是它的子项变化；不应因为这条伴随事件放弃整批 patch。
+            if raw_key == dir_key { continue; }
+            let Some(parent) = path.parent() else { self.watch_last_fallback = "no-parent".into(); return false; };
             let parent_key = bosun_core::normalize_path(&parent.to_string_lossy()).to_lowercase();
-            if parent_key != dir_key { return false; }
-            let Some(name) = path.file_name() else { return false; };
+            if parent_key != dir_key { self.watch_last_fallback = format!("other-directory:{}", path.display()); return false; }
+            let Some(name) = path.file_name() else { self.watch_last_fallback = "no-file-name".into(); return false; };
             let child = directory.join(name);
             let child_key = child.to_string_lossy().to_lowercase();
             if !seen.insert(child_key) { continue; }
             let fresh = match bosun_core::entry::stat_entry(&child) {
                 Ok(entry) => Some(entry),
                 Err(EntryError::NotFound) => None,
-                Err(_) => return false,
+                Err(error) => { self.watch_last_fallback = format!("stat:{}", error.kind()); return false; }
             };
             updates.push((child.to_string_lossy().into_owned(), fresh));
         }
@@ -1527,6 +1534,7 @@ impl FilePanel {
             self.watch_patch_count = self.watch_patch_count.saturating_add(1);
             true
         } else {
+            self.watch_last_fallback = "patch-rejected".into();
             false
         }
     }
@@ -1686,6 +1694,7 @@ impl FilePanel {
             filter: self.filter_text.clone(),
             watch_patches: self.watch_patch_count,
             watch_full_reloads: self.watch_reload_count,
+            watch_last_fallback: self.watch_last_fallback.clone(),
             icon_cache: self.icons.stats(),
             thumbs_enabled: self.icons.thumbs_enabled(),
             status_message: self.status_message.clone(),
