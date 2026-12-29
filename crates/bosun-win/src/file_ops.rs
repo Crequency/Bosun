@@ -60,6 +60,7 @@ pub const RECENT_LIMIT: usize = 50;
 mod controls;
 pub use controls::*;
 mod conflicts;
+mod safe_copy;
 pub use conflicts::{Conflict, ConflictChoice, conflict, decide, toggle_all, compare_paths};
 /// 字节采样的间隔。150ms 对 200MB 复制够用（约 1% 粒度），也不会把磁盘读得太忙。
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(150);
@@ -1597,6 +1598,48 @@ fn perform(
     if prepared.sources.is_empty() && prepared.folders.is_empty() {
         return Err("没有可执行的条目（源都不存在）".to_string());
     }
+
+    // W4 5.3.1：只接管"一个普通文件覆盖另一个普通文件"的 Copy，先写同目录临时文件，
+    // 校验大小/身份/目标未变后 rename 原子换入。其余（多文件、Rename、目录、链接、
+    // 只读目标、源/目的同一文件）一律不满足资格，继续走原 IFileOperation。
+    if !pre_abort
+        && op.kind == OpKind::Copy
+        && op.collision == Collision::Overwrite
+        && copies.is_empty()
+        && prepared.missing.is_empty()
+        && prepared.sources.len() == 1
+        && prepared.total_items == 1
+    {
+        if let (Some(dest_dir), Some(source_name)) = (
+            prepared.dest.as_deref(),
+            Path::new(&prepared.sources[0]).file_name(),
+        ) {
+            let source = Path::new(&prepared.sources[0]);
+            let dest = dest_dir.join(source_name);
+            if let Some(plan) = safe_copy::plan_overwrite(source, &dest) {
+                let mut progress = |done| shared.update_bytes(op_id, done);
+                let cancelled = || shared.abort_requests.load(Ordering::SeqCst) > 0;
+                return match safe_copy::overwrite_file(&plan, cancelled, &mut progress) {
+                    Ok(bytes) => Ok(Performed {
+                        completed: 1,
+                        bytes,
+                        created: vec![source_name.to_string_lossy().into_owned()],
+                        ..Performed::default()
+                    }),
+                    Err(safe_copy::AtomicCopyFailure::Cancelled { bytes }) => Ok(Performed {
+                        aborted: true,
+                        bytes,
+                        ..Performed::default()
+                    }),
+                    Err(safe_copy::AtomicCopyFailure::Failed(error)) => Err(error),
+                };
+            }
+        }
+    }
+
+    // 到这里才进入真实 IFileOperation；先等信号。首个 sink/IOperationsProgressDialog
+    // 回调之前 60 秒没有动静才算主引擎卡住，已经响应后的慢不算。
+    shared.arm_engine_watch(op_id);
 
     unsafe {
         let file_op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)
