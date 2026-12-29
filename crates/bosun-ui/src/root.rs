@@ -258,6 +258,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Self {
         bosun_win::shell_icons::init_thumbnail_disk_cache(std::path::Path::new(data_dir.as_ref()));
+        bosun_win::folder_size::init(std::path::Path::new(data_dir.as_ref()));
         let stash = crate::stash::Stash::open(PathBuf::from(data_dir.as_ref()).join("stash.json"));
         let mut session = session.normalized();
         if let Some(dir) = session_file.as_deref().and_then(|file| file.parent()) {
@@ -4831,6 +4832,51 @@ impl RootView {
                     };
                     let _ = root.update(cx, |root, cx| {
                         root.output.push(summary);
+                        root.show_toast(text, kind, cx);
+                    });
+                }).detach();
+                Ok(json!({ "command": id, "path": response_path, "pending": true }))
+            }
+            "file.folderSize" => {
+                let selected = if self.active_panel().everything.active() {
+                    self.active_panel().everything.selected_paths()
+                } else {
+                    self.active_panel().model.selected_paths(2)
+                };
+                if selected.len() != 1 {
+                    return Err("文件夹大小：请先只选中一个文件夹".to_string());
+                }
+                let path = selected[0].clone();
+                if !std::path::Path::new(&path).is_dir() {
+                    return Err("文件夹大小：请选择一个文件夹".to_string());
+                }
+                let cached = bosun_win::folder_size::cached_size(&path);
+                let response_path = path.clone();
+                let probe = path.clone();
+                let display = path.clone();
+                cx.spawn(async move |root, cx| {
+                    let id = bosun_win::folder_size::request(&probe);
+                    let outcome = cx.background_spawn(async move {
+                        bosun_win::folder_size::wait(id, Duration::from_secs(60))
+                    }).await;
+                    let (text, detail, kind) = match outcome {
+                        Some(result) if result.cancelled || result.error.is_some() => (
+                            "文件夹大小：计算未完成".to_string(),
+                            format!("文件夹大小 {display}: {:?}", result.error),
+                            crate::status_bar::ToastKind::Error,
+                        ),
+                        Some(result) => {
+                            let size = bosun_core::entry::format_size(result.bytes);
+                            let suffix = if result.partial { "（含跳过/不可访问项）" } else { "" };
+                            let cached_text = cached.map(|bytes| format!("，上次缓存约 {}", bosun_core::entry::format_size(bytes))).unwrap_or_default();
+                            (format!("文件夹大小：{size}{suffix}{cached_text}"),
+                             format!("文件夹大小 {display}: {size} · {} 个文件 / {} 个目录 · {} ms{suffix}", result.files, result.dirs, result.ms),
+                             crate::status_bar::ToastKind::Success)
+                        }
+                        None => ("文件夹大小：计算超时".to_string(), format!("文件夹大小 {display}: 超时（未修改缓存）"), crate::status_bar::ToastKind::Error),
+                    };
+                    let _ = root.update(cx, |root, cx| {
+                        root.output.push(detail);
                         root.show_toast(text, kind, cx);
                     });
                 }).detach();

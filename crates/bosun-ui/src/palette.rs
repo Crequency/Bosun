@@ -337,6 +337,11 @@ pub const COMMANDS: &[Command] = &[
         shortcut: "",
     },
     Command {
+        id: "file.folderSize",
+        label: "计算文件夹大小",
+        shortcut: "",
+    },
+    Command {
         id: "edit.undo",
         label: "撤销",
         shortcut: "Ctrl+Z",
@@ -521,6 +526,7 @@ pub fn render(root: &mut RootView, window_width: f32, cx: &mut Context<RootView>
                 "edit.undo" => "back",
                 "edit.redo" => "forward",
                 "file.lockers" => "search",
+                "file.folderSize" => "folder",
                 "nav.goto" => "search",
                 "workspace.create.open" | "workspace.create" => "add",
                 "workspace.rename.open" | "workspace.rename" => "rename",

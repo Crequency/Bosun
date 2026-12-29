@@ -26,6 +26,8 @@ pub mod drives;
 // 环境变量：HKCU\Environment / HKLM\...\Environment 的注册表读写、校验与变更通知。
 pub mod env_vars;
 pub mod file_ops;
+// W3：按需文件夹大小（共享线程池 / 每卷 lane / 暂定缓存）。
+pub mod folder_size;
 pub mod gdi;
 // M4 spike：WebView2 的父窗口句柄（GPUI 顶层 HWND 的唯一转换点）。
 pub mod host_window;
