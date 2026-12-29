@@ -27,12 +27,13 @@ pub struct FolderSizeResult {
     pub ms: u64,
 }
 
-#[derive(Clone)]
 struct Job {
     id: u64,
     path: String,
     volume: String,
     cancel: Arc<AtomicBool>,
+    /// 时间片用完后的扫描进度；重新入队时带上，下一次从同一 stack 继续。
+    walk: Option<WalkState>,
 }
 
 struct ActiveRequest {
@@ -69,9 +70,11 @@ fn service() -> Arc<Service> {
     }).clone()
 }
 
+const DIRS_PER_QUANTUM: usize = 16;
+
 fn worker_loop(svc: Arc<Service>) {
     loop {
-        let job = {
+        let mut job = {
             let mut state = svc.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             loop {
                 // 同卷 lane=1：队首被占的卷跳过，避免一个机械盘上的大目录堵住其它卷。
@@ -87,31 +90,44 @@ fn worker_loop(svc: Arc<Service>) {
                 state = svc.wake.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
             }
         };
-        let started = Instant::now();
-        let cancelled = job.cancel.load(Ordering::Relaxed);
-        let mut outcome = if cancelled {
-            Outcome { bytes: 0, files: 0, dirs: 0, partial: false, cancelled: true, error: None, ms: 0 }
-        } else {
-            scan_directory(Path::new(&job.path), &job.cancel)
-        };
-        if outcome.error.is_none() && !outcome.cancelled && !outcome.partial {
-            cache_put(&job.path, outcome.bytes, false);
+        let cancel = job.cancel.clone();
+        let job_id = job.id;
+        let path = job.path.clone();
+        let volume = job.volume.clone();
+        let mut walk = job.walk.take().unwrap_or_else(|| WalkState::new(Path::new(&path)));
+        let outcome = walk.run(&cancel, Some(DIRS_PER_QUANTUM));
+        if outcome.is_none() {
+            // 时间片用完：先释放本卷 lane，再把带进度的同一个 job 放回队尾；
+            // 同卷的其他作业（或另一卷）就有机会被下一个 worker 取到。
+            job.walk = Some(walk);
+            let mut state = svc.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.running = state.running.saturating_sub(1);
+            if let Some(count) = state.active_by_volume.get_mut(&volume) {
+                *count = count.saturating_sub(1);
+                if *count == 0 { state.active_by_volume.remove(&volume); }
+            }
+            state.queue.push_back(job);
+            svc.wake.notify_all();
+            continue;
         }
-        outcome.ms = started.elapsed().as_millis() as u64;
+        let outcome = outcome.expect("checked is_none above");
+        if outcome.error.is_none() && !outcome.cancelled && !outcome.partial {
+            cache_put(&path, outcome.bytes, false);
+        }
         let result = FolderSizeResult {
-            id: job.id, path: job.path.clone(), bytes: outcome.bytes, files: outcome.files,
+            id: job_id, path: path.clone(), bytes: outcome.bytes, files: outcome.files,
             dirs: outcome.dirs, partial: outcome.partial, cancelled: outcome.cancelled,
             error: outcome.error, ms: outcome.ms,
         };
         {
             let mut state = svc.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             state.running = state.running.saturating_sub(1);
-            if let Some(count) = state.active_by_volume.get_mut(&job.volume) {
+            if let Some(count) = state.active_by_volume.get_mut(&volume) {
                 *count = count.saturating_sub(1);
-                if *count == 0 { state.active_by_volume.remove(&job.volume); }
+                if *count == 0 { state.active_by_volume.remove(&volume); }
             }
-            state.requests.remove(&job.id);
-            state.results.insert(job.id, result);
+            state.requests.remove(&job_id);
+            state.results.insert(job_id, result);
         }
         svc.wake.notify_all();
     }
@@ -143,7 +159,7 @@ fn enqueue_request(state: &mut State, path: &str) -> u64 {
     let id = state.next_id;
     let cancel = Arc::new(AtomicBool::new(false));
     state.requests.insert(id, ActiveRequest { key, cancel: cancel.clone() });
-    state.queue.push_back(Job { id, path: path.to_string(), volume: volume_key(path), cancel });
+    state.queue.push_back(Job { id, path: path.to_string(), volume: volume_key(path), cancel, walk: None });
     id
 }
 
@@ -196,45 +212,70 @@ fn volume_key(path: &str) -> String {
     bosun_core::normalize_path(path).chars().take(3).collect::<String>().to_lowercase()
 }
 
-fn scan_directory(root: &Path, cancel: &AtomicBool) -> Outcome {
-    let started = Instant::now();
-    let mut bytes = 0u64;
-    let mut files = 0u64;
-    let mut dirs = 0u64;
-    let mut partial = false;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        if cancel.load(Ordering::Relaxed) {
-            return Outcome { bytes, files, dirs, partial, cancelled: true, error: None, ms: started.elapsed().as_millis() as u64 };
-        }
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
-            Err(_) => { partial = true; continue; }
-        };
-        for entry in entries.flatten() {
-            if cancel.load(Ordering::Relaxed) {
-                return Outcome { bytes, files, dirs, partial, cancelled: true, error: None, ms: started.elapsed().as_millis() as u64 };
-            }
-            let Ok(meta) = entry.metadata() else { partial = true; continue; };
-            // 重解析点可能成环（junction / symlink / 云占位）：不跟随、不算大小，标 partial。
-            #[cfg(windows)]
-            if {
-                use std::os::windows::fs::MetadataExt;
-                meta.file_attributes() & 0x400 != 0
-            } {
-                partial = true;
-                continue;
-            }
-            if meta.is_dir() {
-                dirs += 1;
-                stack.push(entry.path());
-            } else if meta.is_file() {
-                files += 1;
-                bytes = bytes.saturating_add(meta.len());
-            }
-        }
+struct WalkState {
+    stack: Vec<PathBuf>,
+    bytes: u64,
+    files: u64,
+    dirs: u64,
+    partial: bool,
+    started: Instant,
+}
+
+impl WalkState {
+    fn new(root: &Path) -> Self {
+        Self { stack: vec![root.to_path_buf()], bytes: 0, files: 0, dirs: 0, partial: false, started: Instant::now() }
     }
-    Outcome { bytes, files, dirs, partial, cancelled: false, error: None, ms: started.elapsed().as_millis() as u64 }
+
+    fn finished(&self, cancelled: bool) -> Outcome {
+        Outcome { bytes: self.bytes, files: self.files, dirs: self.dirs, partial: self.partial,
+            cancelled, error: None, ms: self.started.elapsed().as_millis() as u64 }
+    }
+
+    /// 处理至多 budget 个目录后让出；None 表示还有 stack 可继续（时间片用尽）。
+    fn run(&mut self, cancel: &AtomicBool, budget: Option<usize>) -> Option<Outcome> {
+        let mut visited = 0usize;
+        while let Some(dir) = self.stack.pop() {
+            if cancel.load(Ordering::Relaxed) { return Some(self.finished(true)); }
+            visited += 1;
+            match fs::read_dir(&dir) {
+                Ok(entries) => {
+                    for entry in entries.flatten() {
+                        if cancel.load(Ordering::Relaxed) { return Some(self.finished(true)); }
+                        let Ok(meta) = entry.metadata() else { self.partial = true; continue; };
+                        // 重解析点可能成环（junction / symlink / 云占位）：不跟随、不算大小，标 partial。
+                        #[cfg(windows)]
+                        if {
+                            use std::os::windows::fs::MetadataExt;
+                            meta.file_attributes() & 0x400 != 0
+                        } {
+                            self.partial = true;
+                            continue;
+                        }
+                        if meta.is_dir() {
+                            self.dirs += 1;
+                            self.stack.push(entry.path());
+                        } else if meta.is_file() {
+                            self.files += 1;
+                            self.bytes = self.bytes.saturating_add(meta.len());
+                        }
+                    }
+                }
+                Err(_) => { self.partial = true; }
+            }
+            if let Some(limit) = budget {
+                if visited >= limit && !self.stack.is_empty() { return None; }
+            }
+        }
+        Some(self.finished(false))
+    }
+}
+
+fn scan_directory(root: &Path, cancel: &AtomicBool) -> Outcome {
+    let mut walk = WalkState::new(root);
+    match walk.run(cancel, None) {
+        Some(outcome) => outcome,
+        None => walk.finished(true),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -369,6 +410,29 @@ mod tests {
         let third = enqueue_request(&mut state, r"D:\Temp\folder-size-dedupe");
         assert_ne!(third, first, "cancelled request must not be reused");
         assert_eq!(state.queue.len(), 1);
+    }
+
+    #[test]
+    fn walk_state_yields_and_resumes_after_quantum() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("sub/deep")).unwrap();
+        fs::write(temp.path().join("root.bin"), vec![0u8; 7]).unwrap();
+        fs::write(temp.path().join("sub/deep/a.bin"), vec![0u8; 11]).unwrap();
+        let cancel = AtomicBool::new(false);
+        let baseline = scan_directory(temp.path(), &cancel);
+        let mut walk = WalkState::new(temp.path());
+        let mut slices = 0usize;
+        let mut final_outcome = None;
+        for _ in 0..32 {
+            slices += 1;
+            if let Some(outcome) = walk.run(&cancel, Some(1)) { final_outcome = Some(outcome); break; }
+        }
+        let outcome = final_outcome.expect("walk should finish within 32 slices");
+        assert!(slices > 1, "a deep/small-budget walk must yield at least once");
+        assert_eq!(outcome.bytes, baseline.bytes);
+        assert_eq!(outcome.files, baseline.files);
+        assert_eq!(outcome.dirs, baseline.dirs);
+        assert!(!outcome.cancelled);
     }
 
     #[test]
