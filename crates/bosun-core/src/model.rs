@@ -189,6 +189,8 @@ impl DirModel {
 
     /// 重建可见行。10 万项一次排序是毫秒级，不需要后台线程。
     pub fn rebuild(&mut self) {
+        // 分栏中的当前层按可见行顺序取值，排序、过滤和分组也会改变这份快照。
+        self.revision = self.revision.wrapping_add(1);
         let started = Instant::now();
         self.visible = compute_filtered_order(&self.entries, &self.matcher, self.show_hidden, &self.sort);
         let size = |e:&Entry| if e.is_dir() { self.folder_bytes.get(e.path.as_ref()).copied() } else { Some(e.size) };

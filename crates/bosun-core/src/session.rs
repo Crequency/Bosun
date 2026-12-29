@@ -105,6 +105,8 @@ pub struct TabState {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_zoom_level: Option<i32>,
     pub combined_ratio: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub column_width_ratio: Option<f32>,
     pub last_icon_zoom: i32,
     /// 垂直滚动位置（逻辑像素，向下为正）。
     pub scroll_offset: f64,
@@ -125,6 +127,7 @@ impl Default for TabState {
             view_mode: "details".to_string(),
             file_zoom_level: None,
             combined_ratio: 0.35,
+            column_width_ratio: None,
             last_icon_zoom: 3,
             scroll_offset: 0.0,
             selected: Vec::new(),
@@ -219,6 +222,8 @@ impl TabState {
         // 位置优先级：locationUri > location > path（v0.3.0 只有裸路径）。
         tab.pinned = object.get("pinned").and_then(Value::as_bool).unwrap_or(false);
         tab.combined_ratio = object.get("combinedRatio").and_then(Value::as_f64).unwrap_or(0.35).clamp(0.16,0.75) as f32;
+        tab.column_width_ratio = object.get("columnWidthRatio").and_then(Value::as_f64)
+            .filter(|n| *n>0. && *n<1.).map(|n|n as f32);
         tab.last_icon_zoom = object.get("lastIconZoom").and_then(Value::as_i64).unwrap_or(3).clamp(0,5) as i32;
         let location = object
             .get("locationUri")
@@ -284,6 +289,7 @@ impl TabState {
 
     fn normalize(&mut self) {
         self.combined_ratio = self.combined_ratio.clamp(0.16,0.75);
+        self.column_width_ratio=self.column_width_ratio.filter(|&r|r>0. && r<1.);
         self.last_icon_zoom = self.last_icon_zoom.clamp(0,5);
         if self.location.is_empty() {
             self.location = "thispc:".to_string();
@@ -1030,11 +1036,13 @@ mod tests {
             let mut tab=TabState::new("fs:D:/Temp");
             tab.set_view_mode(mode);
             tab.combined_ratio=0.57;
+            tab.column_width_ratio=Some(0.62);
             tab.file_zoom_level=Some(-1);
             tab.last_icon_zoom=5;
             let restored=TabState::from_value(&serde_json::to_value(&tab).unwrap());
             assert_eq!(restored.view_mode(),mode);
             assert_eq!(restored.combined_ratio,0.57);
+            assert_eq!(restored.column_width_ratio,Some(0.62));
             assert_eq!(restored.last_icon_zoom,5);
             let mut pane=PaneState::default();
             pane.tabs=vec![restored];

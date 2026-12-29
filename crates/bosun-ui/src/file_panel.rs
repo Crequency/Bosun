@@ -18,6 +18,7 @@
 use gpui::prelude::FluentBuilder;
 pub(crate) mod content;
 mod browser;
+mod accordion;
 use content::{Column, DetailColumns};
 use crate::theme::MaterialSurface;
 use std::cell::Cell;
@@ -1344,6 +1345,7 @@ impl FilePanel {
         }
         panel.restore_selection = restore_selection;
         panel.browser.ratio=panel.active_tab_state().combined_ratio;
+        panel.browser.stack.ratio=panel.active_tab_state().column_width_ratio;
         panel.restore_scroll = if restore_scroll > 0.0 {
             Some(restore_scroll)
         } else {
@@ -1364,6 +1366,7 @@ impl FilePanel {
     // ---- 载入 ----
 
     fn begin_load(&mut self, location: &Location) {
+        self.remember_browser_departure(location);
         self.browser.focus=None;
         self.browser.press=None;
         self.browser.pending_drag=None;
@@ -1862,6 +1865,7 @@ impl FilePanel {
             tab.view_mode = self.view_mode.to_string();
             tab.file_zoom_level = Some(self.zoom_level);
             tab.combined_ratio=self.browser.ratio;
+            tab.column_width_ratio=self.browser.stack.ratio;
             if self.zoom_level>=0 {tab.last_icon_zoom=self.zoom_level;}
             tab.scroll_offset = scroll;
             tab.selected = selected;
@@ -1892,6 +1896,7 @@ impl FilePanel {
             tab.view_mode = pane.view_mode.clone();
             tab.file_zoom_level = Some(pane.file_zoom_level);
             tab.combined_ratio=self.browser.ratio;
+            tab.column_width_ratio=self.browser.stack.ratio;
             if self.zoom_level>=0 {tab.last_icon_zoom=self.zoom_level;}
             tab.scroll_offset = pane.scroll_offset;
             tab.selected = pane.selected.clone();
@@ -1993,6 +1998,7 @@ impl FilePanel {
             view_mode: current.view_mode,
             file_zoom_level: current.file_zoom_level,
             combined_ratio:current.combined_ratio,
+            column_width_ratio:current.column_width_ratio,
             last_icon_zoom:current.last_icon_zoom,
             sort_key: current.sort_key,
             sort_descending: current.sort_descending,
@@ -2082,12 +2088,15 @@ impl FilePanel {
         let spec = tab.sort_spec();
         let mode = tab.view_mode();
         let ratio = tab.combined_ratio;
+        let column_width_ratio=tab.column_width_ratio;
         let scroll=tab.scroll_offset;
         match parse_location(&tab.location) {
             Ok(location) => {
                 self.begin_load(&location);
                 self.apply_zoom(zoom);
                 self.browser.ratio=ratio;
+                self.browser.stack.reset();
+                self.browser.stack.ratio=column_width_ratio;
                 if matches!(mode,"columns"|"combined") { self.view_mode=mode; }
                 self.restore_details();
                 self.model.set_sort(spec.key, spec.descending);
@@ -5500,15 +5509,30 @@ pub fn render_pane(
     let recursive = root.panel_for(pid).everything.active();
     let compact=view_mode=="columns" && !recursive;
     let combined=view_mode=="combined" && !recursive;
-    let browser=(compact||combined).then(||browser::render(root.panel_mut_for(pid),pid,rect,cx));
-    let detail=matches!(view_mode,"details"|"combined") && !recursive;
-    let config=(detail && root.panel_for(pid).controls.open).then(||content::configure(root.panel_for(pid),pid,cx));
-    let columns = root.panel_mut_for(pid).details.layout(if compact {browser::active_width(rect.width)} else {rect.width},compact);
+    let browser=(compact||combined).then(||{
+        let drives=root.left.drives.clone();
+        browser::render(root.panel_mut_for(pid),pid,rect,&drives,pace,window,cx)
+    });
+    let current_width=root.panel_for(pid).browser.stack.active_width();
+    let current_left = root.panel_for(pid).browser.stack.painted.last().map_or(0., |layer| layer.left);
+    let preview_only = compact && root.panel_for(pid).browser.stack.expanded.is_some();
+    if preview_only { bounds_handle.set(None); }
+    let pressed = matches!(root.panel_for(pid).controls.drag, Some(content::Drag::Current { .. }));
+    let handle=(compact && !preview_only).then(||browser::width_handle(pid,rect.width,current_left,current_width,pressed,cx));
+    let outgoing = compact.then(|| {
+        let browser = &root.panel_for(pid).browser;
+        browser.outgoing()
+    }).flatten();
+    let detail=matches!(view_mode,"details"|"columns"|"combined") && !recursive;
+    let controls = &mut root.panel_mut_for(pid).controls;
+    let show_config = detail && !preview_only && controls.open && controls.editing.is_none();
+    controls.reveal.update(show_config, pace, Instant::now(), window);
+    let config = (detail && !preview_only && (controls.open || controls.reveal.value > 0.))
+        .then(|| content::configure(root.panel_for(pid), pid, window.viewport_size(), cx));
+    let columns = root.panel_mut_for(pid).details.layout(if compact {current_width} else {rect.width},false);
     let horizontal=(detail && columns.total>columns.viewport).then(||content::horizontal(&columns,pid,cx));
     let header = if detail {
-        render_header(sort_spec, &columns, pid, cx)
-    } else if compact {
-        browser::title(root.panel_for(pid).path.as_deref().unwrap_or(Path::new("")),true)
+        render_header(sort_spec, &columns, pid, &root.panel_for(pid).controls, cx)
     } else {
         div().h(px(0.0)).into_any_element()
     };
@@ -5720,7 +5744,7 @@ pub fn render_pane(
             move|root,e:&MouseMoveEvent,_,cx|{
                 let p=root.panel_mut_for(&pid);
                 p.browser_drag(&pid,e,cx);
-                p.drag_content(e,cx);
+                if !p.browser_resize_active() { p.drag_content(e,cx); }
             }
         }))
         .on_mouse_up(MouseButton::Left,cx.listener({
@@ -5729,7 +5753,13 @@ pub fn render_pane(
                 let panel=root.panel_mut_for(&pid);
                 panel.browser.press=None;
                 panel.browser.pending_drag=None;
-                if panel.controls.drag.take().is_some() && panel.controls.moved {panel.changed();root.save_session();cx.notify();}
+                if let Some(drag)=panel.controls.drag.take() {
+                    if panel.controls.moved {
+                        if !matches!(drag,content::Drag::Current{..}|content::Drag::Split(..)){panel.changed();}
+                        root.save_session();
+                    }
+                    cx.notify();
+                }
             }
         }))
         .on_mouse_up_out(MouseButton::Left,cx.listener({
@@ -5778,10 +5808,11 @@ pub fn render_pane(
         }))
         .child(tab_bar)
         .child(toolbar)
-        .children(config)
-        .child(div().flex().flex_1().min_h(px(0.)).when(!compact,|s|s.flex_col())
+        .child(div().relative().flex().flex_1().min_h(px(0.)).overflow_hidden().when(!compact,|s|s.flex_col())
         .children(browser)
-        .child(div().flex().flex_col().flex_1().min_h(px(0.)).min_w(px(0.)).overflow_hidden()
+        .children((!preview_only).then(|| div().flex().flex_col().min_h(px(0.)).min_w(px(0.)).overflow_hidden()
+        .when(compact, |area| area.w(px(current_width)).flex_shrink_0())
+        .when(!compact, |area| area.flex_1())
         .child(header)
         .child(error_banner)
         .child(
@@ -5894,9 +5925,16 @@ pub fn render_pane(
                 )
                 // 滚轮：只负责把事件换算成"角度/像素"，真怎么滚交给滚动条那一套
                 // （速度倍率 + OutCubic 动画）。两处各自改 contentY 就会一顿一顿。
-                .on_scroll(cx.listener({
+                .child(content::capture_wheel(cx.listener({
                     let pid = pid_key.clone();
                     move |root, event: &ScrollEvent, _window, cx| {
+                        if let Some(dx) = content::shift_delta(event).filter(|_| detail) {
+                            let p = root.panel_mut_for(&pid);
+                            p.details.offset = (p.details.offset - f32::from(dx)).max(0.);
+                            cx.stop_propagation();
+                            cx.notify();
+                            return;
+                        }
                         // GPUI 的 Lines 是"系统行数"（默认 3 行/格），换算回 Qt 的 angleDelta
                         // 才能保证一格 = 84px；触控板给的是真实像素，直接用。
                         let (angle, pixels) = match event.delta {
@@ -5904,18 +5942,11 @@ pub fn render_pane(
                             ScrollDelta::Lines(delta) => (lines_to_angle(delta.y), 0.0),
                         };
                         let ctrl = event.modifiers.control;
-                        if event.modifiers.shift && !ctrl && detail {
-                            let p=root.panel_mut_for(&pid);
-                            p.details.offset=(p.details.offset-pixels-angle/2.).max(0.);
-                            cx.stop_propagation();
-                            cx.notify();
-                            return;
-                        }
                         root.panel_mut_for(pid.as_ref())
                             .wheel_event(angle, pixels, ctrl, cx);
                         cx.stop_propagation();
                     }
-                }))
+                })))
                 .on_drop(cx.listener({
                     let pid=pid_key.clone();
                     move|root,drag:&crate::archive::ArchiveDrag,window,cx|{
@@ -5952,6 +5983,9 @@ pub fn render_pane(
         )
         .children(horizontal)
         .children(filter)))
+        .children(outgoing)
+        .children(handle))
+        .children(config)
         .into_any_element()
 }
 
@@ -6940,9 +6974,11 @@ fn render_header(
     sort_spec: SortSpec,
     columns: &DetailColumns,
     pid: &str,
+    controls: &content::Controls,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
     let pid_key = SharedString::from(pid);
+    let trigger = controls.trigger.clone();
     let column = |c:Column,width:f32,cx: &mut Context<RootView>| {
         let active = Some(sort_spec.key) == c.4;
         let right=c.right();
@@ -7003,9 +7039,10 @@ fn render_header(
                 .tooltip(toolbar_tip("拖动调整列宽 · 双击自动适配 · 右键输入宽度"))
                 .on_mouse_down(MouseButton::Right,cx.listener({
                     let id=pid_key.clone();
-                    move|root,_,_,cx|{
+                    move|root,event:&MouseDownEvent,_,cx|{
                         let p=root.panel_mut_for(&id);
                         p.controls.open=true;
+                        p.controls.edit_at=event.position;
                         p.controls.editing=Some((c,String::new()));
                         cx.stop_propagation();
                         cx.notify();
@@ -7037,9 +7074,14 @@ fn render_header(
             let id=pid_key.clone();
             move|root,_,_,cx|{root.panel_mut_for(&id).content_command("view.configure",cx);cx.stop_propagation();}
         }))
-        .child(div().id(SharedString::from(format!("column-config-{pid}"))).absolute().left(px(4.)).w(px(24.))
-            .h_full().flex().items_center().justify_center().cursor_pointer().text_color(theme::text_secondary())
-            .tooltip(toolbar_tip("选择列、分组与自动列宽")).child("⋯")
+        .child(div().id(SharedString::from(format!("column-config-{pid}"))).absolute().left(px(5.)).top(px(4.))
+            .w(px(25.)).h(px(22.)).rounded(px(6.)).border_1().border_color(theme::divider())
+            .flex().items_center().justify_center().cursor_pointer()
+            .bg(theme::row_hover_background()).hover(|s|s.bg(theme::row_selected_background()))
+            .when(controls.open && controls.editing.is_none(), |s|s.bg(theme::view_mode_active_background()).border_color(theme::accent()))
+            .tooltip(toolbar_tip("选择列、分组与自动列宽"))
+            .child(canvas(move|b,_,_|trigger.set(b),|_,_,_,_|{}).absolute().inset_0())
+            .child(icon_font::icon("more",15.,if controls.open {theme::accent()} else {theme::text_primary()}))
             .on_click(cx.listener({
                 let id=pid_key.clone();
                 move|root,_,_,cx|{root.panel_mut_for(&id).content_command("view.configure",cx);}

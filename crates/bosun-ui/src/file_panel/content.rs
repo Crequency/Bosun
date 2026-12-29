@@ -152,6 +152,10 @@ pub(super) struct DetailColumns {
 #[derive(Default)]
 pub(super) struct Controls {
     pub open: bool,
+    pub reveal: crate::motion::Reveal,
+    pub trigger: Rc<Cell<Bounds<Pixels>>>,
+    pub edit_at: Point<Pixels>,
+    groups_page: bool,
     pub drag: Option<Drag>,
     pub moved: bool,
     pub editing: Option<(Column, String)>,
@@ -160,6 +164,13 @@ pub(super) struct Controls {
 
 #[derive(Clone)]
 pub(super) enum Drag {
+    Current {
+        origin: f32,
+        width: f32,
+        viewport: f32,
+        original: Option<f32>,
+        expanded: Option<PathBuf>,
+    },
     Width(Column, f32, f32),
     Reorder(&'static str, f32, Vec<(Column, f32)>),
     Scroll(f32, f32, f32),
@@ -237,7 +248,16 @@ impl FilePanel {
             "order":self.details.order,"widths":self.details.widths,"offset":self.details.offset,
             "group":self.model.grouping.key,"headers":self.model.headers.len(),"rows":self.model.display_count(),
             "collapsed":self.model.grouping.collapsed.len(),"configure":self.controls.open,
+            "configureGroups":self.controls.groups_page,
+            "configureReveal":self.controls.reveal.value,
             "ratio":self.browser.ratio,"navigationFocus":self.browser.focus,
+            "columnWidthRatio":self.browser.stack.ratio,
+            "columnWidths":self.browser.stack.painted.iter().map(|l|l.width.round()).collect::<Vec<_>>(),
+            "expandedLayer":self.browser.stack.expanded,
+            "laneOffsets":self.lane_offsets(),
+            "resizingColumn":matches!(self.controls.drag,Some(Drag::Current{..})),
+            "columnPaths":self.browser.stack.painted.iter().map(|l| &l.path).collect::<Vec<_>>(),
+            "outgoingLayer":self.browser.stack.outgoing.as_ref().map(|l| &l.path),
             "sizeJobs":self.sizes.jobs.len(),"measured":self.model.folder_bytes.len()
         })
     }
@@ -252,7 +272,10 @@ impl FilePanel {
             return false;
         };
         match key {
-            "escape" => self.controls.editing = None,
+            "escape" => {
+                self.controls.editing = None;
+                self.controls.open = false;
+            }
             "backspace" => {
                 value.pop();
             }
@@ -264,6 +287,7 @@ impl FilePanel {
                     self.changed();
                 }
                 self.controls.editing = None;
+                self.controls.open = false;
             }
             digit
                 if digit.len() == 1 && digit.as_bytes()[0].is_ascii_digit() && value.len() < 4 =>
@@ -276,12 +300,27 @@ impl FilePanel {
         true
     }
     pub(super) fn cancel_column_drag(&mut self) {
+        match &self.controls.drag {
+            Some(Drag::Current {
+                original, expanded, ..
+            }) => {
+                self.browser.stack.ratio = *original;
+                self.browser.stack.expanded.clone_from(expanded);
+            }
+            Some(Drag::Split(_, original, _)) => self.browser.ratio = *original,
+            _ => {}
+        }
         if self.controls.drag.is_some() {
             if let Some(original) = self.controls.original.take() {
                 self.details = original;
             }
         }
-        self.controls = Default::default();
+        // Esc 收起时保留锚点和当前页，直到淡出结束。
+        self.controls.open = false;
+        self.controls.drag = None;
+        self.controls.editing = None;
+        self.controls.moved = false;
+        self.controls.original = None;
     }
     pub(crate) fn measured_size(&mut self, v: &FolderSizeResult) {
         if v.cancelled
@@ -321,7 +360,7 @@ impl FilePanel {
         self.sync_groups();
     }
     pub(super) fn sync_groups(&mut self) {
-        let spec = if matches!(self.view_mode, "details" | "combined") {
+        let spec = if matches!(self.view_mode, "details" | "combined" | "columns") {
             self.details.group.clone()
         } else {
             Grouping::default()
@@ -498,7 +537,7 @@ impl FilePanel {
 
     pub(crate) fn content_command(&mut self, cmd: &str, cx: &mut Context<RootView>) -> bool {
         if let Some(key) = cmd.strip_prefix("view.group.") {
-            if !matches!(self.view_mode, "details" | "combined") {
+            if !matches!(self.view_mode, "details" | "combined" | "columns") {
                 let _ = self.set_view_mode("details", cx);
             }
             if !GROUPS.iter().any(|g| g.0 == key) && key != "none" {
@@ -526,10 +565,11 @@ impl FilePanel {
             match cmd {
                 "view.configure" => {
                     self.controls.editing = None;
-                    if !matches!(self.view_mode, "details" | "combined") {
+                    if !matches!(self.view_mode, "details" | "combined" | "columns") {
                         let _ = self.set_view_mode("details", cx);
                     }
                     self.controls.open = !self.controls.open;
+                    self.controls.groups_page = false;
                 }
                 "view.reverseGroups" => self.details.group.reverse = !self.details.group.reverse,
                 "view.expand" => self.details.group.collapsed.clear(),
@@ -607,6 +647,27 @@ impl FilePanel {
         self.changed();
     }
 
+    pub(crate) fn browser_resize_active(&self) -> bool {
+        matches!(
+            self.controls.drag,
+            Some(Drag::Current { .. } | Drag::Split(..))
+        )
+    }
+
+    pub(crate) fn move_browser_resize(
+        &mut self,
+        event: &MouseMoveEvent,
+        cx: &mut Context<RootView>,
+    ) {
+        self.drag_content(event, cx);
+    }
+
+    pub(crate) fn finish_browser_resize(&mut self) -> bool {
+        self.controls.drag = None;
+        self.controls.original = None;
+        std::mem::take(&mut self.controls.moved)
+    }
+
     pub(super) fn drag_content(&mut self, event: &MouseMoveEvent, cx: &mut Context<RootView>) {
         let Some(drag) = self.controls.drag.clone() else {
             return;
@@ -617,6 +678,16 @@ impl FilePanel {
         }
         let x = f32::from(event.position.x);
         match drag {
+            Drag::Current {
+                origin,
+                width,
+                viewport,
+                ..
+            } => {
+                self.browser.stack.ratio =
+                    Some(accordion::clamp_current(viewport, width + origin - x) / viewport);
+                self.browser.stack.expanded = None;
+            }
             Drag::Width(c, origin, w) => {
                 self.details
                     .widths
@@ -659,32 +730,151 @@ impl FilePanel {
             }
         }
         self.controls.moved = true;
-        self.details.custom = true;
+        if !matches!(
+            self.controls.drag,
+            Some(Drag::Current { .. } | Drag::Split(..))
+        ) {
+            self.details.custom = true;
+        }
         self.dirty = true;
         cx.notify();
     }
 }
 
-pub(super) fn configure(panel: &FilePanel, pid: &str, cx: &mut Context<RootView>) -> AnyElement {
-    let button = |label: &'static str, cmd: String, on: bool, cx: &mut Context<RootView>| {
+pub(super) fn configure(
+    panel: &FilePanel,
+    pid: &str,
+    viewport: gpui::Size<Pixels>,
+    cx: &mut Context<RootView>,
+) -> AnyElement {
+    let id = pid.to_owned();
+    let editing = panel.controls.editing.is_some();
+    let trigger = panel.controls.trigger.get();
+    // 按较高的“显示列”页预留空间，切换到分组时标签和关闭按钮保持原位。
+    let height = px(338.);
+    let width = px(324.);
+    let gap = px(5.);
+    let margin = px(8.);
+    let anchor = if editing {
+        panel.controls.edit_at + point(px(0.), gap)
+    } else if trigger.bottom() + gap + height + margin <= viewport.height {
+        point(trigger.left(), trigger.bottom() + gap)
+    } else if trigger.top() >= height + gap + margin {
+        point(trigger.left(), trigger.top() - height - gap)
+    } else {
+        let x = if trigger.right() + gap + width + margin <= viewport.width {
+            trigger.right() + gap
+        } else {
+            trigger.left() - width - gap
+        };
+        point(
+            x,
+            (trigger.top() - px(18.))
+                .min(viewport.height - height - margin)
+                .max(margin),
+        )
+    };
+    let progress = if editing {
+        1.
+    } else {
+        panel.controls.reveal.value
+    };
+    let travel = px(10. * (1. - progress));
+    let offset = if anchor.y >= trigger.bottom() {
+        point(px(0.), -travel)
+    } else if anchor.y + height <= trigger.top() {
+        point(px(0.), travel)
+    } else {
+        point(
+            if anchor.x > trigger.left() {
+                -travel
+            } else {
+                travel
+            },
+            px(0.),
+        )
+    };
+    let popup = |body: AnyElement| {
+        gpui::deferred(
+            gpui::anchored()
+                .position(anchor + offset)
+                .snap_to_window_with_margin(margin)
+                .child(body),
+        )
+        .with_priority(2)
+        .into_any_element()
+    };
+    let frame = div()
+        .id(SharedString::from(format!("configure-{pid}")))
+        .opacity(progress)
+        .w(px(if editing { 260. } else { 324. }).min(viewport.width - px(16.)))
+        .max_h(viewport.height - px(16.))
+        .overflow_y_scroll()
+        .rounded(px(11.))
+        .border_1()
+        .border_color(theme::input_border())
+        .floating_surface(11.)
+        .bg(gpui::Rgba {
+            a: 1.,
+            ..theme::palette_card()
+        })
+        .shadow_lg()
+        .occlude()
+        .p(px(12.))
+        .text_size(px(12.))
+        .text_color(theme::text_primary())
+        .when(!panel.controls.open, |s| {
+            s.capture_any_mouse_down(|_, _, cx| cx.stop_propagation())
+        })
+        .on_mouse_down_out(cx.listener(move |root, e: &MouseDownEvent, _, cx| {
+            if !editing && trigger.contains(&e.position) {
+                return;
+            }
+            let p = root.panel_mut_for(&id);
+            p.controls.open = false;
+            p.controls.editing = None;
+            cx.notify();
+        }));
+    if let Some((c, value)) = &panel.controls.editing {
+        return popup(
+            frame
+                .child(format!("{} · 列宽", c.1))
+                .child(
+                    div()
+                        .my(px(9.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(theme::accent())
+                        .p(px(8.))
+                        .flex()
+                        .justify_between()
+                        .child(format!("{value}▏"))
+                        .child("px"),
+                )
+                .child(
+                    div()
+                        .text_color(theme::text_secondary())
+                        .child("输入数字，Enter 确认，Esc 取消"),
+                )
+                .into_any_element(),
+        );
+    }
+    let groups = panel.controls.groups_page;
+    let action = |label: &'static str, cmd: String, cx: &mut Context<RootView>| {
         let id = pid.to_owned();
         div()
             .id(SharedString::from(format!("{pid}-{cmd}")))
-            .px(px(8.))
-            .h(px(25.))
+            .flex_1()
+            .justify_center()
+            .h(px(29.))
             .flex()
             .items_center()
             .rounded(px(5.))
             .cursor_pointer()
             .text_size(px(12.))
             .whitespace_nowrap()
-            .text_color(if on {
-                theme::accent()
-            } else {
-                theme::text_secondary()
-            })
-            .when(on, |b| b.bg(theme::view_mode_active_background()))
-            .hover(|s| s.bg(theme::row_hover_background()))
+            .bg(theme::header_control_background())
+            .hover(|s| s.bg(theme::row_selected_background()))
             .child(label)
             .on_click(cx.listener(move |root, _, window, cx| {
                 let panel = root.panel_mut_for(&id);
@@ -697,77 +887,170 @@ pub(super) fn configure(panel: &FilePanel, pid: &str, cx: &mut Context<RootView>
                 root.save_session();
             }))
     };
-    let strip = |label| {
-        div().flex().flex_wrap().items_center().gap(px(3.)).child(
+    let mut tabs = div()
+        .flex()
+        .flex_1()
+        .gap(px(6.))
+        .rounded(px(7.))
+        .bg(theme::header_control_background())
+        .p(px(3.));
+    for (page, label) in [
+        (false, format!("显示列  {}", panel.details.order.len())),
+        (true, "分组".into()),
+    ] {
+        let id = pid.to_owned();
+        tabs = tabs.child(
             div()
-                .text_size(px(12.))
-                .text_color(theme::text_primary())
-                .w(px(48.))
-                .child(label),
-        )
+                .id(SharedString::from(format!("view-tab-{pid}-{page}")))
+                .flex_1()
+                .h(px(27.))
+                .rounded(px(5.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .when(page == groups, |s| {
+                    s.bg(theme::view_mode_active_background())
+                        .text_color(theme::accent())
+                })
+                .when(page != groups, |s| {
+                    s.hover(|s| s.bg(theme::row_hover_background()))
+                })
+                .child(label)
+                .on_click(cx.listener(move |root, _, _, cx| {
+                    root.panel_mut_for(&id).controls.groups_page = page;
+                    cx.notify();
+                })),
+        );
+    }
+    let id = pid.to_owned();
+    let mut body = frame.child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .mb(px(9.))
+            .child(tabs)
+            .child(
+                div()
+                    .id("close-column-settings")
+                    .size(px(25.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .hover(|s| s.bg(theme::row_hover_background()))
+                    .cursor_pointer()
+                    .child(icon_font::icon("close", 14., theme::text_secondary()))
+                    .on_click(cx.listener(move |root, _, _, cx| {
+                        root.panel_mut_for(&id).controls.open = false;
+                        cx.notify();
+                    })),
+            ),
+    );
+    let options: Vec<_> = if groups {
+        GROUPS.to_vec()
+    } else {
+        COLUMNS.iter().map(|c| (c.0, c.1)).collect()
     };
-    let mut columns = strip("显示列");
-    for c in &COLUMNS[1..] {
-        columns = columns.child(button(
-            c.1,
-            format!("view.column.{}", c.0),
-            panel.details.order.iter().any(|k| k == c.0),
-            cx,
-        ));
-    }
-    let mut groups = strip("分组");
-    for &(key, label) in GROUPS {
-        groups = groups.child(button(
-            label,
-            format!("view.group.{key}"),
-            panel.details.group.key == key,
-            cx,
-        ));
-    }
-    if !panel.details.group.key.is_empty() {
-        groups = groups
-            .child(button(
-                if panel.details.group.reverse {
-                    "倒序"
+    for pair in options.chunks(2) {
+        let mut row = div().flex().gap(px(4.));
+        for &(key, label) in pair {
+            let locked = !groups && key == "name";
+            let selected = if groups {
+                panel.details.group.key == key
+            } else {
+                panel.details.order.iter().any(|k| k == key)
+            };
+            let cmd = if groups {
+                format!("view.group.{key}")
+            } else {
+                format!("view.column.{key}")
+            };
+            let id = pid.to_owned();
+            let mark = div()
+                .size(px(15.))
+                .rounded(px(if groups { 8. } else { 4. }))
+                .border_1()
+                .border_color(if selected {
+                    theme::accent()
                 } else {
-                    "正序"
-                },
-                "view.reverseGroups".into(),
-                false,
-                cx,
-            ))
-            .child(button("全部展开", "view.expand".into(), false, cx))
-            .child(button("全部折叠", "view.collapse".into(), false, cx));
+                    theme::text_hidden()
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(selected && groups, |s| {
+                    s.child(div().size(px(7.)).rounded_full().bg(theme::accent()))
+                })
+                .when(selected && !groups, |s| {
+                    s.bg(theme::view_mode_active_background())
+                        .child(icon_font::icon("check", 12., theme::accent()))
+                });
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("{pid}-{cmd}")))
+                    .flex_1()
+                    .h(px(32.))
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .px(px(8.))
+                    .rounded(px(5.))
+                    .child(mark)
+                    .child(if groups && key.is_empty() {
+                        "不分组"
+                    } else {
+                        label
+                    })
+                    .when(locked, |s| {
+                        s.child(icon_font::icon("pin", 12., theme::text_hidden()))
+                            .tooltip(toolbar_tip("名称列固定在最左侧"))
+                    })
+                    .when(!locked, |s| {
+                        s.cursor_pointer()
+                            .hover(|s| s.bg(theme::row_hover_background()))
+                            .on_click(cx.listener(move |root, _, _, cx| {
+                                root.panel_mut_for(&id).content_command(&cmd, cx);
+                                root.save_session();
+                            }))
+                    }),
+            );
+        }
+        body = body.child(row);
     }
-    div()
-        .id(SharedString::from(format!("configure-{pid}")))
-        .max_h(px(178.))
-        .overflow_y_scroll()
-        .flex_shrink_0()
-        .px(px(14.))
-        .py(px(5.))
-        .border_b_1()
-        .border_color(theme::divider())
-        .child(columns)
-        .child(groups)
-        .children(panel.controls.editing.as_ref().map(|(c, value)| {
-            div()
-                .text_color(theme::accent())
-                .text_size(px(12.))
-                .child(format!(
-                    "{}列宽：{}▏px    输入数字，Enter 确认，Esc 取消",
-                    c.1, value
+    let line = || div().flex().gap(px(6.)).mt(px(6.));
+    body = body.child(div().h(px(1.)).mt(px(9.)).mb(px(4.)).bg(theme::divider()));
+    if !groups {
+        body = body.child(
+            line()
+                .child(action("自动调整所有列", "fit".into(), cx))
+                .child(action("名称填充", "view.fill".into(), cx)),
+        );
+    } else if !panel.details.group.key.is_empty() {
+        body = body.child(
+            line()
+                .child(action(
+                    if panel.details.group.reverse {
+                        "改为正序"
+                    } else {
+                        "改为倒序"
+                    },
+                    "view.reverseGroups".into(),
+                    cx,
                 ))
-        }))
-        .child(
-            strip("布局")
-                .child(button("自动调整所有列", "fit".into(), false, cx))
-                .child(button("名称填充", "view.fill".into(), false, cx))
-                .child(button("设为默认", "view.defaults".into(), false, cx))
-                .child(button("重置布局", "view.resetColumns".into(), false, cx))
-                .child(button("完成", "view.configure".into(), true, cx)),
+                .child(action("全部展开", "view.expand".into(), cx))
+                .child(action("全部折叠", "view.collapse".into(), cx)),
+        );
+    }
+    popup(
+        body.child(
+            line()
+                .child(action("设为默认", "view.defaults".into(), cx))
+                .child(action("重置布局", "view.resetColumns".into(), cx)),
         )
-        .into_any_element()
+        .into_any_element(),
+    )
 }
 
 pub(super) fn group_header(
@@ -817,8 +1100,11 @@ pub(super) fn group_header(
             cx.listener({
                 let id = id.clone();
                 move |root, _, _, cx| {
-                    root.panel_mut_for(&id)
-                        .content_command("view.configure", cx);
+                    let panel = root.panel_mut_for(&id);
+                    panel.controls.open = true;
+                    panel.controls.groups_page = true;
+                    panel.controls.editing = None;
+                    cx.notify();
                     cx.stop_propagation();
                 }
             }),
@@ -842,6 +1128,38 @@ pub(super) fn group_header(
         )
         .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .into_any_element()
+}
+
+/// 放在固定视口上。若跟着内容一起平移，横向滚到末端后右侧就收不到 Shift 了。
+pub(super) fn capture_wheel(
+    scroll: impl Fn(&ScrollEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    canvas(
+        |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+        move |_, hit, window, _| {
+            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                if phase != gpui::DispatchPhase::Capture || !hit.should_handle_scroll(window) {
+                    return;
+                }
+                let delta = event.delta.pixel_delta(theme::row_height());
+                if !event.modifiers.shift && delta.y == px(0.) && delta.x != px(0.) {
+                    cx.stop_propagation();
+                    return;
+                }
+                scroll(event, window, cx);
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+pub(super) fn shift_delta(event: &ScrollEvent) -> Option<Pixels> {
+    if !event.modifiers.shift || event.modifiers.control {
+        return None;
+    }
+    let delta = event.delta.pixel_delta(theme::row_height());
+    Some(if delta.y != px(0.) { delta.y } else { delta.x })
 }
 
 pub(super) fn horizontal(

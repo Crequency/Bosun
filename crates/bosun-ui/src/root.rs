@@ -2155,7 +2155,7 @@ impl RootView {
             self.show_toast(text, kind, cx);
         }
         let drives_visible = self.shell.left.visible
-            || self.panes.values().any(|panel| panel.location() == "thispc:");
+            || self.panes.values().any(|panel| panel.location() == "thispc:" || matches!(panel.view_mode(),"columns"|"combined"));
         bosun_win::drives::refresh_if_needed(drives_visible);
         // 左栏与中央页都从这里消费同一份快照。
         if self.left.poll(cx) {
@@ -2502,6 +2502,16 @@ impl RootView {
 
     fn scroll_drag_layer(cx: &mut Context<Self>) -> AnyElement {
         let on_move = cx.listener(|root, event: &MouseMoveEvent, _, cx| {
+            if let Some(panel) = root.panes.values_mut().find(|p| p.browser_resize_active()) {
+                if event.pressed_button == Some(MouseButton::Left) {
+                    panel.move_browser_resize(event, cx);
+                } else if panel.finish_browser_resize() {
+                    root.save_session();
+                    cx.notify();
+                }
+                cx.stop_propagation();
+                return;
+            }
             if root.scroll_drag.is_none() { return; }
             if event.pressed_button != Some(MouseButton::Left) {
                 root.finish_scroll_drag(cx);
@@ -2525,7 +2535,16 @@ impl RootView {
             cx.notify();
         });
         let on_up = cx.listener(|root, event: &MouseUpEvent, _, cx| {
-            if event.button == MouseButton::Left && root.scroll_drag.is_some() {
+            if event.button != MouseButton::Left {
+                return;
+            }
+            if let Some(panel) = root.panes.values_mut().find(|p| p.browser_resize_active()) {
+                if panel.finish_browser_resize() {
+                    root.save_session();
+                }
+                cx.notify();
+                cx.stop_propagation();
+            } else if root.scroll_drag.is_some() {
                 root.finish_scroll_drag(cx);
                 cx.stop_propagation();
             }
