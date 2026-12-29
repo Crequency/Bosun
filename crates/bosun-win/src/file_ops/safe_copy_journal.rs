@@ -18,6 +18,7 @@ const MAX_LOG_AGE_SECS: u64 = 7 * 24 * 60 * 60;
 const MAX_TEMP_AGE_SECS: u64 = 24 * 60 * 60;
 const LOG_NAME: &str = "safe-copy-v1.log";
 const OLD_NAME: &str = "safe-copy-v1.log.old";
+const ACK_NAME: &str = "safe-copy-v1.log.ack";
 
 static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
 static SESSION: OnceLock<String> = OnceLock::new();
@@ -110,7 +111,7 @@ pub fn init(data_dir: &Path) -> Vec<String> {
 fn cleanup_expired_logs() {
     let Some(path) = LOG_PATH.get() else { return; };
     let now = now_secs();
-    for file in [path.clone(), path.with_file_name(OLD_NAME)] {
+    for file in [path.clone(), path.with_file_name(OLD_NAME), path.with_file_name(ACK_NAME)] {
         if let Ok(meta) = fs::metadata(&file) {
             let modified = meta.modified().ok().and_then(|value| value.duration_since(UNIX_EPOCH).ok())
                 .map(|value| value.as_secs()).unwrap_or(now);
@@ -187,9 +188,7 @@ struct Pending {
     outcome: String,
 }
 
-/// 只读：把 begin/installed/partial 尚未 done/abort 的作业转成人工核对清单。
-pub fn recovery_lines() -> Vec<String> {
-    let Some(current) = LOG_PATH.get() else { return Vec::new(); };
+fn recovery_lines_at(current: &Path) -> Vec<String> {
     let old = current.with_file_name(OLD_NAME);
     let mut records = Vec::new();
     if let Ok(bytes) = fs::read(&old) { records.extend(valid_records(&bytes)); }
@@ -235,6 +234,27 @@ pub fn recovery_lines() -> Vec<String> {
         format!("[安全复制恢复] {} · 模式 {} · 源 {} · 目的 {} · {} 字节 · {}。不会自动重放；请人工确认后再决定是否手工删除源。",
             job, item.mode, item.source, item.dest, item.bytes, state)
     }).collect()
+ }
+
+/// 只读：把 begin/installed/partial 尚未 done/abort 的作业转成人工核对清单。
+pub fn recovery_lines() -> Vec<String> {
+    match LOG_PATH.get() { Some(current) => recovery_lines_at(current), None => Vec::new() }
+}
+
+fn dismiss_recovery_at(current: &Path) -> bool {
+    let old = current.with_file_name(OLD_NAME);
+    let ack = current.with_file_name(ACK_NAME);
+    let _ = fs::remove_file(&ack);
+    let _ = fs::remove_file(&old);
+    if current.exists() && fs::rename(current, &ack).is_err() { return false; }
+    true
+}
+
+/// 仅作“我读过清单并确认要忽略”的本地确认：把当前日志改名为 .ack（不修改源/目的）。
+pub fn dismiss_recovery() -> bool {
+    let Some(current) = LOG_PATH.get() else { return false; };
+    let _guard = APPEND_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    dismiss_recovery_at(current)
 }
 
 #[cfg(test)]
@@ -244,6 +264,24 @@ mod tests {
     fn request(job: &str, event: &str) -> Value {
         json!({"v":1, "job":job, "event":event, "mode":"move-cross-volume",
             "source":"C:/tmp/source.bin", "dest":"D:/tmp/dest.bin", "bytes":7})
+    }
+
+    #[test]
+    fn recovery_lines_and_ack_clears_pending_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join(LOG_NAME);
+        let mut stream = Vec::new();
+        for value in [request("j:ack", "begin"), request("j:ack", "installed")] {
+            stream.extend_from_slice(&encode_line(&value));
+        }
+        fs::write(&current, stream).unwrap();
+        let lines = recovery_lines_at(&current);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("不会自动重放"));
+        assert!(dismiss_recovery_at(&current));
+        assert!(!current.exists());
+        assert!(dir.path().join(ACK_NAME).exists());
+        assert!(recovery_lines_at(&current).is_empty(), "ack must not be read as pending recovery");
     }
 
     #[test]

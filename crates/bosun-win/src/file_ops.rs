@@ -63,6 +63,7 @@ mod conflicts;
 mod safe_copy;
 mod safe_copy_journal;
 pub use safe_copy_journal::init as init_safe_copy_journal;
+pub use safe_copy_journal::{dismiss_recovery as dismiss_safe_copy_recovery, recovery_lines as safe_copy_recovery_lines};
 pub use conflicts::{Conflict, ConflictChoice, conflict, decide, toggle_all, compare_paths};
 /// 字节采样的间隔。150ms 对 200MB 复制够用（约 1% 粒度），也不会把磁盘读得太忙。
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(150);

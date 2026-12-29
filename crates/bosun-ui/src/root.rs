@@ -4903,6 +4903,25 @@ impl RootView {
                 }
                 Ok(json!({ "command": id, "jobId": job_id, "cancelled": true }))
             }
+            "file.safeCopyRecovery" => {
+                let lines = bosun_win::file_ops::safe_copy_recovery_lines();
+                let count = lines.len();
+                if count == 0 {
+                    self.show_toast("安全复制恢复清单为空".to_string(), crate::status_bar::ToastKind::Success, cx);
+                } else {
+                    for line in &lines { self.output.push(line.clone()); }
+                    self.show_toast(format!("安全复制恢复清单：{count} 项，已在输出中列出"), crate::status_bar::ToastKind::Success, cx);
+                }
+                Ok(json!({ "command": id, "count": count, "lines": lines }))
+            }
+            "file.safeCopyRecoveryDismiss" => {
+                if !bosun_win::file_ops::dismiss_safe_copy_recovery() {
+                    return Err("忽略安全复制恢复清单：没有可忽略的恢复日志".to_string());
+                }
+                self.output.push("已忽略安全复制恢复清单（仅将本地日志改名为 .ack，不修改源或目的文件）。".to_string());
+                self.show_toast("已忽略安全复制恢复清单，未改动任何文件".to_string(), crate::status_bar::ToastKind::Success, cx);
+                Ok(json!({ "command": id, "dismissed": true }))
+            }
             "edit.undo" => {
                 let modifiers = Modifiers {
                     control: true,

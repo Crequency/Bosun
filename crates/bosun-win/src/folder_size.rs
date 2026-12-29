@@ -270,6 +270,7 @@ impl WalkState {
     }
 }
 
+#[cfg(test)]
 fn scan_directory(root: &Path, cancel: &AtomicBool) -> Outcome {
     let mut walk = WalkState::new(root);
     match walk.run(cancel, None) {

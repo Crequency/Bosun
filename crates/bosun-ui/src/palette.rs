@@ -347,6 +347,16 @@ pub const COMMANDS: &[Command] = &[
         shortcut: "",
     },
     Command {
+        id: "file.safeCopyRecovery",
+        label: "查看安全复制恢复清单",
+        shortcut: "",
+    },
+    Command {
+        id: "file.safeCopyRecoveryDismiss",
+        label: "忽略安全复制恢复清单",
+        shortcut: "",
+    },
+    Command {
         id: "edit.undo",
         label: "撤销",
         shortcut: "Ctrl+Z",
@@ -533,6 +543,8 @@ pub fn render(root: &mut RootView, window_width: f32, cx: &mut Context<RootView>
                 "file.lockers" => "search",
                 "file.folderSize" => "folder",
                 "file.folderSizeCancel" => "close",
+                "file.safeCopyRecovery" => "search",
+                "file.safeCopyRecoveryDismiss" => "close",
                 "nav.goto" => "search",
                 "workspace.create.open" | "workspace.create" => "add",
                 "workspace.rename.open" | "workspace.rename" => "rename",
