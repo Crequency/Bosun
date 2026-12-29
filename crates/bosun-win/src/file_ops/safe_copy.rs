@@ -3,17 +3,44 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+
+use windows::core::PCWSTR;
+use windows::Win32::Storage::FileSystem::GetVolumeInformationW;
 
 use bosun_core::undo::UndoCopyItem;
 
 use super::copy_stamp;
 
+/// 盘符卷序列号：只读本地挂载根，UNC 等复杂路径返回 None（回退 Shell）。
+fn volume_serial(path: &Path) -> Option<u32> {
+    let text = path.to_string_lossy();
+    if text.len() < 2 || text.as_bytes()[1] != b':' { return None; }
+    let root: Vec<u16> = format!("{}:\\", &text[..1]).encode_utf16().chain(std::iter::once(0)).collect();
+    let mut label = [0u16; 128];
+    let mut fs_name = [0u16; 64];
+    let mut serial = 0u32;
+    let mut max_component = 0u32;
+    let mut flags = 0u32;
+    unsafe {
+        GetVolumeInformationW(
+            PCWSTR(root.as_ptr()),
+            Some(&mut label),
+            Some(&mut serial),
+            Some(&mut max_component),
+            Some(&mut flags),
+            Some(&mut fs_name),
+        ).ok()?;
+    }
+    (serial != 0).then_some(serial)
+}
+
 pub(super) struct OverwritePlan {
     pub(super) source: PathBuf,
     pub(super) dest: PathBuf,
     source_stamp: UndoCopyItem,
-    dest_stamp: UndoCopyItem,
+    dest_stamp: Option<UndoCopyItem>,
 }
 
 #[derive(Debug)]
@@ -35,7 +62,43 @@ pub(super) fn plan_overwrite(source: &Path, dest: &Path) -> Option<OverwritePlan
     if fs::metadata(dest).ok()?.permissions().readonly() {
         return None;
     }
-    Some(OverwritePlan { source: source.to_path_buf(), dest: dest.to_path_buf(), source_stamp, dest_stamp })
+    Some(OverwritePlan { source: source.to_path_buf(), dest: dest.to_path_buf(), source_stamp, dest_stamp: Some(dest_stamp) })
+}
+
+/// 跨卷移动的资格：源/目的必须不同卷，源为普通单链接文件；目的可以不存在，
+/// 若已存在则只在调用方允许覆盖时才接（Rename/Ask 回退 Shell）。
+/// 目的目录是普通目录且与源不同卷；目的前的只读/链接/重解析点一律拒绝。
+pub(super) fn plan_move(source: &Path, dest: &Path, allow_overwrite: bool) -> Option<OverwritePlan> {
+    let source_stamp = copy_stamp(&source.to_string_lossy())?;
+    let parent = dest.parent()?;
+    let parent_meta = fs::symlink_metadata(parent).ok()?;
+    if !parent_meta.is_dir() || parent_meta.file_attributes() & 0x400 != 0 {
+        return None;
+    }
+    let dest_volume = volume_serial(parent)?;
+    if dest_volume == source_stamp.volume {
+        return None;
+    }
+    let dest_stamp = match fs::symlink_metadata(dest) {
+        Ok(meta) => {
+            if !allow_overwrite
+                || !meta.is_file()
+                || meta.file_attributes() & 0x400 != 0
+                || meta.permissions().readonly()
+            {
+                return None;
+            }
+            Some(copy_stamp(&dest.to_string_lossy())?)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
+    Some(OverwritePlan {
+        source: source.to_path_buf(),
+        dest: dest.to_path_buf(),
+        source_stamp,
+        dest_stamp,
+    })
 }
 
 fn same_stamp(a: &UndoCopyItem, b: &UndoCopyItem) -> bool {
@@ -62,9 +125,19 @@ pub(super) fn overwrite_file(
         if !same_stamp(&source_now, &plan.source_stamp) {
             return Err("源文件在复制前已变化，已取消覆盖".to_string());
         }
-        let dest_now = copy_stamp(&plan.dest.to_string_lossy()).ok_or_else(|| "目标文件身份已变化".to_string())?;
-        if !same_stamp(&dest_now, &plan.dest_stamp) {
-            return Err("目标在复制期间被修改，已取消覆盖".to_string());
+        match &plan.dest_stamp {
+            Some(expected) => {
+                let dest_now = copy_stamp(&plan.dest.to_string_lossy())
+                    .ok_or_else(|| "目标文件身份已变化".to_string())?;
+                if !same_stamp(&dest_now, expected) {
+                    return Err("目标在复制期间被修改，已取消覆盖".to_string());
+                }
+            }
+            None => match fs::symlink_metadata(&plan.dest) {
+                Ok(_) => return Err("目标在复制期间出现，已取消移动".to_string()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("无法核对目标：{error}")),
+            },
         }
         Ok(())
     };
@@ -99,7 +172,18 @@ pub(super) fn overwrite_file(
         done = done.saturating_add(read as u64);
         on_progress(done);
     }
-    if let Err(error) = output.flush().and_then(|_| output.sync_all()) {
+    if let Err(error) = output.flush() {
+        drop(source); drop(output); let _ = fs::remove_file(&temp);
+        return Err(AtomicCopyFailure::Failed(format!("刷新临时文件失败：{error}")));
+    }
+    // 结构验证的一部分：保留源修改时间，让目的文件的大小/时间可核对。
+    if let Ok(modified) = fs::metadata(&plan.source).and_then(|meta| meta.modified()) {
+        if let Err(error) = output.set_times(std::fs::FileTimes::new().set_modified(modified)) {
+            drop(source); drop(output); let _ = fs::remove_file(&temp);
+            return Err(AtomicCopyFailure::Failed(format!("无法设置修改时间：{error}")));
+        }
+    }
+    if let Err(error) = output.sync_all() {
         drop(source); drop(output); let _ = fs::remove_file(&temp);
         return Err(AtomicCopyFailure::Failed(format!("刷新临时文件失败：{error}")));
     }
@@ -108,6 +192,18 @@ pub(super) fn overwrite_file(
     if temp_len != done || done != plan.source_stamp.bytes {
         let _ = fs::remove_file(&temp);
         return Err(AtomicCopyFailure::Failed(format!("临时文件大小不一致（{} / {}）", temp_len, done)));
+    }
+    let temp_stamp = match copy_stamp(&temp.to_string_lossy()) {
+        Some(stamp) => stamp,
+        None => { let _ = fs::remove_file(&temp); return Err(AtomicCopyFailure::Failed("临时文件身份不可读".to_string())); }
+    };
+    if temp_stamp.modified != plan.source_stamp.modified {
+        let _ = fs::remove_file(&temp);
+        return Err(AtomicCopyFailure::Failed("临时文件修改时间与源不一致".to_string()));
+    }
+    if let Err(error) = File::open(&temp).and_then(|mut probe| { let mut byte = [0u8; 1]; probe.read(&mut byte)?; Ok(()) }) {
+        let _ = fs::remove_file(&temp);
+        return Err(AtomicCopyFailure::Failed(format!("临时文件不可读：{error}")));
     }
     // 到最后一个可回滚窗口：目标必须仍是开始时那个文件，源也仍是同一个文件。
     if let Err(error) = check_unchanged() {
@@ -177,5 +273,37 @@ mod tests {
         let source = dir.path().join("src"); fs::create_dir(&source).unwrap();
         let dest = dir.path().join("dst"); fs::write(&dest, b"x").unwrap();
         assert!(plan_overwrite(&source, &dest).is_none());
+    }
+
+    #[test]
+    fn cross_volume_move_plan_allows_absent_dest_and_keeps_mtime() {
+        let source_dir = tempfile::tempdir().unwrap();
+        let source = source_dir.path().join("move.bin");
+        let data = vec![5u8; 200_000];
+        fs::write(&source, &data).unwrap();
+        let src_vol = volume_serial(source_dir.path()).unwrap();
+        let mut other_root = None;
+        for letter in ['D', 'E', 'F', 'G'] {
+            let root = format!("{letter}:\\Temp");
+            if fs::metadata(&root).is_ok() {
+                if volume_serial(Path::new(&root)) != Some(src_vol) { other_root = Some(root); break; }
+            }
+        }
+        let Some(root) = other_root else { return; };
+        let dest_dir = tempfile::tempdir_in(&root).unwrap();
+        let dest = dest_dir.path().join("move.bin");
+        // 同卷不归 plan_move 管（由 Shell 原子 rename 即可）。
+        assert!(plan_move(&source, &source_dir.path().join("same.bin"), true).is_none());
+        let plan = plan_move(&source, &dest, false).expect("cross-volume absent target");
+        let before = fs::metadata(&source).unwrap().modified().unwrap();
+        let bytes = overwrite_file(&plan, || false, &mut |_| {}).unwrap();
+        assert_eq!(bytes, 200_000);
+        assert_eq!(fs::read(&dest).unwrap(), data);
+        assert_eq!(fs::metadata(&dest).unwrap().modified().unwrap(), before);
+        // 这个阶段只做验证后换入；删除源是调用方的下一步，失败要能明确回报。
+        assert!(fs::metadata(&source).is_ok());
+        fs::write(&dest, b"old").unwrap();
+        assert!(plan_move(&source, &dest, false).is_none(), "existing dest with Rename policy must fall back");
+        assert!(plan_move(&source, &dest, true).is_some(), "Overwrite allows existing dest");
     }
 }

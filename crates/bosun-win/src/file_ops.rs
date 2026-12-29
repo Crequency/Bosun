@@ -1637,6 +1637,58 @@ fn perform(
         }
     }
 
+    // W4 5.3.2：跨卷 Move 的单普通文件小路径。先经同一套临时文件+结构校验+原子换入，
+    // 换入成功后才删源；若删源失败，明确返回“已复制但源仍在”的部分完成态（ok=false），
+    // 不自动重试删除，也不记录可撤销条目。同卷 Move 不接管，让 Shell 直接 rename。
+    if !pre_abort
+        && op.kind == OpKind::Move
+        && op.collision != Collision::Ask
+        && copies.is_empty()
+        && prepared.missing.is_empty()
+        && prepared.sources.len() == 1
+        && prepared.total_items == 1
+    {
+        if let (Some(dest_dir), Some(source_name)) = (
+            prepared.dest.as_deref(),
+            Path::new(&prepared.sources[0]).file_name(),
+        ) {
+            let source = Path::new(&prepared.sources[0]);
+            let dest = dest_dir.join(source_name);
+            let allow_overwrite = op.collision == Collision::Overwrite;
+            if let Some(plan) = safe_copy::plan_move(source, &dest, allow_overwrite) {
+                let mut progress = |done| shared.update_bytes(op_id, done);
+                let cancelled = || shared.abort_requests.load(Ordering::SeqCst) > 0;
+                return match safe_copy::overwrite_file(&plan, cancelled, &mut progress) {
+                    Ok(bytes) => match std::fs::remove_file(source) {
+                        Ok(()) => Ok(Performed {
+                            completed: 1,
+                            bytes,
+                            created: vec![source_name.to_string_lossy().into_owned()],
+                            ..Performed::default()
+                        }),
+                        Err(error) => Ok(Performed {
+                            completed: 0,
+                            failed: 1,
+                            bytes,
+                            created: vec![source_name.to_string_lossy().into_owned()],
+                            error: Some(format!(
+                                "已复制并验证到 {}，但删除源失败（{error}）。源仍保留：{}；未回滚目的，不会自动重试。",
+                                dest.display(), source.display()
+                            )),
+                            ..Performed::default()
+                        }),
+                    },
+                    Err(safe_copy::AtomicCopyFailure::Cancelled { bytes }) => Ok(Performed {
+                        aborted: true,
+                        bytes,
+                        ..Performed::default()
+                    }),
+                    Err(safe_copy::AtomicCopyFailure::Failed(error)) => Err(error),
+                };
+            }
+        }
+    }
+
     // 到这里才进入真实 IFileOperation；先等信号。首个 sink/IOperationsProgressDialog
     // 回调之前 60 秒没有动静才算主引擎卡住，已经响应后的慢不算。
     shared.arm_engine_watch(op_id);
