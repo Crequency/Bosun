@@ -1015,3 +1015,10 @@ $env:BOSUN_BACKDROP_BACKEND='dwm'          # 或 composition / auto（默认 aut
 （`crates/bosun-win/src/mica/popup.rs`）；那条路径只在 `build < 26300` 且用户选了
 "跟随窗口"时生效，26H2 不会走到。**不要**在 26H2 上恢复它：承载窗口永远不是前台窗口，
 控制器只会画 fallback 平色（实测菜单内部恒为 `243,245,250`）。
+
+## 27. Shell 的“显示名”会隐藏扩展名：Move 撤销在 CI 失配（2026-12-30）
+
+- 现象：CI 的 Debug self-test 在 `44. redo: 移动` 失败，`undo error=Some("这些条目已经不在移动后的位置")`；本机同名自检一直通过。
+- 根因：`ProgressSink::note_created` 用 `GetDisplayName(SIGDN_NORMALDISPLAY)` 记 `created`。这个名字受资源管理器的“隐藏已知文件类型的扩展名”影响：CI runner 默认隐藏时，`move.txt` 的显示名是 `move`；`record_undo` 随之把 `UndoMoveItem.now` 拼成 `dest\move`，撤销时 `Path::exists` 为 false。本机显示扩展名，所以复现不了。
+- 修法：`created` 改用 `SIGDN_DESKTOPABSOLUTEPARSING` 的绝对解析名再取 `Path::file_name()`，只有取不到才回退显示名。副本指纹此前同样因为显示名问题改用了解析名，原因一致。
+- 结论：**显示名只可用于界面进度文案，不能拿来构造文件系统路径或文件名**。遇到“本地过、CI 红”的路径失配，先查 Explorer 的扩展名显示设置与 8.3 短路径，不要当作时序 flake。

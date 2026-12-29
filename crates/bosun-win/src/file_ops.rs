@@ -2111,7 +2111,13 @@ impl ProgressSink {
     }
 
     fn note_created(&self, item: &IShellItem) {
-        if let Some(name) = item_display_name(item) {
+        // SIGDN_NORMALDISPLAY 跟随资源管理器的“隐藏已知扩展名”：CI 默认隐藏时，
+        // move.txt 的显示名只有 move，撤销 Move 再拼 dest\move 就找不到文件。
+        // 撤销要构造真实路径，必须用绝对解析名取 basename。
+        let name = item_parsing_name(item)
+            .and_then(|path| Path::new(&path).file_name().map(|name| name.to_string_lossy().into_owned()))
+            .or_else(|| item_display_name(item));
+        if let Some(name) = name {
             if let Ok(mut created) = self.counters.created.lock() {
                 created.push(name);
             }
