@@ -138,6 +138,38 @@ impl DirModel {
         self.rebuild();
     }
 
+    /// 按名补丁：updates 是直接子项的 (完整路径, lstat 结果)；None 表示该项已不存在。
+    /// 仅允许在稳定的普通加载态使用；未加载/加载中返回 false，由 caller 回落全量 reload。
+    /// 选中的路径、当前项与锚点仍按稳定路径恢复（由 refresh_entries 负责）。
+    pub fn patch_children(&mut self, updates: Vec<(String, Option<Entry>)>) -> bool {
+        if self.loading || !self.loaded {
+            return false;
+        }
+        let mut next = self.entries.clone();
+        let mut changed = false;
+        for (path, fresh) in updates {
+            let existing = next.iter().position(|entry| entry.path.eq_ignore_ascii_case(&path));
+            match (existing, fresh) {
+                (Some(index), Some(entry)) => {
+                    if next[index] != entry { next[index] = entry; changed = true; }
+                }
+                (Some(index), None) => {
+                    next.remove(index);
+                    changed = true;
+                }
+                (None, Some(entry)) => {
+                    next.push(entry);
+                    changed = true;
+                }
+                (None, None) => {}
+            }
+        }
+        if changed {
+            self.refresh_entries(next);
+        }
+        true
+    }
+
     /// 重建可见行。10 万项一次排序是毫秒级，不需要后台线程。
     pub fn rebuild(&mut self) {
         let started = Instant::now();
@@ -783,5 +815,27 @@ mod tests {
         assert!(model.is_selected_row(0));
         assert!(!model.is_selected_row(2));
         assert!(model.is_selected_row(5));
+    }
+
+    #[test]
+    fn patch_children_updates_inserts_removes_and_preserves_selection() {
+        let mut model = DirModel::new(false, SortSpec::default());
+        model.append(vec![file("a.txt", 1), file("b.txt", 2), file("c.txt", 3)]);
+        model.finish_load();
+        model.select_paths(&[r"C:\tmp\b.txt".to_string()]);
+        assert!(model.patch_children(vec![
+            (r"C:\tmp\a.txt".into(), None),
+            (r"C:\tmp\b.txt".into(), Some(file("b.txt", 20))),
+            (r"C:\tmp\d.txt".into(), Some(file("d.txt", 4))),
+        ]));
+        assert_eq!(model.entry_count(), 3);
+        let b = model.entries.iter().find(|entry| entry.name.as_ref() == "b.txt").unwrap();
+        assert_eq!(b.size, 20);
+        assert!(model.entries.iter().any(|entry| entry.name.as_ref() == "d.txt"));
+        assert!(model.entries.iter().all(|entry| entry.name.as_ref() != "a.txt"));
+        assert_eq!(model.selected_paths(10), vec![r"C:\tmp\b.txt"]);
+        // 未载入/加载中的模型必须拒绝 patch，由调用方退回全量 reload。
+        let mut loading = DirModel::new(false, SortSpec::default());
+        assert!(!loading.patch_children(vec![(r"C:\tmp\x".into(), None)]));
     }
 }

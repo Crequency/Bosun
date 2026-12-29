@@ -95,6 +95,9 @@ impl Job {
 impl FileOpQueue {
     pub(super) fn enqueue(&self, job: Job) -> Result<(), String> {
         let mut state = self.shared.lock();
+        if engine_watch_status(&mut state).1 {
+            return Err("Shell 文件操作引擎 60 秒内未开始响应；请等待或重启 Bosun 后再试".into());
+        }
         self.tx
             .send(())
             .map_err(|_| "文件操作队列已关闭".to_owned())?;

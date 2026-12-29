@@ -332,6 +332,11 @@ pub const COMMANDS: &[Command] = &[
         shortcut: "F5",
     },
     Command {
+        id: "file.lockers",
+        label: "查看占用者",
+        shortcut: "",
+    },
+    Command {
         id: "edit.undo",
         label: "撤销",
         shortcut: "Ctrl+Z",
@@ -515,6 +520,7 @@ pub fn render(root: &mut RootView, window_width: f32, cx: &mut Context<RootView>
                 "settings.open" => "settings",
                 "edit.undo" => "back",
                 "edit.redo" => "forward",
+                "file.lockers" => "search",
                 "nav.goto" => "search",
                 "workspace.create.open" | "workspace.create" => "add",
                 "workspace.rename.open" | "workspace.rename" => "rename",

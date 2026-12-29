@@ -703,7 +703,9 @@ fn queue_view(cx: &Context<RootView>) -> AnyElement {
         let id = progress.op_id;
         let speed = tasks::file_rate(progress.op_id, progress.bytes_done, controls.paused);
         let eta = progress.bytes_total.saturating_sub(progress.bytes_done).div_ceil(speed.max(1));
-        let detail = if controls.paused { "暂停中".into() } else if speed > 0 {
+        let detail = if progress.engine_stalled {
+            "Shell 文件操作引擎 60 秒内未开始响应（等待启动／可能被系统对话框阻塞）".into()
+        } else if controls.paused { "暂停中".into() } else if speed > 0 {
             format!("{} / {} · {}/s · 剩余约 {} 秒",format_size(progress.bytes_done),format_size(progress.bytes_total),format_size(speed),eta)
         } else { "正在处理".into() };
         column = column.child(row().child(line(detail,theme::text_secondary())).child(div().flex_1())

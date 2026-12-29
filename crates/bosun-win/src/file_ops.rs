@@ -277,6 +277,10 @@ pub struct Progress {
     pub failed: u32,
     /// queued | start | item | progress | finish
     pub phase: String,
+    /// IFileOperation 已武装看门狗但尚未收到第一次 Shell 回调的毫秒数（启动后为 0）。
+    pub engine_wait_ms: u64,
+    /// 已武装且 60 秒内没有任何首次启动/进度信号。仅此阶段报错；已启动后的慢不是它。
+    pub engine_stalled: bool,
 }
 
 /// 一条操作的最终结果。
@@ -317,6 +321,8 @@ pub struct QueueSnapshot {
     pub recent: Vec<OpResult>,
     /// 每次状态变化 +1：UI 轮询据此判断要不要重绘。
     pub version: u64,
+    /// 本进程见过的「启动前 60 秒无信号」次数（看门狗探针）。
+    pub engine_timeouts: u64,
 }
 
 impl QueueSnapshot {
@@ -326,6 +332,47 @@ impl QueueSnapshot {
 }
 
 // ---- 共享状态 ----
+
+/// UI 层注册的 watch 协调钩子：file_ops 在真正开始可能删除/移动/改名的作业前，
+/// 请求临时释放覆盖这些路径的目录监视句柄；lease 在作业结束（含失败/取消）后释放。
+/// 没有注册时就是 no-op，file_ops 不反向依赖 UI 的 notify 实现。
+pub type MutationWatchLease = Box<dyn std::any::Any + Send>;
+type MutationWatchHook = dyn Fn(&[PathBuf]) -> MutationWatchLease + Send + Sync;
+static MUTATION_WATCH_HOOK: Mutex<Option<(u64, Box<MutationWatchHook>)>> = Mutex::new(None);
+
+pub fn install_mutation_watch_hook<F>(owner: u64, hook: F)
+where
+    F: Fn(&[PathBuf]) -> MutationWatchLease + Send + Sync + 'static,
+{
+    let mut slot = MUTATION_WATCH_HOOK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *slot = Some((owner, Box::new(hook)));
+}
+
+/// DirectoryWatch 被 drop 时清掉自己注册的钩子；owner 不匹配（已被新窗口替换）则不动。
+pub fn clear_mutation_watch_hook(owner: u64) {
+    let mut slot = MUTATION_WATCH_HOOK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if slot.as_ref().is_some_and(|(current, _)| *current == owner) {
+        *slot = None;
+    }
+}
+
+/// 只对真的会移除/改名路径的 Job 申请 hold；Copy/CreateFolder 不动源，不需要盲停监听。
+fn job_mutation_paths(job: &Job) -> Vec<PathBuf> {
+    match job {
+        Job::Op { op, .. } if matches!(op.kind, OpKind::Delete | OpKind::Move | OpKind::Rename) => {
+            op.items.iter().map(PathBuf::from).collect()
+        }
+        Job::BatchRename { items, .. } => items.iter().map(|item| item.path.clone()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn acquire_mutation_watch(paths: &[PathBuf]) -> Option<MutationWatchLease> {
+    if paths.is_empty() { return None; }
+    let slot = MUTATION_WATCH_HOOK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let hook = &slot.as_ref()?.1;
+    Some(hook(paths))
+}
 
 #[derive(Default)]
 struct QueueState {
@@ -342,6 +389,35 @@ struct QueueState {
     cancelled: u64,
     recent: VecDeque<OpResult>,
     subscribers: Vec<Sender<OpResult>>,
+    /// 仅 IFileOperation 的实际执行入口才武装；第一次 sink/dialog 回调算已启动。
+    engine_watch: Option<EngineWatch>,
+    /// 本次进程内看到的「启动前 60 秒无信号」次数（看门狗探针；不是错误重试）。
+    engine_timeouts: u64,
+}
+
+/// 看门狗只负责“等不到启动信号”，不拥有线程、不自动重试、不杀 Shell。
+#[derive(Clone, Copy)]
+struct EngineWatch {
+    op_id: u64,
+    armed_at: Instant,
+    started: bool,
+    reported: bool,
+}
+
+/// 启动信号等待上限。只在 `Progress.engine_wait_ms` 的计算与纯逻辑测试里用。
+const ENGINE_START_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn engine_watch_status(state: &mut QueueState) -> (u64, bool) {
+    let Some(watch) = state.engine_watch.as_ref() else { return (0, false); };
+    if watch.started { return (0, false); }
+    let elapsed = watch.armed_at.elapsed();
+    let stalled = elapsed >= ENGINE_START_TIMEOUT;
+    let newly_reported = stalled && !watch.reported;
+    if newly_reported {
+        if let Some(watch) = state.engine_watch.as_mut() { watch.reported = true; }
+        state.engine_timeouts += 1;
+    }
+    (elapsed.as_millis() as u64, stalled)
 }
 
 struct Shared {
@@ -384,6 +460,35 @@ impl Shared {
             state.running = Some(progress);
         }
         self.bump();
+    }
+
+    /// 真正要调用 IFileOperation 时才武装；准备目录、等冲突答复都不算启动。
+    fn arm_engine_watch(&self, op_id: u64) {
+        {
+            let mut state = self.lock();
+            state.engine_watch = Some(EngineWatch {
+                op_id,
+                armed_at: Instant::now(),
+                started: false,
+                reported: false,
+            });
+        }
+        self.bump();
+    }
+
+    /// 第一个 Shell 回调到达：从“等启动”切换为“已启动的慢”，此后不再按 60 秒判死。
+    fn signal_engine_started(&self, op_id: u64) {
+        let changed = {
+            let mut state = self.lock();
+            match state.engine_watch.as_mut() {
+                Some(watch) if watch.op_id == op_id && !watch.started => {
+                    watch.started = true;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if changed { self.bump(); }
     }
 
     /// 回调推进进度：只改名字/序号/阶段，**不动** bytes_done（字节归采样线程）。
@@ -487,6 +592,7 @@ impl Shared {
             self.abort_requests.store(0, Ordering::SeqCst);
             state.paused = false;
             state.started = None;
+            state.engine_watch = None;
             if result.cancelled {
                 state.cancelled += 1;
                 state.failed += 1;
@@ -507,15 +613,22 @@ impl Shared {
     }
 
     fn snapshot(&self) -> QueueSnapshot {
-        let state = self.lock();
+        let mut state = self.lock();
+        let (wait_ms, stalled) = engine_watch_status(&mut state);
+        let mut running = state.running.clone();
+        if let Some(progress) = running.as_mut() {
+            progress.engine_wait_ms = wait_ms;
+            progress.engine_stalled = stalled;
+        }
         QueueSnapshot {
             pending: state.pending,
-            running: state.running.clone(),
+            running,
             done: state.done,
             failed: state.failed,
             cancelled: state.cancelled,
             recent: state.recent.iter().cloned().collect(),
             version: self.version.load(Ordering::SeqCst),
+            engine_timeouts: state.engine_timeouts,
         }
     }
 }
@@ -688,8 +801,14 @@ pub fn subscribe_results() -> Receiver<OpResult> {
 /// 高频轮询只复制进度，避开历史结果中可能很大的文件名列表。
 pub fn progress() -> (u64, Option<Progress>) {
     let shared = &queue().shared;
-    let state = shared.lock();
-    (shared.version.load(Ordering::SeqCst), state.running.clone())
+    let mut state = shared.lock();
+    let (wait_ms, stalled) = engine_watch_status(&mut state);
+    let running = state.running.clone().map(|mut progress| {
+        progress.engine_wait_ms = wait_ms;
+        progress.engine_stalled = stalled;
+        progress
+    });
+    (shared.version.load(Ordering::SeqCst), running)
 }
 
 /// 是否有操作在跑或排队（UI 轮询据此提升刷新频率）。
@@ -758,11 +877,16 @@ fn worker_loop(rx: Receiver<()>, shared: Arc<Shared>) {
                     let Some(job) = state.jobs.pop_front() else { continue };
                     job
                 };
+                let watch_paths = job_mutation_paths(&job);
+                let watch_lease = acquire_mutation_watch(&watch_paths);
                 let result = match job {
                     Job::BatchRename { op_id, items, record } => run_batch_rename(&shared, op_id, items, record),
                     Job::Op { op_id, op, record, copies, recovery } => run_op(&shared, op_id, op, record, copies, recovery),
                     Job::Restore { op_id, items } => run_restore(&shared, op_id, items),
                 };
+                // 先释放 watch lease（要求 watcher rearm 并强制重扫），再向 UI 发布结果。
+                // 返回值不参与操作结果；即使失败/取消也一定会到这里。
+                drop(watch_lease);
                 // 取消请求只对"当前/下一次"操作有效：操作一结束就清账，
                 // 否则一次取消会把后面排队的所有操作一起打掉。
                 shared.finish(result);
@@ -781,6 +905,7 @@ fn run_batch_rename(shared: &Shared, op_id: u64, items: Vec<bosun_core::undo::Ba
     shared.begin(Progress {
         op_id, kind: "rename".into(), current_name: "批量重命名".into(), current_index: 0,
         total_items: total, bytes_done: 0, bytes_total: 0, failed: 0, phase: "start".into(),
+        engine_wait_ms: 0, engine_stalled: false,
     });
     shared.dequeue();
     let result = crate::batch_rename::execute(&items, || shared.abort_requests.load(Ordering::SeqCst) > 0);
@@ -875,6 +1000,8 @@ fn run_op(shared: &Arc<Shared>, op_id: u64, op: Op, record: bool, copies: Vec<Un
         bytes_total: 0,
         failed: 0,
         phase: "start".to_string(),
+        engine_wait_ms: 0,
+        engine_stalled: false,
     });
     shared.dequeue();
 
@@ -1212,6 +1339,8 @@ fn run_restore(shared: &Arc<Shared>, op_id: u64, items: Vec<(String, String)>) -
         bytes_total: 0,
         failed: 0,
         phase: "start".to_string(),
+        engine_wait_ms: 0,
+        engine_stalled: false,
     });
     shared.dequeue();
 
@@ -1789,6 +1918,7 @@ impl ProgressSink {
     }
 
     fn publish(&self, phase: &str, name: &str, index: u32) {
+        self.shared.signal_engine_started(self.op_id);
         self.shared.set_progress(
             self.op_id,
             phase,
@@ -2141,6 +2271,7 @@ impl IOperationsProgressDialog_Impl for ProgressDialog_Impl {
         }
         if size_total > 0 || items_total > 0 {
             self.counters.bytes.store(size_current, Ordering::SeqCst);
+            self.shared.signal_engine_started(self.op_id);
             self.shared
                 .set_transfer(self.op_id, size_current, size_total, items_current, items_total);
         }
@@ -2445,5 +2576,52 @@ mod tests {
         assert_eq!(OpKind::parse("createFolder").unwrap(), OpKind::CreateFolder);
         assert_eq!(OpKind::parse("copy").unwrap(), OpKind::Copy);
         assert!(OpKind::parse("x").is_err());
+    }
+
+    #[test]
+    fn engine_watch_stalls_only_before_the_first_signal_and_counts_once() {
+        let mut state = QueueState::default();
+        state.engine_watch = Some(EngineWatch {
+            op_id: 7,
+            armed_at: Instant::now() - ENGINE_START_TIMEOUT - Duration::from_millis(1),
+            started: false,
+            reported: false,
+        });
+        let (wait_ms, stalled) = engine_watch_status(&mut state);
+        assert!(stalled && wait_ms >= 60_000);
+        assert_eq!(state.engine_timeouts, 1);
+        let _ = engine_watch_status(&mut state);
+        assert_eq!(state.engine_timeouts, 1, "同一次等待只记一次超时");
+        state.engine_watch.as_mut().unwrap().started = true;
+        assert_eq!(engine_watch_status(&mut state), (0, false));
+        assert_eq!(state.engine_timeouts, 1, "已启动后的慢永远不算启动超时");
+    }
+
+    #[test]
+    fn only_paths_removing_jobs_ask_for_a_watch_hold() {
+        let delete = Job::Op {
+            op_id: 1,
+            op: Op::delete(vec!["C:\\gone".into()], false),
+            record: true,
+            copies: Vec::new(),
+            recovery: None,
+        };
+        let rename = Job::Op {
+            op_id: 2,
+            op: Op::rename("C:\\old", "new"),
+            record: true,
+            copies: Vec::new(),
+            recovery: None,
+        };
+        let copy = Job::Op {
+            op_id: 3,
+            op: Op::copy(vec!["C:\\src".into()], "C:\\dst"),
+            record: true,
+            copies: Vec::new(),
+            recovery: None,
+        };
+        assert_eq!(job_mutation_paths(&delete), vec![PathBuf::from("C:\\gone")]);
+        assert_eq!(job_mutation_paths(&rename), vec![PathBuf::from("C:\\old")]);
+        assert!(job_mutation_paths(&copy).is_empty());
     }
 }

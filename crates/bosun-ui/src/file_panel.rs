@@ -520,6 +520,8 @@ pub struct PanelMetrics {
     pub loading: bool,
     pub error: Option<String>,
     pub filter: String,
+    pub watch_patches: u64,
+    pub watch_full_reloads: u64,
     /// 图标缓存统计（`state.iconCache`）。
     pub icon_cache: CacheStats,
     /// 缩略图是否启用（`state.thumbsEnabled`）。
@@ -578,6 +580,8 @@ impl Default for PanelMetrics {
             loading: false,
             error: None,
             filter: String::new(),
+            watch_patches: 0,
+            watch_full_reloads: 0,
             icon_cache: CacheStats::default(),
             thumbs_enabled: true,
             status_message: None,
@@ -1102,6 +1106,8 @@ pub struct FilePanel {
     unfiltered_scroll: Option<f32>,
     loader: Option<Loader>,
     watched_refresh_pending: bool,
+    watch_patch_count: u64,
+    watch_reload_count: u64,
     load_started: Instant,
     first_batch_seen: bool,
     first_batch_ms: u64,
@@ -1252,6 +1258,8 @@ impl FilePanel {
             unfiltered_scroll: None,
             loader: None,
             watched_refresh_pending: false,
+            watch_patch_count: 0,
+            watch_reload_count: 0,
             load_started: Instant::now(),
             first_batch_seen: false,
             first_batch_ms: 0,
@@ -1473,9 +1481,54 @@ impl FilePanel {
             self.watched_refresh_pending = true;
             return;
         }
+        self.watch_reload_count = self.watch_reload_count.saturating_add(1);
         let mut loader = spawn_loader(path);
         loader.replacement = Some(Vec::new());
         self.loader = Some(loader);
+    }
+
+    /// W3：把一次目录事件尽量收成对直接子项的 re-stat 补丁；任何前置条件
+    /// （正在载入/过滤中/Everything/事件超出本目录/批量溢出/stat 失败）都不猜，
+    /// 返回 false 让 RootView 走原来的整目录 reload。
+    pub(crate) fn apply_watch_changes(&mut self, changes: &crate::directory_watch::Changes) -> bool {
+        let Some(directory) = self.path.clone() else { return false; };
+        if changes.all()
+            || self.loader.is_some()
+            || self.model.loading()
+            || !self.model.loaded()
+            || self.everything.active()
+            || !self.filter_text.is_empty()
+            || !self.model.filter().is_empty()
+        {
+            return false;
+        }
+        let raw = changes.raw_paths();
+        if raw.is_empty() || raw.len() > 128 { return false; }
+        let dir_key = bosun_core::normalize_path(&directory.to_string_lossy()).to_lowercase();
+        let mut seen = HashSet::new();
+        let mut updates: Vec<(String, Option<Entry>)> = Vec::with_capacity(raw.len());
+        for path in raw {
+            let Some(parent) = path.parent() else { return false; };
+            let parent_key = bosun_core::normalize_path(&parent.to_string_lossy()).to_lowercase();
+            if parent_key != dir_key { return false; }
+            let Some(name) = path.file_name() else { return false; };
+            let child = directory.join(name);
+            let child_key = child.to_string_lossy().to_lowercase();
+            if !seen.insert(child_key) { continue; }
+            let fresh = match bosun_core::entry::stat_entry(&child) {
+                Ok(entry) => Some(entry),
+                Err(EntryError::NotFound) => None,
+                Err(_) => return false,
+            };
+            updates.push((child.to_string_lossy().into_owned(), fresh));
+        }
+        if updates.is_empty() { return true; }
+        if self.model.patch_children(updates) {
+            self.watch_patch_count = self.watch_patch_count.saturating_add(1);
+            true
+        } else {
+            false
+        }
     }
 
     /// 主线程收批次。返回是否应该重绘。
@@ -1631,6 +1684,8 @@ impl FilePanel {
             loading: self.loader.is_some(),
             error: self.error.clone(),
             filter: self.filter_text.clone(),
+            watch_patches: self.watch_patch_count,
+            watch_full_reloads: self.watch_reload_count,
             icon_cache: self.icons.stats(),
             thumbs_enabled: self.icons.thumbs_enabled(),
             status_message: self.status_message.clone(),

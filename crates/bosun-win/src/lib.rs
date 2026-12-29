@@ -34,6 +34,8 @@ pub mod mica;
 pub mod places;
 // M2c：从回收站还原（撤销"删除到回收站"的逆操作，走 Shell 回收站命名空间的还原动词）。
 pub mod recycle;
+// W2：Restart Manager 占用者诊断（只读；失败时明确 unavailable）。
+pub mod restart_manager;
 // M4：预览页 webCommand 的 open/reveal（ShellExecuteW / explorer /select）。
 pub mod shell_open;
 pub mod shell_icons;

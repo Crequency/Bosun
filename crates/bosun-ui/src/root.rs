@@ -141,6 +141,8 @@ pub struct RootView {
     /// 完成消息只消费一次，所有窗格共享同一批结果。
     io_results: std::sync::mpsc::Receiver<bosun_win::file_ops::OpResult>,
     pub(crate) pending_undo: Vec<bosun_win::undo_ops::UndoOutcome>,
+    /// 已提醒过的“引擎启动 60 秒无信号”的 opId；同一次操作只浮一次错误 toast。
+    engine_watch_warned_op: Option<u64>,
     shell_drag: Option<ShellDrag>,
     pane_drag: Option<pane_splitter::PaneDrag>,
     /// 布局/外壳/页签变化：下一帧节流落盘。
@@ -437,6 +439,7 @@ impl RootView {
             env_confirm_owner: None,
             env_confirm_acrylic: None,
             pending_undo: Vec::new(),
+            engine_watch_warned_op: None,
             shell_drag: None,
             pane_drag: None,
             dirty: false,
@@ -2037,7 +2040,9 @@ impl RootView {
         if !self.workspace_empty {
             for panel in self.panes.values_mut() {
                 if panel.directory_path().is_some_and(|path| changes.directory(path)) {
-                    panel.refresh_watched_directory();
+                    if !panel.apply_watch_changes(&changes) {
+                        panel.refresh_watched_directory();
+                    }
                     redraw = true;
                 }
             }
@@ -2130,6 +2135,14 @@ impl RootView {
             self.active_panel_mut().set_queue_status(text.clone());
             self.last_status.insert(self.active_pane.clone(), Some(text.clone()));
             toast = Some((text, kind));
+        }
+        if let Some(progress) = progress.as_ref() {
+            if progress.engine_stalled && self.engine_watch_warned_op != Some(progress.op_id) {
+                self.engine_watch_warned_op = Some(progress.op_id);
+                let text = "Shell 文件操作引擎 60 秒内未开始响应；可能被系统对话框或 Shell 扩展阻塞。请等待或重启 Bosun。".to_string();
+                self.output.push(text.clone());
+                toast = Some((text, ToastKind::Error));
+            }
         }
         if let Some((text, kind)) = toast {
             self.show_toast(text, kind, cx);
@@ -4791,6 +4804,37 @@ impl RootView {
             "file.refresh" => {
                 self.active_panel_mut().refresh_from_shell(cx);
                 Ok(json!({ "command": id }))
+            }
+            "file.lockers" => {
+                let selected = if self.active_panel().everything.active() {
+                    self.active_panel().everything.selected_paths()
+                } else {
+                    self.active_panel().model.selected_paths(2)
+                };
+                if selected.len() != 1 {
+                    return Err("查看占用者：请先只选中一个文件".to_string());
+                }
+                let path = selected[0].clone();
+                let response_path = path.clone();
+                let probe = path.clone();
+                cx.spawn(async move |root, cx| {
+                    let report = cx.background_spawn(async move {
+                        bosun_win::restart_manager::who_locks_with_timeout(
+                            &probe, bosun_win::restart_manager::QUERY_TIMEOUT)
+                    }).await;
+                    let text = report.describe();
+                    let summary = format!("占用者诊断 {path}：{text}（{} ms）", report.ms);
+                    let kind = if report.unavailable.is_none() {
+                        crate::status_bar::ToastKind::Success
+                    } else {
+                        crate::status_bar::ToastKind::Error
+                    };
+                    let _ = root.update(cx, |root, cx| {
+                        root.output.push(summary);
+                        root.show_toast(text, kind, cx);
+                    });
+                }).detach();
+                Ok(json!({ "command": id, "path": response_path, "pending": true }))
             }
             "edit.undo" => {
                 let modifiers = Modifiers {

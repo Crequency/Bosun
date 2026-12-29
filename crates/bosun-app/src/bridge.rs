@@ -3814,6 +3814,8 @@ fn progress_json(progress: &Progress) -> Value {
         "bytesTotal": progress.bytes_total,
         "failed": progress.failed,
         "phase": progress.phase,
+        "engineWaitMs": progress.engine_wait_ms,
+        "engineStalled": progress.engine_stalled,
     })
 }
 
@@ -3845,6 +3847,7 @@ fn file_op_state_json() -> Value {
         "done": snapshot.done,
         "failed": snapshot.failed,
         "cancelled": snapshot.cancelled,
+        "engineTimeouts": snapshot.engine_timeouts,
         "opId": progress.map(|progress| progress.op_id),
         "kind": progress.map(|progress| progress.kind.clone()),
         "currentName": progress.map(|progress| progress.current_name.clone()),
@@ -3854,6 +3857,8 @@ fn file_op_state_json() -> Value {
         "bytesTotal": progress.map(|progress| progress.bytes_total),
         "failedItems": progress.map(|progress| progress.failed),
         "phase": progress.map(|progress| progress.phase.clone()),
+        "engineWaitMs": progress.map(|progress| progress.engine_wait_ms),
+        "engineStalled": progress.map(|progress| progress.engine_stalled),
         "progress": progress.map(progress_json),
         "recent": snapshot.recent.iter().map(op_result_json).collect::<Vec<_>>(),
     })

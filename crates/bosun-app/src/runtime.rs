@@ -335,6 +335,8 @@ impl RuntimeState {
             "loading": panel.loading,
             "panelError": panel.error,
             "filter": panel.filter,
+            "watchPatches": panel.watch_patches,
+            "watchFullReloads": panel.watch_full_reloads,
             // --- M2a 图标/缩略图：命中率与在途数量是"10 万项不卡死"的判据 ---
             "iconCache": {
                 "hits": panel.icon_cache.hits,
@@ -363,6 +365,8 @@ impl RuntimeState {
                 "running": if io.running.is_some() { 1 } else { 0 },
                 "done": io.done,
                 "failed": io.failed,
+                "engineTimeouts": io.engine_timeouts,
+                "engineStalled": io.running.as_ref().is_some_and(|progress| progress.engine_stalled),
             },
             "ioProgress": match &io.running {
                 Some(progress) => json!({
@@ -375,6 +379,8 @@ impl RuntimeState {
                     "bytesTotal": progress.bytes_total,
                     "failed": progress.failed,
                     "phase": progress.phase,
+                    "engineWaitMs": progress.engine_wait_ms,
+                    "engineStalled": progress.engine_stalled,
                 }),
                 None => Value::Null,
             },

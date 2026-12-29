@@ -109,6 +109,8 @@ pub fn resume(key: &Path) -> Result<usize, String> {
         copies: Vec::new(),
         recovery: Some(files),
     })?;
+    // 用户从恢复条重新提交一次复制，也是新的历史分支。
+    bosun_core::undo::clear_redo();
     Ok(count)
 }
 

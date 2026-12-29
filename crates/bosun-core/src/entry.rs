@@ -356,6 +356,41 @@ pub fn enumerate_fs(
     }
 }
 
+/// 只对单个已知路径做 lstat（symlink 本身，不跟随），字段口径与 `enumerate_fs` 相同。
+/// 按名 watcher patch 用它替代重扫整个目录；路径不存在/无权限按 EntryError 返回。
+pub fn stat_entry(path: &Path) -> Result<Entry, EntryError> {
+    use std::os::windows::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).map_err(|error| {
+        EntryError::from_win32(error.raw_os_error().unwrap_or(0) as u32)
+    })?;
+    let name = path
+        .file_name()
+        .ok_or(EntryError::Win32(123))?
+        .to_string_lossy()
+        .into_owned();
+    let raw_attrs = meta.file_attributes();
+    let is_dir = raw_attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+    let extension: Box<str> = if is_dir {
+        Box::from("")
+    } else {
+        extension_of(&name).into_boxed_str()
+    };
+    Ok(Entry {
+        path: path.to_string_lossy().into_owned().into_boxed_str(),
+        name: name.into_boxed_str(),
+        kind: if is_dir { EntryKind::Directory } else { EntryKind::File },
+        size: if is_dir { 0 } else { meta.file_size() },
+        modified: meta.last_write_time(),
+        attrs: FileAttrs {
+            hidden: raw_attrs & FILE_ATTRIBUTE_HIDDEN.0 != 0,
+            system: raw_attrs & FILE_ATTRIBUTE_SYSTEM.0 != 0,
+            readonly: raw_attrs & FILE_ATTRIBUTE_READONLY.0 != 0,
+        },
+        is_reparse: raw_attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0,
+        extension,
+    })
+}
+
 /// 与旧线一致的字节数格式化：<1024 用 B，之后按 2/1/0 位小数。
 pub fn format_size(bytes: u64) -> String {
     if bytes < 1024 {
