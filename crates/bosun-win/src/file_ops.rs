@@ -912,6 +912,10 @@ fn run_batch_rename(shared: &Shared, op_id: u64, items: Vec<bosun_core::undo::Ba
         engine_wait_ms: 0, engine_stalled: false,
     });
     shared.dequeue();
+    let batch_summary = items.iter().take(4)
+        .map(|item| crate::batch_rename::display_path(&item.path))
+        .collect::<Vec<_>>().join("; ");
+    let shell_journal = safe_copy_journal::begin_shell(op_id, "batch-rename", &batch_summary, "", total);
     let result = crate::batch_rename::execute(&items, || shared.abort_requests.load(Ordering::SeqCst) > 0);
     let (error, created) = match result {
         Ok(reverse) => {
@@ -928,6 +932,7 @@ fn run_batch_rename(shared: &Shared, op_id: u64, items: Vec<bosun_core::undo::Ba
     };
     let ok = error.is_none();
     let cancelled = error.as_deref() == Some("已取消");
+    shell_journal.finish(if cancelled { "cancelled" } else if ok { "done" } else { "failed" });
     OpResult {
         op_id, kind: "rename".into(), ok, cancelled, completed: if ok { total } else { 0 },
         failed: if ok || cancelled { 0 } else { total }, elapsed_ms: started.elapsed().as_millis() as u64,
@@ -1726,6 +1731,17 @@ fn perform(
         }
     }
 
+    // 非 fast-path 的 Shell 操作也写同一 CRC 日志，但只记作业级开始/结束（不写 installed，不声称已校验）。
+    let mut shell_source = prepared.sources.iter().take(4).cloned().collect::<Vec<_>>().join("; ");
+    if prepared.sources.is_empty() {
+        shell_source = prepared.folders.iter().take(4)
+            .map(|(parent, name)| parent.join(name).to_string_lossy().into_owned())
+            .collect::<Vec<_>>().join("; ");
+    }
+    if prepared.sources.len() > 4 { shell_source.push_str(&format!(" …(+{} 项)", prepared.sources.len() - 4)); }
+    let shell_dest = prepared.dest.as_deref().map(|path| path.to_string_lossy().into_owned()).unwrap_or_default();
+    let shell_journal = safe_copy_journal::begin_shell(op_id, op.kind.as_str(), &shell_source, &shell_dest, prepared.total_items);
+
     // 到这里才进入真实 IFileOperation；先等信号。首个 sink/IOperationsProgressDialog
     // 回调之前 60 秒没有动静才算主引擎卡住，已经响应后的慢不算。
     shared.arm_engine_watch(op_id);
@@ -1818,6 +1834,8 @@ fn perform(
             counters.bytes.load(Ordering::SeqCst)
         };
         let copies = counters.copies.lock().map(|mut items| std::mem::take(&mut *items)).unwrap_or_default();
+        let journal_outcome = if aborted { "cancelled" } else if error.is_some() || failed > 0 { "failed" } else { "done" };
+        shell_journal.finish(journal_outcome);
         Ok(Performed {
             copies,
             completed,

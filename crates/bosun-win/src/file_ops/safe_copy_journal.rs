@@ -179,6 +179,40 @@ pub(super) fn record_abort(op_id: u64, reason: &str) -> bool {
         "at":now_secs()}), true)
 }
 
+/// 非 fast-path（Shell IFileOperation 等）的作业级日志守卫：begin 只说明开始，
+/// finish/放弃时写 done 或 abort；没有 installed（Shell 路径不声称已校验）。
+pub(super) struct ShellGuard {
+    op_id: u64,
+    active: bool,
+}
+
+impl ShellGuard {
+    pub(super) fn finish(mut self, outcome: &str) {
+        if outcome == "done" { record_done(self.op_id, "shell"); }
+        else { record_abort(self.op_id, outcome); }
+        self.active = false;
+    }
+}
+
+impl Drop for ShellGuard {
+    fn drop(&mut self) {
+        if self.active {
+            record_abort(self.op_id, "interrupted");
+        }
+    }
+}
+
+pub(super) fn begin_shell(op_id: u64, kind: &str, source_summary: &str, dest: &str, items: u32) -> ShellGuard {
+    let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let value = json!({
+        "v": 1, "seq": seq, "job": job_id(op_id), "op": op_id, "event": "begin",
+        "mode": format!("shell:{kind}"), "source": source_summary, "dest": dest,
+        "items": items, "source_fp": null, "dest_fp": null,
+    });
+    append(&value, false);
+    ShellGuard { op_id, active: true }
+}
+
 struct Pending {
     mode: String,
     source: String,
@@ -226,6 +260,10 @@ fn recovery_lines_at(current: &Path) -> Vec<String> {
         }
     }
     pending.iter().filter(|(_, item)| item.outcome != "done" && item.outcome != "abort").map(|(job, item)| {
+        if item.mode.starts_with("shell:") {
+            return format!("[文件操作恢复] {} · Shell 模式 {} · 源 {} · 目的 {} · Shell 操作未写完成记录即中断；此日志不证明目的已校验，也不会自动重放。请以原 interrupted-transfers 清单或界面结果为准并人工确认。",
+                job, item.mode, item.source, item.dest);
+        }
         let state = match item.outcome.as_str() {
             "installed" => "目的已校验但未记录完成；请核对该目的文件是否完整".to_string(),
             "partial" => "已校验目的文件，但上次删源失败；源可能仍保留，请手动核对".to_string(),
