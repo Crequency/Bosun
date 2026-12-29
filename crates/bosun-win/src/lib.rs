@@ -37,6 +37,7 @@ pub mod recycle;
 // M4：预览页 webCommand 的 open/reveal（ShellExecuteW / explorer /select）。
 pub mod shell_open;
 pub mod shell_icons;
+mod thumb_disk_cache;
 // M2c：撤销的执行侧（把 bosun-core::undo 的逆操作描述变成队列动作）。
 pub mod undo_ops;
 // P3：壁纸亮度采样（SPI_GETDESKWALLPAPER → 平均亮度 → surfaceAlpha）。

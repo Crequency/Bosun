@@ -342,6 +342,12 @@ impl RuntimeState {
                 "size": panel.icon_cache.size,
                 "bytes": panel.icon_cache.bytes,
                 "inflight": panel.icon_cache.inflight,
+                "diskHits": panel.icon_cache.disk_hits,
+                "diskMisses": panel.icon_cache.disk_misses,
+                "diskWrites": panel.icon_cache.disk_writes,
+                "diskWriteFailures": panel.icon_cache.disk_write_failures,
+                "diskBytes": panel.icon_cache.disk_bytes,
+                "diskFiles": panel.icon_cache.disk_files,
             },
             "thumbsEnabled": panel.thumbs_enabled,
             // --- M2b1 右键菜单：菜单项数与最近一次 InvokeCommand 耗时 ---

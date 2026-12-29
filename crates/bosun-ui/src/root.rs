@@ -255,6 +255,7 @@ impl RootView {
         updates_allowed: bool,
         cx: &mut Context<Self>,
     ) -> Self {
+        bosun_win::shell_icons::init_thumbnail_disk_cache(std::path::Path::new(data_dir.as_ref()));
         let stash = crate::stash::Stash::open(PathBuf::from(data_dir.as_ref()).join("stash.json"));
         let mut session = session.normalized();
         if let Some(dir) = session_file.as_deref().and_then(|file| file.parent()) {
@@ -4949,6 +4950,12 @@ impl RootView {
                 "misses": metrics.icon_cache.misses,
                 "size": metrics.icon_cache.size,
                 "inflight": metrics.icon_cache.inflight,
+                "diskHits": metrics.icon_cache.disk_hits,
+                "diskMisses": metrics.icon_cache.disk_misses,
+                "diskWrites": metrics.icon_cache.disk_writes,
+                "diskWriteFailures": metrics.icon_cache.disk_write_failures,
+                "diskBytes": metrics.icon_cache.disk_bytes,
+                "diskFiles": metrics.icon_cache.disk_files,
             },
         });
         if let Some(report) = report {

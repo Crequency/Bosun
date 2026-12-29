@@ -812,7 +812,25 @@ impl IconWorkers {
                             break;
                         };
                         let started = Instant::now();
-                        let bitmap = load(&job);
+                        let bitmap = if job.thumbnails {
+                            if let Some(hit) = crate::thumb_disk_cache::lookup(&job.key) {
+                                Some(hit)
+                            } else {
+                                let loaded = load(&job);
+                                if let Some(bitmap) = &loaded {
+                                    // 只缓存真正由 Shell 生成的缩略图；太快的小图/大图不写。
+                                    if bitmap.kind == IconKind::Thumbnail
+                                        && started.elapsed().as_millis() >= 2
+                                        && bitmap.width.max(bitmap.height) <= 512
+                                    {
+                                        crate::thumb_disk_cache::store(&job.key, bitmap);
+                                    }
+                                }
+                                loaded
+                            }
+                        } else {
+                            load(&job)
+                        };
                         let result = IconResult {
                             key: job.key,
                             bitmap,
@@ -855,6 +873,13 @@ pub struct CacheStats {
     pub size: usize,
     pub bytes: usize,
     pub inflight: usize,
+    /// 缩略图磁盘层的计数（H5）。只表示缓存层成功命中/写入，不代表图片内容正确性。
+    pub disk_hits: u64,
+    pub disk_misses: u64,
+    pub disk_writes: u64,
+    pub disk_write_failures: u64,
+    pub disk_bytes: u64,
+    pub disk_files: u64,
 }
 
 /// 极简 LRU：`HashMap` + 单调递增的访问序号，淘汰时线性找最小序号。
@@ -1052,12 +1077,19 @@ impl IconCache {
             Ok(inner) => (inner.entries.len(), inner.bytes, inner.inflight.len()),
             Err(_) => (0, 0, 0),
         };
+        let disk = crate::thumb_disk_cache::stats();
         CacheStats {
             hits: self.hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
             size,
             bytes,
             inflight,
+            disk_hits: disk.hits,
+            disk_misses: disk.misses,
+            disk_writes: disk.writes,
+            disk_write_failures: disk.write_failures,
+            disk_bytes: disk.bytes,
+            disk_files: disk.files,
         }
     }
 }
@@ -1206,4 +1238,9 @@ mod tests {
         cache.complete(&second, Some(bitmap()));
         assert!(cache.stats().size <= 1, "字节上限必须能淘汰旧条目");
     }
+}
+
+/// 由 app 在 dataDir 可用后调用一次：启用缩略图磁盘层（root = dataDir/thumb-cache-v1）。
+pub fn init_thumbnail_disk_cache(data_dir: &std::path::Path) -> bool {
+    crate::thumb_disk_cache::init(data_dir)
 }
