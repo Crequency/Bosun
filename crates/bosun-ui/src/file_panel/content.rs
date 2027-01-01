@@ -252,6 +252,9 @@ impl FilePanel {
             "configureReveal":self.controls.reveal.value,
             "ratio":self.browser.ratio,"navigationFocus":self.browser.focus,
             "columnWidthRatio":self.browser.stack.ratio,
+            "combinedTopZoom":self.active_tab_state().combined_top_zoom,
+            "combinedBottomZoom":self.active_tab_state().combined_bottom_zoom,
+            "upperCols":self.browser.upper_cols,
             "columnWidths":self.browser.stack.painted.iter().map(|l|l.width.round()).collect::<Vec<_>>(),
             "expandedLayer":self.browser.stack.expanded,
             "laneOffsets":self.lane_offsets(),
@@ -360,7 +363,7 @@ impl FilePanel {
         self.sync_groups();
     }
     pub(super) fn sync_groups(&mut self) {
-        let spec = if matches!(self.view_mode, "details" | "combined" | "columns") {
+        let spec = if !self.is_grid() {
             self.details.group.clone()
         } else {
             Grouping::default()
@@ -395,7 +398,7 @@ impl FilePanel {
             }
             cx.notify();
         }
-        let enabled = matches!(self.view_mode, "details" | "combined")
+        let enabled = !self.is_grid()
             && !self.everything.active()
             && self
                 .details
@@ -537,8 +540,8 @@ impl FilePanel {
 
     pub(crate) fn content_command(&mut self, cmd: &str, cx: &mut Context<RootView>) -> bool {
         if let Some(key) = cmd.strip_prefix("view.group.") {
-            if !matches!(self.view_mode, "details" | "combined" | "columns") {
-                let _ = self.set_view_mode("details", cx);
+            if self.is_grid() {
+                self.set_zoom_level(-1, cx);
             }
             if !GROUPS.iter().any(|g| g.0 == key) && key != "none" {
                 return false;
@@ -565,8 +568,8 @@ impl FilePanel {
             match cmd {
                 "view.configure" => {
                     self.controls.editing = None;
-                    if !matches!(self.view_mode, "details" | "combined" | "columns") {
-                        let _ = self.set_view_mode("details", cx);
+                    if self.is_grid() {
+                        self.set_zoom_level(-1, cx);
                     }
                     self.controls.open = !self.controls.open;
                     self.controls.groups_page = false;

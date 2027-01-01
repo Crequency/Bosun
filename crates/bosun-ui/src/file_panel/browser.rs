@@ -6,6 +6,8 @@ use std::collections::HashMap;
 
 #[derive(Default, Clone)]
 struct Targets {
+    band: Option<(f32, f32, f32, f32)>,
+    grid: Option<(f32, f32, f32, usize)>,
     lane: Rc<Cell<Option<Bounds<Pixels>>>>,
     rows: Rc<RefCell<Vec<(Bounds<Pixels>, usize)>>>,
     items: Rc<Vec<Item>>,
@@ -98,7 +100,18 @@ impl Lane {
     }
 }
 
+pub(super) struct UpperBand {
+    bounds: Bounds<Pixels>,
+    start: Point<Pixels>,
+    start_y: f32,
+    pointer: Point<Pixels>,
+    cell_width: f32,
+    base: HashSet<u32>,
+    rect: Option<(f32, f32, f32, f32)>,
+}
+
 pub(super) struct Browser {
+    pub(super) upper_band: Option<UpperBand>,
     targets: Vec<(String, Targets)>,
     pub focus: Option<usize>,
     pub(super) press: Option<(Point<Pixels>, String)>,
@@ -115,6 +128,10 @@ pub(super) struct Browser {
     current: Rc<Vec<Item>>,
     generation: Option<u64>,
     current_scroll: UniformListScrollHandle,
+    pub upper_cols: usize,
+    upper_height: f32,
+    upper_anchor: Option<usize>,
+    revealed_row: Option<usize>,
     current_x: gpui::ScrollHandle,
     preview_x: gpui::ScrollHandle,
 }
@@ -122,6 +139,7 @@ impl Default for Browser {
     fn default() -> Self {
         Self {
             targets: Vec::new(),
+            upper_band: None,
             focus: None,
             press: None,
             pending_drag: None,
@@ -137,6 +155,10 @@ impl Default for Browser {
             current: Default::default(),
             generation: None,
             current_scroll: Default::default(),
+            upper_cols: 1,
+            upper_height: theme::ROW_HEIGHT,
+            upper_anchor: None,
+            revealed_row: None,
             current_x: Default::default(),
             preview_x: Default::default(),
         }
@@ -144,6 +166,133 @@ impl Default for Browser {
 }
 
 impl FilePanel {
+    fn upper_scroll(&self) -> f32 {
+        -f32::from(
+            self.browser
+                .current_scroll
+                .0
+                .borrow()
+                .base_handle
+                .offset()
+                .y,
+        )
+    }
+
+    fn start_upper_band(&mut self, event: &MouseDownEvent, bounds: Bounds<Pixels>, width: f32) {
+        let start = event.position;
+        let scroll = self.upper_scroll();
+        let x = f32::from(start.x - bounds.origin.x);
+        let start_y = f32::from(start.y - bounds.origin.y) + scroll;
+        let col = (x / width) as usize;
+        let row = (start_y / self.browser.upper_height) as usize;
+        let cols = self.browser.upper_cols;
+        // 已选项保留原生文件拖放，未选项与空白处都可以作为框选起点。
+        if col < cols && self.model.is_selected_row(row * cols + col) {
+            return;
+        }
+        self.browser.press = None;
+        self.browser.upper_band = Some(UpperBand {
+            bounds,
+            start,
+            start_y,
+            pointer: start,
+            cell_width: width,
+            base: if event.modifiers.control {
+                self.model.selection_snapshot()
+            } else {
+                HashSet::new()
+            },
+            rect: None,
+        });
+    }
+
+    fn update_upper_band(&mut self, pointer: Point<Pixels>) -> bool {
+        let scroll = self.upper_scroll();
+        let b = &mut self.browser;
+        let Some(band) = &mut b.upper_band else {
+            return false;
+        };
+        if band.rect.is_none()
+            && !band_threshold_reached(
+                f32::from(pointer.x - band.start.x),
+                f32::from(pointer.y - band.start.y),
+            )
+        {
+            return false;
+        }
+        band.pointer = pointer;
+        let origin = band.bounds.origin;
+        let x0 = f32::from(band.start.x - origin.x);
+        let y0 = band.start_y - scroll;
+        let x = f32::from(pointer.x - origin.x).clamp(0., f32::from(band.bounds.size.width));
+        let y = f32::from(pointer.y - origin.y).clamp(0., f32::from(band.bounds.size.height));
+        let rect = (
+            x.min(x0),
+            y.min(y0),
+            (x - x0).abs().max(1.),
+            (y - y0).abs().max(1.),
+        );
+        band.rect = Some(rect);
+        let cells = Self::grid_band_cells(
+            rect,
+            self.model.row_count(),
+            scroll,
+            b.upper_cols,
+            b.upper_height,
+            band.cell_width,
+        );
+        let indices: Vec<_> = cells
+            .iter()
+            .filter_map(|&i| self.model.entry_index_at(i as usize))
+            .collect();
+        self.model.select_band_indices(&indices, &band.base);
+        // 反向拖动时也不能让选中项联动把上方网格拉回起点。
+        b.revealed_row = self.model.current_row();
+        self.dirty = true;
+        true
+    }
+
+    pub(super) fn upper_band_tick(&mut self) -> bool {
+        let Some(band) = &self.browser.upper_band else {
+            return false;
+        };
+        let pointer = band.pointer;
+        let height = f32::from(band.bounds.size.height);
+        let y = f32::from(pointer.y - band.bounds.origin.y);
+        let overflow = y - y.clamp(0., height);
+        if overflow == 0. || band.rect.is_none() {
+            return false;
+        }
+        let b = &self.browser;
+        let max = (self.model.row_count().div_ceil(b.upper_cols) as f32 * b.upper_height - height)
+            .max(0.);
+        let scroll = self.upper_scroll();
+        let next = (scroll + auto_scroll_step(overflow)).clamp(0., max);
+        if next == scroll {
+            return false;
+        }
+        b.current_scroll
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(point(px(0.), px(-next)));
+        self.update_upper_band(pointer)
+    }
+
+    pub(super) fn zoom_upper(&mut self, level: i32, cx: &mut Context<RootView>) -> i32 {
+        let level = theme::clamp_zoom(level);
+        if self.active_tab_state().combined_top_zoom != level {
+            let b = &mut self.browser;
+            let offset = -f32::from(b.current_scroll.0.borrow().base_handle.offset().y);
+            let first = (offset / b.upper_height).floor() as usize * b.upper_cols;
+            b.upper_anchor.get_or_insert(b.focus.unwrap_or(first));
+            self.active_tab_state_mut().combined_top_zoom = level;
+            self.dirty = true;
+            cx.notify();
+        }
+        level
+    }
+
     pub(super) fn remember_browser_departure(&mut self, location: &Location) {
         self.browser.departure = None;
         let (Some(previous), Location::Fs(next)) = (&self.path, location) else {
@@ -162,7 +311,8 @@ impl FilePanel {
                 .base_handle
                 .offset()
                 .y;
-            let start = (-f32::from(offset) / f32::from(theme::row_height())).max(0.) as usize;
+            let start = (-f32::from(offset) / self.browser.upper_height).max(0.) as usize
+                * self.browser.upper_cols;
             self.browser
                 .current
                 .iter()
@@ -240,7 +390,25 @@ impl FilePanel {
         }
         None
     }
-    pub(super) fn browser_key(&mut self, key: &str, cx: &mut Context<RootView>) -> bool {
+    fn select_upper(&mut self, row: usize, shift: bool, ctrl: bool, cx: &mut Context<RootView>) {
+        self.browser.focus = Some(row);
+        if shift {
+            self.select_range(row, ctrl, cx);
+        } else if ctrl {
+            self.toggle_row(row, cx);
+        } else {
+            self.select_only(row, cx);
+        }
+        self.scroll_anim = None;
+        self.scroll_to_model_row(row);
+    }
+
+    pub(super) fn browser_key(
+        &mut self,
+        key: &str,
+        shift: bool,
+        cx: &mut Context<RootView>,
+    ) -> bool {
         if self.view_mode != "combined" || self.everything.active() {
             return false;
         }
@@ -249,16 +417,24 @@ impl FilePanel {
             {
                 None
             } else {
-                Some(0)
+                self.model.current_row().or(Some(0))
             };
         } else if let Some(i) = self.browser.focus {
             let len = self.browser.current.len();
+            let cols = self.browser.upper_cols;
             match key {
                 "escape" => self.browser.focus = None,
-                "up" => self.browser.focus = Some(i.saturating_sub(1)),
-                "down" => self.browser.focus = Some((i + 1).min(len.saturating_sub(1))),
-                "home" => self.browser.focus = Some(0),
-                "end" => self.browser.focus = Some(len.saturating_sub(1)),
+                "up" | "down" | "home" | "end" | "left" | "right"
+                    if self.active_tab_state().combined_top_zoom != -1 =>
+                {
+                    if let Some(row) = grid_navigation_target(key, Some(i), len, cols, 1) {
+                        self.select_upper(row, shift, false, cx);
+                    }
+                }
+                "up" => self.select_upper(i.saturating_sub(1), shift, false, cx),
+                "down" => self.select_upper((i + 1).min(len.saturating_sub(1)), shift, false, cx),
+                "home" => self.select_upper(0, shift, false, cx),
+                "end" => self.select_upper(len.saturating_sub(1), shift, false, cx),
                 "enter" | "right" => {
                     if let Some(item) = self.browser.current.get(i) {
                         if item.spec.is_dir || key == "enter" {
@@ -267,7 +443,7 @@ impl FilePanel {
                     }
                 }
                 "left" | "backspace" => return self.go_up(cx),
-                _ => return true,
+                _ => return false,
             }
         } else {
             return false;
@@ -275,7 +451,7 @@ impl FilePanel {
         if let Some(i) = self.browser.focus {
             self.browser
                 .current_scroll
-                .scroll_to_item(i, ScrollStrategy::Nearest);
+                .scroll_to_item(i / self.browser.upper_cols, ScrollStrategy::Nearest);
         }
         cx.notify();
         true
@@ -334,6 +510,7 @@ impl FilePanel {
             self.browser.lanes.clear();
             self.browser.targets.clear();
             self.browser.focus = None;
+            self.browser.upper_band = None;
             self.browser.current = Default::default();
             self.browser.generation = None;
             return;
@@ -442,194 +619,238 @@ fn lane_list(
     cx: &mut Context<RootView>,
 ) -> AnyElement {
     let items = targets.items.clone();
-    let key = SharedString::from(format!("lane-{pid}-{}", path.display()));
+    let grid = targets.grid;
+    let current = !targets.ancestor;
+    let band_pid = pid.clone();
+    let overlay = targets.band.map(band_box);
+    let (cell_width, icon_size, row_height, cols) = grid.unwrap_or((0., 16., theme::ROW_HEIGHT, 1));
+    let tiles = grid.is_some() && row_height != theme::TWO_COLUMN_ROW_HEIGHT;
+    let key = SharedString::from(format!("lane-{pid}-{}-{row_height}", path.display()));
     let details_width = columns.as_ref().map(|c| c.name + c.total);
     let header = columns.as_ref().map(lane_header);
     let list = uniform_list(
         key.clone(),
-        items.len(),
+        items.len().div_ceil(cols),
         cx.processor(move |root, range: std::ops::Range<usize>, window, cx| {
             targets.rows.borrow_mut().clear();
             range
-                .map(|i| {
-                    let item = &items[i];
-                    let selected = highlight
-                        .as_ref()
-                        .is_some_and(|h| h.eq_ignore_ascii_case(&item.spec.path));
-                    let id = pid.clone();
-                    let target = item.spec.path.clone();
-                    let parent = path.clone();
-                    let dir = item.spec.is_dir;
-                    let drive = item.drive.and_then(|i| drives.get(i));
-                    let path_is_drive = drive.is_some();
-                    let ready = drive.is_none_or(|d| d.state == DriveState::Ready);
-                    let icon = if let Some(d) = drive {
-                        root.left
-                            .drive_icon(d, (16. * window.scale_factor()).round() as u32)
-                            .map(|image| icons::icon_element(image, 16.))
-                            .unwrap_or_else(|| {
-                                icon_font::icon("hard-drive", 16., theme::icon_color())
-                                    .into_any_element()
+                .map(|row| {
+                    let mut line = div().flex().w_full().h(px(row_height));
+                    for i in row * cols..((row + 1) * cols).min(items.len()) {
+                        let item = &items[i];
+                        let selected = if current {
+                            root.panel_for(&pid).model.is_selected_row(i)
+                        } else {
+                            highlight
+                                .as_ref()
+                                .is_some_and(|h| h.eq_ignore_ascii_case(&item.spec.path))
+                        };
+                        let id = pid.clone();
+                        let target = item.spec.path.clone();
+                        let parent = path.clone();
+                        let dir = item.spec.is_dir;
+                        let drive = item.drive.and_then(|i| drives.get(i));
+                        let path_is_drive = drive.is_some();
+                        let ready = drive.is_none_or(|d| d.state == DriveState::Ready);
+                        let icon = if let Some(d) = drive {
+                            root.left
+                                .drive_icon(d, (16. * window.scale_factor()).round() as u32)
+                                .map(|image| icons::icon_element(image, 16.))
+                                .unwrap_or_else(|| {
+                                    icon_font::icon("hard-drive", 16., theme::icon_color())
+                                        .into_any_element()
+                                })
+                        } else if grid.is_some() {
+                            root.thumb_icon_at(&pid, &item.spec, &item.name, dir, icon_size, cx)
+                        } else {
+                            root.small_icon(&pid, &item.spec, &item.name, dir, cx)
+                        };
+                        let details = columns.as_ref().zip(item.entry.as_ref());
+                        let sizes = &root.panel_for(&pid).sizes;
+                        let cells = details
+                            .into_iter()
+                            .flat_map(|(columns, entry)| {
+                                columns.cells.iter().map(move |&(column, width)| {
+                                    detail_cell(column.value(entry, sizes), width, column.right())
+                                })
                             })
-                    } else {
-                        root.small_icon(&pid, &item.spec, &item.name, dir, cx)
-                    };
-                    let details = columns.as_ref().zip(item.entry.as_ref());
-                    let sizes = &root.panel_for(&pid).sizes;
-                    let cells = details
-                        .into_iter()
-                        .flat_map(|(columns, entry)| {
-                            columns.cells.iter().map(move |&(column, width)| {
-                                detail_cell(column.value(entry, sizes), width, column.right())
-                            })
-                        })
-                        .collect::<Vec<_>>();
-                    let name_width = columns
-                        .as_ref()
-                        .map(|columns| (columns.name - 24.).max(40.));
-                    let tip = drive.map(|d| d.title()).unwrap_or_else(|| target.clone());
-                    let press_id = id.clone();
-                    let press_path = target.clone();
-                    let rows = targets.rows.clone();
-                    div()
-                        .id(("browser-item", i))
-                        .h(theme::row_height())
-                        .px(px(4.))
-                        .py(px(1.))
-                        .relative()
-                        .when(dir && ready, |s| {
-                            s.child(
-                                canvas(
-                                    move |bounds, _, _| rows.borrow_mut().push((bounds, i)),
-                                    |_, _, _, _| {},
-                                )
-                                .absolute()
-                                .inset_0(),
-                            )
-                        })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |root, event: &MouseDownEvent, _, _| {
-                                if !ready || path_is_drive {
-                                    return;
-                                }
-                                root.panel_mut_for(&press_id).browser.press =
-                                    Some((event.position, press_path.clone()));
-                            }),
-                        )
-                        .child(
-                            div()
-                                .id(("browser-target", i))
-                                .flex()
-                                .items_center()
-                                .gap(px(if columns.is_some() { 0. } else { 6. }))
-                                .size_full()
-                                .px(px(6.))
-                                .rounded(px(4.))
-                                .cursor_pointer()
-                                .text_size(px(12.))
-                                .text_color(if !ready || item.hidden {
-                                    theme::text_hidden()
-                                } else {
-                                    theme::text_primary()
-                                })
-                                .when(selected, |s| {
-                                    s.bg(theme::row_selected_background())
-                                        .border_l_2()
-                                        .border_color(theme::accent())
-                                })
-                                .hover(|s| s.bg(theme::row_hover_background()))
-                                .tooltip(toolbar_tip(tip))
-                                .child(icon)
-                                .when_some(drive, |s, d| {
-                                    let ratio = d.used_ratio().unwrap_or(0.);
-                                    s.relative()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .text_size(px(12.))
-                                                .child(item.name.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.))
-                                                .text_color(theme::text_secondary())
-                                                .child(if ready && d.total > 0 {
-                                                    format!(
-                                                        "{} 可用",
-                                                        bosun_core::entry::format_size(d.free)
-                                                    )
-                                                } else {
-                                                    "—".into()
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .bottom(px(1.))
-                                                .left(px(30.))
-                                                .right(px(6.))
-                                                .h(px(2.))
-                                                .bg(theme::divider())
-                                                .child(div().h_full().w(relative(ratio)).bg(
-                                                    if ratio > 0.9 {
-                                                        theme::danger()
-                                                    } else {
-                                                        theme::accent()
-                                                    },
-                                                )),
-                                        )
-                                })
-                                .when(drive.is_none(), |s| {
-                                    s.child(
-                                        div()
-                                            .when_some(name_width, |s, width| {
-                                                s.w(px(width)).flex_shrink_0()
-                                            })
-                                            .when(name_width.is_none(), |s| s.flex_1())
-                                            .min_w(px(0.))
-                                            .whitespace_nowrap()
-                                            .overflow_hidden()
-                                            .text_ellipsis()
-                                            .child(item.name.clone()),
+                            .collect::<Vec<_>>();
+                        let name_width = columns
+                            .as_ref()
+                            .map(|columns| (columns.name - 24.).max(40.));
+                        let tip = drive.map(|d| d.title()).unwrap_or_else(|| target.clone());
+                        let press_id = id.clone();
+                        let press_path = target.clone();
+                        let rows = targets.rows.clone();
+                        let cell = div()
+                            .id(("browser-item", i))
+                            .h(px(row_height))
+                            .when(grid.is_some(), |s| s.w(px(cell_width)).flex_shrink_0())
+                            .when(grid.is_none(), |s| s.flex_1().min_w(px(0.)))
+                            .px(px(4.))
+                            .py(px(1.))
+                            .relative()
+                            .when(dir && ready, |s| {
+                                s.child(
+                                    canvas(
+                                        move |bounds, _, _| rows.borrow_mut().push((bounds, i)),
+                                        |_, _, _, _| {},
                                     )
-                                })
-                                .when(dir && ready, |s| {
-                                    let s = if drive.is_none() && columns.is_none() {
-                                        s.child(icon_font::icon(
-                                            "chevron-right",
-                                            11.,
-                                            theme::text_secondary(),
-                                        ))
-                                    } else {
-                                        s
-                                    };
-                                    s.drag_over::<ExternalPaths>(|s, _, _, _| {
-                                        s.bg(theme::view_mode_active_background())
-                                    })
-                                })
-                                .children(cells)
-                                .on_click(cx.listener(move |root, e: &ClickEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    if !ready || (dir && e.click_count() > 1) {
+                                    .absolute()
+                                    .inset_0(),
+                                )
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |root, event: &MouseDownEvent, _, _| {
+                                    if !ready || path_is_drive {
                                         return;
                                     }
-                                    let p = root.panel_mut_for(&id);
-                                    if dir {
-                                        p.open_item(target.clone(), true, cx);
-                                    } else if e.click_count() >= 2 {
-                                        p.open_item(target.clone(), false, cx);
+                                    root.panel_mut_for(&press_id).browser.press =
+                                        Some((event.position, press_path.clone()));
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .id(("browser-target", i))
+                                    .flex()
+                                    .when(tiles, |s| s.flex_col().justify_center())
+                                    .items_center()
+                                    .gap(px(if columns.is_some() { 0. } else { 6. }))
+                                    .size_full()
+                                    .px(px(6.))
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .text_size(px(12.))
+                                    .text_color(if !ready || item.hidden {
+                                        theme::text_hidden()
                                     } else {
-                                        p.open_item(
-                                            parent.to_string_lossy().into_owned(),
-                                            true,
-                                            cx,
-                                        );
-                                        p.select_path_after_load(target.clone());
-                                    }
-                                })),
-                        )
-                        .into_any_element()
+                                        theme::text_primary()
+                                    })
+                                    .when(selected, |s| {
+                                        s.bg(theme::row_selected_background())
+                                            .border_l_2()
+                                            .border_color(theme::accent())
+                                    })
+                                    .hover(|s| s.bg(theme::row_hover_background()))
+                                    .tooltip(toolbar_tip(tip))
+                                    .child(icon)
+                                    .when_some(drive, |s, d| {
+                                        let ratio = d.used_ratio().unwrap_or(0.);
+                                        s.relative()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .text_size(px(12.))
+                                                    .child(item.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(theme::text_secondary())
+                                                    .child(if ready && d.total > 0 {
+                                                        format!(
+                                                            "{} 可用",
+                                                            bosun_core::entry::format_size(d.free)
+                                                        )
+                                                    } else {
+                                                        "—".into()
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .bottom(px(1.))
+                                                    .left(px(30.))
+                                                    .right(px(6.))
+                                                    .h(px(2.))
+                                                    .bg(theme::divider())
+                                                    .child(div().h_full().w(relative(ratio)).bg(
+                                                        if ratio > 0.9 {
+                                                            theme::danger()
+                                                        } else {
+                                                            theme::accent()
+                                                        },
+                                                    )),
+                                            )
+                                    })
+                                    .when(drive.is_none(), |s| {
+                                        s.child(
+                                            div()
+                                                .when_some(name_width, |s, width| {
+                                                    s.w(px(width)).flex_shrink_0()
+                                                })
+                                                .when(tiles, |s| {
+                                                    s.w_full().text_center().h(px(18.))
+                                                })
+                                                .when(!tiles && name_width.is_none(), |s| {
+                                                    s.flex_1()
+                                                })
+                                                .min_w(px(0.))
+                                                .whitespace_nowrap()
+                                                .overflow_hidden()
+                                                .text_ellipsis()
+                                                .child(item.name.clone()),
+                                        )
+                                    })
+                                    .when(dir && ready, |s| {
+                                        let s = if drive.is_none()
+                                            && columns.is_none()
+                                            && grid.is_none()
+                                        {
+                                            s.child(icon_font::icon(
+                                                "chevron-right",
+                                                11.,
+                                                theme::text_secondary(),
+                                            ))
+                                        } else {
+                                            s
+                                        };
+                                        s.drag_over::<ExternalPaths>(|s, _, _, _| {
+                                            s.bg(theme::view_mode_active_background())
+                                        })
+                                    })
+                                    .children(cells)
+                                    .on_click(cx.listener(move |root, e: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        if !ready || (!current && dir && e.click_count() > 1) {
+                                            return;
+                                        }
+                                        root.activate_pane(&id, cx);
+                                        let p = root.panel_mut_for(&id);
+                                        if current {
+                                            if !p.model.entry_at(i).is_some_and(|entry| {
+                                                entry.path.as_ref() == target.as_str()
+                                            }) {
+                                                return;
+                                            }
+                                            let mods = e.modifiers();
+                                            if e.click_count() == 1 {
+                                                p.select_upper(i, mods.shift, mods.control, cx);
+                                            } else if e.click_count() == 2
+                                                && !mods.shift
+                                                && !mods.control
+                                            {
+                                                p.open_item(target.clone(), dir, cx);
+                                            }
+                                        } else if dir {
+                                            p.open_item(target.clone(), true, cx);
+                                        } else if e.click_count() >= 2 {
+                                            p.open_item(target.clone(), false, cx);
+                                        } else {
+                                            p.open_item(
+                                                parent.to_string_lossy().into_owned(),
+                                                true,
+                                                cx,
+                                            );
+                                            p.select_path_after_load(target.clone());
+                                        }
+                                    })),
+                            )
+                            .into_any_element();
+                        line = line.child(cell);
+                    }
+                    line.into_any_element()
                 })
                 .collect::<Vec<_>>()
         }),
@@ -674,6 +895,67 @@ fn lane_list(
                         .child(list),
                 ),
         )
+        .when_some(grid, |s, (width, _, _, _)| {
+            let bounds = Rc::new(Cell::new(None));
+            let measured = bounds.clone();
+            let down = band_pid.clone();
+            let moving = band_pid.clone();
+            let on_move = cx.listener(move |root, e: &MouseMoveEvent, _, cx| {
+                let p = root.panel_mut_for(&moving);
+                if e.pressed_button != Some(MouseButton::Left) {
+                    if p.browser.upper_band.take().is_some() {
+                        cx.notify();
+                    }
+                } else if p.update_upper_band(e.position) {
+                    root.ensure_band_autoscroll(&moving, cx);
+                    cx.notify();
+                }
+            });
+            let on_up = cx.listener(move |root, e: &MouseUpEvent, _, cx| {
+                let p = root.panel_mut_for(&band_pid);
+                let moved = p.update_upper_band(e.position);
+                p.browser.upper_band = None;
+                if moved {
+                    if let Some(row) = p.model.current_row() {
+                        p.scroll_anim = None;
+                        p.scroll_to_model_row(row);
+                    }
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            });
+            s.overflow_hidden()
+                .children(overlay)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |root, e, _, _| {
+                        if let Some(bounds) = bounds.get() {
+                            root.panel_mut_for(&down).start_upper_band(e, bounds, width);
+                        }
+                    }),
+                )
+                .child(
+                    canvas(
+                        move |b, _, _| measured.set(Some(b)),
+                        move |_, _, window, _| {
+                            window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+                                if phase == gpui::DispatchPhase::Capture {
+                                    on_move(e, window, cx);
+                                }
+                            });
+                            window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
+                                if phase == gpui::DispatchPhase::Capture
+                                    && e.button == MouseButton::Left
+                                {
+                                    on_up(e, window, cx);
+                                }
+                            });
+                        },
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+        })
         .into_any_element()
 }
 
@@ -915,6 +1197,7 @@ pub(super) fn render(
         return div().into_any_element();
     };
     let combined = p.view_mode == "combined";
+    let top_zoom = p.active_tab_state().combined_top_zoom;
     let hidden = p.model.show_hidden();
     let browser = &mut p.browser;
     browser.targets.clear();
@@ -943,6 +1226,8 @@ pub(super) fn render(
     };
     let layers = &browser.stack.painted;
     if browser.current_path.as_ref() != Some(&current) {
+        browser.upper_anchor = None;
+        browser.revealed_row = None;
         browser.current_x = Default::default();
         browser.current = Default::default();
         browser.generation = None;
@@ -1011,13 +1296,20 @@ pub(super) fn render(
         let pc = path.as_os_str().is_empty();
         let expanded = browser.stack.expanded.as_deref() == Some(path);
         let folded = !active && !expanded && layer.width <= accordion::LIP + 4.;
-        let full = !pc && (expanded || (active && !preview));
+        let grid = (active && combined && !preview && top_zoom != -1)
+            .then(|| grid_geometry(top_zoom, layer.width));
+        if active && (grid.is_none() || browser.generation != Some(p.model.revision())) {
+            browser.upper_band = None;
+        }
+        let full = !pc && (expanded || (active && !preview && grid.is_none()));
         let columns = full.then(|| p.details.clone().layout(layer.width, false));
         let id = pid.to_string();
         let own = path.to_owned();
         let key = SharedString::from(format!("browser-{pid}-{}", path.display()));
         let text = path.to_string_lossy().into_owned();
         let mut targets = Targets {
+            band: browser.upper_band.as_ref().and_then(|b| b.rect),
+            grid,
             ancestor: !active,
             folded,
             header_height: theme::header_height() * if full { 2. } else { 1. },
@@ -1025,6 +1317,7 @@ pub(super) fn render(
         };
         let bounds = targets.lane.clone();
         let hover_id = id.clone();
+        let zoom_id = id.clone();
         let blank_id = id.clone();
         let blank_path = own.clone();
         let mut clip = div()
@@ -1035,6 +1328,24 @@ pub(super) fn render(
             .w(px(layer.width))
             .overflow_hidden()
             .h_full()
+            .when(active && combined && !preview, |s| {
+                s.child(content::capture_wheel(cx.listener(
+                    move |root, event: &ScrollEvent, _, cx| {
+                        if !event.modifiers.control {
+                            return;
+                        }
+                        let step = match event.delta {
+                            ScrollDelta::Pixels(delta) => zoom_direction(0., f32::from(delta.y)),
+                            ScrollDelta::Lines(delta) => {
+                                zoom_direction(lines_to_angle(delta.y), 0.)
+                            }
+                        };
+                        let panel = root.panel_mut_for(&zoom_id);
+                        panel.zoom_upper(panel.active_tab_state().combined_top_zoom + step, cx);
+                        cx.stop_propagation();
+                    },
+                )))
+            })
             .when(active && preview, |s| {
                 s.on_mouse_move(cx.listener(move |root, e: &MouseMoveEvent, _, cx| {
                     if e.pressed_button.is_none() {
@@ -1107,6 +1418,9 @@ pub(super) fn render(
                     }),
             );
         if active {
+            let (_, _, height, cols) = grid.unwrap_or((0., 16., theme::ROW_HEIGHT, 1));
+            browser.upper_cols = cols;
+            browser.upper_height = height;
             if browser.generation != Some(p.model.revision()) && !p.model.loading() {
                 let items = (0..p.model.row_count())
                     .filter_map(|index| p.model.entry_at(index))
@@ -1115,16 +1429,28 @@ pub(super) fn render(
                 browser.current = Rc::new(items);
                 browser.generation = Some(p.model.revision());
             }
-            let selected = browser
-                .focus
-                .and_then(|i| browser.current.get(i))
-                .map(|e| e.spec.path.clone())
-                .or_else(|| {
-                    p.model
-                        .current_row()
-                        .and_then(|r| p.model.entry_at(r))
-                        .map(|e| e.path.to_string())
-                });
+            if let Some(index) = browser.upper_anchor.take() {
+                let row = index.min(browser.current.len().saturating_sub(1)) / cols;
+                browser
+                    .current_scroll
+                    .0
+                    .borrow()
+                    .base_handle
+                    .set_offset(point(px(0.), px(-(row as f32) * height)));
+            }
+            // 仅在当前项变化时联动滚动，保留两区独立浏览的位置。
+            let row = p.model.current_row();
+            if browser.revealed_row != row {
+                browser.revealed_row = row;
+                if let Some(i) = row {
+                    browser
+                        .current_scroll
+                        .scroll_to_item(i / cols, ScrollStrategy::Nearest);
+                }
+                if browser.focus.is_some() {
+                    browser.focus = row;
+                }
+            }
             if browser.focus.is_some() {
                 lane = lane.border_1().border_color(theme::accent());
             }
@@ -1142,7 +1468,7 @@ pub(super) fn render(
                     pid.into(),
                     path.to_owned(),
                     browser.drives.clone(),
-                    selected,
+                    None,
                     &browser.current_scroll,
                     targets.clone(),
                     columns.clone(),

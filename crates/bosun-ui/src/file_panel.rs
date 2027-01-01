@@ -369,6 +369,21 @@ pub fn zoom_anchor_offset(row: usize, cols: usize, cell_height: f32, viewport: f
     let centered = grid_row as f32 * cell_height - (viewport - cell_height) * 0.5;
     centered.max(0.0)
 }
+
+fn zoom_direction(angle: f32, pixel_delta: f32) -> i32 {
+    if angle > 0. || pixel_delta < 0. { 1 }
+    else if angle < 0. || pixel_delta > 0. { -1 }
+    else { 0 }
+}
+
+fn grid_geometry(level: i32, width: f32) -> (f32, f32, f32, usize) {
+    let usable = (width - 16.).max(1.);
+    if level == -2 {
+        return ((usable / 2.).floor().max(1.), theme::TWO_COLUMN_ICON_SIZE, theme::TWO_COLUMN_ROW_HEIGHT, 2);
+    }
+    let (cell, icon, height) = theme::zoom_geometry(level);
+    (cell, icon, height, (usable / cell).floor().max(1.) as usize)
+}
 /// 空白单击的延迟是否已到执行时刻。
 pub fn blank_clear_due(armed_at: Instant, now: Instant) -> bool {
     now.saturating_duration_since(armed_at) >= Duration::from_millis(BLANK_CLEAR_DELAY_MS)
@@ -772,6 +787,12 @@ fn detail_band_rows(top: f32, height: f32, scroll: f32, count: usize) -> Option<
         return None;
     }
     Some(band_rows(top, height, scroll, theme::ROW_HEIGHT, count))
+}
+
+fn band_box((x, y, width, height): (f32, f32, f32, f32)) -> gpui::Div {
+    div().absolute().left(px(x)).top(px(y))
+        .w(px(width.max(1.))).h(px(height.max(1.)))
+        .bg(theme::band_fill()).border_1().border_color(theme::accent())
 }
 
 impl BandDrag {
@@ -1219,7 +1240,6 @@ impl FilePanel {
         let active_tab = init.active_tab.min(tabs.len().saturating_sub(1));
         // 保留旧会话根据档位区分图标与详情的规则；分栏单独记录模式。
         let mut zoom_level = theme::clamp_zoom(init.zoom_level);
-        if matches!(init.view_mode.as_str(),"columns"|"combined"){ zoom_level=-1; }
         if init.view_mode == "icons" && zoom_level == -1 {
             zoom_level = theme::ZOOM_DEFAULT;
         }
@@ -1369,6 +1389,7 @@ impl FilePanel {
         self.remember_browser_departure(location);
         self.browser.focus=None;
         self.browser.press=None;
+        self.browser.upper_band = None;
         self.browser.pending_drag=None;
         self.sizes = Default::default();
         self.controls = Default::default();
@@ -1428,9 +1449,15 @@ impl FilePanel {
 
     fn folder_view(&self) -> crate::folder_views::FolderView {
         let sort = self.model.sort_spec();
+        // 分栏档位属于工作区标签页，不能改写普通视图对同一路径的缩放偏好。
+        let zoom = if self.is_browser() {
+            self.path.as_deref().and_then(|path| self.folder_views.borrow().get(path)?.zoom)
+        } else {
+            self.remember_folder_zoom.then_some(self.zoom_level)
+        };
         crate::folder_views::FolderView {
             details: self.details.clone(),
-            zoom: self.remember_folder_zoom.then_some(self.zoom_level),
+            zoom,
             sort_key: sort.key.as_str().to_owned(),
             descending: sort.descending,
             scroll: self.unfiltered_scroll.unwrap_or_else(|| self.restorable_scroll()).round(),
@@ -1648,7 +1675,7 @@ impl FilePanel {
             }
             if std::mem::take(&mut self.reveal_parent_entry) {
                 if let Some(row) = self.model.current_row() {
-                    let height = if self.view_mode == "icons" { self.icon_cell_height } else { theme::ROW_HEIGHT };
+                    let height = if self.is_grid() { self.icon_cell_height } else { theme::ROW_HEIGHT };
                     let y = self.list_item_for_row(row) as f32 * height;
                     let view = self.list_height().max(height);
                     let offset = self.restore_scroll.unwrap_or_default();
@@ -1699,7 +1726,7 @@ impl FilePanel {
 
     pub fn metrics(&self) -> PanelMetrics {
         let offset = self.scroll_offset();
-        let row_height = if self.view_mode == "icons" {
+        let row_height = if self.is_grid() {
             self.icon_cell_height
         } else {
             theme::ROW_HEIGHT
@@ -1788,7 +1815,7 @@ impl FilePanel {
 
     /// 把模型行号换算成 uniform_list 的条目下标（图标视图一行是多个格子）。
     fn list_item_for_row(&self, row: usize) -> usize {
-        if self.view_mode == "icons" {
+        if self.is_grid() {
             row / self.icon_cols.max(1)
         } else {
             self.model.display_row(row)
@@ -1803,7 +1830,7 @@ impl FilePanel {
     /// 把模型行精确滚到视口顶部（探针定位用）。直接算像素偏移，保证命令返回时
     /// state 读到的就是最终值。
     fn scroll_to_model_row_top(&mut self, row: usize) {
-        let offset = if self.view_mode == "icons" {
+        let offset = if self.is_grid() {
             ((row / self.icon_cols.max(1)) as f32) * self.icon_cell_height
         } else {
             self.model.display_row(row) as f32 * theme::ROW_HEIGHT
@@ -1998,6 +2025,9 @@ impl FilePanel {
             view_mode: current.view_mode,
             file_zoom_level: current.file_zoom_level,
             combined_ratio:current.combined_ratio,
+            column_zoom:current.column_zoom,
+            combined_top_zoom:current.combined_top_zoom,
+            combined_bottom_zoom:current.combined_bottom_zoom,
             column_width_ratio:current.column_width_ratio,
             last_icon_zoom:current.last_icon_zoom,
             sort_key: current.sort_key,
@@ -2249,12 +2279,14 @@ impl FilePanel {
 
     // ---- 视图 / 排序 / 过滤 ----
 
-    /// 分栏模式使用列表行高，导航时不随子目录的图标缩放设置切换。
+    /// 显式选择视图会切换外层布局；分栏内的缩放只改变当前层。
     pub fn set_view_mode(&mut self, mode: &str, cx: &mut Context<RootView>) -> Result<(), String> {
         if self.zoom_level>=0 {self.tabs[self.active_tab].last_icon_zoom=self.zoom_level;}
         match mode {
             "columns" | "combined" => {
-                self.apply_zoom(-1);
+                let tab = self.active_tab_state();
+                let level = if mode == "combined" { tab.combined_bottom_zoom } else { tab.column_zoom };
+                self.change_zoom(level, true, cx);
                 self.view_mode = if mode=="columns" { "columns" } else { "combined" };
                 self.sync_groups();
                 self.dirty = true;
@@ -2262,12 +2294,12 @@ impl FilePanel {
                 Ok(())
             }
             "details" => {
-                self.set_zoom_level(-1, cx);
+                self.change_zoom(-1, false, cx);
                 Ok(())
             }
             "icons" => {
                 if self.zoom_level < 0 {
-                    self.set_zoom_level(self.active_tab_state().last_icon_zoom, cx);
+                    self.change_zoom(self.active_tab_state().last_icon_zoom, false, cx);
                 } else if self.view_mode != "icons" {
                     // 档位已经是网格、视图名却落后（只可能是会话写坏了）：对齐回来。
                     self.view_mode = "icons";
@@ -2677,8 +2709,8 @@ impl FilePanel {
     ) {
         if ctrl {
             // 缩放只认方向：向上（或触控板向下滑动）放大、向下缩小。
-            let direction = if angle > 0.0 || pixel_delta < 0.0 { 1 } else { -1 };
-            self.zoom_step(direction, cx);
+            let direction = zoom_direction(angle, pixel_delta);
+            self.set_zoom_level(self.zoom_level + direction, cx);
             return;
         }
         self.wheel(angle, pixel_delta);
@@ -2814,16 +2846,34 @@ impl FilePanel {
         )
     }
 
-    /// 换档：**唯一**入口。档位是视图名与尺寸的真值，换档后当前行要在下一帧几何
-    /// 算完再重新居中（Qt 的 Qt.callLater + positionViewAtIndex(anchor, Center)）。
+    fn is_grid(&self) -> bool {
+        self.zoom_level != -1
+    }
+
     pub fn set_zoom_level(&mut self, level: i32, cx: &mut Context<RootView>) -> bool {
+        let changed = self.change_zoom(level, self.is_browser(), cx);
+        let level = self.zoom_level;
+        match self.view_mode {
+            "columns" => self.active_tab_state_mut().column_zoom = level,
+            "combined" => self.active_tab_state_mut().combined_bottom_zoom = level,
+            _ => {}
+        }
+        changed
+    }
+
+    fn change_zoom(&mut self, level: i32, keep_browser: bool, cx: &mut Context<RootView>) -> bool {
         let level = theme::clamp_zoom(level);
-        if level == self.zoom_level && !self.is_browser() {
+        if level == self.zoom_level && (keep_browser || !self.is_browser()) {
             return false;
         }
         let anchor = self.anchor_row();
         let anchor_id = self.model.entry_index_at(anchor);
+        self.scroll_anim = None;
+        let mode = self.view_mode;
         self.apply_zoom(level);
+        if keep_browser && matches!(mode, "columns" | "combined") {
+            self.view_mode = mode;
+        }
         self.sync_groups();
         let anchor=anchor_id.and_then(|id|self.model.row_for_entry(id)).map(|r|self.model.display_row(r)).unwrap_or(anchor);
         self.pending_zoom_anchor = Some(anchor);
@@ -2846,7 +2896,9 @@ impl FilePanel {
 
     /// Ctrl+滚轮：每格 ±1 档。返回换档后的档位（到边界时不变）。
     pub fn zoom_step(&mut self, delta: i32, cx: &mut Context<RootView>) -> i32 {
-        if self.is_browser() { return self.zoom_level; }
+        if self.view_mode == "combined" && self.browser.focus.is_some() {
+            return self.zoom_upper(self.active_tab_state().combined_top_zoom + delta.signum(), cx);
+        }
         let step = delta.signum();
         if step != 0 {
             self.set_zoom_level(self.zoom_level + step, cx);
@@ -2856,6 +2908,9 @@ impl FilePanel {
 
     /// Ctrl+0：复位到档 3（任务书指定；Qt 的 resetZoom 是 5）。
     pub fn zoom_reset(&mut self, cx: &mut Context<RootView>) -> i32 {
+        if self.view_mode == "combined" && self.browser.focus.is_some() {
+            return self.zoom_upper(theme::ZOOM_RESET, cx);
+        }
         self.set_zoom_level(theme::ZOOM_RESET, cx);
         self.zoom_level
     }
@@ -2866,7 +2921,7 @@ impl FilePanel {
         if let Some(row) = self.model.current_row() {
             return row;
         }
-        if self.view_mode == "icons" {
+        if self.is_grid() {
             let cell = self.icon_cell_height.max(1.0);
             let cols = self.icon_cols.max(1);
             (self.scroll_offset() / cell).floor().max(0.0) as usize * cols
@@ -2909,7 +2964,7 @@ impl FilePanel {
         }) {
             return None;
         }
-        if self.view_mode == "icons" {
+        if self.is_grid() {
             if local.y < 0.0 || local.x < 0.0 {
                 return None;
             }
@@ -2938,7 +2993,7 @@ impl FilePanel {
     }
 
     fn band_row_range(&self, rect: (f32, f32, f32, f32)) -> (usize, usize) {
-        let row_height = if self.view_mode == "icons" {
+        let row_height = if self.is_grid() {
             self.icon_cell_height.max(1.0)
         } else {
             theme::ROW_HEIGHT
@@ -2958,28 +3013,29 @@ impl FilePanel {
         if count == 0 {
             return Vec::new();
         }
-        if self.view_mode != "icons" {
+        if !self.is_grid() {
             return Vec::new();
         }
         let scroll = self.scroll_offset();
         let cols = self.icon_cols.max(1);
         let row_height = self.icon_cell_height.max(1.0);
         let cell_width = self.icon_cell_width.max(1.0);
+        Self::grid_band_cells(rect, count, scroll, cols, row_height, cell_width)
+    }
+
+    fn grid_band_cells(rect: (f32, f32, f32, f32), count: usize, scroll: f32,
+                       cols: usize, row_height: f32, cell_width: f32) -> Vec<u32> {
         // 矩形整段落在内容之外（最后一行下方/内容上方）时一个格子都不选。
         // 没有这道守卫，尾行夹紧会把"框在空白处"变成"选中最后一行"。
         let content_top = rect.1 + scroll;
-        let content_height = self.icon_rows() as f32 * row_height;
+        let rows = count.div_ceil(cols);
+        let content_height = rows as f32 * row_height;
         if rect.3 <= 0.0 || content_top >= content_height || content_top + rect.3 <= 0.0 {
             return Vec::new();
         }
-        let width = self
-            .list_bounds
-            .get()
-            .map(|bounds| f32::from(bounds.size.width))
-            .unwrap_or(0.0);
         // 纯垂直拖动（width == 0）在网格里按"整行宽"处理：这正是 Qt 版踩过的坑。
         let (x0, x1) = if rect.2 <= 0.0 {
-            (0.0, width.max(cell_width))
+            (0.0, cols as f32 * cell_width)
         } else {
             (rect.0, rect.0 + rect.2)
         };
@@ -2989,7 +3045,7 @@ impl FilePanel {
             rect.3,
             scroll,
             row_height,
-            self.icon_rows(),
+            rows,
         );
         let columns = band_columns(x0, x1, cell_width, cols);
         let mut cells = Vec::new();
@@ -3010,7 +3066,7 @@ impl FilePanel {
         prev: Option<(usize, usize)>,
         base: &HashSet<u32>,
     ) -> Option<(usize, usize)> {
-        if self.view_mode == "icons" {
+        if self.is_grid() {
             let model_indices: Vec<_> = self.band_cells(rect).into_iter()
                 .filter_map(|index| self.model.entry_index_at(index as usize))
                 .collect();
@@ -3229,6 +3285,9 @@ impl FilePanel {
     /// 单帧 ≤19.2 DIP，**直接累加 offset**。用动画逐帧重启会被每帧的新目标抹平，
     /// 看起来一跳一跳；直接累加才是匀速的。
     pub(crate) fn band_autoscroll_tick(&mut self) -> bool {
+        if self.browser.upper_band.is_some() {
+            return self.upper_band_tick();
+        }
         let Some(band) = self.band.as_ref() else {
             return false;
         };
@@ -3278,12 +3337,12 @@ impl FilePanel {
     /// 内容总高按当前视图的行高算：自动滚动的上限必须自己夹，
     /// 不能指望 scroll handle 在下一帧替你夹——那会让最后一帧多滚出去一截。
     fn max_scroll_offset(&self) -> f32 {
-        let row_height = if self.view_mode == "icons" {
+        let row_height = if self.is_grid() {
             self.icon_cell_height.max(1.0)
         } else {
             theme::ROW_HEIGHT
         };
-        let rows = if self.view_mode == "icons" {
+        let rows = if self.is_grid() {
             self.icon_rows()
         } else {
             self.model.display_count()
@@ -3569,7 +3628,7 @@ impl FilePanel {
         let extra=self.drop_hover.as_ref().and_then(|h|h.row).map(|r|self.model.display_row(r)-r).unwrap_or(0);
         DropOverlayGeometry {
             width, height, scroll: self.scroll_offset()-extra as f32*theme::ROW_HEIGHT,
-            grid: (self.view_mode == "icons").then_some((
+            grid: self.is_grid().then_some((
                 self.icon_cols.max(1), self.icon_cell_width, self.icon_cell_height,
             )),
         }
@@ -3932,7 +3991,7 @@ impl FilePanel {
             moved: false,
             rect: (local.x, local.y, 0.0, 0.0),
         });
-        let row_height = if self.view_mode == "icons" {
+        let row_height = if self.is_grid() {
             self.icon_cell_height.max(1.0)
         } else {
             theme::ROW_HEIGHT
@@ -4083,11 +4142,10 @@ impl FilePanel {
             return self.key_down(event, cx);
         }
         if self.edit_width(&stroke.key,cx){cx.stop_propagation();return true}
-        if !self.search_open && !stroke.modifiers.alt && !stroke.modifiers.control && self.browser_key(&stroke.key,cx){
+        if !self.search_open && !stroke.modifiers.alt && !stroke.modifiers.control && self.browser_key(&stroke.key,stroke.modifiers.shift,cx){
             cx.stop_propagation();
             return true
         }
-        if self.browser.focus.is_some() && self.view_mode=="combined" && !self.search_open {return true}
         if stroke.modifiers.control && matches!(stroke.key.as_str(),"add"|"numpadadd"|"+") && !self.search_open {
             self.fit(None,window);
             cx.stop_propagation();
@@ -4130,7 +4188,7 @@ impl FilePanel {
                     return true;
                 }
             }
-            let grid_selection_space = !self.search_open && self.view_mode == "icons"
+            let grid_selection_space = !self.search_open && self.is_grid()
                 && stroke.key == "space" && stroke.modifiers.shift;
             let typed = stroke.key_char.as_deref().filter(|text| {
                 !grid_selection_space && !stroke.modifiers.control && !stroke.modifiers.alt && !stroke.modifiers.platform
@@ -4242,14 +4300,14 @@ impl FilePanel {
             let mode=match key.as_str() {"1"=>Some("details"),"2"=>Some("icons"),"3"=>Some("columns"),"4"=>Some("combined"),_=>None};
             if let Some(mode)=mode { return self.set_view_mode(mode,cx).is_ok(); }
         }
-        if self.is_browser() && !modifiers.alt && !modifiers.control && !modifiers.shift {
+        if self.is_browser() && !self.is_grid() && !modifiers.alt && !modifiers.control && !modifiers.shift {
             if key=="left" { return self.go_up(cx) }
             if key=="right" && self.model.current_row().and_then(|r|self.model.entry_at(r)).is_some_and(Entry::is_dir) {
                 return self.enter_current(cx)
             }
         }
         let count = self.model.row_count();
-        let grid = self.view_mode == "icons";
+        let grid = self.is_grid();
         if grid && !modifiers.alt && !modifiers.platform {
             if let Some(target) = grid_navigation_target(
                 &key, self.model.current_row(), count, self.icon_cols, self.visible_grid_rows(),
@@ -5187,6 +5245,11 @@ impl RootView {
         cx: &mut Context<RootView>,
     ) -> AnyElement {
         let size = self.panel_for(pid).icon_size.max(8.0);
+        self.thumb_icon_at(pid, spec, name, is_dir, size, cx)
+    }
+
+    fn thumb_icon_at(&mut self, pid: &str, spec: &IconSpec, name: &str, is_dir: bool,
+                     size: f32, cx: &mut Context<RootView>) -> AnyElement {
         if is_dir {
             let panel = self.panel_mut_for(pid);
             let pixels = (size * panel.icon_scale).round() as u32;
@@ -5404,6 +5467,18 @@ pub fn render_pane(
     }
 
     let scale = window.scale_factor();
+    let view_mode = root.panel_for(pid).view_mode;
+    let recursive = root.panel_for(pid).everything.active();
+    let compact = view_mode == "columns" && !recursive;
+    let combined = view_mode == "combined" && !recursive;
+    let pace = if cx.reduce_motion() { crate::motion::Pace::Off } else { root.motion_pace() };
+    // 先布局目录链，网格行数、命中检测和缩放锚点都依赖本帧实际露出的宽度。
+    let previous_width = root.panel_for(pid).browser.stack.active_width();
+    let browser = (compact || combined).then(|| {
+        let drives = root.left.drives.clone();
+        browser::render(root.panel_mut_for(pid), pid, rect, &drives, pace, window, cx)
+    });
+    let current_width = root.panel_for(pid).browser.stack.active_width();
     let filter_focused;
     {
         let panel = root.panel_mut_for(pid);
@@ -5416,29 +5491,36 @@ pub fn render_pane(
         panel.icon_scale = scale;
         // 网格几何完全由档位决定（Qt：cellWidth 就是档位列宽，不被窗格宽度摊开）。
         // 双栏档按两列算，列宽 = 可用宽度对半——这正是 Qt twoColGrid 的做法。
-        let usable = (rect.width - 16.0).max(1.0);
-        // 双栏档是**另一种栅格**：Qt 的 twoColGrid 是 cellHeight = 34 的横排行，
-        // 不是"大图标格缩小"，所以列宽取半宽、行高固定 34、图标 18。
-        let (cell_width, icon_size, cell_height) = if panel.zoom_level == -2 {
-            (
-                (usable / 2.0).floor().max(1.0),
-                theme::TWO_COLUMN_ICON_SIZE,
-                theme::TWO_COLUMN_ROW_HEIGHT,
-            )
-        } else {
-            let (width, icon, height) = theme::zoom_geometry(panel.zoom_level);
-            (width, icon, height)
-        };
+        let (cell_width, icon_size, cell_height, cols) =
+            grid_geometry(panel.zoom_level, if compact { current_width } else { rect.width });
+        let old_cols = panel.icon_cols.max(1);
         panel.icon_cell_width = cell_width;
         panel.icon_size = icon_size;
         panel.icon_cell_height = cell_height;
-        panel.icon_cols = (usable / cell_width).floor().max(1.0) as usize;
+        panel.icon_cols = cols;
         // 换档后的锚定行要等几何算完才落位：像素偏移在两种行高之间没有可比性。
         if let Some(anchor) = panel.pending_zoom_anchor.take() {
             let viewport = panel.list_height();
-            let offset =
-                zoom_anchor_offset(anchor, panel.icon_cols, panel.icon_cell_height, viewport);
+            let offset = if panel.is_grid() {
+                zoom_anchor_offset(anchor, panel.icon_cols, panel.icon_cell_height, viewport)
+            } else {
+                zoom_anchor_offset(anchor, 1, theme::ROW_HEIGHT, viewport)
+            };
             panel.set_scroll_offset(offset);
+        } else if compact && panel.is_grid() && old_cols != panel.icon_cols
+            && previous_width > 0. && current_width > 0. && !panel.model.loading()
+            && panel.browser.stack.expanded.is_none() && panel.browser.stack.outgoing.is_none()
+        {
+            // 拖动分隔线跨过换行阈值时，固定可见选中项（否则固定首行）的位置。
+            let scroll = panel.scroll_offset();
+            let top = (scroll / cell_height).floor() as usize * old_cols;
+            let anchor = panel.model.current_row().filter(|index| {
+                let y = (index / old_cols) as f32 * cell_height - scroll;
+                y + cell_height > 0. && y < panel.list_height()
+            }).unwrap_or(top);
+            let delta = (anchor / panel.icon_cols) as f32 - (anchor / old_cols) as f32;
+            panel.scroll_anim = None;
+            panel.set_scroll_offset(scroll + delta * cell_height);
         }
         filter_focused = panel.search_open && panel.list_focus.is_focused(window);
         panel.filter_focused = filter_focused;
@@ -5449,7 +5531,6 @@ pub fn render_pane(
     let list_focus = root.panel_for(pid).list_focus.clone();
     let bounds_handle = root.panel_for(pid).list_bounds.clone();
 
-    let view_mode = root.panel_for(pid).view_mode;
     let error = root.panel_for(pid).error.clone();
     let sort_spec = root.panel_for(pid).model.sort_spec();
     let row_count = root.panel_for(pid).model.display_count();
@@ -5464,7 +5545,6 @@ pub fn render_pane(
     let can_search = panel.path.is_some() && panel.confirm_delete.is_none() && panel.rename_box.is_none();
     let search_visible = panel.search_open || !panel.filter_text.is_empty();
     let editor = can_search.then(|| panel.search_editor(pid, cx));
-    let pace = if cx.reduce_motion() { crate::motion::Pace::Off } else { root.motion_pace() };
     let panel = root.panel_mut_for(pid);
     panel.filter_reveal.update(search_visible, pace, Instant::now(), window);
     if search_visible {
@@ -5506,14 +5586,6 @@ pub fn render_pane(
         None
     };
 
-    let recursive = root.panel_for(pid).everything.active();
-    let compact=view_mode=="columns" && !recursive;
-    let combined=view_mode=="combined" && !recursive;
-    let browser=(compact||combined).then(||{
-        let drives=root.left.drives.clone();
-        browser::render(root.panel_mut_for(pid),pid,rect,&drives,pace,window,cx)
-    });
-    let current_width=root.panel_for(pid).browser.stack.active_width();
     let current_left = root.panel_for(pid).browser.stack.painted.last().map_or(0., |layer| layer.left);
     let preview_only = compact && root.panel_for(pid).browser.stack.expanded.is_some();
     if preview_only { bounds_handle.set(None); }
@@ -5523,7 +5595,8 @@ pub fn render_pane(
         let browser = &root.panel_for(pid).browser;
         browser.outgoing()
     }).flatten();
-    let detail=matches!(view_mode,"details"|"columns"|"combined") && !recursive;
+    let grid = root.panel_for(pid).is_grid();
+    let detail = !grid && !recursive;
     let controls = &mut root.panel_mut_for(pid).controls;
     let show_config = detail && !preview_only && controls.open && controls.editing.is_none();
     controls.reveal.update(show_config, pace, Instant::now(), window);
@@ -5591,7 +5664,7 @@ pub fn render_pane(
             .child(icon_font::icon(glyph, 36.0, theme::text_tertiary()))
             .child(message)
             .into_any_element()
-    } else if view_mode == "icons" {
+    } else if grid {
         let cols = root.panel_for(pid).icon_cols;
         let rows = root.panel_for(pid).icon_rows();
         uniform_list(
@@ -5659,18 +5732,7 @@ pub fn render_pane(
     // 自动滚动每推一帧都会先 refresh_band_geometry 再重绘，所以矩形仍然跟着内容走。
     let band_overlay = root.panel_for(pid).band.as_ref().filter(|band| {
         band.moved && !root.cross_band_active()
-    }).map(|band| {
-        let (x, y, width, height) = band.rect;
-        div()
-            .absolute()
-            .left(px(x))
-            .top(px(y))
-            .w(px(width.max(1.0)))
-            .h(px(height.max(1.0)))
-            .bg(theme::band_fill())
-            .border_1()
-            .border_color(theme::accent())
-    });
+    }).map(|band| band_box(band.rect));
 
     let drop_overlay = root.panel_for(pid).drop_overlay.clone();
     let panel = root.panel_for(pid);

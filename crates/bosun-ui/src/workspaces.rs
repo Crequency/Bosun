@@ -262,3 +262,40 @@ pub(crate) fn restored_session(saved: &Session) -> Session {
     }
     session
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combined_zoom_is_local_to_each_workspace_and_tab() {
+        let (mut book, _) = Workspaces::load(None, &Session::default());
+        book.entries.push(book.current().clone());
+        for (i, entry) in book.entries.iter_mut().enumerate() {
+            let pane = &mut entry.session.panes[0];
+            pane.normalize();
+            let tab = pane.active_tab_mut();
+            tab.set_view_mode("combined");
+            tab.combined_top_zoom = i as i32 + 2;
+            tab.file_zoom_level = Some(i as i32 - 2);
+            let mut second = tab.clone();
+            second.combined_top_zoom = 5;
+            second.file_zoom_level = Some(0);
+            pane.tabs.push(second);
+            pane.sync_active_tab();
+        }
+        let bytes = serde_json::to_vec(&book).unwrap();
+        let mut restored: Workspaces = serde_json::from_slice(&bytes).unwrap();
+        for i in [1, 0, 1] {
+            restored.activate(i);
+            let session = restored_session(&restored.current().session);
+            let pane = &session.panes[0];
+            assert_eq!(pane.view_mode(), "combined");
+            assert_eq!(pane.file_zoom_level, i as i32 - 2);
+            assert_eq!(pane.active_tab().combined_top_zoom, i as i32 + 2);
+            assert_eq!(pane.active_tab().combined_bottom_zoom, i as i32 - 2);
+            assert_eq!(pane.tabs[1].combined_top_zoom, 5);
+            assert_eq!(pane.tabs[1].combined_bottom_zoom, 0);
+        }
+    }
+}

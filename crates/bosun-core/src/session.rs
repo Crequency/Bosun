@@ -105,6 +105,10 @@ pub struct TabState {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_zoom_level: Option<i32>,
     pub combined_ratio: f32,
+    /// 分栏与综合视图各自记忆档位，即使保存工作区时正在使用别的视图。
+    pub column_zoom: i32,
+    pub combined_top_zoom: i32,
+    pub combined_bottom_zoom: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub column_width_ratio: Option<f32>,
     pub last_icon_zoom: i32,
@@ -127,6 +131,9 @@ impl Default for TabState {
             view_mode: "details".to_string(),
             file_zoom_level: None,
             combined_ratio: 0.35,
+            column_zoom: -1,
+            combined_top_zoom: -1,
+            combined_bottom_zoom: -1,
             column_width_ratio: None,
             last_icon_zoom: 3,
             scroll_offset: 0.0,
@@ -222,6 +229,10 @@ impl TabState {
         // 位置优先级：locationUri > location > path（v0.3.0 只有裸路径）。
         tab.pinned = object.get("pinned").and_then(Value::as_bool).unwrap_or(false);
         tab.combined_ratio = object.get("combinedRatio").and_then(Value::as_f64).unwrap_or(0.35).clamp(0.16,0.75) as f32;
+        let zoom = |key: &str| object.get(key).and_then(Value::as_i64).unwrap_or(-1).clamp(-2, 5) as i32;
+        tab.column_zoom = zoom("columnZoom");
+        tab.combined_top_zoom = zoom("combinedTopZoom");
+        tab.combined_bottom_zoom = zoom("combinedBottomZoom");
         tab.column_width_ratio = object.get("columnWidthRatio").and_then(Value::as_f64)
             .filter(|n| *n>0. && *n<1.).map(|n|n as f32);
         tab.last_icon_zoom = object.get("lastIconZoom").and_then(Value::as_i64).unwrap_or(3).clamp(0,5) as i32;
@@ -289,6 +300,14 @@ impl TabState {
 
     fn normalize(&mut self) {
         self.combined_ratio = self.combined_ratio.clamp(0.16,0.75);
+        self.column_zoom = clamp_zoom(self.column_zoom);
+        self.combined_top_zoom = clamp_zoom(self.combined_top_zoom);
+        self.combined_bottom_zoom = clamp_zoom(self.combined_bottom_zoom);
+        match self.view_mode() {
+            "columns" => self.column_zoom = clamp_zoom(*self.file_zoom_level.get_or_insert(self.column_zoom)),
+            "combined" => self.combined_bottom_zoom = clamp_zoom(*self.file_zoom_level.get_or_insert(self.combined_bottom_zoom)),
+            _ => {}
+        }
         self.column_width_ratio=self.column_width_ratio.filter(|&r|r>0. && r<1.);
         self.last_icon_zoom = self.last_icon_zoom.clamp(0,5);
         if self.location.is_empty() {
@@ -413,12 +432,10 @@ impl PaneState {
             self.view_mode = "details".to_string();
         }
         self.file_zoom_level = crate::session::clamp_zoom(self.file_zoom_level);
-        if matches!(self.view_mode(), "columns" | "combined") {
-            self.file_zoom_level = -1;
-        } else if self.file_zoom_level == -1 {
-            self.set_view_mode("details");
-        } else {
-            self.set_view_mode("icons");
+        match self.view_mode() {
+            "combined" | "columns" => (),
+            _ if self.file_zoom_level == -1 => self.set_view_mode("details"),
+            _ => self.set_view_mode("icons"),
         }
         if self.sort_key.is_empty() {
             self.sort_key = "name".to_string();
@@ -1028,6 +1045,22 @@ mod tests {
         let _ = pane.active_tab();
         let _ = pane.active_tab_mut();
         assert_eq!(pane.tabs.len(), 1);
+    }
+
+    #[test]
+    fn column_grid_zoom_survives_pane_round_trip() {
+        for level in [-2, -1, 0, 3, 5] {
+            let mut pane = PaneState::default();
+            pane.location = "fs:D:/Temp/Bosun-Test".into();
+            pane.set_view_mode("columns");
+            pane.file_zoom_level = level;
+            pane.tabs.clear();
+            pane.normalize();
+            let restored = PaneState::from_value("p1", &serde_json::to_value(&pane).unwrap());
+            assert_eq!(restored.view_mode(), "columns");
+            assert_eq!(restored.file_zoom_level, level);
+            assert_eq!(restored.active_tab().file_zoom_level, Some(level));
+        }
     }
 
     #[test]
