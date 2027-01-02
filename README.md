@@ -17,7 +17,7 @@
 
 <p>Bosun 是一个面向 Windows 11 的原生文件管理器。把文件、预览、搜索和 Git 放在可切换的命名工作区里。</p>
 
-<p><a href="https://github.com/Crequency/Bosun/releases/tag/v1.3.0"><strong>下载 Windows · v1.3.0</strong></a> · <a href="docs/getting-started.md">安装与校验</a> · <a href="https://github.com/Crequency/Bosun/issues/new?template=bug_report.yml">问题反馈</a></p>
+<p><a href="https://github.com/Crequency/Bosun/releases/tag/v1.4.0"><strong>下载 Windows · v1.4.0</strong></a> · <a href="docs/getting-started.md">安装与校验</a> · <a href="https://github.com/Crequency/Bosun/issues/new?template=bug_report.yml">问题反馈</a></p>
 
 [![CI](https://github.com/Crequency/Bosun/actions/workflows/ci.yml/badge.svg)](https://github.com/Crequency/Bosun/actions/workflows/ci.yml)
 [![GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
@@ -30,7 +30,7 @@
 
 ## 快速开始
 
-解压便携 ZIP 后运行 `bosun.exe`，或运行安装器。当前发布面向 Windows 11 x64，应用界面为简体中文。
+解压便携 ZIP 后运行 `bosun.exe`，或运行安装器。当前发布面向 Windows 11 x64；应用界面支持 12 种语言，默认跟随 Windows 显示语言。
 
 WebView2 Runtime 用于预览和 Monaco。Everything 用于索引搜索，Git 工作区需要系统 PATH 中的 `git.exe`。
 
