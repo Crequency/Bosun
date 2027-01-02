@@ -6,6 +6,7 @@ use gpui::{
 };
 
 use crate::workspaces::{WorkspaceAppearance, WorkspaceIcon, WorkspaceMaterial, WorkspaceTheme};
+use crate::i18n::{tr, Locale};
 use crate::{icon_font, theme, RootView};
 
 #[derive(Clone, Copy)]
@@ -14,6 +15,7 @@ pub(crate) enum WindowPage {
     WorkspaceAppearance {
         index: usize,
         draft: WorkspaceAppearance,
+        locale: Option<Locale>,
     },
 }
 
@@ -60,8 +62,8 @@ pub(crate) fn render(
 ) -> AnyElement {
     let body = match page {
         WindowPage::About => about(root, cx),
-        WindowPage::WorkspaceAppearance { index, draft } => {
-            editor(root.workspace_label(index), draft, cx)
+        WindowPage::WorkspaceAppearance { index, draft, locale } => {
+            editor(root.workspace_label(index), draft, locale, cx)
         }
     };
     div()
@@ -411,7 +413,7 @@ fn choices<T: Copy + PartialEq + 'static>(
         )
 }
 
-fn editor(name: &str, draft: WorkspaceAppearance, cx: &mut Context<RootView>) -> AnyElement {
+fn editor(name: &str, draft: WorkspaceAppearance, locale: Option<Locale>, cx: &mut Context<RootView>) -> AnyElement {
     use WorkspaceIcon::*;
     let icons = [
         (Workspace, "工作区"),
@@ -483,6 +485,7 @@ fn editor(name: &str, draft: WorkspaceAppearance, cx: &mut Context<RootView>) ->
                 .text_size(px(15.))
                 .child(SharedString::from(name.to_owned())),
         );
+    let languages = crate::language_picker::button(crate::language_picker::Target::Draft, locale, cx);
     let themes = choices(
         "workspace-theme",
         draft.theme,
@@ -522,7 +525,7 @@ fn editor(name: &str, draft: WorkspaceAppearance, cx: &mut Context<RootView>) ->
                 .w_full()
                 .max_w(px(570.))
                 .h_full()
-                .max_h(px(500.))
+                .max_h(px(580.))
                 .flex()
                 .flex_col()
                 .rounded(px(9.))
@@ -543,13 +546,14 @@ fn editor(name: &str, draft: WorkspaceAppearance, cx: &mut Context<RootView>) ->
                             div()
                                 .text_size(px(22.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child("自定义工作区"),
+                                .child(tr("workspace.customize", "自定义工作区")),
                         )
                         .child(title)
-                        .child(section("图标", icons))
-                        .child(section("图标颜色", colors))
-                        .child(section("深浅主题", themes))
-                        .child(section("背景材质", materials)),
+                        .child(section(tr("workspace.language", "界面语言"), languages))
+                        .child(section(tr("workspace.icon", "图标"), icons))
+                        .child(section(tr("workspace.iconColor", "图标颜色"), colors))
+                        .child(section(tr("workspace.theme", "深浅主题"), themes))
+                        .child(section(tr("workspace.material", "背景材质"), materials)),
                 )
                 .child(
                     div()
@@ -560,20 +564,21 @@ fn editor(name: &str, draft: WorkspaceAppearance, cx: &mut Context<RootView>) ->
                         .p(px(12.))
                         .border_t_1()
                         .border_color(theme::divider())
-                        .child(button("workspace-reset", "恢复默认").on_click(cx.listener(
+                        .child(button("workspace-reset", tr("workspace.reset", "恢复默认")).on_click(cx.listener(
                             |root, _, _, cx| {
                                 root.edit_workspace_appearance(
                                     |draft| *draft = WorkspaceAppearance::default(),
                                     cx,
                                 );
+                                root.edit_workspace_locale(None, cx);
                             },
                         )))
                         .child(div().flex_1())
-                        .child(button("workspace-cancel", "取消").on_click(
+                        .child(button("workspace-cancel", tr("workspace.cancel", "取消")).on_click(
                             cx.listener(|root, _, window, cx| root.close_window_page(window, cx)),
                         ))
                         .child(
-                            button("workspace-save", "保存")
+                            button("workspace-save", tr("workspace.save", "保存"))
                                 .bg(theme::view_mode_active_background())
                                 .on_click(cx.listener(|root, _, window, cx| {
                                     root.commit_workspace_appearance(window, cx)

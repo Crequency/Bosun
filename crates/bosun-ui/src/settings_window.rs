@@ -82,6 +82,7 @@ impl Section {
 
 /// 设置窗口的打开状态。
 pub struct SettingsWindow {
+    language_picker: Option<crate::language_picker::Picker>,
     main: WeakEntity<RootView>,
     caption_dark: Option<bool>,
     applied_backdrop: Option<(Backdrop, Backdrop)>,
@@ -117,6 +118,7 @@ impl SettingsWindow {
         }).detach();
         Self {
             main,
+            language_picker: None,
             caption_dark: None,
             applied_backdrop: None,
             glow_inactive: Default::default(),
@@ -149,6 +151,7 @@ impl SettingsWindow {
     }
 
     fn show_section(&mut self, section: Option<Section>) {
+        self.language_picker = None;
         self.section = section;
         self.open_dropdown = None;
         self.value_edit = None;
@@ -757,6 +760,8 @@ fn setting_card(
     );
 
     let control = match def.kind {
+        SettingKind::Language => crate::language_picker::button(
+            crate::language_picker::Target::Global, Some(crate::i18n::global(settings)), cx),
         SettingKind::Color { default } => glow_color(def, text_of(settings, def.key), default, editor, strength, cx),
         SettingKind::Bool => {
             let checked = bool_of(settings, def.key);
@@ -977,6 +982,18 @@ fn footer_button(id: &'static str, label: &'static str, strength: f32) -> gpui::
             })
         })
         .child(SharedString::from(label))
+}
+
+impl crate::language_picker::Host for SettingsWindow {
+    fn picker(&mut self) -> &mut Option<crate::language_picker::Picker> {
+        &mut self.language_picker
+    }
+
+    fn pick(&mut self, _: crate::language_picker::Target, choice: Option<crate::i18n::Locale>, cx: &mut Context<Self>) {
+        if let Some(locale) = choice {
+            self.set_setting(bosun_core::settings::LANGUAGE, json!(locale), cx);
+        }
+    }
 }
 
 impl Render for SettingsWindow {
@@ -1230,6 +1247,7 @@ impl Render for SettingsWindow {
                 root.slider_drag = None;
             }))
             .on_key_down(cx.listener(|settings, event: &KeyDownEvent, window, cx| {
+                if settings.language_picker.is_some() { return; }
                 if let Some((_, editor)) = settings.value_edit.clone() {
                     match event.keystroke.key.as_str() {
                         "enter" | "tab" if !editor.read(cx).has_composition() => {
@@ -1274,7 +1292,8 @@ impl Render for SettingsWindow {
                 cx.stop_propagation();
             }))
             .child(page_column(category, material, cx))
-            .child(content);
+            .child(content)
+            .children(self.language_picker.as_ref().map(|p| p.render(window, cx)));
         crate::motion::enter(
             panel, "settings-window-reveal", crate::motion::Pace::from_settings(&settings), 160., 0.76,
         )

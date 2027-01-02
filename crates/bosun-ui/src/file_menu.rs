@@ -64,6 +64,7 @@ use crate::archive::Quick;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum WorkspaceAction {
     Customize,
+    Language,
     Page(WorkspaceMenuPage),
     Theme(WorkspaceTheme),
     Material(WorkspaceMaterial),
@@ -123,6 +124,7 @@ impl Action {
             PinStart => "pinStart",
             MapNetworkDrive => "mapNetworkDrive",
             Workspace(WorkspaceAction::Customize) => "customizeWorkspace",
+            Workspace(WorkspaceAction::Language) => "workspaceLanguage",
             Workspace(WorkspaceAction::Page(WorkspaceMenuPage::Main)) => "workspaceMenuBack",
             Workspace(WorkspaceAction::Page(WorkspaceMenuPage::Theme)) => "workspaceThemeMenu",
             Workspace(WorkspaceAction::Page(WorkspaceMenuPage::Material)) => "workspaceMaterialMenu",
@@ -173,6 +175,7 @@ impl WorkspaceMenuPage {
         match self {
             Self::Main => &[
                 (Workspace(Customize), "settings", "自定义工作区…", ""),
+                (Workspace(WorkspaceAction::Language), "language", "界面语言", ""),
                 (Workspace(Page(Self::Theme)), "theme-auto", "主题", ""),
                 (Workspace(Page(Self::Material)), "view-grid", "背景材质", ""),
                 (Workspace(Reset), "refresh", "恢复默认外观", ""),
@@ -1166,7 +1169,7 @@ impl RootView {
                         }
                     } else {
                         let action = menu.layout().0[index].0;
-                        if key != "right" || matches!(action, Options(_) | Workspace(WorkspaceAction::Page(_))) {
+                        if key != "right" || matches!(action, Options(_) | Workspace(WorkspaceAction::Page(_) | WorkspaceAction::Language)) {
                             self.choose_menu(action, window, cx);
                         }
                     }
@@ -1383,6 +1386,7 @@ impl RootView {
             return;
         }
         let index = workspace.index;
+        let anchor = menu.at;
         self.dismiss_file_menu(cx);
         if index >= self.workspace_count() {
             return;
@@ -1393,6 +1397,12 @@ impl RootView {
         }
         let mut appearance = self.workspace_appearance(index);
         match action {
+            WorkspaceAction::Language => {
+                let selected = self.workspace_locale(index);
+                crate::language_picker::open(self, crate::language_picker::Target::Workspace(index),
+                    selected, gpui::Bounds::new(anchor, Default::default()), window, cx);
+                return;
+            }
             WorkspaceAction::Theme(value) => appearance.theme = value,
             WorkspaceAction::Material(value) => appearance.material = value,
             WorkspaceAction::Reset => appearance = WorkspaceAppearance::default(),
@@ -2379,6 +2389,9 @@ fn render(
         .filter(|workspace| workspace.index < root.workspace_count())
         .map(|workspace| root.workspace_appearance(workspace.index));
     for (index, &(action, glyph, label, hint)) in commands.iter().enumerate() {
+        let hint = if action == Workspace(WorkspaceAction::Language) {
+            crate::language_picker::label(menu.workspace.as_ref().and_then(|w| root.workspace_locale(w.index)))
+        } else { hint };
         let label = match action {
             BitLocker => menu.drive_shell_row(action).map_or(label, |row| row.label.as_str()),
             PinQuick if menu.drive.as_ref().is_some_and(|drive| {
@@ -2439,6 +2452,7 @@ fn render(
         } else {
             let trailing_icon = match action {
                 Options(_) => Some("chevron-right"),
+                Workspace(WorkspaceAction::Language) => Some("chevron-down"),
                 Workspace(WorkspaceAction::Page(page)) if page != WorkspaceMenuPage::Main => Some("chevron-right"),
                 Workspace(WorkspaceAction::Theme(value))
                     if workspace_appearance.is_some_and(|appearance| appearance.theme == value) => Some("check"),

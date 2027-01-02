@@ -87,6 +87,7 @@ const CONTROLS: &[Control] = &[
     control!("forward", "M2 8H14M9 3L14 8L9 13"),
     control!("up", "M8 14V2M3 7L8 2L13 7"),
     control!("chevron-down", "M3.5 5.75L8 10.25L12.5 5.75"),
+    control!("language", "M14.5 8A6.5 6.5 0 1 1 1.5 8A6.5 6.5 0 1 1 14.5 8ZM1.5 8H14.5M8 1.5C4.2 4.5 4.2 11.5 8 14.5C11.8 11.5 11.8 4.5 8 1.5Z"),
     control!("chevron-up", "M3.5 10.25L8 5.75L12.5 10.25"),
     control!("chevron-left", "M10.25 3.5L5.75 8L10.25 12.5"),
     control!("chevron-right", "M5.75 3.5L10.25 8L5.75 12.5"),

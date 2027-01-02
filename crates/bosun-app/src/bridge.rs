@@ -2369,11 +2369,18 @@ pub async fn pump(
                     });
                     continue;
                 }
-                let reply = match run_root(cx, window, |root, window, cx| {
-                    root.probe_key(&key, &modifier, window, cx)
+                let reply = match cx.update_window(window, |view, window, app| {
+                    let root = view.downcast::<RootView>().map_err(|_| "root view is gone".to_string())?;
+                    if root.read(app).language_picker_open() {
+                        let stroke = bosun_ui::root::probe_keystroke(&key, &modifier);
+                        let handled = window.dispatch_keystroke(stroke, app);
+                        return Ok(json!({"handled": handled, "languagePicker": root.read(app).language_picker_open()}));
+                    }
+                    root.update(app, |root, cx| root.probe_key(&key, &modifier, window, cx))
                 }) {
                     Ok(Ok(value)) => result_json(value),
-                    Ok(Err(err)) | Err(err) => error_json(err),
+                    Ok(Err(err)) => error_json(err),
+                    Err(err) => error_json(err.to_string()),
                 };
                 let _ = respond.send(reply);
             }

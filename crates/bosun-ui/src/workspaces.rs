@@ -21,6 +21,8 @@ pub(crate) struct Workspaces {
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Workspace {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locale: Option<crate::i18n::Locale>,
     pub session: Session,
     #[serde(default, skip_serializing_if = "WorkspaceAppearance::is_default")]
     pub appearance: WorkspaceAppearance,
@@ -161,6 +163,7 @@ impl Workspaces {
                 closed: Vec::new(),
                 entries: vec![Workspace {
                     name: "默认工作区".into(),
+                    locale: Default::default(),
                     session: legacy.clone(),
                     appearance: WorkspaceAppearance::default(),
                 }],
@@ -210,6 +213,11 @@ impl Workspaces {
 
     pub fn current(&self) -> &Workspace {
         &self.entries[self.active]
+    }
+
+    /// 只对已加载或已保存的工作区调用。切换和编辑时的草稿不能改变当前语言。
+    pub fn apply_locale(&self, settings: &bosun_core::Settings) -> bool {
+        crate::i18n::activate(self.current().locale.unwrap_or_else(|| crate::i18n::global(settings)))
     }
 
     pub fn save(&self, session_file: Option<&Path>) -> io::Result<()> {
@@ -266,6 +274,51 @@ pub(crate) fn restored_session(saved: &Session) -> Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_languages_survive_save_close_and_reopen() {
+        use crate::i18n::{current, Locale};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let legacy = Session::default();
+        let (mut book, _) = Workspaces::load(None, &legacy);
+        let mut second = book.current().clone();
+        second.name = "B".into();
+        second.locale = Locale::parse("en-US");
+        book.entries.push(second);
+        book.activate(1);
+        book.save(Some(&path)).unwrap();
+        let (mut restored, loaded) = Workspaces::load(Some(&path), &legacy);
+        assert!(loaded);
+        let mut settings = bosun_core::Settings::default();
+        restored.apply_locale(&settings);
+        assert_eq!(current().tag(), "en-US");
+        let mut draft = restored.clone();
+        draft.activate(0);
+        assert_eq!(current().tag(), "en-US");
+        assert!(draft.apply_locale(&settings));
+        assert_eq!(current().tag(), "zh-CN");
+        assert!(restored.apply_locale(&settings));
+        assert!(restored.close(1));
+        assert!(restored.apply_locale(&settings));
+        assert_eq!(current().tag(), "zh-CN");
+        restored.activate(1);
+        assert!(restored.apply_locale(&settings));
+        assert_eq!(current().tag(), "en-US");
+        assert!(!restored.apply_locale(&settings));
+
+        let mut old = serde_json::to_value(&book).unwrap();
+        old["entries"][0].as_object_mut().unwrap().remove("locale");
+        let migrated: Workspaces = serde_json::from_value(old).unwrap();
+        assert_eq!(migrated.entries[0].locale, None);
+        book.activate(0);
+        settings.set_clamped(bosun_core::settings::LANGUAGE, "en-US".into()).unwrap();
+        book.apply_locale(&settings);
+        assert_eq!(current().tag(), "en-US");
+        settings.reset_to_defaults();
+        assert!(book.apply_locale(&settings));
+        assert_eq!(current().tag(), "zh-CN");
+    }
 
     #[test]
     fn combined_zoom_is_local_to_each_workspace_and_tab() {

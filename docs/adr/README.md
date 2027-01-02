@@ -17,5 +17,6 @@
 | [0015](0015-vscode-shell-layout.md) | 工作区外壳改为 VSCode 式布局（部分取代 0006） | 已接受 |
 | [0016](0016-backdrop-composition-fallback.md) | Windows 26H2 的材质 fallback：进程内模糊壁纸（不影响 25H2 默认路径） | 已接受 |
 | [0017](0017-content-views.md) | 内容视图共用当前目录与选择模型 | 已接受 |
+| [0018](0018-workspace-i18n.md) | 工作区独立语言与编译期 UI 词典 | 已接受 |
 
 记录格式：背景 / 备选方案 / 决策 / 后果。

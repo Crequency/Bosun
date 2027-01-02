@@ -111,6 +111,7 @@ pub struct RootView {
     pub(crate) palette: Option<Palette>,
     pub(crate) crumb_menu: Option<crate::file_panel::address_bar::CrumbMenu>,
     window_page: Option<WindowPage>,
+    language_picker: Option<crate::language_picker::Picker>,
     window_page_focus: gpui::FocusHandle,
     pub(crate) shell_focus: [gpui::FocusHandle; 3],
     pub(crate) file_menu: Option<file_panel::file_menu::FileMenu>,
@@ -283,6 +284,7 @@ impl RootView {
             session = workspaces::restored_session(&workspaces.current().session);
         }
         let settings = settings.normalized();
+        workspaces.apply_locale(&settings);
         let folder_views = crate::folder_views::FolderViews::open(session_file.as_deref());
         let panes = Self::panels_from_session(
             &session, &settings, &folder_views, session_restored || has_workspaces, cx,
@@ -410,6 +412,7 @@ impl RootView {
             palette: None,
             crumb_menu: None,
             window_page: None,
+            language_picker: None,
             window_page_focus: cx.focus_handle(),
             shell_focus: std::array::from_fn(|_| cx.focus_handle()),
             file_menu: None,
@@ -3372,12 +3375,16 @@ impl RootView {
         json!({
             "windowPage": self.window_page.map(|page| match page {
                 WindowPage::About => json!({ "kind": "about" }),
-                WindowPage::WorkspaceAppearance { index, draft } => {
-                    json!({ "kind": "workspaceAppearance", "index": index, "draft": draft })
+                WindowPage::WorkspaceAppearance { index, draft, locale } => {
+                    json!({ "kind": "workspaceAppearance", "index": index, "draft": draft, "locale": locale })
                 }
             }),
             "workspaces": {
                 "active": self.workspaces.active,
+                "locale": crate::i18n::current(),
+                "globalLocale": crate::i18n::global(&self.settings),
+                "languagePicker": self.language_picker.is_some(),
+                "locales": self.workspaces.entries.iter().map(|workspace| workspace.locale).collect::<Vec<_>>(),
                 "appearance": self.workspaces.current().appearance,
                 "effectiveDark": self.applied_theme.map(|(_, dark)| dark),
                 "recent": self.workspaces.recent,
@@ -3653,6 +3660,7 @@ impl RootView {
                 let name = next.validate_name(query, None)?;
                 next.entries.push(Workspace {
                     name,
+                    locale: None,
                     session: Session { window: self.geometry.clone(), ..Session::default() },
                     appearance: WorkspaceAppearance::default(),
                 });
@@ -3701,6 +3709,7 @@ impl RootView {
             .map_err(|error| format!("无法保存工作区：{error}"))?;
         self.workspaces = next;
         if switching {
+            self.sync_workspace_locale(cx);
             self.remember_workspace_folder_views();
             self.download_pages.clear();
             self.restore_workspace(creating, window.scale_factor(), cx);
@@ -3749,6 +3758,10 @@ impl RootView {
         &self.workspaces.entries[index].name
     }
 
+    pub(crate) fn workspace_locale(&self, index: usize) -> Option<crate::i18n::Locale> {
+        self.workspaces.entries.get(index).and_then(|workspace| workspace.locale)
+    }
+
     pub(crate) fn workspace_appearance(&self, index: usize) -> WorkspaceAppearance {
         self.workspaces.entries[index].appearance
     }
@@ -3771,7 +3784,7 @@ impl RootView {
     pub(crate) fn customize_workspace(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(workspace) = self.workspaces.entries.get(index) else { return; };
         self.open_window_page(WindowPage::WorkspaceAppearance {
-            index, draft: workspace.appearance,
+            index, draft: workspace.appearance, locale: workspace.locale,
         }, window, cx);
     }
 
@@ -3806,22 +3819,43 @@ impl RootView {
         }
     }
 
+    fn sync_workspace_locale(&self, cx: &mut Context<Self>) {
+        if self.workspaces.apply_locale(&self.settings) {
+            cx.refresh_windows();
+        }
+    }
+
+    pub(crate) fn edit_workspace_locale(&mut self, choice: Option<crate::i18n::Locale>, cx: &mut Context<Self>) {
+        if let Some(WindowPage::WorkspaceAppearance { locale, .. }) = &mut self.window_page {
+            *locale = choice;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn commit_workspace_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(WindowPage::WorkspaceAppearance { index, draft }) = self.window_page else { return; };
-        if self.persist_workspace_appearance(index, draft, cx) {
+        let Some(WindowPage::WorkspaceAppearance { index, draft, locale }) = self.window_page else { return; };
+        if self.persist_workspace_preferences(index, draft, locale, cx) {
             self.close_window_page(window, cx);
         }
     }
 
     pub(crate) fn persist_workspace_appearance(&mut self, index: usize, appearance: WorkspaceAppearance, cx: &mut Context<Self>) -> bool {
+        let Some(workspace) = self.workspaces.entries.get(index) else { return false; };
+        self.persist_workspace_preferences(index, appearance, workspace.locale, cx)
+    }
+
+    fn persist_workspace_preferences(&mut self, index: usize, appearance: WorkspaceAppearance, locale: Option<crate::i18n::Locale>, cx: &mut Context<Self>) -> bool {
         let Some(workspace) = self.workspaces.entries.get_mut(index) else { return false; };
         let previous = std::mem::replace(&mut workspace.appearance, appearance);
-        if previous != appearance {
+        let previous_locale = std::mem::replace(&mut workspace.locale, locale);
+        if previous != appearance || previous_locale != locale {
             if let Err(error) = self.workspaces.save(self.session_file.as_deref()) {
                 self.workspaces.entries[index].appearance = previous;
-                self.show_toast(format!("无法保存工作区外观：{error}"), crate::status_bar::ToastKind::Error, cx);
+                self.workspaces.entries[index].locale = previous_locale;
+                self.show_toast(crate::i18n::tr_args("workspace.saveError", "无法保存工作区设置：{error}", &[("error", &error)]), crate::status_bar::ToastKind::Error, cx);
                 return false;
             }
+            self.sync_workspace_locale(cx);
             cx.notify();
         }
         true
@@ -4034,6 +4068,11 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
         let previous_channel = self.update_channel();
+        let value = if key == bosun_core::settings::LANGUAGE {
+            let tag = value.as_str().and_then(|s| crate::i18n::Locale::parse(s.trim()))
+                .ok_or_else(|| "未安装该语言".to_owned())?;
+            json!(tag)
+        } else { value };
         let applied = self.settings.set_clamped(key, value)?;
         if matches!(key, "appearance.mica" | "appearance.backdrop" | bosun_core::settings::MICA_MENU_FOCUS) {
             self.dismiss_file_menu(cx);
@@ -4042,6 +4081,7 @@ impl RootView {
             }
         }
         match key {
+            bosun_core::settings::LANGUAGE => self.sync_workspace_locale(cx),
             "appearance.theme" => {
                 theme::set_dark(theme::resolve_dark(self.theme_override(), cx.window_appearance()));
                 cx.refresh_windows();
@@ -4097,6 +4137,7 @@ impl RootView {
     pub fn reset_settings(&mut self, cx: &mut Context<Self>) {
         let previous_channel = self.update_channel();
         self.settings.reset_to_defaults();
+        self.sync_workspace_locale(cx);
         self.stop_download_clipboard(cx);
         if previous_channel != self.update_channel() { self.updates.reset_channel(); }
         self.schedule_update_check(cx);
@@ -5234,6 +5275,10 @@ impl RootView {
             "anchorRow": metrics.zoom_anchor_row,
             "viewportHeight": metrics.viewport_height,
         }))
+    }
+
+    pub fn language_picker_open(&self) -> bool {
+        self.language_picker.is_some()
     }
 
     pub fn probe_key(
@@ -6573,6 +6618,23 @@ pub fn probe_keystroke(key: &str, modifier: &str) -> gpui::Keystroke {
     }
 }
 
+impl crate::language_picker::Host for RootView {
+    fn picker(&mut self) -> &mut Option<crate::language_picker::Picker> {
+        &mut self.language_picker
+    }
+
+    fn pick(&mut self, target: crate::language_picker::Target, choice: Option<crate::i18n::Locale>, cx: &mut Context<Self>) {
+        use crate::language_picker::Target;
+        match target {
+            Target::Draft => self.edit_workspace_locale(choice, cx),
+            Target::Workspace(index) if index < self.workspace_count() => {
+                self.persist_workspace_preferences(index, self.workspace_appearance(index), choice, cx);
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_download_clipboard(window, cx);
@@ -6712,6 +6774,7 @@ impl Render for RootView {
                 ))
                 .child(self.toast_layer())
                 .children(window_page::update_popup(self, window, cx))
+                .children(self.language_picker.as_ref().map(|p| p.render(window, cx)))
                 .children(crate::conflict::overlay(cx))
                 .into_any_element();
         }
@@ -6839,6 +6902,7 @@ impl Render for RootView {
             }))
             .capture_key_down(cx.listener(|root, event: &KeyDownEvent, window, cx| {
                 if crate::conflict::handle_key(&event.keystroke.key){cx.stop_propagation();cx.notify();return;}
+                if root.language_picker.is_some() { return; }
                 if root.file_menu.is_some() {
                     root.menu_key(&event.keystroke.key, window, cx);
                     cx.stop_propagation();
@@ -6898,6 +6962,7 @@ impl Render for RootView {
             )
             .on_key_down(cx.listener(
                 |root, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>| {
+                    if root.language_picker.is_some() { return; }
                     root.handle_shortcut(event, window, cx);
                 },
             ))
@@ -6915,6 +6980,7 @@ impl Render for RootView {
         // toast 浮在状态栏上方：绝对定位，不占布局高度（状态栏 therefore 不会被顶上去）。
         let toast_layer = self.toast_layer();
         let root = root.child(toast_layer)
+            .children(self.language_picker.as_ref().map(|p| p.render(window, cx)))
             .children(window_page::update_popup(self, window, cx))
             .children(crate::file_panel::address_bar::render_crumb_menu(self, cx));
         self.sync_file_menu_popup(window, cx);

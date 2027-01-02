@@ -115,6 +115,8 @@ impl SettingPage {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SettingKind {
     Bool,
+    /// 可选语言由 UI 构建时的词典决定，核心层仅校验标签格式。
+    Language,
     Color { default: &'static str },
     /// min..max 闭区间，step 是步进粒度，decimals=0 时按整数存（旧文件里是 int）。
     Number {
@@ -322,7 +324,18 @@ pub const DOWNLOAD_BROWSER_PROMPTS: &str = "downloads.browserPrompts";
 /// 单个下载任务使用的最大并行连接数（1–8，默认 4）；服务器不支持 Range 时自动回退单连接。
 pub const DOWNLOAD_CONNECTIONS: &str = "downloads.connections";
 
-pub const SETTING_DEFS: [SettingDef; 66] = [
+pub const LANGUAGE: &str = "appearance.language";
+
+pub const SETTING_DEFS: [SettingDef; 67] = [
+    SettingDef {
+        key: LANGUAGE,
+        page: SettingPage::Appearance,
+        label: "界面语言",
+        hint: "应用于所有跟随全局设置的工作区。",
+        kind: SettingKind::Language,
+        applied: true,
+        risk_when_off: "",
+    },
     SettingDef {
         key: "appearance.theme",
         page: SettingPage::Appearance,
@@ -887,6 +900,10 @@ pub fn snap_number(raw: f64, min: f64, max: f64, step: f64, decimals: u8) -> Set
 /// 把一个外来值校正成该设置项的合法值；类型不对时返回原因（不静默改成默认值）。
 fn coerce(def: &SettingDef, value: &SettingsValue) -> Result<SettingsValue, String> {
     match def.kind {
+        SettingKind::Language => value.as_str().map(str::trim)
+            .filter(|tag| tag.split('-').all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric())))
+            .map(SettingsValue::from)
+            .ok_or_else(|| "无效的语言标签".to_owned()),
         SettingKind::Color { .. } => value.as_str().and_then(parse_rgb)
             .map(|color| format!("#{color:06X}").into())
             .ok_or_else(|| "请输入六位十六进制颜色，例如 #52B9FF".to_owned()),
@@ -977,6 +994,7 @@ impl Settings {
             (ACRYLIC_BRIGHTNESS, 35.into()),
             (ACRYLIC_LIGHT_BRIGHTNESS, 50.into()),
             ("appearance.theme", "system".into()),
+            (LANGUAGE, "zh-CN".into()),
             (WORKSPACE_LAYOUT, "picker".into()),
             (MOTION_PACE, "balanced".into()),
             (MICA_PROFILE.wallpaper_tint, true.into()),

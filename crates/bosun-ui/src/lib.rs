@@ -31,6 +31,8 @@ mod git_history;
 mod directory_watch;
 pub mod status_bar;
 pub mod theme;
+pub mod i18n;
+mod language_picker;
 pub mod this_pc_view;
 pub mod titlebar;
 mod workspaces;
