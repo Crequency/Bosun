@@ -53,5 +53,6 @@
   "keepOneOpen": "Mindestens ein Arbeitsbereich muss geöffnet bleiben.",
   "notFound": "Arbeitsbereich nicht gefunden",
   "switchDirty": "Speichern Sie zuerst oder verwerfen Sie Änderungen auf der Vorschauseite, bevor Sie den Arbeitsbereich wechseln.",
-  "saveFailed": "Arbeitsbereich konnte nicht gespeichert werden: {error}"
+  "saveFailed": "Arbeitsbereich konnte nicht gespeichert werden: {error}",
+  "followSystem": "System folgen"
 }

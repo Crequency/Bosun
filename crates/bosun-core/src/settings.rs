@@ -325,6 +325,8 @@ pub const DOWNLOAD_BROWSER_PROMPTS: &str = "downloads.browserPrompts";
 pub const DOWNLOAD_CONNECTIONS: &str = "downloads.connections";
 
 pub const LANGUAGE: &str = "appearance.language";
+/// `appearance.language` 的哨兵值：跟随 Windows 当前用户默认 locale。
+pub const LANGUAGE_SYSTEM: &str = "system";
 
 pub const SETTING_DEFS: [SettingDef; 67] = [
     SettingDef {
@@ -900,10 +902,18 @@ pub fn snap_number(raw: f64, min: f64, max: f64, step: f64, decimals: u8) -> Set
 /// 把一个外来值校正成该设置项的合法值；类型不对时返回原因（不静默改成默认值）。
 fn coerce(def: &SettingDef, value: &SettingsValue) -> Result<SettingsValue, String> {
     match def.kind {
-        SettingKind::Language => value.as_str().map(str::trim)
-            .filter(|tag| tag.split('-').all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric())))
-            .map(SettingsValue::from)
-            .ok_or_else(|| "无效的语言标签".to_owned()),
+        SettingKind::Language => {
+            let tag = value.as_str().map(str::trim).unwrap_or("");
+            if tag.eq_ignore_ascii_case(LANGUAGE_SYSTEM) {
+                Ok(SettingsValue::from(LANGUAGE_SYSTEM))
+            } else if !tag.is_empty()
+                && tag.split('-').all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+            {
+                Ok(SettingsValue::from(tag))
+            } else {
+                Err("无效的语言标签".to_owned())
+            }
+        }
         SettingKind::Color { .. } => value.as_str().and_then(parse_rgb)
             .map(|color| format!("#{color:06X}").into())
             .ok_or_else(|| "请输入六位十六进制颜色，例如 #52B9FF".to_owned()),
@@ -994,7 +1004,7 @@ impl Settings {
             (ACRYLIC_BRIGHTNESS, 35.into()),
             (ACRYLIC_LIGHT_BRIGHTNESS, 50.into()),
             ("appearance.theme", "system".into()),
-            (LANGUAGE, "zh-CN".into()),
+            (LANGUAGE, LANGUAGE_SYSTEM.into()),
             (WORKSPACE_LAYOUT, "picker".into()),
             (MOTION_PACE, "balanced".into()),
             (MICA_PROFILE.wallpaper_tint, true.into()),
@@ -1262,6 +1272,17 @@ impl Default for Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn language_default_follows_system_and_system_sentinel_is_valid() {
+        let mut settings = Settings::defaults();
+        assert_eq!(settings.text_value(LANGUAGE), LANGUAGE_SYSTEM);
+        assert_eq!(
+            settings.set_clamped(LANGUAGE, " SYSTEM ".into()).unwrap(),
+            serde_json::json!(LANGUAGE_SYSTEM)
+        );
+        assert!(settings.set_clamped(LANGUAGE, "".into()).is_err());
+    }
 
     #[test]
     fn definition_table_matches_defaults() {

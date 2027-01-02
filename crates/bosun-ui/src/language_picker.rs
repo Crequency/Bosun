@@ -30,21 +30,28 @@ pub(crate) struct Picker {
     scroll: ScrollHandle,
 }
 
-pub(crate) fn label(choice: Option<Locale>) -> &'static str {
+fn label_for(target: Target, choice: Option<Locale>) -> &'static str {
     choice.map_or_else(
-        || tr("workspace.inheritLanguage", "跟随全局设置"),
+        || if target == Target::Global {
+            tr("workspace.followSystem", "跟随系统")
+        } else {
+            tr("workspace.inheritLanguage", "跟随全局设置")
+        },
         Locale::name,
     )
 }
 
-fn filtered(inherit: bool, text: &str) -> Vec<Option<Locale>> {
+pub(crate) fn label(choice: Option<Locale>) -> &'static str {
+    label_for(Target::Workspace(0), choice)
+}
+
+fn filtered(target: Target, text: &str) -> Vec<Option<Locale>> {
     let query = text.trim().to_lowercase().replace('_', "-");
-    inherit
-        .then_some(None)
-        .into_iter()
+    // None 在所有目标里都是第一项：Global 表示跟随系统，Workspace/Draft 表示跟随全局设置。
+    std::iter::once(None)
         .chain(Locale::all().map(Some))
         .filter(|&choice| {
-            label(choice).to_lowercase().contains(&query)
+            label_for(target, choice).to_lowercase().contains(&query)
                 || choice.is_some_and(|locale| locale.tag().to_lowercase().contains(&query))
         })
         .collect()
@@ -76,7 +83,7 @@ pub(crate) fn button<T: Host>(
         .text_size(px(12.))
         .text_color(theme::text_primary())
         .child(icon_font::icon("language", 16., theme::icon_color()))
-        .child(div().flex_1().truncate().child(label(selected)))
+        .child(div().flex_1().truncate().child(label_for(target, selected)))
         .child(icon_font::icon(
             "chevron-down",
             12.,
@@ -107,13 +114,13 @@ pub(crate) fn open<T: Host>(
     let subscription = cx.observe(&editor, |owner, editor, cx| {
         let Some(picker) = owner.picker() else { return };
         if let Some(query) = editor.read(cx).committed_search_text() {
-            picker.matches = filtered(picker.target != Target::Global, query);
+            picker.matches = filtered(picker.target, query);
             picker.cursor = 0;
             picker.scroll.set_offset(Default::default());
         }
         cx.notify();
     });
-    let matches = filtered(target != Target::Global, "");
+    let matches = filtered(target, "");
     let cursor = matches
         .iter()
         .position(|&item| item == selected)
@@ -275,7 +282,7 @@ impl Picker {
                                 15.,
                                 theme::icon_color(),
                             ))
-                            .child(div().flex_1().truncate().child(label(choice)))
+                            .child(div().flex_1().truncate().child(label_for(self.target, choice)))
                             .children(choice.map(|lang| {
                                 div()
                                     .text_color(theme::text_secondary())
@@ -340,11 +347,20 @@ impl Picker {
 mod tests {
     use super::{filtered, Locale};
     #[test]
-    fn search_matches_labels_and_tags_and_only_workspaces_offer_inheritance() {
-        assert_eq!(filtered(true, "")[0], None);
-        assert!(!filtered(false, "").contains(&None));
-        assert_eq!(filtered(true, "EN_us"), vec![Locale::parse("en-US")]);
-        assert_eq!(filtered(false, "简体"), vec![Locale::parse("zh-CN")]);
-        assert!(filtered(true, "no-such-locale").is_empty());
+    fn global_offers_follow_system_while_workspaces_offer_follow_global() {
+        use super::Target;
+        let previous = crate::i18n::current();
+        crate::i18n::activate(Locale::parse("zh-CN").unwrap());
+        assert_eq!(filtered(Target::Global, "")[0], None);
+        assert_eq!(filtered(Target::Workspace(0), "")[0], None);
+        assert_eq!(filtered(Target::Draft, "")[0], None);
+        assert_eq!(filtered(Target::Global, "跟随系统"), vec![None]);
+        assert_eq!(filtered(Target::Global, "跟随全局设置"), Vec::<Option<Locale>>::new());
+        assert_eq!(filtered(Target::Workspace(0), "跟随系统"), Vec::<Option<Locale>>::new());
+        assert_eq!(filtered(Target::Draft, "跟随全局设置"), vec![None]);
+        assert_eq!(filtered(Target::Global, "EN_us"), vec![Locale::parse("en-US")]);
+        assert_eq!(filtered(Target::Global, "简体"), vec![Locale::parse("zh-CN")]);
+        assert!(filtered(Target::Global, "no-such-locale").is_empty());
+        crate::i18n::activate(previous);
     }
 }

@@ -29,6 +29,8 @@ pub mod file_ops;
 // W3：按需文件夹大小（共享线程池 / 每卷 lane / 暂定缓存）。
 pub mod folder_size;
 pub mod gdi;
+// i18n “跟随系统”：只读当前 Windows 用户默认 locale。
+pub mod locale;
 // M4 spike：WebView2 的父窗口句柄（GPUI 顶层 HWND 的唯一转换点）。
 pub mod host_window;
 pub mod mica;

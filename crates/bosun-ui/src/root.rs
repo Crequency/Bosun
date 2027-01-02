@@ -4058,9 +4058,14 @@ impl RootView {
     ) -> Result<Value, String> {
         let previous_channel = self.update_channel();
         let value = if key == bosun_core::settings::LANGUAGE {
-            let tag = value.as_str().and_then(|s| crate::i18n::Locale::parse(s.trim()))
-                .ok_or_else(|| crate::tr_src!("root", "未安装该语言").to_owned())?;
-            json!(tag)
+            let raw = value.as_str().map(str::trim).unwrap_or("");
+            if raw.eq_ignore_ascii_case(bosun_core::settings::LANGUAGE_SYSTEM) {
+                json!(bosun_core::settings::LANGUAGE_SYSTEM)
+            } else {
+                let tag = crate::i18n::Locale::parse(raw)
+                    .ok_or_else(|| crate::tr_src!("root", "未安装该语言").to_owned())?;
+                json!(tag)
+            }
         } else { value };
         let applied = self.settings.set_clamped(key, value)?;
         if matches!(key, "appearance.mica" | "appearance.backdrop" | bosun_core::settings::MICA_MENU_FOCUS) {

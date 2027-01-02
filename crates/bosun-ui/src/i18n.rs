@@ -72,8 +72,54 @@ pub fn current() -> Locale {
     ACTIVE.get()
 }
 
+/// 全局语言设置的 UI 选择：None 表示“跟随系统”；Some 是用户显式选择的受支持 locale。
+pub(crate) fn global_choice(settings: &bosun_core::Settings) -> Option<Locale> {
+    let tag = settings.text_value(bosun_core::settings::LANGUAGE);
+    let tag = tag.trim();
+    if tag.eq_ignore_ascii_case(bosun_core::settings::LANGUAGE_SYSTEM) {
+        None
+    } else {
+        Some(Locale::parse(tag).unwrap_or_else(fallback_locale))
+    }
+}
+
 pub(crate) fn global(settings: &bosun_core::Settings) -> Locale {
-    Locale::parse(&settings.text_value(bosun_core::settings::LANGUAGE)).unwrap_or_default()
+    global_choice(settings).unwrap_or_else(system_locale)
+}
+
+fn fallback_locale() -> Locale {
+    Locale::parse("en-US").expect("build.rs includes en-US")
+}
+
+/// 把 Windows 当前用户 locale 映射到受支持 locale；不支持则回退 en-US。
+pub(crate) fn resolve_system_locale(tag: &str) -> Locale {
+    let normalized = tag.trim().replace('_', "-").to_ascii_lowercase();
+    if normalized.is_empty() {
+        return fallback_locale();
+    }
+    if let Some(locale) = Locale::parse(&normalized) {
+        return locale;
+    }
+    let language = normalized.split('-').next().unwrap_or("");
+    if language == "zh" {
+        // Windows 可能返回 zh-Hans-CN / zh-Hant-TW 这样的脚本+地区形式。
+        let traditional = normalized
+            .split('-')
+            .skip(1)
+            .any(|part| matches!(part, "hant" | "tw" | "hk" | "mo"));
+        return Locale::parse(if traditional { "zh-TW" } else { "zh-CN" }).unwrap();
+    }
+    // 同语言的其它地区版本（如 de-AT、en-GB）选该语言的受支持 locale。
+    Locale::all()
+        .find(|locale| {
+            locale.tag().split('-').next().is_some_and(|code| code.eq_ignore_ascii_case(language))
+        })
+        .unwrap_or_else(fallback_locale)
+}
+
+/// 读取 Windows 当前用户默认 locale，并按支持列表解析（不支持回退 en-US）。
+pub(crate) fn system_locale() -> Locale {
+    resolve_system_locale(&bosun_win::locale::user_default_locale_name().unwrap_or_default())
 }
 
 pub(crate) fn activate(locale: Locale) -> bool {
@@ -204,6 +250,32 @@ mod tests {
                     "placeholder mismatch for {} {key}", catalog.tag);
             }
         }
+    }
+
+
+    #[test]
+    fn system_locale_resolution_prefers_supported_variant_and_falls_back_to_en_us() {
+        assert_eq!(resolve_system_locale("zh-CN").tag(), "zh-CN");
+        assert_eq!(resolve_system_locale("zh-TW").tag(), "zh-TW");
+        assert_eq!(resolve_system_locale("zh-Hans-CN").tag(), "zh-CN");
+        assert_eq!(resolve_system_locale("zh-Hant-HK").tag(), "zh-TW");
+        assert_eq!(resolve_system_locale("en-US").tag(), "en-US");
+        assert_eq!(resolve_system_locale("en-GB").tag(), "en-US");
+        assert_eq!(resolve_system_locale("de-AT").tag(), "de-DE");
+        assert_eq!(resolve_system_locale("pt-PT").tag(), "pt-BR");
+        assert_eq!(resolve_system_locale("ar-SA").tag(), "en-US");
+        assert_eq!(resolve_system_locale("").tag(), "en-US");
+    }
+
+    #[test]
+    fn global_choice_distinguishes_follow_system_from_explicit_locale() {
+        let mut settings = bosun_core::Settings::defaults();
+        assert_eq!(settings.text_value(bosun_core::settings::LANGUAGE), bosun_core::settings::LANGUAGE_SYSTEM);
+        assert_eq!(global_choice(&settings), None);
+        assert_eq!(global(&settings), system_locale());
+        settings.set_clamped(bosun_core::settings::LANGUAGE, "en-US".into()).unwrap();
+        assert_eq!(global_choice(&settings), Some(Locale::parse("en-US").unwrap()));
+        assert_eq!(global(&settings).tag(), "en-US");
     }
 
 }

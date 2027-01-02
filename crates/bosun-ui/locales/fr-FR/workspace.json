@@ -53,5 +53,6 @@
   "keepOneOpen": "Au moins un espace de travail doit rester ouvert.",
   "notFound": "Espace de travail introuvable",
   "switchDirty": "Enregistrez ou abandonnez d’abord les modifications dans l’aperçu, puis changez d’espace de travail.",
-  "saveFailed": "Impossible d’enregistrer l’espace de travail : {error}"
+  "saveFailed": "Impossible d’enregistrer l’espace de travail : {error}",
+  "followSystem": "Suivre le système"
 }

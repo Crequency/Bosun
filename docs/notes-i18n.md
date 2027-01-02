@@ -2,15 +2,16 @@
 
 ## 工作区与验证
 
-- 设置 → 外观 → 界面语言：设置 `appearance.language`，默认 `zh-CN`。新工作区和没有独立语言的旧工作区跟随全局设置。
+- 设置 → 外观 → 界面语言：设置 `appearance.language`，默认 `system`（跟随系统），也可以选受支持的具体语言。新工作区和没有独立语言的旧工作区跟随全局设置。
+- 跟随系统读取 Windows 当前用户默认 locale（`GetUserDefaultLocaleName`）：精确匹配受支持 locale；同语言的其他地区版本映射到该语言的受支持 locale（如 `de-AT`→`de-DE`、`zh-Hant-HK`→`zh-TW`）；无法匹配时 fallback `en-US`。解析函数在 `i18n.rs` 的 `resolve_system_locale`，读取封装在 `bosun-win::locale`。
 - 右键工作区标签 → 界面语言：直接保存该工作区的选择。「跟随全局设置」清除独立偏好。
 - 右键工作区标签 → 自定义工作区 → 界面语言：保存后生效，取消丢弃草稿。
 
 三个入口共用 `language_picker.rs`，支持按语言自称或代码搜索、方向键移动、Enter 选择、Esc 收起。首批提供 `zh-CN`（默认源语言）、`zh-TW`、`en-US`、`ja-JP`、`ko-KR`、`de-DE`、`es-ES`、`fr-FR`、`ru-RU`、`it-IT`、`pt-BR`、`id-ID` 共 12 个 locale；未填充的内容显示调用处的中文。
 
-当前已迁移全部 UI 模块：`workspace` 的 55 条语义 key，以及其余 28 个模块的 1211 条原文 key（menu、面板、设置、归档、环境变量、下载、Git、状态栏等），并在新增语言目录中提供对应译文。未翻译的调用点仍回退原文。
+当前已迁移全部 UI 模块：`workspace` 的 56 条语义 key，以及其余 28 个模块的 1211 条原文 key（每个 locale 共 1267 条）（menu、面板、设置、归档、环境变量、下载、Git、状态栏等），并在新增语言目录中提供对应译文。未翻译的调用点仍回退原文。
 
-`workspaces.json` 中 `entries[i].locale` 是可选的语言标签。调试管道 `state.workspaces.globalLocale` 是全局语言，`state.workspaces.locale` 是生效语言，`state.workspaces.locales` 按工作区顺序列出独立偏好（`null` 表示继承），`state.windowPage.locale` 是正在编辑的草稿。`--path` 隔离工作区会话，全局设置仍会写入开发版设置文件。
+`workspaces.json` 中 `entries[i].locale` 是可选的语言标签。调试管道 `state.workspaces.globalLocale` 是解析后的生效全局语言，`state.workspaces.locale` 是生效语言，`state.workspaces.locales` 按工作区顺序列出独立偏好（`null` 表示继承），`state.windowPage.locale` 是正在编辑的草稿。`--path` 隔离工作区会话，全局设置仍会写入开发版设置文件。
 
 ## 按模块分工
 

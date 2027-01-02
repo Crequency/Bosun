@@ -291,6 +291,7 @@ mod tests {
         let (mut restored, loaded) = Workspaces::load(Some(&path), &legacy);
         assert!(loaded);
         let mut settings = bosun_core::Settings::default();
+        settings.set_clamped(bosun_core::settings::LANGUAGE, "zh-CN".into()).unwrap();
         restored.apply_locale(&settings);
         assert_eq!(current().tag(), "en-US");
         let mut draft = restored.clone();
@@ -316,8 +317,9 @@ mod tests {
         book.apply_locale(&settings);
         assert_eq!(current().tag(), "en-US");
         settings.reset_to_defaults();
-        assert!(book.apply_locale(&settings));
-        assert_eq!(current().tag(), "zh-CN");
+        assert_eq!(settings.text_value(bosun_core::settings::LANGUAGE), bosun_core::settings::LANGUAGE_SYSTEM);
+        book.apply_locale(&settings);
+        assert_eq!(current().tag(), crate::i18n::system_locale().tag());
     }
 
     #[test]

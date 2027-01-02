@@ -53,5 +53,6 @@
   "keepOneOpen": "Biarkan setidaknya satu ruang kerja tetap terbuka.",
   "notFound": "Ruang kerja tidak ditemukan",
   "switchDirty": "Simpan atau buang perubahan di halaman pratinjau terlebih dahulu, lalu ganti ruang kerja.",
-  "saveFailed": "Tidak dapat menyimpan ruang kerja: {error}"
+  "saveFailed": "Tidak dapat menyimpan ruang kerja: {error}",
+  "followSystem": "Ikuti sistem"
 }

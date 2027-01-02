@@ -53,5 +53,6 @@
   "keepOneOpen": "至少保留一个打开的工作区",
   "notFound": "找不到该工作区",
   "switchDirty": "请先保存，或在预览页放弃修改，再切换工作区",
-  "saveFailed": "无法保存工作区：{error}"
+  "saveFailed": "无法保存工作区：{error}",
+  "followSystem": "跟随系统"
 }

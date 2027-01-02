@@ -53,5 +53,6 @@
   "keepOneOpen": "Mantenha pelo menos um espaço de trabalho aberto.",
   "notFound": "Espaço de trabalho não encontrado",
   "switchDirty": "Salve ou descarte as alterações na página de visualização antes de trocar de espaço de trabalho.",
-  "saveFailed": "Não foi possível salvar o espaço de trabalho: {error}"
+  "saveFailed": "Não foi possível salvar o espaço de trabalho: {error}",
+  "followSystem": "Seguir o sistema"
 }

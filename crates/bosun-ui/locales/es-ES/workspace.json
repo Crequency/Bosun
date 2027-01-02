@@ -53,5 +53,6 @@
   "keepOneOpen": "Debe quedar al menos un espacio de trabajo abierto.",
   "notFound": "No se encontró el espacio de trabajo",
   "switchDirty": "Guarda primero o descarta los cambios en la página de vista previa y luego cambia de espacio de trabajo.",
-  "saveFailed": "No se pudo guardar el espacio de trabajo: {error}"
+  "saveFailed": "No se pudo guardar el espacio de trabajo: {error}",
+  "followSystem": "Seguir el sistema"
 }

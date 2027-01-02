@@ -761,7 +761,7 @@ fn setting_card(
 
     let control = match def.kind {
         SettingKind::Language => crate::language_picker::button(
-            crate::language_picker::Target::Global, Some(crate::i18n::global(settings)), cx),
+            crate::language_picker::Target::Global, crate::i18n::global_choice(settings), cx),
         SettingKind::Color { default } => glow_color(def, text_of(settings, def.key), default, editor, strength, cx),
         SettingKind::Bool => {
             let checked = bool_of(settings, def.key);
@@ -989,10 +989,13 @@ impl crate::language_picker::Host for SettingsWindow {
         &mut self.language_picker
     }
 
-    fn pick(&mut self, _: crate::language_picker::Target, choice: Option<crate::i18n::Locale>, cx: &mut Context<Self>) {
-        if let Some(locale) = choice {
-            self.set_setting(bosun_core::settings::LANGUAGE, json!(locale), cx);
-        }
+    fn pick(&mut self, target: crate::language_picker::Target, choice: Option<crate::i18n::Locale>, cx: &mut Context<Self>) {
+        if target != crate::language_picker::Target::Global { return; }
+        let value = choice.map_or_else(
+            || json!(bosun_core::settings::LANGUAGE_SYSTEM),
+            |locale| json!(locale),
+        );
+        self.set_setting(bosun_core::settings::LANGUAGE, value, cx);
     }
 }
 

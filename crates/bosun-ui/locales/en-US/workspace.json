@@ -53,5 +53,6 @@
   "keepOneOpen": "Keep at least one workspace open",
   "notFound": "Workspace not found",
   "switchDirty": "Save or discard your changes in the preview first, then switch workspaces.",
-  "saveFailed": "Could not save workspace: {error}"
+  "saveFailed": "Could not save workspace: {error}",
+  "followSystem": "Follow system"
 }
