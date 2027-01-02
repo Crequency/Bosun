@@ -101,6 +101,7 @@ impl Lane {
 }
 
 pub(super) struct UpperBand {
+    blank_click: bool,
     bounds: Bounds<Pixels>,
     start: Point<Pixels>,
     start_y: f32,
@@ -111,6 +112,7 @@ pub(super) struct UpperBand {
 }
 
 pub(super) struct Browser {
+    pub(super) upper_press: bool,
     pub(super) upper_band: Option<UpperBand>,
     targets: Vec<(String, Targets)>,
     pub focus: Option<usize>,
@@ -140,6 +142,7 @@ impl Default for Browser {
         Self {
             targets: Vec::new(),
             upper_band: None,
+            upper_press: false,
             focus: None,
             press: None,
             pending_drag: None,
@@ -178,23 +181,46 @@ impl FilePanel {
         )
     }
 
-    fn start_upper_band(&mut self, event: &MouseDownEvent, bounds: Bounds<Pixels>, width: f32) {
-        let start = event.position;
-        let scroll = self.upper_scroll();
+    fn upper_hit(&self, start: Point<Pixels>, bounds: Bounds<Pixels>, width: f32) -> Option<usize> {
         let x = f32::from(start.x - bounds.origin.x);
-        let start_y = f32::from(start.y - bounds.origin.y) + scroll;
+        let start_y = f32::from(start.y - bounds.origin.y) + self.upper_scroll();
         let col = (x / width) as usize;
         let row = (start_y / self.browser.upper_height) as usize;
         let cols = self.browser.upper_cols;
-        // 已选项保留原生文件拖放，未选项与空白处都可以作为框选起点。
-        if col < cols && self.model.is_selected_row(row * cols + col) {
-            return;
+        let index = row * cols + col;
+        (col < cols && index < self.model.row_count()).then_some(index)
+    }
+
+    fn upper_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        bounds: Bounds<Pixels>,
+        width: f32,
+        cx: &mut Context<RootView>,
+    ) -> MouseDownOutcome {
+        let start = event.position;
+        self.suppress_click_row = None;
+        self.drag_press = None;
+        self.browser.upper_band = None;
+        self.browser.upper_press = false;
+        let hit = self.upper_hit(start, bounds, width);
+        if let Some(row) = hit {
+            self.browser.focus = Some(row);
+            let allow_band = self.press_file_row(row, event, cx);
+            self.scroll_anim = None;
+            self.scroll_to_model_row(row);
+            if !allow_band {
+                self.browser.upper_press = self.drag_press.is_some();
+                return MouseDownOutcome::None;
+            }
+        } else if blank_click_clears_all(event.click_count) {
+            return MouseDownOutcome::ClearAllPanes;
         }
-        self.browser.press = None;
         self.browser.upper_band = Some(UpperBand {
+            blank_click: hit.is_none() && !event.modifiers.control,
             bounds,
             start,
-            start_y,
+            start_y: f32::from(start.y - bounds.origin.y) + self.upper_scroll(),
             pointer: start,
             cell_width: width,
             base: if event.modifiers.control {
@@ -204,6 +230,7 @@ impl FilePanel {
             },
             rect: None,
         });
+        MouseDownOutcome::None
     }
 
     fn update_upper_band(&mut self, pointer: Point<Pixels>) -> bool {
@@ -248,6 +275,7 @@ impl FilePanel {
         self.model.select_band_indices(&indices, &band.base);
         // 反向拖动时也不能让选中项联动把上方网格拉回起点。
         b.revealed_row = self.model.current_row();
+        b.focus = b.revealed_row;
         self.dirty = true;
         true
     }
@@ -390,12 +418,12 @@ impl FilePanel {
         }
         None
     }
-    fn select_upper(&mut self, row: usize, shift: bool, ctrl: bool, cx: &mut Context<RootView>) {
+    fn select_upper(&mut self, row: usize, modifiers: Modifiers, cx: &mut Context<RootView>) {
         self.browser.focus = Some(row);
-        if shift {
-            self.select_range(row, ctrl, cx);
-        } else if ctrl {
-            self.toggle_row(row, cx);
+        if modifiers.shift {
+            self.select_range(row, modifiers.control, cx);
+        } else if modifiers.control {
+            self.model.focus_row(row);
         } else {
             self.select_only(row, cx);
         }
@@ -406,13 +434,13 @@ impl FilePanel {
     pub(super) fn browser_key(
         &mut self,
         key: &str,
-        shift: bool,
+        modifiers: Modifiers,
         cx: &mut Context<RootView>,
     ) -> bool {
         if self.view_mode != "combined" || self.everything.active() {
             return false;
         }
-        if key == "tab" {
+        if key == "tab" && !modifiers.control {
             self.browser.focus = if self.browser.focus.is_some() || self.browser.current.is_empty()
             {
                 None
@@ -422,19 +450,25 @@ impl FilePanel {
         } else if let Some(i) = self.browser.focus {
             let len = self.browser.current.len();
             let cols = self.browser.upper_cols;
+            let grid = self.active_tab_state().combined_top_zoom != -1;
+            let page = self
+                .browser
+                .targets
+                .iter()
+                .find(|(_, t)| !t.ancestor)
+                .and_then(|(_, t)| t.lane.get().map(|b| b.size.height - t.header_height))
+                .map_or(1, |height| {
+                    (f32::from(height) / self.browser.upper_height) as usize
+                });
             match key {
-                "escape" => self.browser.focus = None,
-                "up" | "down" | "home" | "end" | "left" | "right"
-                    if self.active_tab_state().combined_top_zoom != -1 =>
+                "up" | "down" | "home" | "end" | "pageup" | "pagedown" | "left" | "right"
+                    if grid || !matches!(key, "left" | "right") =>
                 {
-                    if let Some(row) = grid_navigation_target(key, Some(i), len, cols, 1) {
-                        self.select_upper(row, shift, false, cx);
+                    if let Some(row) = grid_navigation_target(key, Some(i), len, cols, page) {
+                        self.select_upper(row, modifiers, cx);
                     }
                 }
-                "up" => self.select_upper(i.saturating_sub(1), shift, false, cx),
-                "down" => self.select_upper((i + 1).min(len.saturating_sub(1)), shift, false, cx),
-                "home" => self.select_upper(0, shift, false, cx),
-                "end" => self.select_upper(len.saturating_sub(1), shift, false, cx),
+                _ if modifiers.control => return false,
                 "enter" | "right" => {
                     if let Some(item) = self.browser.current.get(i) {
                         if item.spec.is_dir || key == "enter" {
@@ -623,11 +657,16 @@ fn lane_list(
     let current = !targets.ancestor;
     let band_pid = pid.clone();
     let overlay = targets.band.map(band_box);
-    let (cell_width, icon_size, row_height, cols) = grid.unwrap_or((0., 16., theme::ROW_HEIGHT, 1));
-    let tiles = grid.is_some() && row_height != theme::TWO_COLUMN_ROW_HEIGHT;
+    let (cell_width, _, row_height, cols) = grid.unwrap_or((0., 16., theme::ROW_HEIGHT, 1));
     let key = SharedString::from(format!("lane-{pid}-{}-{row_height}", path.display()));
     let details_width = columns.as_ref().map(|c| c.name + c.total);
     let header = columns.as_ref().map(lane_header);
+    // 上方列表由外层横向滚动，行本身要显示全部元数据，避免下方的列偏移重复生效。
+    let mut columns = columns;
+    if let Some(layout) = columns.as_mut().filter(|_| current) {
+        layout.offset = 0.;
+        layout.viewport = layout.total;
+    }
     let list = uniform_list(
         key.clone(),
         items.len().div_ceil(cols),
@@ -638,13 +677,38 @@ fn lane_list(
                     let mut line = div().flex().w_full().h(px(row_height));
                     for i in row * cols..((row + 1) * cols).min(items.len()) {
                         let item = &items[i];
-                        let selected = if current {
-                            root.panel_for(&pid).model.is_selected_row(i)
-                        } else {
-                            highlight
-                                .as_ref()
-                                .is_some_and(|h| h.eq_ignore_ascii_case(&item.spec.path))
-                        };
+                        if current && (grid.is_some() || columns.is_some()) {
+                            let rows = targets.rows.clone();
+                            let content = if let Some(layout) = &columns {
+                                render_details_row(root, &pid, i, layout, true, cx)
+                            } else {
+                                render_icon_cell(root, &pid, i, cell_width, true, cx)
+                            };
+                            line = line.child(
+                                div()
+                                    .relative()
+                                    .h_full()
+                                    .when(grid.is_some(), |s| s.w(px(cell_width)).flex_shrink_0())
+                                    .when(grid.is_none(), |s| s.flex_1().min_w(px(0.)))
+                                    .when(item.spec.is_dir, |s| {
+                                        s.child(
+                                            canvas(
+                                                move |bounds, _, _| {
+                                                    rows.borrow_mut().push((bounds, i))
+                                                },
+                                                |_, _, _, _| {},
+                                            )
+                                            .absolute()
+                                            .inset_0(),
+                                        )
+                                    })
+                                    .child(content),
+                            );
+                            continue;
+                        }
+                        let selected = highlight
+                            .as_ref()
+                            .is_some_and(|h| h.eq_ignore_ascii_case(&item.spec.path));
                         let id = pid.clone();
                         let target = item.spec.path.clone();
                         let parent = path.clone();
@@ -660,8 +724,6 @@ fn lane_list(
                                     icon_font::icon("hard-drive", 16., theme::icon_color())
                                         .into_any_element()
                                 })
-                        } else if grid.is_some() {
-                            root.thumb_icon_at(&pid, &item.spec, &item.name, dir, icon_size, cx)
                         } else {
                             root.small_icon(&pid, &item.spec, &item.name, dir, cx)
                         };
@@ -685,8 +747,8 @@ fn lane_list(
                         let cell = div()
                             .id(("browser-item", i))
                             .h(px(row_height))
-                            .when(grid.is_some(), |s| s.w(px(cell_width)).flex_shrink_0())
-                            .when(grid.is_none(), |s| s.flex_1().min_w(px(0.)))
+                            .flex_1()
+                            .min_w(px(0.))
                             .px(px(4.))
                             .py(px(1.))
                             .relative()
@@ -703,7 +765,7 @@ fn lane_list(
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |root, event: &MouseDownEvent, _, _| {
-                                    if !ready || path_is_drive {
+                                    if current || !ready || path_is_drive {
                                         return;
                                     }
                                     root.panel_mut_for(&press_id).browser.press =
@@ -714,13 +776,12 @@ fn lane_list(
                                 div()
                                     .id(("browser-target", i))
                                     .flex()
-                                    .when(tiles, |s| s.flex_col().justify_center())
                                     .items_center()
                                     .gap(px(if columns.is_some() { 0. } else { 6. }))
                                     .size_full()
                                     .px(px(6.))
                                     .rounded(px(4.))
-                                    .cursor_pointer()
+                                    .when(!current, |s| s.cursor_pointer())
                                     .text_size(px(12.))
                                     .text_color(if !ready || item.hidden {
                                         theme::text_hidden()
@@ -732,7 +793,7 @@ fn lane_list(
                                             .border_l_2()
                                             .border_color(theme::accent())
                                     })
-                                    .hover(|s| s.bg(theme::row_hover_background()))
+                                    .when(!selected, |s| s.hover(|s| s.bg(theme::list_row_hover())))
                                     .tooltip(toolbar_tip(tip))
                                     .child(icon)
                                     .when_some(drive, |s, d| {
@@ -780,12 +841,7 @@ fn lane_list(
                                                 .when_some(name_width, |s, width| {
                                                     s.w(px(width)).flex_shrink_0()
                                                 })
-                                                .when(tiles, |s| {
-                                                    s.w_full().text_center().h(px(18.))
-                                                })
-                                                .when(!tiles && name_width.is_none(), |s| {
-                                                    s.flex_1()
-                                                })
+                                                .when(name_width.is_none(), |s| s.flex_1())
                                                 .min_w(px(0.))
                                                 .whitespace_nowrap()
                                                 .overflow_hidden()
@@ -794,10 +850,7 @@ fn lane_list(
                                         )
                                     })
                                     .when(dir && ready, |s| {
-                                        let s = if drive.is_none()
-                                            && columns.is_none()
-                                            && grid.is_none()
-                                        {
+                                        let s = if drive.is_none() && columns.is_none() {
                                             s.child(icon_font::icon(
                                                 "chevron-right",
                                                 11.,
@@ -811,41 +864,35 @@ fn lane_list(
                                         })
                                     })
                                     .children(cells)
-                                    .on_click(cx.listener(move |root, e: &ClickEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        if !ready || (!current && dir && e.click_count() > 1) {
-                                            return;
-                                        }
-                                        root.activate_pane(&id, cx);
-                                        let p = root.panel_mut_for(&id);
-                                        if current {
-                                            if !p.model.entry_at(i).is_some_and(|entry| {
-                                                entry.path.as_ref() == target.as_str()
-                                            }) {
+                                    .on_click(cx.listener(
+                                        move |root, e: &ClickEvent, window, cx| {
+                                            cx.stop_propagation();
+                                            if !ready || (!current && dir && e.click_count() > 1) {
                                                 return;
                                             }
-                                            let mods = e.modifiers();
-                                            if e.click_count() == 1 {
-                                                p.select_upper(i, mods.shift, mods.control, cx);
-                                            } else if e.click_count() == 2
-                                                && !mods.shift
-                                                && !mods.control
-                                            {
-                                                p.open_item(target.clone(), dir, cx);
+                                            root.activate_pane(&id, cx);
+                                            let p = root.panel_mut_for(&id);
+                                            if current {
+                                                if !p.model.entry_at(i).is_some_and(|entry| {
+                                                    entry.path.as_ref() == target.as_str()
+                                                }) {
+                                                    return;
+                                                }
+                                                root.row_clicked_for(&id, i, e, window, cx);
+                                            } else if dir {
+                                                p.open_item(target.clone(), true, cx);
+                                            } else if e.click_count() >= 2 {
+                                                p.open_item(target.clone(), false, cx);
+                                            } else {
+                                                p.open_item(
+                                                    parent.to_string_lossy().into_owned(),
+                                                    true,
+                                                    cx,
+                                                );
+                                                p.select_path_after_load(target.clone());
                                             }
-                                        } else if dir {
-                                            p.open_item(target.clone(), true, cx);
-                                        } else if e.click_count() >= 2 {
-                                            p.open_item(target.clone(), false, cx);
-                                        } else {
-                                            p.open_item(
-                                                parent.to_string_lossy().into_owned(),
-                                                true,
-                                                cx,
-                                            );
-                                            p.select_path_after_load(target.clone());
-                                        }
-                                    })),
+                                        },
+                                    )),
                             )
                             .into_any_element();
                         line = line.child(cell);
@@ -895,14 +942,28 @@ fn lane_list(
                         .child(list),
                 ),
         )
-        .when_some(grid, |s, (width, _, _, _)| {
-            let bounds = Rc::new(Cell::new(None));
+        .when(current, |s| {
+            let header_height = if details_width.is_some() {
+                theme::header_height()
+            } else {
+                px(0.)
+            };
+            let bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
             let measured = bounds.clone();
+            let right_bounds = bounds.clone();
+            let right_down = band_pid.clone();
+            let right_up = band_pid.clone();
+            let right_out = band_pid.clone();
             let down = band_pid.clone();
             let moving = band_pid.clone();
             let on_move = cx.listener(move |root, e: &MouseMoveEvent, _, cx| {
                 let p = root.panel_mut_for(&moving);
-                if e.pressed_button != Some(MouseButton::Left) {
+                if p.browser.upper_press && e.pressed_button == Some(MouseButton::Left) {
+                    p.list_mouse_move(&moving, e, cx);
+                } else if e.pressed_button != Some(MouseButton::Left) {
+                    if std::mem::take(&mut p.browser.upper_press) {
+                        p.drag_press = None;
+                    }
                     if p.browser.upper_band.take().is_some() {
                         cx.notify();
                     }
@@ -913,8 +974,16 @@ fn lane_list(
             });
             let on_up = cx.listener(move |root, e: &MouseUpEvent, _, cx| {
                 let p = root.panel_mut_for(&band_pid);
+                if std::mem::take(&mut p.browser.upper_press) {
+                    p.list_mouse_up(e, cx);
+                    return;
+                }
                 let moved = p.update_upper_band(e.position);
-                p.browser.upper_band = None;
+                let blank = p
+                    .browser
+                    .upper_band
+                    .take()
+                    .is_some_and(|band| band.blank_click);
                 if moved {
                     if let Some(row) = p.model.current_row() {
                         p.scroll_anim = None;
@@ -922,15 +991,78 @@ fn lane_list(
                     }
                     cx.notify();
                     cx.stop_propagation();
+                } else if blank {
+                    root.blank_click_single(&band_pid, cx);
                 }
             });
             s.overflow_hidden()
-                .children(overlay)
+                .children(overlay.map(|rect| {
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .top(header_height)
+                        .overflow_hidden()
+                        .child(rect)
+                }))
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |root, e, _, _| {
-                        if let Some(bounds) = bounds.get() {
-                            root.panel_mut_for(&down).start_upper_band(e, bounds, width);
+                    cx.listener(move |root, e: &MouseDownEvent, window, cx| {
+                        if let Some(bounds) = bounds.get().filter(|b| b.contains(&e.position)) {
+                            root.focus_content_pane(&down, window, cx);
+                            root.begin_pointer_gesture();
+                            let width = grid.map_or(f32::from(bounds.size.width).max(1.), |g| g.0);
+                            if root
+                                .panel_mut_for(&down)
+                                .upper_mouse_down(e, bounds, width, cx)
+                                == MouseDownOutcome::ClearAllPanes
+                            {
+                                root.clear_all_pane_selections(cx);
+                            }
+                        }
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |root, e: &MouseDownEvent, window, cx| {
+                        let Some(bounds) = right_bounds.get().filter(|b| b.contains(&e.position))
+                        else {
+                            return;
+                        };
+                        root.focus_content_pane(&right_down, window, cx);
+                        let panel = root.panel_mut_for(&right_down);
+                        let width = grid.map_or(f32::from(bounds.size.width).max(1.), |g| g.0);
+                        let row = panel.upper_hit(e.position, bounds, width);
+                        panel.select_for_menu(row, cx);
+                        panel.browser.focus = row;
+                        root.prepare_file_menu(&right_down, e.modifiers.shift);
+                    }),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Right,
+                    cx.listener(move |root, _, _, _| {
+                        if root.is_active_pane(&right_out) {
+                            root.prepared_file_menu = None;
+                        }
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Right,
+                    cx.listener(move |root, e: &MouseUpEvent, _, cx| {
+                        let target = if root.panel_for(&right_up).model.visible_selected_count() > 0
+                        {
+                            "selection"
+                        } else {
+                            "background"
+                        };
+                        if let Err(err) = root.show_file_menu(
+                            &right_up,
+                            target,
+                            e.position,
+                            e.modifiers.shift,
+                            cx,
+                        ) {
+                            root.panel_mut_for(&right_up).status_message = Some(err);
+                            cx.notify();
                         }
                     }),
                 )
@@ -953,7 +1085,8 @@ fn lane_list(
                         },
                     )
                     .absolute()
-                    .inset_0(),
+                    .inset_0()
+                    .top(header_height),
                 )
         })
         .into_any_element()
@@ -1298,7 +1431,7 @@ pub(super) fn render(
         let folded = !active && !expanded && layer.width <= accordion::LIP + 4.;
         let grid = (active && combined && !preview && top_zoom != -1)
             .then(|| grid_geometry(top_zoom, layer.width));
-        if active && (grid.is_none() || browser.generation != Some(p.model.revision())) {
+        if active && (preview || browser.generation != Some(p.model.revision())) {
             browser.upper_band = None;
         }
         let full = !pc && (expanded || (active && !preview && grid.is_none()));
@@ -1450,9 +1583,6 @@ pub(super) fn render(
                 if browser.focus.is_some() {
                     browser.focus = row;
                 }
-            }
-            if browser.focus.is_some() {
-                lane = lane.border_1().border_color(theme::accent());
             }
             if browser.current.is_empty() {
                 lane = lane

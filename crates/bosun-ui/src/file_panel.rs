@@ -1390,6 +1390,7 @@ impl FilePanel {
         self.browser.focus=None;
         self.browser.press=None;
         self.browser.upper_band = None;
+        self.browser.upper_press = false;
         self.browser.pending_drag=None;
         self.sizes = Default::default();
         self.controls = Default::default();
@@ -2460,6 +2461,7 @@ impl FilePanel {
     }
 
     pub fn clear_selection(&mut self, cx: &mut Context<RootView>) {
+        self.browser.focus = None;
         self.model.clear_selection();
         self.dirty = true;
         cx.notify();
@@ -3087,9 +3089,27 @@ impl FilePanel {
 
     // ---- 鼠标 / 键盘事件 ----
 
+    /// 两个文件区共用按下语义。返回 true 表示接下来允许从此行起框。
+    fn press_file_row(&mut self, row: usize, event: &MouseDownEvent, cx: &mut Context<RootView>) -> bool {
+        let ctrl = event.modifiers.control;
+        if event.modifiers.shift {
+            self.select_range(row, ctrl, cx);
+            return false;
+        }
+        if self.model.is_selected_row(row) {
+            // 保留多选供拖出；没有拖动时才在松手时收缩或取消。
+            self.drag_press = Some(RowPress { row, start: event.position, started: false, ctrl });
+            return false;
+        }
+        if ctrl {
+            self.toggle_row(row, cx);
+        } else {
+            self.select_only(row, cx);
+        }
+        true
+    }
+
     /// 左键按下。返回值告诉调用方要不要「清所有窗格」：跨窗格的清除只有 RootView 能做。
-    ///
-    /// 按下这一拍就要定案的三件事（Qt FilePane.qml:2043-2126）：
     /// 1. 未选中的行**按下即选中**，这一笔随后拖动就是框选（bandFromRow）；
     /// 2. 已选中的行**按下不改选择**，只是排一个拖出候选；收缩/取消留到松手时判；
     /// 3. Ctrl/Shift 读的是按下这一刻的修饰键，不能等松手再看。
@@ -3110,26 +3130,8 @@ impl FilePanel {
         let scroll = self.scroll_offset();
         if let Some(row) = self.hit_test(local) {
             let ctrl = event.modifiers.control;
-            if event.modifiers.shift {
-                self.select_range(row, ctrl, cx);
+            if !self.press_file_row(row, event, cx) {
                 return MouseDownOutcome::None;
-            }
-            if self.model.is_selected_row(row) {
-                // 已选中：按下不动选择。拖动 = 拖出（多选时拖整组），
-                // 没拖动的单击在 mouse_up 里收缩成单选 / Ctrl 取消该项。
-                self.drag_press = Some(RowPress {
-                    row,
-                    start: event.position,
-                    started: false,
-                    ctrl,
-                });
-                return MouseDownOutcome::None;
-            }
-            // 未选中：按下即选中，并转成框选候选（Qt 的 bandFromRow）。
-            if ctrl {
-                self.toggle_row(row, cx);
-            } else {
-                self.select_only(row, cx);
             }
             self.band = Some(BandDrag {
                 press_local: local,
@@ -3851,7 +3853,11 @@ impl FilePanel {
         let Some(local) = self.local_point(event.position) else {
             return;
         };
-        match self.hit_test(local) {
+        self.select_for_menu(self.hit_test(local), cx);
+    }
+
+    fn select_for_menu(&mut self, row: Option<usize>, cx: &mut Context<RootView>) {
+        match row {
             Some(row) => {
                 // 落在已选中的行上时保留多选：菜单要作用于整个选中集。
                 if !self.model.is_selected_row(row) {
@@ -4142,7 +4148,7 @@ impl FilePanel {
             return self.key_down(event, cx);
         }
         if self.edit_width(&stroke.key,cx){cx.stop_propagation();return true}
-        if !self.search_open && !stroke.modifiers.alt && !stroke.modifiers.control && self.browser_key(&stroke.key,stroke.modifiers.shift,cx){
+        if !self.search_open && !stroke.modifiers.alt && self.browser_key(&stroke.key, stroke.modifiers, cx) {
             cx.stop_propagation();
             return true
         }
@@ -4342,9 +4348,13 @@ impl FilePanel {
             "enter" if modifiers.alt => self.open_properties(cx),
             "enter" => return self.enter_current(cx),
             "backspace" => return self.go_up(cx),
-            // Esc 只关浮层（浮层在上面已经拦掉了）。列表上没有浮层时**不清空选中**：
-            // M2c 的约定是"Esc 是取消，不是取消选择"，清空选中是点空白的事。
-            "escape" => self.dirty = true,
+            "escape" => {
+                self.browser.upper_band = None;
+                self.browser.upper_press = false;
+                self.drag_press = None;
+                self.clear_selection(cx);
+                return true;
+            }
             "a" if is_file_shortcut(&key, modifiers) => self.model.select_all(),
             "space" if grid && modifiers.shift && !modifiers.control && !modifiers.alt && !modifiers.platform => {
                 self.model.add_row_to_selection(self.model.current_row().unwrap_or(0));
@@ -5157,6 +5167,22 @@ impl RootView {
     pub(crate) fn content_key_down(&mut self, event: &KeyDownEvent, probe: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let stroke = &event.keystroke;
         let panel = self.active_panel();
+        if stroke.key == "escape" && panel.rename_box.is_none() && !panel.editing_address() {
+            if panel.location().starts_with("thispc:") {
+                self.active_panel_mut().selected_drive = None;
+            } else if panel.location().starts_with("recycle:") {
+                if self.recycle.confirm.is_some() {
+                    self.recycle.cancel_confirm();
+                } else {
+                    self.recycle.selected = None;
+                }
+            } else {
+                return self.active_panel_mut().list_key_down(event, probe, window, cx);
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return true;
+        }
         if stroke.key == "space" && stroke.modifiers == Modifiers::default()
             && panel.confirm_delete.is_none() && panel.rename_box.is_none()
             && !panel.editing_address() && !panel.search_open
@@ -5236,18 +5262,6 @@ impl RootView {
     /// 分工：**有内容预览的类型**（图片/视频，Shell 缩略图）继续走 Thumb 位图，
     /// 其余类型画 Material（矢量，按档位尺寸现光栅化，88 档也清晰）。
     /// 白名单里的 .exe/.lnk 同样交给 Shell。
-    pub(crate) fn thumb_icon(
-        &mut self,
-        pid: &str,
-        spec: &IconSpec,
-        name: &str,
-        is_dir: bool,
-        cx: &mut Context<RootView>,
-    ) -> AnyElement {
-        let size = self.panel_for(pid).icon_size.max(8.0);
-        self.thumb_icon_at(pid, spec, name, is_dir, size, cx)
-    }
-
     fn thumb_icon_at(&mut self, pid: &str, spec: &IconSpec, name: &str, is_dir: bool,
                      size: f32, cx: &mut Context<RootView>) -> AnyElement {
         if is_dir {
@@ -5431,7 +5445,8 @@ fn render_virtual_pane(
             if panel.rename_box.is_some() {
                 let key = &event.keystroke;
                 if panel.rename_key(&key.key, key.modifiers, None, cx) { cx.stop_propagation(); }
-            } else if panel.location().starts_with("recycle:") && event.keystroke.key == "space"
+            } else if ((panel.location().starts_with("recycle:") && matches!(event.keystroke.key.as_str(), "space" | "escape"))
+                || (panel.location().starts_with("thispc:") && event.keystroke.key == "escape"))
                 && panel.list_focus.is_focused(window)
             {
                 root.content_key_down(event, false, window, cx);
@@ -5694,7 +5709,7 @@ pub fn render_pane(
                     let mut items = Vec::with_capacity(range.len());
                     for row in range {
                         if let Some(file)=root.panel_for(&pid).model.file_row(row) {
-                            items.push(render_details_row(root, pid.as_ref(), file, &columns, cx));
+                            items.push(render_details_row(root, pid.as_ref(), file, &columns, false, cx));
                         } else {
                             items.push(content::group_header(root.panel_for(&pid),&pid,row,cx));
                         }
@@ -7160,6 +7175,7 @@ fn render_details_row(
     pid: &str,
     row: usize,
     columns: &DetailColumns,
+    upper: bool,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
     let Some(data) = root.row_data(pid, row) else {
@@ -7175,7 +7191,7 @@ fn render_details_row(
     let icon = root.small_icon(pid, &data.spec, &data.name, data.is_dir, cx);
     let panel=root.panel_for(pid);
     let entry=panel.model.entry_at(row).unwrap();
-    let compact=panel.view_mode=="columns";
+    let compact=upper || panel.view_mode=="columns";
     let metadata = |c:Column,width: f32| {
         let value=c.value(entry,&panel.sizes);
         let cell = div()
@@ -7199,7 +7215,7 @@ fn render_details_row(
     };
     let pid_key = SharedString::from(pid);
     let active_pane = root.is_active_pane(pid);
-    let hovered = root.panel_for(pid).hover_row == Some(row);
+    let hovered = !upper && root.panel_for(pid).hover_row == Some(row);
     let chrome = row_chrome(selected, hovered, active_pane);
 
     // 外层只负责 gutter 的左内边距：gutter 里没有可交互元素，
@@ -7224,9 +7240,7 @@ fn render_details_row(
                 .on_click(cx.listener({
                     let pid = pid_key.clone();
                     move |root, event: &ClickEvent, window, cx| {
-                        if compact && data.is_dir && event.click_count()==1 && !event.modifiers().control && !event.modifiers().shift {
-                            root.panel_mut_for(&pid).open_row(row,cx);
-                        } else {root.row_clicked_for(pid.as_ref(), row, event, window, cx);}
+                        root.row_clicked_for(pid.as_ref(), row, event, window, cx);
                     }
                 }))
                 // 悬停只记「哪一行」这一个事实（颜色由 row_chrome 推）：
@@ -7234,7 +7248,7 @@ fn render_details_row(
                 .on_hover(cx.listener({
                     let pid = pid_key.clone();
                     move |root, hovered: &bool, _window, cx| {
-                        if cx.has_active_drag() { return; }
+                        if upper || cx.has_active_drag() { return; }
                         if *hovered {
                             root.panel_mut_for(pid.as_ref()).hover_enter(row, cx);
                         } else {
@@ -7242,6 +7256,7 @@ fn render_details_row(
                         }
                     }
                 }))
+                .when(upper && !selected, |s| s.hover(|s| s.bg(theme::list_row_hover())))
                 .child(
                     div()
                         .absolute()
@@ -7315,7 +7330,7 @@ fn render_icon_row(
         if index >= count {
             break;
         }
-        row = row.child(render_icon_cell(root, pid, index, cell_width, cx));
+        row = row.child(render_icon_cell(root, pid, index, cell_width, false, cx));
     }
     row.into_any_element()
 }
@@ -7325,11 +7340,14 @@ fn render_icon_cell(
     pid: &str,
     index: usize,
     width: f32,
+    upper: bool,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
     // 双栏档是另一种栅格（横排行、行高 34）：走独立渲染，免得把两套几何混在一起。
-    if root.panel_for(pid).zoom_level == -2 {
-        return render_two_column_cell(root, pid, index, width, cx);
+    let panel = root.panel_for(pid);
+    let zoom = if upper { panel.active_tab_state().combined_top_zoom } else { panel.zoom_level };
+    if zoom == -2 {
+        return render_two_column_cell(root, pid, index, width, upper, cx);
     }
     let Some(data) = root.row_data(pid, index) else {
         return div().into_any_element();
@@ -7342,19 +7360,19 @@ fn render_icon_cell(
     } else {
         theme::text_primary()
     };
-    let icon_size = root.panel_for(pid).icon_size;
-    let icon = root.thumb_icon(pid, &data.spec, &data.name, data.is_dir, cx);
+    let (_, icon_size, cell_height) = theme::zoom_geometry(zoom);
+    let icon = root.thumb_icon_at(pid, &data.spec, &data.name, data.is_dir, icon_size, cx);
     let pid_key = SharedString::from(pid);
     let active_pane = root.is_active_pane(pid);
     let keyboard_focus = active_pane && root.panel_for(pid).model.current_row() == Some(index);
-    let hovered = root.panel_for(pid).hover_row == Some(index);
+    let hovered = !upper && root.panel_for(pid).hover_row == Some(index);
     let chrome = row_chrome(selected, hovered, active_pane);
     div()
         .id(SharedString::from(format!("file-cell-{pid}-{index}")))
         // 内缩只影响底色与边框，命中继续按原有列宽计算。
         .w(px(width - 8.0))
         .mx(px(4.0))
-        .h(px(root.panel_for(pid).icon_cell_height - 4.0))
+        .h(px(cell_height - 4.0))
         .my(px(2.0))
         .rounded(px(6.0))
         .border_1()
@@ -7365,6 +7383,7 @@ fn render_icon_cell(
         .justify_center()
         // 图标格同样用默认箭头（与详情行一致；见 render_details_row 的说明）。
         .bg(chrome.background)
+        .when(upper && !selected, |s| s.hover(|s| s.bg(theme::list_row_hover())))
         .on_click(cx.listener({
             let pid = pid_key.clone();
             move |root, event: &ClickEvent, window, cx| {
@@ -7374,7 +7393,7 @@ fn render_icon_cell(
         .on_hover(cx.listener({
             let pid = pid_key.clone();
             move |root, hovered: &bool, _window, cx| {
-                if cx.has_active_drag() { return; }
+                if upper || cx.has_active_drag() { return; }
                 if *hovered {
                     root.panel_mut_for(pid.as_ref()).hover_enter(index, cx);
                 } else {
@@ -7412,6 +7431,7 @@ fn render_two_column_cell(
     pid: &str,
     index: usize,
     width: f32,
+    upper: bool,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
     let Some(data) = root.row_data(pid, index) else {
@@ -7423,11 +7443,11 @@ fn render_two_column_cell(
     } else {
         theme::text_primary()
     };
-    let icon = root.thumb_icon(pid, &data.spec, &data.name, data.is_dir, cx);
+    let icon = root.thumb_icon_at(pid, &data.spec, &data.name, data.is_dir, theme::TWO_COLUMN_ICON_SIZE, cx);
     let pid_key = SharedString::from(pid);
     let active_pane = root.is_active_pane(pid);
     let keyboard_focus = active_pane && root.panel_for(pid).model.current_row() == Some(index);
-    let hovered = root.panel_for(pid).hover_row == Some(index);
+    let hovered = !upper && root.panel_for(pid).hover_row == Some(index);
     let chrome = row_chrome(data.selected, hovered, active_pane);
     div()
         .id(SharedString::from(format!("file-cell-{pid}-{index}")))
@@ -7445,6 +7465,7 @@ fn render_two_column_cell(
         .overflow_hidden()
         // 双栏格与详情行/图标格同一套光标语义：默认箭头。
         .bg(chrome.background)
+        .when(upper && !data.selected, |s| s.hover(|s| s.bg(theme::list_row_hover())))
         .on_click(cx.listener({
             let pid = pid_key.clone();
             move |root, event: &ClickEvent, window, cx| {
@@ -7454,7 +7475,7 @@ fn render_two_column_cell(
         .on_hover(cx.listener({
             let pid = pid_key.clone();
             move |root, hovered: &bool, _window, cx| {
-                if cx.has_active_drag() { return; }
+                if upper || cx.has_active_drag() { return; }
                 if *hovered {
                     root.panel_mut_for(pid.as_ref()).hover_enter(index, cx);
                 } else {
