@@ -1,0 +1,17 @@
+{
+  "失败": "Error",
+  "错误": "error",
+  "无法": "No se puede",
+  "不存在": "No existe",
+  "拒绝": "Denegado",
+  "失败：": "Error:",
+  "未能": "Fallido",
+  "路径": "Ruta",
+  "摘要": "Resumen",
+  "Ctrl + 滚轮切换视图": "Ctrl + rueda para cambiar de vista",
+  "视图": "Vista",
+  "任务中心": "Centro de tareas",
+  "已暂停 · {count} 项": "En pausa · {count} elementos",
+  "任务中心 · {count} 项": "Centro de tareas · {count} elementos",
+  "任务中心 · {count} 项 · {percent}%": "Centro de tareas · {count} elementos · {percent}%"
+}

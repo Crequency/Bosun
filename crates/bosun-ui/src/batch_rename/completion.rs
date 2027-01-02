@@ -300,7 +300,7 @@ fn find_candidates(prefix: &str, token: &str, at_token_end: bool) -> Vec<Candida
         })
         .map(|&(text, detail)| Candidate {
             text: text.into(),
-            detail,
+            detail: crate::i18n::lookup_dynamic("batchRename", detail).unwrap_or(detail),
         })
         .collect()
 }
@@ -319,14 +319,14 @@ fn reference_candidates(
             let numeric = Candidate {
                 text: format!("${index}"),
                 detail: if index == 0 {
-                    "完整匹配"
+                    crate::tr_src!("batchRename", "完整匹配")
                 } else {
-                    "编号捕获组"
+                    crate::tr_src!("batchRename", "编号捕获组")
                 },
             };
             let named = name.as_ref().map(|name| Candidate {
                 text: format!("${{{name}}}"),
-                detail: "命名捕获组",
+                detail: crate::tr_src!("batchRename", "命名捕获组"),
             });
             std::iter::once(numeric).chain(named)
         })

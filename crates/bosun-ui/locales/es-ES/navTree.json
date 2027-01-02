@@ -1,0 +1,20 @@
+{
+  "枚举线程异常退出": "El hilo de enumeración finalizó de forma inesperada",
+  "无法创建枚举线程": "No se puede crear un hilo de enumeración",
+  "正在查询驱动器…": "Consultando unidad…",
+  "此电脑": "Este equipo",
+  "回收站": "Papelera de reciclaje",
+  "快速访问": "Acceso rápido",
+  "没有可用的快速访问项": "No hay elementos de acceso rápido disponibles",
+  "正在读取…": "Leyendo…",
+  "（空）": "(vacío)",
+  "跟随活动目录": "Seguir directorio activo",
+  "固定驱动器": "Unidad fija",
+  "工具": "Herramientas",
+  "环境变量编辑器": "Editor de variables de entorno",
+  "比较工具": "Herramienta de comparación",
+  "右键菜单管理": "Gestión del menú contextual",
+  "压缩工具": "Herramienta de compresión",
+  "下载管理器": "Administrador de descargas",
+  "无法打开比较工具：{error}": "No se puede abrir la herramienta de comparación: {error}"
+}

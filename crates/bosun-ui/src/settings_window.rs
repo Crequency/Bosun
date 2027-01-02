@@ -47,21 +47,21 @@ enum Section {
 impl Section {
     fn title(self) -> &'static str {
         match self {
-            Self::Backdrop => "背景材质",
-            Self::Layout => "文件列表布局",
-            Self::Wheel => "滚轮速度与动画",
-            Self::Scrollbar => "滚动条外观",
-            Self::MenuPins => "右键菜单顶部固定项",
+            Self::Backdrop => crate::tr_src!("settings", "背景材质"),
+            Self::Layout => crate::tr_src!("settings", "文件列表布局"),
+            Self::Wheel => crate::tr_src!("settings", "滚轮速度与动画"),
+            Self::Scrollbar => crate::tr_src!("settings", "滚动条外观"),
+            Self::MenuPins => crate::tr_src!("settings", "右键菜单顶部固定项"),
         }
     }
 
     fn hint(self) -> &'static str {
         match self {
-            Self::Backdrop => "窗口背景、浮窗材质与面板不透明度",
-            Self::Layout => "当前窗格、缩放和按文件夹记忆",
-            Self::Wheel => "单格位移、自适应速度和动画时长",
-            Self::Scrollbar => "静置透明度和淡出延迟",
-            Self::MenuPins => "分别选择各类右键菜单顶部的常用命令",
+            Self::Backdrop => crate::tr_src!("settings", "窗口背景、浮窗材质与面板不透明度"),
+            Self::Layout => crate::tr_src!("settings", "当前窗格、缩放和按文件夹记忆"),
+            Self::Wheel => crate::tr_src!("settings", "单格位移、自适应速度和动画时长"),
+            Self::Scrollbar => crate::tr_src!("settings", "静置透明度和淡出延迟"),
+            Self::MenuPins => crate::tr_src!("settings", "分别选择各类右键菜单顶部的常用命令"),
         }
     }
 
@@ -585,7 +585,7 @@ fn glow_color(
         .child(material_field(def, value, editor, strength, cx))
         .child(div().id(SharedString::from(format!("reset-{}", def.key)))
             .text_size(px(12.)).text_color(theme::accent()).cursor_pointer()
-            .hover(|s| s.text_color(theme::accent_hover())).child("恢复默认")
+            .hover(|s| s.text_color(theme::accent_hover())).child(crate::tr_src!("settings", "恢复默认"))
             .on_click(cx.listener(move |root, _, _, cx| root.set_setting(def.key, json!(default), cx))))
         .into_any_element()
 }
@@ -790,7 +790,7 @@ fn setting_card(
             let selected = settings.choices_value(def.key);
             let pane_picker = def.key == bosun_core::settings::LEFT_TOOL_PANES;
             let choices = if pane_picker {
-                crate::shell::LEFT_VIEWS.to_vec()
+                crate::shell::left_view_choices()
             } else {
                 crate::file_panel::file_menu::pin_choices(def.key)
             };
@@ -856,7 +856,7 @@ fn page_column(current: SettingPage, material: bool, cx: &mut Context<SettingsWi
                 .pb(px(10.0))
                 .text_size(px(17.0))
                 .text_color(theme::settings_title())
-                .child(SharedString::from("设置")),
+                .child(SharedString::from(crate::tr_src!("settings", "设置"))),
         );
     for page in PAGES {
         let active = page == current;
@@ -926,7 +926,7 @@ fn page_column(current: SettingPage, material: bool, cx: &mut Context<SettingsWi
                 .text_size(px(10.0))
                 .text_color(theme::text_tertiary())
                 .whitespace_normal()
-                .child(SharedString::from("设置会自动保存")),
+                .child(SharedString::from(crate::tr_src!("settings", "设置会自动保存"))),
         )
         .into_any_element()
 }
@@ -1070,18 +1070,18 @@ impl Render for SettingsWindow {
             }
         }
         if section == Some(Section::Backdrop) && !glow {
-            let current = if dark { "当前（深色）" } else { "当前（浅色）" };
+            let current = if dark { crate::tr_src!("settings", "当前（深色）") } else { crate::tr_src!("settings", "当前（浅色）") };
             rows.insert(if show_shadow { 4 } else { 3 }, div()
                 .id("backdrop-parameter-theme")
                 .flex().items_center().justify_between().flex_wrap().gap_2()
                 .p(px(14.)).rounded(px(8.)).border_1().border_color(theme::settings_card_border())
                 .bg(theme::settings_item(strength))
                 .child(div().flex().flex_col().gap_1()
-                    .child(div().text_size(px(13.)).text_color(theme::settings_row_title()).child("参数主题"))
+                    .child(div().text_size(px(13.)).text_color(theme::settings_row_title()).child(crate::tr_src!("settings", "参数主题")))
                     .child(div().text_size(px(11.)).text_color(theme::text_secondary())
-                        .child("可以编辑另一套参数，当前窗口主题不会改变。")))
+                        .child(crate::tr_src!("settings", "可以编辑另一套参数，当前窗口主题不会改变。"))))
                 .child(div().flex().gap_1().children(
-                    [(None, current), (Some(true), "深色"), (Some(false), "浅色")]
+                    [(None, current), (Some(true), crate::tr_src!("settings", "深色")), (Some(false), crate::tr_src!("settings", "浅色"))]
                         .into_iter().map(|(choice, label)| {
                             div().id(label).px(px(10.)).py(px(5.)).rounded(px(4.))
                                 .text_size(px(12.)).text_color(theme::text_primary()).cursor_pointer()
@@ -1115,7 +1115,7 @@ impl Render for SettingsWindow {
                 )).into_any_element());
             }
             if page == SettingPage::View {
-                rows.push(subpage_row("滚动", "调整滚轮手感与滚动条外观", strength).on_click(cx.listener(
+                rows.push(subpage_row(crate::tr_src!("settings", "滚动"), crate::tr_src!("settings", "调整滚轮手感与滚动条外观"), strength).on_click(cx.listener(
                     |settings, _, _, cx| settings.set_page(SettingPage::Scroll, cx),
                 )).into_any_element());
             }
@@ -1125,8 +1125,8 @@ impl Render for SettingsWindow {
                         .rounded(px(8.0)).border_1().border_color(theme::settings_card_border())
                         .bg(theme::settings_item(strength))
                         .child(div().flex_1().text_size(px(12.0)).text_color(theme::text_secondary())
-                            .child("将各分类的设置值恢复为默认值。"))
-                        .child(footer_button("settings-reset", "恢复默认", strength).on_click(cx.listener(
+                            .child(crate::tr_src!("settings", "将各分类的设置值恢复为默认值。")))
+                        .child(footer_button("settings-reset", crate::tr_src!("settings", "恢复默认"), strength).on_click(cx.listener(
                             |settings, _, _, cx| settings.reset_settings(cx),
                         )))
                         .into_any_element(),
@@ -1197,10 +1197,10 @@ impl Render for SettingsWindow {
                             .flex_1()
                             .text_size(px(10.5))
                             .text_color(theme::text_tertiary())
-                            .child(if can_go_back { "按 Esc 返回" } else { "按 Esc 关闭" }),
+                            .child(if can_go_back { crate::tr_src!("settings", "按 Esc 返回") } else { crate::tr_src!("settings", "按 Esc 关闭") }),
                     )
                     .child(
-                        footer_button("settings-close", "关闭", strength).on_click(cx.listener(
+                        footer_button("settings-close", crate::tr_src!("settings", "关闭"), strength).on_click(cx.listener(
                             |root, _event: &ClickEvent, window, cx| {
                                 root.close(window, cx);
                             },

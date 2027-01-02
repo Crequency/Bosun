@@ -1,0 +1,14 @@
+{
+  "暂存栏（{}）": "Barra de armazenamento temporário ({arg0})",
+  "移除暂存记录": "Remover registros temporários",
+  "暂存栏": "Barra de armazenamento temporário",
+  "从 Bosun 或资源管理器拖放文件和文件夹到状态栏。": "Arraste e solte arquivos e pastas do Bosun ou do Explorador de Arquivos para a barra de status.",
+  "勾选需要的项目，再从任意已选行拖出。": "Marque os itens desejados e arraste-os a partir de qualquer linha selecionada.",
+  "取消全选": "Desmarcar tudo",
+  "全选": "Selecionar tudo",
+  "移除记录": "Remover registro",
+  "暂存栏保存失败 · {error}": "Falha ao salvar a barra de armazenamento temporário · {error}",
+  "+ {count} 项": "+ {count} itens",
+  "{count} 项": "{count} itens",
+  "已选 {selected} 项": "{selected} itens selecionados"
+}

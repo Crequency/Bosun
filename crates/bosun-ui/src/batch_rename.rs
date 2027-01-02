@@ -137,7 +137,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         if paths.len() < 2 {
-            return Err("请至少选择两个文件或文件夹".into());
+            return Err(crate::tr_src!("batchRename", "请至少选择两个文件或文件夹").into());
         }
         let id = NEXT_DRAFT.fetch_add(1, Ordering::Relaxed);
         self.open_location_tab(&Location::BatchRename(id).to_uri(), false, cx)?;
@@ -159,7 +159,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Result<serde_json::Value, String> {
         let Some(page) = self.active_batch_page() else {
-            return Err("当前不是批量重命名页面".into());
+            return Err(crate::tr_src!("batchRename", "当前不是批量重命名页面").into());
         };
         page.update(cx, |page, cx| {
             if let Some(find) = find {
@@ -186,7 +186,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Result<serde_json::Value, String> {
         let Some(page) = self.active_batch_page() else {
-            return Err("当前不是批量重命名页面".into());
+            return Err(crate::tr_src!("batchRename", "当前不是批量重命名页面").into());
         };
         page.update(cx, |page, cx| {
             page.rules_open = open;
@@ -206,14 +206,14 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Result<serde_json::Value, String> {
         let Some(page) = self.active_batch_page() else {
-            return Err("当前不是批量重命名页面".into());
+            return Err(crate::tr_src!("batchRename", "当前不是批量重命名页面").into());
         };
         let scope = scope
             .map(|scope| match scope {
                 "full" => Ok(batch_rename::Scope::Full),
                 "stem" => Ok(batch_rename::Scope::Stem),
                 "extension" => Ok(batch_rename::Scope::Extension),
-                other => Err(format!("未知范围：{other}")),
+                other => Err(crate::tr_src_args!("batchRename", "未知范围：{other}", "未知范围：{other}", &[("other", &(other))])),
             })
             .transpose()?;
         let case = case
@@ -223,7 +223,7 @@ impl RootView {
                 "upper" => Ok(batch_rename::Case::Upper),
                 "sentence" => Ok(batch_rename::Case::Sentence),
                 "words" => Ok(batch_rename::Case::Words),
-                other => Err(format!("未知文本格式：{other}")),
+                other => Err(crate::tr_src_args!("batchRename", "未知文本格式：{other}", "未知文本格式：{other}", &[("other", &(other))])),
             })
             .transpose()?;
         page.update(cx, |page, cx| {
@@ -257,7 +257,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Result<serde_json::Value, String> {
         let Some(page) = self.active_batch_page() else {
-            return Err("当前不是批量重命名页面".into());
+            return Err(crate::tr_src!("batchRename", "当前不是批量重命名页面").into());
         };
         let can_apply = page.read(cx).can_apply();
         if can_apply {
@@ -525,12 +525,12 @@ impl Page {
         };
         self.pending = None;
         let message = if result.ok {
-            format!("已重命名 {} 项。可用 Ctrl+Z 撤销这一批。", result.completed)
+            crate::tr_src_args!("batchRename", "已重命名 {} 项。可用 Ctrl+Z 撤销这一批。", "已重命名 {arg0} 项。可用 Ctrl+Z 撤销这一批。", &[("arg0", &(result.completed))])
         } else {
             result
                 .error
                 .clone()
-                .unwrap_or_else(|| "批量重命名未完成".into())
+                .unwrap_or_else(|| crate::tr_src!("batchRename", "批量重命名未完成").into())
         };
         self.result = Some((result.ok, message));
         cx.notify();

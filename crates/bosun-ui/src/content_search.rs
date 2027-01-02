@@ -104,7 +104,7 @@ impl Search {
         {
             self.worker = None;
             self.pending = false;
-            self.error = Some("Everything 查询已中断".into());
+            self.error = Some(crate::tr_src!("contentSearch", "Everything 查询已中断").into());
         }
     }
 
@@ -297,13 +297,13 @@ pub(crate) fn render(root: &RootView, pid: &str, cx: &mut Context<RootView>) -> 
     let status = if let Some(error) = &search.error {
         error.clone()
     } else if search.pending {
-        "正在查询 Everything…".into()
+        crate::tr_src!("contentSearch", "正在查询 Everything…").into()
     } else if search.total != 0 {
-        format!("{} / {} 项", search.hits.len(), search.total)
+        crate::tr_src_args!("contentSearch", "{} / {} 项", "{arg0} / {arg1} 项", &[("arg0", &(search.hits.len())), ("arg1", &(search.total))])
     } else if root.panel_for(pid).filter_text().trim() == "everything://" {
-        "输入关键词以搜索当前目录及子目录".into()
+        crate::tr_src!("contentSearch", "输入关键词以搜索当前目录及子目录").into()
     } else {
-        "没有匹配的项目".into()
+        crate::tr_src!("contentSearch", "没有匹配的项目").into()
     };
     let bar =
         div()
@@ -321,7 +321,7 @@ pub(crate) fn render(root: &RootView, pid: &str, cx: &mut Context<RootView>) -> 
                     .text_color(theme::text_secondary())
                     .child(status),
             )
-            .children([(false, "目录树"), (true, "扁平列表")].into_iter().map(
+            .children([(false, crate::tr_src!("contentSearch", "目录树")), (true, crate::tr_src!("contentSearch", "扁平列表"))].into_iter().map(
                 |(layout, label)| {
                     let pane = pid.to_owned();
                     div()

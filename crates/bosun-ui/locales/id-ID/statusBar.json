@@ -1,0 +1,17 @@
+{
+  "失败": "Gagal",
+  "错误": "Kesalahan",
+  "无法": "Tidak bisa",
+  "不存在": "Tidak ada",
+  "拒绝": "Ditolak",
+  "失败：": "Gagal:",
+  "未能": "Gagal",
+  "路径": "Jalur",
+  "摘要": "Ringkasan",
+  "Ctrl + 滚轮切换视图": "Ctrl + roda gulir untuk beralih tampilan",
+  "视图": "Tampilan",
+  "任务中心": "Pusat Tugas",
+  "已暂停 · {count} 项": "Dijeda · {count} item",
+  "任务中心 · {count} 项": "Pusat Tugas · {count} item",
+  "任务中心 · {count} 项 · {percent}%": "Pusat Tugas · {count} item · {percent}%"
+}

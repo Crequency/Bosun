@@ -1,0 +1,14 @@
+{
+  "暂存栏（{}）": "Stash ({arg0})",
+  "移除暂存记录": "Remove stashed records",
+  "暂存栏": "Stash",
+  "从 Bosun 或资源管理器拖放文件和文件夹到状态栏。": "Drag and drop files and folders from Bosun or Explorer to the status bar.",
+  "勾选需要的项目，再从任意已选行拖出。": "Check the required items and drag them out from any selected row.",
+  "取消全选": "Deselect all",
+  "全选": "Select all",
+  "移除记录": "Remove record",
+  "暂存栏保存失败 · {error}": "Failed to save stash · {error}",
+  "+ {count} 项": "+ {count} items",
+  "{count} 项": "{count} items",
+  "已选 {selected} 项": "{selected} items selected"
+}

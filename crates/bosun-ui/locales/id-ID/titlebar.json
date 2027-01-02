@@ -1,0 +1,18 @@
+{
+  "导航栏  Ctrl+B": "Bilah navigasi  Ctrl+B",
+  "下栏  Ctrl+J": "Bilah bawah  Ctrl+J",
+  "预览栏  Ctrl+Alt+B": "Bilah pratinjau  Ctrl+Alt+B",
+  "设置  Ctrl+,": "Pengaturan  Ctrl+,",
+  "搜索文件 · Everything  Ctrl + E": "Cari file · Everything  Ctrl + E",
+  "搜索文件 · Everything": "Cari file · Everything",
+  "管理工作区": "Kelola ruang kerja",
+  "主题：跟随系统": "Tema: Ikuti sistem",
+  "主题：浅色": "Tema: Terang",
+  "主题：深色": "Tema: Gelap",
+  "关于 Bosun": "Tentang Bosun",
+  "另外 {hidden} 个工作区": "{hidden} ruang kerja tambahan",
+  "{name} · 右键菜单": "{name} · Menu klik kanan",
+  "工作区{description}": "Ruang kerja{description}",
+  "切换工作区 · {workspace_name}": "Beralih ruang kerja · {workspace_name}",
+  "Bosun（开发版）": "Bosun (Dev)"
+}

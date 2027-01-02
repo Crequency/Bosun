@@ -11,7 +11,7 @@ impl Render for DragLabel {
             .bg(theme::settings_card())
             .text_color(theme::text_primary())
             .p(px(8.))
-            .child("解压到此目录")
+            .child(crate::tr_src!("archive", "解压到此目录"))
     }
 }
 impl ArchiveDrag {
@@ -35,7 +35,7 @@ impl ArchiveDrag {
                 return;
             }
             let password = p.password.value(cx);
-            p.start("拖出解压", cx, move |job| {
+            p.start(crate::tr_src!("archive", "拖出解压"), cx, move |job| {
                 let n = engine::extract_selection_to_folder(
                     &list,
                     &indices,
@@ -44,10 +44,7 @@ impl ArchiveDrag {
                     &password,
                     job,
                 )?;
-                Ok(Outcome::Notice(format!(
-                    "已解压 {n} 项 → {}",
-                    folder.display()
-                )))
+                Ok(Outcome::Notice(crate::tr_src_args!("archive", "已解压 {n} 项 → {}", "已解压 {n} 项 → {arg0}", &[("n", &(n)), ("arg0", &(folder.display()))])))
             });
         });
     }
@@ -372,8 +369,8 @@ impl Page {
         }
         let password = self.password.value(cx);
         let depth = self.parents.len();
-        self.start("打开嵌套归档", cx, move |job| {
-            anyhow::ensure!(depth < 5, "嵌套超过五层，请先解压");
+        self.start(crate::tr_src!("archive", "打开嵌套归档"), cx, move |job| {
+            anyhow::ensure!(depth < 5, crate::tr_src!("archive", "嵌套超过五层，请先解压"));
             let (temp, file) = preview::extract_member(&list, i, &password, job)?;
             Ok(Outcome::Nested(engine::list(&file, job)?, temp))
         });
@@ -383,7 +380,7 @@ impl Page {
         let b = &self.browser;
         let mut bar = table_bar()
             .child(
-                icon_button("arc-back", "back", "后退").on_click(cx.listener(|p, _, _, cx| {
+                icon_button("arc-back", "back", crate::tr_src!("archive", "后退")).on_click(cx.listener(|p, _, _, cx| {
                     if p.job.is_none() && p.confirm.is_none() {
                         if let Some(path) = p.browser.back.pop() {
                             p.browser.forward.push(p.browser.folder.clone());
@@ -393,7 +390,7 @@ impl Page {
                 })),
             )
             .child(
-                icon_button("arc-forward", "forward", "前进").on_click(cx.listener(
+                icon_button("arc-forward", "forward", crate::tr_src!("archive", "前进")).on_click(cx.listener(
                     |p, _, _, cx| {
                         if p.job.is_none() && p.confirm.is_none() {
                             if let Some(path) = p.browser.forward.pop() {
@@ -405,18 +402,18 @@ impl Page {
                 )),
             )
             .child(
-                icon_button("arc-up", "up", "上级目录或外层压缩包")
+                icon_button("arc-up", "up", crate::tr_src!("archive", "上级目录或外层压缩包"))
                     .on_click(cx.listener(|p, _, _, cx| p.up(cx))),
             )
             .child(
-                icon_button("arc-tree", "folder", "目录树").on_click(cx.listener(|p, _, _, cx| {
+                icon_button("arc-tree", "folder", crate::tr_src!("archive", "目录树")).on_click(cx.listener(|p, _, _, cx| {
                     p.browser.tree = !p.browser.tree;
                     cx.notify();
                 })),
             );
         let mut crumbs = div().flex().flex_1().min_w(px(0.)).overflow_hidden();
         let mut path = String::new();
-        for (i, part) in std::iter::once("根目录")
+        for (i, part) in std::iter::once(crate::tr_src!("archive", "根目录"))
             .chain(b.folder.split('/').filter(|s| !s.is_empty()))
             .enumerate()
         {
@@ -438,8 +435,8 @@ impl Page {
                     ),
             );
         }
-        bar = bar.child(crumbs).child(format!("已选 {}", b.marked.len()));
-        for (i, label) in ["名称", "大小"].into_iter().enumerate() {
+        bar = bar.child(crumbs).child(crate::tr_src_args!("archive", "已选 {}", "已选 {arg0}", &[("arg0", &(b.marked.len()))]));
+        for (i, label) in [crate::tr_src!("archive", "名称"), crate::tr_src!("archive", "大小")].into_iter().enumerate() {
             let active = b.sort_size == (i == 1);
             bar = bar.child(
                 div()

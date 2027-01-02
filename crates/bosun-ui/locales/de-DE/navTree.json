@@ -1,0 +1,20 @@
+{
+  "枚举线程异常退出": "Der Aufzählungsthread wird abnormal beendet",
+  "无法创建枚举线程": "Aufzählungsthread konnte nicht erstellt werden",
+  "正在查询驱动器…": "Laufwerk wird abgefragt…",
+  "此电脑": "Dieser Computer",
+  "回收站": "Papierkorb",
+  "快速访问": "schneller Zugriff",
+  "没有可用的快速访问项": "Keine Schnellzugriffselemente verfügbar",
+  "正在读取…": "Lesen…",
+  "（空）": "(leer)",
+  "跟随活动目录": "Folgen Sie dem Active Directory",
+  "固定驱动器": "fester Antrieb",
+  "工具": "Werkzeuge",
+  "环境变量编辑器": "Umgebungsvariableneditor",
+  "比较工具": "Vergleichstool",
+  "右键菜单管理": "Rechtsklick-Menüverwaltung",
+  "压缩工具": "Kompressionswerkzeug",
+  "下载管理器": "Download-Manager",
+  "无法打开比较工具：{error}": "Vergleichstool kann nicht geöffnet werden: {error}"
+}

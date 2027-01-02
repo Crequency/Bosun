@@ -1,0 +1,23 @@
+{
+  "已复制 {}": "Kopiert {arg0}",
+  "哈希校验中 ({} / {})": "Hash-Prüfung ({arg0} / {arg1})",
+  "哈希值 ({} / {})": "Hashwert ({arg0} / {arg1})",
+  "所有哈希算法都失败了": "Alle Hash-Algorithmen sind fehlgeschlagen.",
+  "当前没有单选文件": "Derzeit ist keine einzelne Datei ausgewählt",
+  "哈希待计算（点击）": "Zu berechnender Hash (Klick)",
+  "哈希计算失败": "Die Hash-Berechnung ist fehlgeschlagen",
+  "哈希待计算": "Zu berechnender Hash",
+  "计算中…": "Berechnen…",
+  "等待开始": "Wartet auf Start",
+  "未计算": "Nicht berechnet",
+  "复制哈希值": "Hashwert kopieren",
+  "等待开始（点击状态栏时开始）": "Wartet auf Start (beginnt beim Klick auf die Statusleiste)",
+  "计算失败": "Die Berechnung ist fehlgeschlagen",
+  "文件哈希": "Datei-Hash",
+  "无法启动哈希线程：{error}": "Hash-Thread kann nicht gestartet werden: {error}",
+  "失败：{error}": "Fehler: {error}",
+  "计算中 · {completed}/{HASH_TOTAL}": "Berechnen · {completed}/{HASH_TOTAL}",
+  "全部完成 · {HASH_TOTAL} 种算法": "Alle abgeschlossen · {HASH_TOTAL} Algorithmen",
+  "{concurrency} 并发": "{concurrency} Parallelität",
+  "取消": "Abbrechen"
+}

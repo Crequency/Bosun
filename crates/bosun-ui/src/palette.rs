@@ -60,12 +60,12 @@ impl PaletteMode {
 
     pub fn placeholder(self) -> &'static str {
         match self {
-            Self::Commands => "输入命令（例如 视图 / 页签 / 分栏）",
-            Self::Goto => "输入路径或位置（fs:D:/Temp）",
-            Self::Everything => "搜索文件和文件夹 · Everything",
-            Self::Workspaces => "搜索工作区",
-            Self::WorkspaceCreate => "输入新工作区名称",
-            Self::WorkspaceRename => "输入工作区名称",
+            Self::Commands => crate::tr_src!("palette", "输入命令（例如 视图 / 页签 / 分栏）"),
+            Self::Goto => crate::tr_src!("palette", "输入路径或位置（fs:D:/Temp）"),
+            Self::Everything => crate::tr_src!("palette", "搜索文件和文件夹 · Everything"),
+            Self::Workspaces => crate::tr_src!("palette", "搜索工作区"),
+            Self::WorkspaceCreate => crate::tr_src!("palette", "输入新工作区名称"),
+            Self::WorkspaceRename => crate::tr_src!("palette", "输入工作区名称"),
         }
     }
 }
@@ -152,7 +152,7 @@ impl Palette {
 
     pub(crate) fn probe_insert_text(&self, text: &str, window: &mut Window, cx: &mut Context<RootView>) -> Result<(), String> {
         use gpui::EntityInputHandler;
-        let editor = self.editor.as_ref().ok_or_else(|| "当前面板不支持文本输入探针".to_string())?;
+        let editor = self.editor.as_ref().ok_or_else(|| crate::tr_src!("palette", "当前面板不支持文本输入探针").to_string())?;
         editor.update(cx, |editor, cx| editor.replace_text_in_range(None, text, window, cx));
         Ok(())
     }
@@ -193,7 +193,7 @@ impl Palette {
         if self.search_worker.as_ref().unwrap().request.send((self.search_revision, query.to_owned(), self.search_limit)).is_err() {
             self.search_worker = None;
             self.search_pending = false;
-            self.search_results = Some(Err("Everything 搜索线程已退出，请重试".into()));
+            self.search_results = Some(Err(crate::tr_src!("palette", "Everything 搜索线程已退出，请重试").into()));
         }
     }
 
@@ -446,13 +446,14 @@ pub fn command_entries(query: &str) -> Vec<Entry> {
         .iter()
         .enumerate()
         .filter_map(|(index, command)| {
-            fuzzy_score(query, command.label).map(|score| {
+            let label = crate::i18n::lookup_dynamic("palette", command.label).unwrap_or(command.label);
+            fuzzy_score(query, label).map(|score| {
                 (
                     score,
                     index,
                     Entry {
                         id: command.id.to_string(),
-                        label: command.label.to_string(),
+                        label: label.to_string(),
                         shortcut: command.shortcut.to_string(),
                     },
                 )
@@ -497,9 +498,9 @@ pub fn render(root: &mut RootView, window_width: f32, cx: &mut Context<RootView>
     });
     let placeholder = match (mode, palette.workspace_overflow.as_ref()) {
         (PaletteMode::Workspaces, Some(overflow)) if overflow.visible_tabs.len() == root.workspace_count() => {
-            "输入名称以新建工作区"
+            crate::tr_src!("palette", "输入名称以新建工作区")
         }
-        (PaletteMode::Workspaces, Some(_)) => "搜索其余工作区",
+        (PaletteMode::Workspaces, Some(_)) => crate::tr_src!("palette", "搜索其余工作区"),
         _ => mode.placeholder(),
     };
     let text = palette.text.clone();
@@ -646,28 +647,26 @@ pub fn render(root: &mut RootView, window_width: f32, cx: &mut Context<RootView>
 
     let footer = if mode == PaletteMode::Everything {
         match &palette.search_results {
-            Some(Ok(results)) if count > 0 => format!(
-                "Everything · {}–{} / {} 项", start + 1, (start + limit).min(count), results.total
-            ),
-            Some(Ok(_)) => "没有匹配的项目".into(),
+            Some(Ok(results)) if count > 0 => crate::tr_src_args!("palette", "Everything · {}–{} / {} 项", "Everything · {arg0}–{arg1} / {arg2} 项", &[("arg0", &(start + 1)), ("arg1", &((start + limit).min(count))), ("arg2", &(results.total))]),
+            Some(Ok(_)) => crate::tr_src!("palette", "没有匹配的项目").into(),
             Some(Err(err)) => err.clone(),
-            None if text.trim().is_empty() => "Everything · 支持 ext:pdf、通配符和原生查询语法".into(),
-            None => "正在查询 Everything…".into(),
+            None if text.trim().is_empty() => crate::tr_src!("palette", "Everything · 支持 ext:pdf、通配符和原生查询语法").into(),
+            None => crate::tr_src!("palette", "正在查询 Everything…").into(),
         }
     } else if count == 0 {
-        "没有匹配项".to_string()
+        crate::tr_src!("palette", "没有匹配项").to_string()
     } else if count > limit {
-        format!("第 {}–{} 项，共 {count} 项", start + 1, start + limit)
+        crate::tr_src_args!("palette", "第 {}–{} 项，共 {count} 项", "第 {arg0}–{arg1} 项，共 {count} 项", &[("arg0", &(start + 1)), ("arg1", &(start + limit)), ("count", &(count))])
     } else {
-        format!("{count} 项匹配")
+        crate::tr_src_args!("palette", "{count} 项匹配", "{count} 项匹配", &[("count", &(count))])
     };
 
     let help = match mode {
-        PaletteMode::Workspaces => "↑↓ 选择 · Enter 切换 · Esc 关闭".to_string(),
+        PaletteMode::Workspaces => crate::tr_src!("palette", "↑↓ 选择 · Enter 切换 · Esc 关闭").to_string(),
         PaletteMode::WorkspaceCreate | PaletteMode::WorkspaceRename => {
-            "Enter 确认 · Esc 取消".to_string()
+            crate::tr_src!("palette", "Enter 确认 · Esc 取消").to_string()
         }
-        _ => format!("{footer} · ↑↓ 选择 · Enter 打开 · Esc 关闭"),
+        _ => crate::tr_src_args!("palette", "{footer} · ↑↓ 选择 · Enter 打开 · Esc 关闭", "{footer} · ↑↓ 选择 · Enter 打开 · Esc 关闭", &[("footer", &(footer))]),
     };
 
     let actions = active_hit.map(|hit| {
@@ -678,9 +677,9 @@ pub fn render(root: &mut RootView, window_width: f32, cx: &mut Context<RootView>
             .text_size(px(11.)).text_color(theme::accent()).cursor_pointer()
             .hover(|style| style.bg(theme::row_hover_background())).child(label);
         div().flex().items_center().gap_1()
-            .child(button("everything-locate", "打开所在目录")
+            .child(button("everything-locate", crate::tr_src!("palette", "打开所在目录"))
                 .on_click(cx.listener(move |root, _, window, cx| root.locate_search_result(&locate, window, cx))))
-            .child(button("everything-open", "打开")
+            .child(button("everything-open", crate::tr_src!("palette", "打开"))
                 .on_click(cx.listener(move |root, _, window, cx| root.activate_search_result(&open, folder, false, window, cx))))
     });
 

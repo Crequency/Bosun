@@ -1,0 +1,17 @@
+{
+  "失败": "Failed",
+  "错误": "Error",
+  "无法": "Unable",
+  "不存在": "Does not exist",
+  "拒绝": "Denied",
+  "失败：": "Failure:",
+  "未能": "Failed",
+  "路径": "Path",
+  "摘要": "Summary",
+  "Ctrl + 滚轮切换视图": "Ctrl + scroll wheel to switch views",
+  "视图": "View",
+  "任务中心": "Task Center",
+  "已暂停 · {count} 项": "Paused · {count} items",
+  "任务中心 · {count} 项": "Task Center · {count} items",
+  "任务中心 · {count} 项 · {percent}%": "Task Center · {count} items · {percent}%"
+}

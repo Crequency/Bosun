@@ -8,7 +8,7 @@
 
 三个入口共用 `language_picker.rs`，支持按语言自称或代码搜索、方向键移动、Enter 选择、Esc 收起。首批提供 `zh-CN`（默认源语言）、`zh-TW`、`en-US`、`ja-JP`、`ko-KR`、`de-DE`、`es-ES`、`fr-FR`、`ru-RU`、`it-IT`、`pt-BR`、`id-ID` 共 12 个 locale；未填充的内容显示调用处的中文。
 
-首批已补齐 `workspace` 模块（55 条）：语言选择器、工作区自定义页、工作区右键菜单、命令面板与工作区校验/保存错误。其余 UI 模块仍保留中文 fallback，后续按模块迁移。
+当前已迁移全部 UI 模块：`workspace` 的 55 条语义 key，以及其余 28 个模块的 1211 条原文 key（menu、面板、设置、归档、环境变量、下载、Git、状态栏等），并在新增语言目录中提供对应译文。未翻译的调用点仍回退原文。
 
 `workspaces.json` 中 `entries[i].locale` 是可选的语言标签。调试管道 `state.workspaces.globalLocale` 是全局语言，`state.workspaces.locale` 是生效语言，`state.workspaces.locales` 按工作区顺序列出独立偏好（`null` 表示继承），`state.windowPage.locale` 是正在编辑的草稿。`--path` 隔离工作区会话，全局设置仍会写入开发版设置文件。
 
@@ -28,3 +28,11 @@ let message = tr_args("workspace.saveError", "无法保存工作区设置：{err
 `tr` 返回 `&'static str`，`tr_args` 返回 `String`。参数使用 `{name}`，可重排或重复；缺少参数、引用未知参数时回退到原文。参数值按原样插入，路径中的花括号不会被再次解析。使用完整句子，避免拼接多个片段。工作线程需要固定语言时，从 UI 线程捕获 `i18n::current()`，在工作线程使用 `locale.text(key, fallback)`。
 
 仅翻译用户可见文案。命令 ID、快捷键匹配、文件名、用户数据、序列化字段、调试协议和系统返回的文字保持原样。当前接口只处理文案与命名参数，复数、日期和数字格式需要另行设计。
+
+## 原文 key 的自动迁移约定
+
+- 已在 `workspace` 等手工命名场景之外，为大量 UI 文案使用原文 key：`tr_src!("filePanel", "已创建 {arg0}")` 对应 `locales/<tag>/filePanel.json` 的 `"已创建 {arg0}"`，最终 lookup key 是 `filePanel.已创建 {arg0}`。
+- 带格式参数的调用用 `tr_src_args!("module", "原模板", "归一化为 {name} 的模板", &[("name", &value)])`；译文必须使用归一化模板中的占位符名，不能保留 `{}`。
+- const 表（菜单命令、列定义、补全候选）无法调用运行期函数：原文保留在 const 表中，在显示边界用 `i18n::lookup_dynamic("module", 原文)` 查词典。菜单 label、列头设置、列宽提示、补全说明、侧栏/底部页签已接入。
+- 文件名、命令 id、调试字段、匹配逻辑用的字面量（例如 Shell 菜单分类、`text.contains("取消")`）保持原样，不参与显示翻译。
+- `i18n.rs` 的目录完整性测试校验 12 个 locale：名称非空、全部模块 key 顺序一致、每条值非空且 `{placeholder}` 多重集与原语言一致。初稿由开放翻译端点生成，首批 11 个目标语言均经独立复审轮修正常见误译、术语、大小写与占位语序；后续人工校对只改 `locales/<tag>/*.json` 的 value，不动 key 或占位符。

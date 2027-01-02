@@ -1,0 +1,11 @@
+{
+  "请输入文件夹路径": "Inserisci il percorso della cartella",
+  "网络路径需要服务器名和共享名": "Il percorso di rete richiede il nome del server e il nome della condivisione",
+  "请在盘符后输入反斜杠": "Inserisci una barra rovesciata dopo la lettera dell'unità",
+  "请输入有效的文件夹路径": "Inserisci un percorso di cartella valido",
+  "请输入完整路径": "Inserisci il percorso completo",
+  "正在读取子目录…": "Lettura della sottodirectory…",
+  "没有子目录": "nessuna sottodirectory",
+  "查看子目录": "Visualizza le sottodirectory",
+  "无法访问路径：{error}": "Impossibile accedere al percorso: {error}"
+}

@@ -1,0 +1,17 @@
+{
+  "失败": "Fehlgeschlagen",
+  "错误": "Fehler",
+  "无法": "Kann nicht",
+  "不存在": "Existiert nicht",
+  "拒绝": "Abgelehnt",
+  "失败：": "Fehler:",
+  "未能": "Fehlgeschlagen",
+  "路径": "Pfad",
+  "摘要": "Zusammenfassung",
+  "Ctrl + 滚轮切换视图": "Strg + Scrollrad, um die Ansicht zu wechseln",
+  "视图": "Ansicht",
+  "任务中心": "Aufgabencenter",
+  "已暂停 · {count} 项": "Pausiert · {count} Elemente",
+  "任务中心 · {count} 项": "Aufgabencenter · {count} Elemente",
+  "任务中心 · {count} 项 · {percent}%": "Aufgabencenter · {count} Elemente · {percent}%"
+}

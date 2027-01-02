@@ -1,0 +1,11 @@
+{
+  "请输入文件夹路径": "Bitte geben Sie den Ordnerpfad ein",
+  "网络路径需要服务器名和共享名": "Für den Netzwerkpfad sind ein Servername und ein Freigabename erforderlich",
+  "请在盘符后输入反斜杠": "Bitte geben Sie nach dem Laufwerksbuchstaben einen Backslash ein",
+  "请输入有效的文件夹路径": "Bitte geben Sie einen gültigen Ordnerpfad ein",
+  "请输入完整路径": "Bitte geben Sie den vollständigen Pfad ein",
+  "正在读取子目录…": "Unterverzeichnisse werden gelesen…",
+  "没有子目录": "Keine Unterverzeichnisse",
+  "查看子目录": "Unterverzeichnisse anzeigen",
+  "无法访问路径：{error}": "Auf den Pfad kann nicht zugegriffen werden: {error}"
+}

@@ -1,0 +1,11 @@
+{
+  "请输入文件夹路径": "Por favor insira o caminho da pasta",
+  "网络路径需要服务器名和共享名": "O caminho da rede requer o nome do servidor e o nome do compartilhamento",
+  "请在盘符后输入反斜杠": "Por favor insira uma barra invertida após a letra da unidade",
+  "请输入有效的文件夹路径": "Por favor insira um caminho de pasta válido",
+  "请输入完整路径": "Por favor insira o caminho completo",
+  "正在读取子目录…": "Lendo subdiretório…",
+  "没有子目录": "nenhum subdiretório",
+  "查看子目录": "Ver subdiretórios",
+  "无法访问路径：{error}": "Não foi possível acessar o caminho: {error}"
+}

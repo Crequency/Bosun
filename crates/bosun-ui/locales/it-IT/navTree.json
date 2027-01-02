@@ -1,0 +1,20 @@
+{
+  "枚举线程异常退出": "Il thread di enumerazione è terminato in modo anomalo",
+  "无法创建枚举线程": "Impossibile creare thread di enumerazione",
+  "正在查询驱动器…": "Interrogazione dell'unità…",
+  "此电脑": "Questo PC",
+  "回收站": "Cestino",
+  "快速访问": "Accesso rapido",
+  "没有可用的快速访问项": "Nessun elemento di accesso rapido disponibile",
+  "正在读取…": "Lettura…",
+  "（空）": "(vuoto)",
+  "跟随活动目录": "Segui la directory attiva",
+  "固定驱动器": "Unità fissa",
+  "工具": "Strumenti",
+  "环境变量编辑器": "Editor delle variabili d'ambiente",
+  "比较工具": "Strumento di confronto",
+  "右键菜单管理": "Gestione del menu tasto destro",
+  "压缩工具": "Strumento di compressione",
+  "下载管理器": "Gestore dei download",
+  "无法打开比较工具：{error}": "Impossibile aprire lo strumento di confronto: {error}"
+}

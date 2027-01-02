@@ -1,0 +1,23 @@
+{
+  "已复制 {}": "Copied {arg0}",
+  "哈希校验中 ({} / {})": "Hash checking ({arg0} / {arg1})",
+  "哈希值 ({} / {})": "Hash value ({arg0} / {arg1})",
+  "所有哈希算法都失败了": "All hash algorithms failed",
+  "当前没有单选文件": "No single file is selected",
+  "哈希待计算（点击）": "Hash to be calculated (click)",
+  "哈希计算失败": "Hash calculation failed",
+  "哈希待计算": "Hash to be calculated",
+  "计算中…": "Calculating…",
+  "等待开始": "Waiting to begin",
+  "未计算": "Not calculated",
+  "复制哈希值": "Copy hash value",
+  "等待开始（点击状态栏时开始）": "Waiting to start (starts when status bar is clicked)",
+  "计算失败": "Calculation failed",
+  "文件哈希": "File hash",
+  "无法启动哈希线程：{error}": "Unable to start hash thread: {error}",
+  "失败：{error}": "Failure: {error}",
+  "计算中 · {completed}/{HASH_TOTAL}": "Calculating · {completed}/{HASH_TOTAL}",
+  "全部完成 · {HASH_TOTAL} 种算法": "All completed · {HASH_TOTAL} algorithms",
+  "{concurrency} 并发": "{concurrency} concurrent",
+  "取消": "Cancel"
+}

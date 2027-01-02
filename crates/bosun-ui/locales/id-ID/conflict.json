@@ -1,0 +1,16 @@
+{
+  "源文件较新": "File sumber lebih baru",
+  "目标文件较新": "File target lebih baru",
+  "修改时间相同": "Waktu modifikasi sama",
+  "目标位置已有同名项目": "Sudah ada item dengan nama yang sama di lokasi target",
+  "目录、链接或相同路径仅支持跳过或保留两者": "Direktori, tautan, atau jalur yang sama hanya mendukung opsi lewati atau simpan keduanya",
+  "源项目": "Item sumber",
+  "目标位置": "Lokasi sasaran",
+  "文件夹": "Folder",
+  "自动重命名": "Ganti nama otomatis",
+  "跳过": "Lewati",
+  "保留较新": "Pertahankan yang lebih baru",
+  "覆盖": "Timpa",
+  "取消操作": "Batalkan operasi",
+  "应用于本次操作的其余冲突": "Berlaku untuk konflik lain dalam operasi ini"
+}

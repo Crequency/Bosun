@@ -341,7 +341,7 @@ impl RootView {
             return;
         }
         if let Err(err) = self.open_location_tab(target, reuse, cx) {
-            self.output.push(format!("打开失败：{err}"));
+            self.output.push(crate::tr_src_args!("leftSidebar", "打开失败：{err}", "打开失败：{err}", &[("err", &(err))]));
             cx.notify();
         }
     }
@@ -421,7 +421,7 @@ impl RootView {
                 // 拿不到原生菜单就跳过（记录一行），不为此另造一套自绘菜单。
                 Err(err) => {
                     let _ = this.update(cx, |root, cx| {
-                        root.output.push(format!("目录右键菜单不可用：{err}"));
+                        root.output.push(crate::tr_src_args!("leftSidebar", "目录右键菜单不可用：{err}", "目录右键菜单不可用：{err}", &[("err", &(err))]));
                         cx.notify();
                     });
                 }

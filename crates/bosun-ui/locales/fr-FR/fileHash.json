@@ -1,0 +1,23 @@
+{
+  "已复制 {}": "Copié {arg0}",
+  "哈希校验中 ({} / {})": "Vérification du hachage ({arg0} / {arg1})",
+  "哈希值 ({} / {})": "Valeur de hachage ({arg0} / {arg1})",
+  "所有哈希算法都失败了": "Tous les algorithmes de hachage ont échoué",
+  "当前没有单选文件": "Aucun fichier sélectionné actuellement",
+  "哈希待计算（点击）": "Hachage à calculer (cliquez)",
+  "哈希计算失败": "Le calcul du hachage a échoué",
+  "哈希待计算": "Hachage à calculer",
+  "计算中…": "Calcul…",
+  "等待开始": "En attente de démarrage",
+  "未计算": "Non calculé",
+  "复制哈希值": "Copier la valeur de hachage",
+  "等待开始（点击状态栏时开始）": "En attente de démarrage (démarre lorsque l'on clique sur la barre d'état)",
+  "计算失败": "Échec du calcul",
+  "文件哈希": "Hachage de fichier",
+  "无法启动哈希线程：{error}": "Impossible de démarrer le fil de hachage : {error}",
+  "失败：{error}": "Échec : {error}",
+  "计算中 · {completed}/{HASH_TOTAL}": "Calcul · {completed}/{HASH_TOTAL}",
+  "全部完成 · {HASH_TOTAL} 种算法": "Terminé · {HASH_TOTAL} algorithmes",
+  "{concurrency} 并发": "{concurrency} en parallèle",
+  "取消": "Annuler"
+}

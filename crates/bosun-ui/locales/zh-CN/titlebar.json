@@ -1,0 +1,18 @@
+{
+  "导航栏  Ctrl+B": "导航栏  Ctrl+B",
+  "下栏  Ctrl+J": "下栏  Ctrl+J",
+  "预览栏  Ctrl+Alt+B": "预览栏  Ctrl+Alt+B",
+  "设置  Ctrl+,": "设置  Ctrl+,",
+  "搜索文件 · Everything  Ctrl + E": "搜索文件 · Everything  Ctrl + E",
+  "搜索文件 · Everything": "搜索文件 · Everything",
+  "管理工作区": "管理工作区",
+  "主题：跟随系统": "主题：跟随系统",
+  "主题：浅色": "主题：浅色",
+  "主题：深色": "主题：深色",
+  "关于 Bosun": "关于 Bosun",
+  "另外 {hidden} 个工作区": "另外 {hidden} 个工作区",
+  "{name} · 右键菜单": "{name} · 右键菜单",
+  "工作区{description}": "工作区{description}",
+  "切换工作区 · {workspace_name}": "切换工作区 · {workspace_name}",
+  "Bosun（开发版）": "Bosun（开发版）"
+}

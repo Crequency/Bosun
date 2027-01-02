@@ -198,7 +198,7 @@ impl Sizes {
     fn value(&self, path: &str, key: &str) -> String {
         if let Some((v, _)) = self.done.get(path) {
             if v.error.is_some() {
-                return "无法统计".into();
+                return crate::tr_src!("filePanel", "无法统计").into();
             }
             let value = match key {
                 "files" => v.files.to_string(),
@@ -217,7 +217,7 @@ impl Sizes {
             }
         }
         if self.jobs.contains_key(path) {
-            "计算中…"
+            crate::tr_src!("filePanel", "计算中…")
         } else {
             "—"
         }
@@ -226,18 +226,11 @@ impl Sizes {
     pub fn tooltip(&self, path: &str) -> Option<String> {
         let (v, at) = self.done.get(path)?;
         Some(v.error.clone().unwrap_or_else(|| {
-            format!(
-                "{} 字节 · {} 个文件 · {} 个子目录 · {} 秒前{}",
-                v.bytes,
-                v.files,
-                v.dirs,
-                at.elapsed().as_secs(),
-                if v.partial {
+            crate::tr_src_args!("filePanel", "{} 字节 · {} 个文件 · {} 个子目录 · {} 秒前{}", "{arg0} 字节 · {arg1} 个文件 · {arg2} 个子目录 · {arg3} 秒前{arg4}", &[("arg0", &(v.bytes)), ("arg1", &(v.files)), ("arg2", &(v.dirs)), ("arg3", &(at.elapsed().as_secs())), ("arg4", &(if v.partial {
                     " · 已跳过链接或不可访问项"
                 } else {
                     ""
-                }
-            )
+                }))])
         }))
     }
 }
@@ -589,7 +582,7 @@ impl FilePanel {
                     defaults.details.offset = 0.;
                     defaults.details.group.collapsed.clear();
                     self.folder_views.borrow_mut().set_defaults(defaults);
-                    self.status_message = Some("已设为默认列布局与分组".into());
+                    self.status_message = Some(crate::tr_src!("filePanel", "已设为默认列布局与分组").into());
                 }
                 _ => return false,
             }
@@ -610,7 +603,8 @@ impl FilePanel {
                 continue;
             }
             let mut candidates = HashSet::new();
-            candidates.insert(c.1.to_owned());
+            let label = crate::i18n::lookup_dynamic("filePanel", c.1).unwrap_or(c.1);
+            candidates.insert(label.to_owned());
             for row in (0..count).step_by(count.div_ceil(768).max(1)).chain(
                 (first..first + self.visible_rows() + 1).filter_map(|d| self.model.file_row(d)),
             ) {
@@ -841,7 +835,7 @@ pub(super) fn configure(
     if let Some((c, value)) = &panel.controls.editing {
         return popup(
             frame
-                .child(format!("{} · 列宽", c.1))
+                .child(crate::tr_src_args!("filePanel", "{} · 列宽", "{arg0} · 列宽", &[("arg0", &(crate::i18n::lookup_dynamic("filePanel", c.1).unwrap_or(c.1)))]))
                 .child(
                     div()
                         .my(px(9.))
@@ -857,7 +851,7 @@ pub(super) fn configure(
                 .child(
                     div()
                         .text_color(theme::text_secondary())
-                        .child("输入数字，Enter 确认，Esc 取消"),
+                        .child(crate::tr_src!("filePanel", "输入数字，Enter 确认，Esc 取消")),
                 )
                 .into_any_element(),
         );
@@ -898,8 +892,8 @@ pub(super) fn configure(
         .bg(theme::header_control_background())
         .p(px(3.));
     for (page, label) in [
-        (false, format!("显示列  {}", panel.details.order.len())),
-        (true, "分组".into()),
+        (false, crate::tr_src_args!("filePanel", "显示列  {}", "显示列  {arg0}", &[("arg0", &(panel.details.order.len()))])),
+        (true, crate::tr_src!("filePanel", "分组").into()),
     ] {
         let id = pid.to_owned();
         tabs = tabs.child(
@@ -959,6 +953,7 @@ pub(super) fn configure(
     for pair in options.chunks(2) {
         let mut row = div().flex().gap(px(4.));
         for &(key, label) in pair {
+            let label = crate::i18n::lookup_dynamic("filePanel", label).unwrap_or(label);
             let locked = !groups && key == "name";
             let selected = if groups {
                 panel.details.group.key == key
@@ -1002,13 +997,13 @@ pub(super) fn configure(
                     .rounded(px(5.))
                     .child(mark)
                     .child(if groups && key.is_empty() {
-                        "不分组"
+                        crate::tr_src!("filePanel", "不分组")
                     } else {
                         label
                     })
                     .when(locked, |s| {
                         s.child(icon_font::icon("pin", 12., theme::text_hidden()))
-                            .tooltip(toolbar_tip("名称列固定在最左侧"))
+                            .tooltip(toolbar_tip(crate::tr_src!("filePanel", "名称列固定在最左侧")))
                     })
                     .when(!locked, |s| {
                         s.cursor_pointer()
@@ -1027,30 +1022,30 @@ pub(super) fn configure(
     if !groups {
         body = body.child(
             line()
-                .child(action("自动调整所有列", "fit".into(), cx))
-                .child(action("名称填充", "view.fill".into(), cx)),
+                .child(action(crate::tr_src!("filePanel", "自动调整所有列"), "fit".into(), cx))
+                .child(action(crate::tr_src!("filePanel", "名称填充"), "view.fill".into(), cx)),
         );
     } else if !panel.details.group.key.is_empty() {
         body = body.child(
             line()
                 .child(action(
                     if panel.details.group.reverse {
-                        "改为正序"
+                        crate::tr_src!("filePanel", "改为正序")
                     } else {
-                        "改为倒序"
+                        crate::tr_src!("filePanel", "改为倒序")
                     },
                     "view.reverseGroups".into(),
                     cx,
                 ))
-                .child(action("全部展开", "view.expand".into(), cx))
-                .child(action("全部折叠", "view.collapse".into(), cx)),
+                .child(action(crate::tr_src!("filePanel", "全部展开"), "view.expand".into(), cx))
+                .child(action(crate::tr_src!("filePanel", "全部折叠"), "view.collapse".into(), cx)),
         );
     }
     popup(
         body.child(
             line()
-                .child(action("设为默认", "view.defaults".into(), cx))
-                .child(action("重置布局", "view.resetColumns".into(), cx)),
+                .child(action(crate::tr_src!("filePanel", "设为默认"), "view.defaults".into(), cx))
+                .child(action(crate::tr_src!("filePanel", "重置布局"), "view.resetColumns".into(), cx)),
         )
         .into_any_element(),
     )
@@ -1083,7 +1078,7 @@ pub(super) fn group_header(
         .pr(px(22.))
         .cursor_pointer()
         .tooltip(toolbar_tip(
-            "单击展开或折叠 · Ctrl+单击选择整组 · 右键设置分组",
+            crate::tr_src!("filePanel", "单击展开或折叠 · Ctrl+单击选择整组 · 右键设置分组"),
         ))
         .text_size(px(13.))
         .text_color(theme::accent())

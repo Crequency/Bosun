@@ -149,7 +149,7 @@ impl Workspace {
                 Ok(result) => Some(result),
                 Err(TryRecvError::Empty) => None,
                 Err(TryRecvError::Disconnected) => {
-                    Some(Checked::Updated(Err("Git 查询已中断".into())))
+                    Some(Checked::Updated(Err(crate::tr_src!("git", "Git 查询已中断").into())))
                 }
             };
             if let Some(result) = result {
@@ -181,7 +181,7 @@ impl Workspace {
             let result = match operation.receive.try_recv() {
                 Ok(result) => Some(result),
                 Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Err("Git 操作已中断".into())),
+                Err(TryRecvError::Disconnected) => Some(Err(crate::tr_src!("git", "Git 操作已中断").into())),
             };
             if let Some(result) = result {
                 if result.is_ok() {
@@ -246,7 +246,7 @@ impl Workspace {
                         Err(error) => {
                             self.resolved = Some(source);
                             self.last_refresh = Some(Instant::now());
-                            self.result = Some(Err(format!("无法启动 Git 查询：{error}")));
+                            self.result = Some(Err(crate::tr_src_args!("git", "无法启动 Git 查询：{error}", "无法启动 Git 查询：{error}", &[("error", &(error))])));
                         }
                     }
                     changed = true;
@@ -307,7 +307,7 @@ impl Workspace {
                     receive,
                 })
             }
-            Err(error) => self.operation_error = Some(format!("无法启动 Git 操作：{error}")),
+            Err(error) => self.operation_error = Some(crate::tr_src_args!("git", "无法启动 Git 操作：{error}", "无法启动 Git 操作：{error}", &[("error", &(error))])),
         }
     }
 
@@ -417,17 +417,14 @@ pub(crate) fn render(root: &RootView, cx: &mut Context<RootView>) -> AnyElement 
     let status = match root.git_workspace.status_for(&source) {
         Some(Ok(Some(status))) => status,
         Some(Err(error)) => return message(error.clone()),
-        Some(Ok(None)) => return message("当前标签页不在 Git 仓库中"),
-        None if source.is_none() => return message("当前标签页不在 Git 仓库中"),
-        None => return message("正在读取 Git 工作区…"),
+        Some(Ok(None)) => return message(crate::tr_src!("git", "当前标签页不在 Git 仓库中")),
+        None if source.is_none() => return message(crate::tr_src!("git", "当前标签页不在 Git 仓库中")),
+        None => return message(crate::tr_src!("git", "正在读取 Git 工作区…")),
     };
     let branch = if status.branch == "(detached)" {
-        format!(
-            "分离 HEAD · {}",
-            status.oid.chars().take(8).collect::<String>()
-        )
+        crate::tr_src_args!("git", "分离 HEAD · {}", "分离 HEAD · {arg0}", &[("arg0", &(status.oid.chars().take(8).collect::<String>()))])
     } else if status.oid == "(initial)" {
-        format!("{} · 尚无提交", status.branch)
+        crate::tr_src_args!("git", "{} · 尚无提交", "{arg0} · 尚无提交", &[("arg0", &(status.branch))])
     } else {
         status.branch.clone()
     };
@@ -462,7 +459,7 @@ pub(crate) fn render(root: &RootView, cx: &mut Context<RootView>) -> AnyElement 
         .rounded(px(4.))
         .cursor_pointer()
         .hover(|style| style.bg(theme::row_hover_background()))
-        .tooltip(file_panel::toolbar_tip("刷新 Git 工作区"))
+        .tooltip(file_panel::toolbar_tip(crate::tr_src!("git", "刷新 Git 工作区")))
         .on_click(cx.listener(|root, _, _, cx| {
             root.git_workspace.force_refresh = true;
             let source = root.git_source();
@@ -518,7 +515,7 @@ pub(crate) fn render(root: &RootView, cx: &mut Context<RootView>) -> AnyElement 
         summary = summary.child(div().text_color(theme::danger()).child(error.clone()));
     }
     let body = if status.changes.is_empty() {
-        message("工作区干净")
+        message(crate::tr_src!("git", "工作区干净"))
     } else {
         let mut rows = Vec::new();
         for staged in [true, false] {
@@ -634,7 +631,7 @@ fn commit_form(root: &RootView, cx: &mut Context<RootView>) -> AnyElement {
                 .absolute()
                 .left(px(8.))
                 .text_color(theme::text_tertiary())
-                .child("提交说明 (Ctrl+Enter)")
+                .child(crate::tr_src!("git", "提交说明 (Ctrl+Enter)"))
         }))
         .child(workspace.message.clone());
     let mut button = div()
@@ -661,9 +658,9 @@ fn commit_form(root: &RootView, cx: &mut Context<RootView>) -> AnyElement {
             },
         ))
         .child(if committing {
-            "正在提交…"
+            crate::tr_src!("git", "正在提交…")
         } else {
-            "提交已暂存变更"
+            crate::tr_src!("git", "提交已暂存变更")
         });
     if enabled {
         button = button
@@ -728,9 +725,9 @@ fn group_header(
             theme::icon_color(),
         ))
         .child(div().flex_1().text_size(px(12.)).child(if staged {
-            "已暂存"
+            crate::tr_src!("git", "已暂存")
         } else {
-            "未暂存"
+            crate::tr_src!("git", "未暂存")
         }))
         .child(
             div()
@@ -771,16 +768,16 @@ fn change_row(
         operation.previous_path = None;
     }
     let status = if change.conflict {
-        "冲突"
+        crate::tr_src!("git", "冲突")
     } else {
         match code {
-            '?' => "未跟踪",
-            'A' => "新增",
-            'D' => "删除",
-            'R' => "重命名",
-            'C' => "复制",
-            'T' => "类型变更",
-            _ => "修改",
+            '?' => crate::tr_src!("git", "未跟踪"),
+            'A' => crate::tr_src!("git", "新增"),
+            'D' => crate::tr_src!("git", "删除"),
+            'R' => crate::tr_src!("git", "重命名"),
+            'C' => crate::tr_src!("git", "复制"),
+            'T' => crate::tr_src!("git", "类型变更"),
+            _ => crate::tr_src!("git", "修改"),
         }
     };
     let directory = change
@@ -788,7 +785,7 @@ fn change_row(
         .rsplit_once('/')
         .map_or("", |(directory, _)| directory);
     let file = diff.file_name().to_owned();
-    let action = if staged { "取消暂存" } else { "暂存" };
+    let action = if staged { crate::tr_src!("git", "取消暂存") } else { crate::tr_src!("git", "暂存") };
     let mut button = div()
         .id("index-action")
         .w(px(24.))

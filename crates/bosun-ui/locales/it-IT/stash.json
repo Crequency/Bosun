@@ -1,0 +1,14 @@
+{
+  "暂存栏（{}）": "Area temporanea ({arg0})",
+  "移除暂存记录": "Rimuovi record temporaneo",
+  "暂存栏": "Area temporanea",
+  "从 Bosun 或资源管理器拖放文件和文件夹到状态栏。": "Trascina e rilascia file e cartelle da Bosun o Explorer sulla barra di stato.",
+  "勾选需要的项目，再从任意已选行拖出。": "Seleziona gli elementi desiderati, poi trascinali fuori da qualsiasi riga selezionata.",
+  "取消全选": "Deseleziona tutto",
+  "全选": "Seleziona tutto",
+  "移除记录": "Rimuovi record",
+  "暂存栏保存失败 · {error}": "Salvataggio dell'area temporanea non riuscito · {error}",
+  "+ {count} 项": "+ {count} elementi",
+  "{count} 项": "{count} elementi",
+  "已选 {selected} 项": "{selected} elementi selezionati"
+}

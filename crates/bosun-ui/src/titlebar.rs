@@ -94,10 +94,10 @@ fn layout_button(
         .hover(|style| style.bg(theme::hover_background()))
         .active(|style| style.bg(theme::view_mode_active_background()))
         .tooltip(crate::file_panel::toolbar_tip(match target {
-            Some(ShellTarget::Left) => "导航栏  Ctrl+B",
-            Some(ShellTarget::Panel) => "下栏  Ctrl+J",
-            Some(ShellTarget::Right) => "预览栏  Ctrl+Alt+B",
-            None => "设置  Ctrl+,",
+            Some(ShellTarget::Left) => crate::tr_src!("titlebar", "导航栏  Ctrl+B"),
+            Some(ShellTarget::Panel) => crate::tr_src!("titlebar", "下栏  Ctrl+J"),
+            Some(ShellTarget::Right) => crate::tr_src!("titlebar", "预览栏  Ctrl+Alt+B"),
+            None => crate::tr_src!("titlebar", "设置  Ctrl+,"),
         }))
         .child(if selected {
             icon_font::icon_filled(icon, 17., color)
@@ -144,12 +144,12 @@ fn search_launcher(width: f32, cx: &mut Context<RootView>) -> AnyElement {
         .border_color(theme::divider())
         .cursor_pointer()
         .hover(|style| style.bg(theme::hover_background()))
-        .tooltip(crate::file_panel::toolbar_tip("搜索文件 · Everything  Ctrl + E"))
+        .tooltip(crate::file_panel::toolbar_tip(crate::tr_src!("titlebar", "搜索文件 · Everything  Ctrl + E")))
         .text_color(theme::text_secondary())
         .text_size(px(12.))
         .child(div().flex_shrink_0().child(icon_font::icon("search", 15., theme::icon_color())))
         .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis()
-            .child("搜索文件 · Everything"))
+            .child(crate::tr_src!("titlebar", "搜索文件 · Everything")))
         .children((width >= 230.).then(|| div().flex_shrink_0().text_size(px(11.)).child("Ctrl + E")))
         .on_click(cx.listener(|root, _, window, cx| {
             root.open_palette(PaletteMode::Everything, None, window, cx);
@@ -171,9 +171,9 @@ fn workspace_tab_strip(root: &mut RootView, capacity: usize, window: &Window, cx
         + painted_width.min(capacity as f32 * (WORKSPACE_TAB_WIDTH + WORKSPACE_GAP))
         + WORKSPACE_MORE_WIDTH;
     let more_tip = if hidden == 0 {
-        "管理工作区".to_string()
+        crate::tr_src!("titlebar", "管理工作区").to_string()
     } else {
-        format!("另外 {hidden} 个工作区")
+        crate::tr_src_args!("titlebar", "另外 {hidden} 个工作区", "另外 {hidden} 个工作区", &[("hidden", &(hidden))])
     };
     div()
         .id("titlebar-workspaces")
@@ -211,7 +211,7 @@ fn workspace_tab_strip(root: &mut RootView, capacity: usize, window: &Window, cx
                 })
                 .hover(move |tab| tab.bg(if active { theme::row_selected_background() } else { theme::hover_background() }))
                 .active(|tab| tab.bg(theme::pressed()))
-                .tooltip(crate::file_panel::toolbar_tip(format!("{name} · 右键菜单")))
+                .tooltip(crate::file_panel::toolbar_tip(crate::tr_src_args!("titlebar", "{name} · 右键菜单", "{name} · 右键菜单", &[("name", &(name))])))
                 .child(div().flex_shrink_0().child(icon_font::icon(
                     appearance.icon.glyph(), 14., appearance.icon_color(theme::icon_color()),
                 )))
@@ -253,6 +253,9 @@ pub fn render(
     window: &Window,
     cx: &mut Context<RootView>,
 ) -> AnyElement {
+    let title = crate::i18n::lookup_dynamic("titlebar", title.as_ref())
+        .map(SharedString::from)
+        .unwrap_or(title);
     let maximized = bosun_win::window_chrome::is_maximized();
     let mut actions = div().flex().items_center().gap(px(2.)).pr(px(10.));
     if width >= 780. {
@@ -279,14 +282,14 @@ pub fn render(
     }
     let color = theme::icon_color();
     let (glyph, description) = match root.theme_override() {
-        None => (icon_font::icon_filled("theme-auto", 17., color), "主题：跟随系统"),
-        Some(false) => (icon_font::icon("sun", 17., color), "主题：浅色"),
-        Some(true) => (icon_font::icon("moon", 17., color), "主题：深色"),
+        None => (icon_font::icon_filled("theme-auto", 17., color), crate::tr_src!("titlebar", "主题：跟随系统")),
+        Some(false) => (icon_font::icon("sun", 17., color), crate::tr_src!("titlebar", "主题：浅色")),
+        Some(true) => (icon_font::icon("moon", 17., color), crate::tr_src!("titlebar", "主题：深色")),
     };
     let description = if root.active_workspace_appearance().theme == WorkspaceTheme::Inherit {
         description.to_owned()
     } else {
-        format!("工作区{description}")
+        crate::tr_src_args!("titlebar", "工作区{description}", "工作区{description}", &[("description", &(description))])
     };
     actions = actions.child(
         div().id("cycle-theme").size(px(32.)).flex().items_center().justify_center()
@@ -304,7 +307,7 @@ pub fn render(
         .cursor_pointer()
         .hover(|style| style.bg(theme::hover_background()))
         .active(|style| style.bg(theme::view_mode_active_background()))
-        .tooltip(crate::file_panel::toolbar_tip("关于 Bosun"))
+        .tooltip(crate::file_panel::toolbar_tip(crate::tr_src!("titlebar", "关于 Bosun")))
         .on_click(cx.listener(|root, _, window, cx| root.open_about(window, cx)))
         .flex()
         .items_center()
@@ -354,7 +357,7 @@ pub fn render(
             .rounded(px(5.))
             .cursor_pointer()
             .hover(|style| style.bg(theme::hover_background()))
-            .tooltip(crate::file_panel::toolbar_tip(format!("切换工作区 · {workspace_name}")))
+            .tooltip(crate::file_panel::toolbar_tip(crate::tr_src_args!("titlebar", "切换工作区 · {workspace_name}", "切换工作区 · {workspace_name}", &[("workspace_name", &(workspace_name))])))
             .child(div().flex_shrink_0().child(icon_font::icon(
                 appearance.icon.glyph(), 14., appearance.icon_color(theme::icon_color()),
             )))

@@ -46,7 +46,7 @@ impl History {
         if let Some((key, receive)) = &self.running {
             let result = match receive.try_recv() {
                 Ok(result) => Some(result),
-                Err(TryRecvError::Disconnected) => Some(Err("Git 历史查询已中断".to_owned())),
+                Err(TryRecvError::Disconnected) => Some(Err(crate::tr_src!("git", "Git 历史查询已中断").to_owned())),
                 Err(TryRecvError::Empty) => None,
             };
             if let Some(result) = result {
@@ -70,7 +70,7 @@ impl History {
                         let _ = send.send(git_workspace::history(&key.0, &key.1));
                     }) {
                     Ok(_) => self.running = Some((target, receive)),
-                    Err(error) => self.result = Some(Err(format!("无法读取 Git 历史：{error}"))),
+                    Err(error) => self.result = Some(Err(crate::tr_src_args!("git", "无法读取 Git 历史：{error}", "无法读取 Git 历史：{error}", &[("error", &(error))]))),
                 }
                 changed = true;
             }
@@ -209,7 +209,7 @@ fn row(entry: &GraphRow, width: f32) -> AnyElement {
     .h_full()
     .flex_shrink_0();
     let title = if entry.commit.subject.is_empty() {
-        "无提交说明".to_string()
+        crate::tr_src!("git", "无提交说明").to_string()
     } else {
         entry.commit.subject.clone()
     };
@@ -288,7 +288,7 @@ pub(crate) fn render(history: &History, cx: &mut Context<RootView>) -> AnyElemen
             11.,
             theme::icon_color(),
         ))
-        .child(div().text_size(px(12.)).child("提交历史"));
+        .child(div().text_size(px(12.)).child(crate::tr_src!("git", "提交历史")));
     if history.collapsed {
         return header.into_any_element();
     }
@@ -325,9 +325,9 @@ pub(crate) fn render(history: &History, cx: &mut Context<RootView>) -> AnyElemen
         }
         result => {
             let text = match result {
-                Some(Ok(_)) => "暂无提交",
+                Some(Ok(_)) => crate::tr_src!("git", "暂无提交"),
                 Some(Err(error)) => error.as_str(),
-                None => "正在读取提交历史…",
+                None => crate::tr_src!("git", "正在读取提交历史…"),
             };
             div()
                 .px(px(12.))

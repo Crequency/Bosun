@@ -164,7 +164,7 @@ impl RootView {
             return true;
         }
         if let Err(error) = self.stash.save(next) {
-            self.show_toast(format!("暂存栏保存失败 · {error}"), ToastKind::Error, cx);
+            self.show_toast(crate::tr_src_args!("stash", "暂存栏保存失败 · {error}", "暂存栏保存失败 · {error}", &[("error", &(error))]), ToastKind::Error, cx);
             return false;
         }
         let now = Instant::now();
@@ -202,7 +202,7 @@ impl RootView {
             return;
         }
         if let Err(error) = self.stash.save(remaining) {
-            self.show_toast(format!("暂存栏保存失败 · {error}"), ToastKind::Error, cx);
+            self.show_toast(crate::tr_src_args!("stash", "暂存栏保存失败 · {error}", "暂存栏保存失败 · {error}", &[("error", &(error))]), ToastKind::Error, cx);
         }
         cx.notify();
     }
@@ -343,7 +343,7 @@ impl RootView {
         } else {
             (
                 div()
-                    .child(format!("暂存栏（{}）", stash.paths.len()))
+                    .child(crate::tr_src_args!("stash", "暂存栏（{}）", "暂存栏（{arg0}）", &[("arg0", &(stash.paths.len()))]))
                     .into_any_element(),
                 theme::text_secondary(),
             )
@@ -500,7 +500,7 @@ fn added_animation(count: usize, elapsed: Duration, pace: crate::motion::Pace) -
         .rounded(px(4.))
         .bg(theme::row_hover_background())
         .text_color(theme::accent())
-        .child(format!("+ {count} 项"))
+        .child(crate::tr_src_args!("stash", "+ {count} 项", "+ {count} 项", &[("count", &(count))]))
         .children((!duration.is_zero()).then(|| {
             canvas(
                 |_, _, _| (),
@@ -624,7 +624,7 @@ pub(crate) fn render_popup(
                         file_icon,
                         tooltip,
                         crate::file_panel::popup_toolbar_tip(
-                            "移除暂存记录",
+                            crate::tr_src!("stash", "移除暂存记录"),
                             material,
                             settings.clone(),
                         ),
@@ -659,13 +659,13 @@ pub(crate) fn render_popup(
                     div()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme::text_primary())
-                        .child("暂存栏"),
+                        .child(crate::tr_src!("stash", "暂存栏")),
                 )
                 .child(
                     div()
                         .text_sm()
                         .text_color(theme::text_secondary())
-                        .child(format!("{count} 项")),
+                        .child(crate::tr_src_args!("stash", "{count} 项", "{count} 项", &[("count", &(count))])),
                 ),
         )
         .child(
@@ -673,9 +673,9 @@ pub(crate) fn render_popup(
                 .text_size(px(11.))
                 .text_color(theme::text_secondary())
                 .child(if count == 0 {
-                    "从 Bosun 或资源管理器拖放文件和文件夹到状态栏。"
+                    crate::tr_src!("stash", "从 Bosun 或资源管理器拖放文件和文件夹到状态栏。")
                 } else {
-                    "勾选需要的项目，再从任意已选行拖出。"
+                    crate::tr_src!("stash", "勾选需要的项目，再从任意已选行拖出。")
                 }),
         )
         .child(
@@ -701,16 +701,16 @@ pub(crate) fn render_popup(
                     div()
                         .text_size(px(11.))
                         .text_color(theme::text_secondary())
-                        .child(format!("已选 {selected} 项")),
+                        .child(crate::tr_src_args!("stash", "已选 {selected} 项", "已选 {selected} 项", &[("selected", &(selected))])),
                 )
                 .child(div().flex_1())
                 .children((count > 0).then(|| {
                     popup_button(
                         "stash-select-all",
                         if selected == count {
-                            "取消全选"
+                            crate::tr_src!("stash", "取消全选")
                         } else {
-                            "全选"
+                            crate::tr_src!("stash", "全选")
                         },
                     )
                     .on_click(move |_, _, cx| {
@@ -726,7 +726,7 @@ pub(crate) fn render_popup(
                     })
                 }))
                 .children((selected > 0).then(|| {
-                    popup_button("stash-remove", "移除记录").on_click(move |_, _, cx| {
+                    popup_button("stash-remove", crate::tr_src!("stash", "移除记录")).on_click(move |_, _, cx| {
                         root.update(cx, |root, cx| root.stash_remove(None, cx))
                     })
                 })),

@@ -81,8 +81,8 @@ trait ScopeExt {
 impl ScopeExt for Scope {
     fn label(self) -> &'static str {
         match self {
-            Scope::User => "用户变量",
-            Scope::System => "系统变量",
+            Scope::User => crate::tr_src!("envVars", "用户变量"),
+            Scope::System => crate::tr_src!("envVars", "系统变量"),
         }
     }
 
@@ -286,10 +286,10 @@ impl Page {
             return Some(error);
         }
         if self.duplicate(&name) {
-            return Some("同一作用域里已存在同名变量".into());
+            return Some(crate::tr_src!("envVars", "同一作用域里已存在同名变量").into());
         }
         if !self.editable() {
-            return Some("系统变量需要以管理员身份运行 Bosun".into());
+            return Some(crate::tr_src!("envVars", "系统变量需要以管理员身份运行 Bosun").into());
         }
         None
     }
@@ -305,7 +305,7 @@ impl Page {
 
     fn start_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.editable() {
-            self.notice = Some((false, "系统变量需要以管理员身份运行 Bosun".into()));
+            self.notice = Some((false, crate::tr_src!("envVars", "系统变量需要以管理员身份运行 Bosun").into()));
             cx.notify();
             return;
         }
@@ -432,12 +432,12 @@ impl Page {
             .to_owned();
         let value = text.trim().to_owned();
         if value.is_empty() {
-            editor.error = Some("请输入条目内容".into());
+            editor.error = Some(crate::tr_src!("envVars", "请输入条目内容").into());
             cx.notify();
             return;
         }
         if value.contains(';') {
-            editor.error = Some("单个条目不能包含分号；请拆成多行添加".into());
+            editor.error = Some(crate::tr_src!("envVars", "单个条目不能包含分号；请拆成多行添加").into());
             cx.notify();
             return;
         }
@@ -571,7 +571,7 @@ impl Page {
                 self.list_editor = None;
                 self.reload_current(cx);
                 self.edit_variable(name.clone(), joined, window, cx);
-                let message = format!("已保存 {name}（{count} 个条目）");
+                let message = crate::tr_src_args!("envVars", "已保存 {name}（{count} 个条目）", "已保存 {name}（{count} 个条目）", &[("name", &(name)), ("count", &(count))]);
                 cx.defer_in(window, move |page, _, cx| {
                     page.notice = Some((true, message));
                     cx.notify();
@@ -621,7 +621,7 @@ impl Page {
                 self.selected = Some(name.clone());
                 self.new_mode = false;
                 self.reload_current(cx);
-                self.notice = Some((true, format!("已保存 {}", name)));
+                self.notice = Some((true, crate::tr_src_args!("envVars", "已保存 {}", "已保存 {arg0}", &[("arg0", &(name))])));
                 window.focus(&self.focus, cx);
                 cx.notify();
             }
@@ -634,7 +634,7 @@ impl Page {
 
     fn ask_delete(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
         if !self.editable() {
-            self.notice = Some((false, "系统变量需要以管理员身份运行 Bosun".into()));
+            self.notice = Some((false, crate::tr_src!("envVars", "系统变量需要以管理员身份运行 Bosun").into()));
             cx.notify();
             return;
         }
@@ -670,7 +670,7 @@ impl Page {
                     self.clear_draft(cx);
                 }
                 self.reload(false, cx);
-                self.notice = Some((true, format!("已删除 {}", name)));
+                self.notice = Some((true, crate::tr_src_args!("envVars", "已删除 {}", "已删除 {arg0}", &[("arg0", &(name))])));
             }
             Err(error) => {
                 self.notice = Some((false, error));
@@ -762,7 +762,7 @@ impl Page {
         if self.list_editor.is_some() {
             Ok(())
         } else {
-            Err("列表编辑页未打开".into())
+            Err(crate::tr_src!("envVars", "列表编辑页未打开").into())
         }
     }
 
@@ -775,16 +775,16 @@ impl Page {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let action_index = || index.ok_or_else(|| "该操作需要 index".to_owned());
+        let action_index = || index.ok_or_else(|| crate::tr_src!("envVars", "该操作需要 index").to_owned());
         match action {
             "open" => {
-                let name = name.ok_or_else(|| "envList open 需要 name".to_owned())?;
+                let name = name.ok_or_else(|| crate::tr_src!("envVars", "envList open 需要 name").to_owned())?;
                 let variable = self
                     .variables
                     .iter()
                     .find(|variable| variable.name.eq_ignore_ascii_case(name))
                     .cloned()
-                    .ok_or_else(|| format!("找不到变量 {name}"))?;
+                    .ok_or_else(|| crate::tr_src_args!("envVars", "找不到变量 {name}", "找不到变量 {name}", &[("name", &(name))]))?;
                 self.open_list_editor(variable.name, variable.value, window, cx);
                 Ok(())
             }
@@ -792,7 +792,7 @@ impl Page {
                 let editor = self
                     .list_editor
                     .as_mut()
-                    .ok_or_else(|| "列表编辑页未打开".to_owned())?;
+                    .ok_or_else(|| crate::tr_src!("envVars", "列表编辑页未打开").to_owned())?;
                 editor.entry.update(cx, |entry, cx| {
                     entry.set_search_text(value.unwrap_or_default());
                     cx.notify();
@@ -843,7 +843,7 @@ impl Page {
                 self.close_list_editor(cx);
                 Ok(())
             }
-            other => Err(format!("未知 envList action：{other}")),
+            other => Err(crate::tr_src_args!("envVars", "未知 envList action：{other}", "未知 envList action：{other}", &[("other", &(other))])),
         }
     }
 
@@ -959,13 +959,13 @@ impl Page {
                                     .text_size(px(14.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::text_primary())
-                                    .child("环境变量"),
+                                    .child(crate::tr_src!("envVars", "环境变量")),
                             )
                             .child(
                                 div()
                                     .text_size(px(11.))
                                     .text_color(theme::text_tertiary())
-                                    .child("读取注册表原始值；保存后广播 WM_SETTINGCHANGE"),
+                                    .child(crate::tr_src!("envVars", "读取注册表原始值；保存后广播 WM_SETTINGCHANGE")),
                             ),
                     ),
             )
@@ -981,7 +981,7 @@ impl Page {
                         .bg(theme::danger_background())
                         .text_size(px(10.5))
                         .text_color(theme::danger())
-                        .child("沙盒测试键"),
+                        .child(crate::tr_src!("envVars", "沙盒测试键")),
                 )
             })
             .child(
@@ -1005,9 +1005,9 @@ impl Page {
                         theme::text_secondary()
                     })
                     .tooltip(toolbar_tip(if elevated {
-                        "当前进程已提升，系统变量可编辑"
+                        crate::tr_src!("envVars", "当前进程已提升，系统变量可编辑")
                     } else {
-                        "标准用户；系统变量只读，以管理员身份运行 Bosun 后可编辑"
+                        crate::tr_src!("envVars", "标准用户；系统变量只读，以管理员身份运行 Bosun 后可编辑")
                     }))
                     .child(icon(
                         "shield",
@@ -1019,13 +1019,13 @@ impl Page {
                         },
                     ))
                     .child(if elevated {
-                        "管理员"
+                        crate::tr_src!("envVars", "管理员")
                     } else {
-                        "标准用户"
+                        crate::tr_src!("envVars", "标准用户")
                     }),
             )
             .child(
-                ghost_button("env-refresh", "refresh", "刷新")
+                ghost_button("env-refresh", "refresh", crate::tr_src!("envVars", "刷新"))
                     .on_click(cx.listener(|page, _, _, cx| page.reload_current(cx))),
             )
     }
@@ -1057,17 +1057,17 @@ impl Page {
                     .text_size(px(11.))
                     .text_color(theme::text_tertiary())
                     .child(if self.loading {
-                        "正在读取…".to_owned()
+                        crate::tr_src!("envVars", "正在读取…").to_owned()
                     } else {
-                        format!("{} 项", self.variables.len())
+                        crate::tr_src_args!("envVars", "{} 项", "{arg0} 项", &[("arg0", &(self.variables.len()))])
                     }),
             )
             .child(
-                custom_button("env-new", "add", "新建变量", editable, true)
+                custom_button("env-new", "add", crate::tr_src!("envVars", "新建变量"), editable, true)
                     .tooltip(toolbar_tip(if editable {
-                        "新建环境变量（Ctrl+N）"
+                        crate::tr_src!("envVars", "新建环境变量（Ctrl+N）")
                     } else {
-                        "系统变量需要管理员权限"
+                        crate::tr_src!("envVars", "系统变量需要管理员权限")
                     }))
                     .on_click(cx.listener(|page, _, window, cx| page.start_new(window, cx))),
             )
@@ -1136,7 +1136,7 @@ impl Page {
                                         .bg(theme::view_mode_active_background())
                                         .text_size(px(9.5))
                                         .text_color(theme::accent())
-                                        .child("列表"),
+                                        .child(crate::tr_src!("envVars", "列表")),
                                 )
                             }),
                     );
@@ -1158,7 +1158,7 @@ impl Page {
                             div()
                                 .text_size(px(10.5))
                                 .text_color(theme::text_tertiary())
-                                .child(format!("… 还有 {} 项", total - 6)),
+                                .child(crate::tr_src_args!("envVars", "… 还有 {} 项", "… 还有 {arg0} 项", &[("arg0", &(total - 6))])),
                         );
                     }
                 } else {
@@ -1170,7 +1170,7 @@ impl Page {
                             .text_size(px(10.5))
                             .text_color(theme::text_tertiary())
                             .child(if value.is_empty() {
-                                "（空）".to_owned()
+                                crate::tr_src!("envVars", "（空）").to_owned()
                             } else {
                                 value.clone()
                             }),
@@ -1203,7 +1203,7 @@ impl Page {
                         icon_button(
                             gpui::SharedString::from(format!("env-edit-{index}")),
                             "edit",
-                            "编辑",
+                            crate::tr_src!("envVars", "编辑"),
                         )
                         .on_click(cx.listener(
                             move |page, _, window, cx| {
@@ -1222,7 +1222,7 @@ impl Page {
                         icon_button(
                             gpui::SharedString::from(format!("env-delete-{index}")),
                             "delete",
-                            "删除",
+                            crate::tr_src!("envVars", "删除"),
                         )
                         .on_click(cx.listener(
                             move |page, _, window, cx| {
@@ -1276,7 +1276,7 @@ impl Page {
                                 .text_size(px(10.5))
                                 .font_weight(FontWeight::NORMAL)
                                 .text_color(theme::text_tertiary())
-                                .child("只读"),
+                                .child(crate::tr_src!("envVars", "只读")),
                         )
                     }),
             )
@@ -1296,9 +1296,9 @@ impl Page {
                                 .text_size(px(12.5))
                                 .text_color(theme::text_secondary())
                                 .child(if self.loading {
-                                    "正在读取环境变量…"
+                                    crate::tr_src!("envVars", "正在读取环境变量…")
                                 } else {
-                                    "没有环境变量"
+                                    crate::tr_src!("envVars", "没有环境变量")
                                 }),
                         )
                         .child(
@@ -1306,9 +1306,9 @@ impl Page {
                                 .text_size(px(11.))
                                 .text_color(theme::text_tertiary())
                                 .child(if editable {
-                                    "点击「新建变量」添加第一条"
+                                    crate::tr_src!("envVars", "点击「新建变量」添加第一条")
                                 } else {
-                                    "系统变量只读"
+                                    crate::tr_src!("envVars", "系统变量只读")
                                 }),
                         ),
                 )
@@ -1355,25 +1355,25 @@ impl Page {
                         div()
                             .text_size(px(12.5))
                             .text_color(theme::text_secondary())
-                            .child("选择一个变量开始编辑"),
+                            .child(crate::tr_src!("envVars", "选择一个变量开始编辑")),
                     )
                     .child(
                         div()
                             .text_size(px(11.))
                             .text_color(theme::text_tertiary())
                             .child(if self.scope == Scope::System && !self.elevated {
-                                "系统变量只读：以管理员身份运行 Bosun 后可编辑"
+                                crate::tr_src!("envVars", "系统变量只读：以管理员身份运行 Bosun 后可编辑")
                             } else {
-                                "或点击上方「新建变量」"
+                                crate::tr_src!("envVars", "或点击上方「新建变量」")
                             }),
                     ),
             );
             return panel;
         }
         let title = if self.new_mode {
-            "新建变量"
+            crate::tr_src!("envVars", "新建变量")
         } else {
-            "编辑变量"
+            crate::tr_src!("envVars", "编辑变量")
         };
         panel
             .child(
@@ -1412,7 +1412,7 @@ impl Page {
                         .text_size(px(11.))
                         .text_color(theme::danger())
                         .child(icon("shield", 13., theme::danger()))
-                        .child("系统变量需要管理员权限；当前只读"),
+                        .child(crate::tr_src!("envVars", "系统变量需要管理员权限；当前只读")),
                 )
             })
             .child(
@@ -1420,12 +1420,12 @@ impl Page {
                     .flex()
                     .flex_col()
                     .gap(px(5.))
-                    .child(field_label("名称"))
+                    .child(field_label(crate::tr_src!("envVars", "名称")))
                     .child(input_field(
                         "env-name",
                         &self.name,
                         &self.name_focus,
-                        "变量名，例如 JAVA_HOME",
+                        crate::tr_src!("envVars", "变量名，例如 JAVA_HOME"),
                         !editable,
                         window,
                         cx,
@@ -1436,12 +1436,12 @@ impl Page {
                     .flex()
                     .flex_col()
                     .gap(px(5.))
-                    .child(field_label("值"))
+                    .child(field_label(crate::tr_src!("envVars", "值")))
                     .child(input_field(
                         "env-value",
                         &self.value,
                         &self.value_focus,
-                        "变量值，可用 %VAR% 引用其他变量",
+                        crate::tr_src!("envVars", "变量值，可用 %VAR% 引用其他变量"),
                         !editable,
                         window,
                         cx,
@@ -1451,9 +1451,9 @@ impl Page {
                             .text_size(px(10.5))
                             .text_color(theme::text_tertiary())
                             .child(if self.scope == Scope::User {
-                                "保存后立即写入 HKCU\\Environment".to_owned()
+                                crate::tr_src!("envVars", "保存后立即写入 HKCU\\Environment").to_owned()
                             } else {
-                                "保存后写入 HKLM\\...\\Environment".to_owned()
+                                crate::tr_src!("envVars", "保存后写入 HKLM\\...\\Environment").to_owned()
                             }),
                     )
                     .when(self.is_path_like(cx), |stack| {
@@ -1462,15 +1462,12 @@ impl Page {
                                 div()
                                     .text_size(px(10.5))
                                     .text_color(theme::text_tertiary())
-                                    .child(format!(
-                                        "列表变量：{} 个分号分隔条目",
-                                        self.value
+                                    .child(crate::tr_src_args!("envVars", "列表变量：{} 个分号分隔条目", "列表变量：{arg0} 个分号分隔条目", &[("arg0", &(self.value
                                             .read(cx)
                                             .committed_search_text()
                                             .unwrap_or_default()
                                             .split(';')
-                                            .count()
-                                    )),
+                                            .count()))])),
                             )
                             .when(!self.new_mode && self.selected.is_some(), |stack| {
                                 stack.child(
@@ -1478,14 +1475,14 @@ impl Page {
                                         "env-list-open",
                                         "sort",
                                         if editable {
-                                            "打开列表编辑"
+                                            crate::tr_src!("envVars", "打开列表编辑")
                                         } else {
-                                            "查看列表"
+                                            crate::tr_src!("envVars", "查看列表")
                                         },
                                         true,
                                         false,
                                     )
-                                    .tooltip(toolbar_tip("以表格逐项编辑 PATH 这类分号分隔变量"))
+                                    .tooltip(toolbar_tip(crate::tr_src!("envVars", "以表格逐项编辑 PATH 这类分号分隔变量")))
                                     .on_click(cx.listener(
                                         |page, _, window, cx| {
                                             if let Some(name) = page.selected.clone() {
@@ -1519,18 +1516,18 @@ impl Page {
                     .items_center()
                     .gap(px(6.))
                     .child(
-                        custom_button("env-save", "check", "保存", can_save, true)
-                            .tooltip(toolbar_tip("保存变量（Ctrl+S）"))
+                        custom_button("env-save", "check", crate::tr_src!("envVars", "保存"), can_save, true)
+                            .tooltip(toolbar_tip(crate::tr_src!("envVars", "保存变量（Ctrl+S）")))
                             .on_click(cx.listener(|page, _, window, cx| page.save(window, cx))),
                     )
                     .child(
-                        ghost_button("env-cancel", "close", "取消")
+                        ghost_button("env-cancel", "close", crate::tr_src!("envVars", "取消"))
                             .on_click(cx.listener(|page, _, _, cx| page.cancel(cx))),
                     )
                     .child(div().flex_1())
                     .when(self.selected.is_some() && editable, |row| {
                         row.child(
-                            ghost_button("env-delete", "delete", "删除")
+                            ghost_button("env-delete", "delete", crate::tr_src!("envVars", "删除"))
                                 .text_color(theme::danger())
                                 .on_click(cx.listener(|page, _, window, cx| {
                                     if let Some(name) = page.selected.clone() {
@@ -1624,30 +1621,30 @@ impl Page {
                         .gap(px(1.));
                     let up_id = gpui::SharedString::from(format!("env-list-up-{index}"));
                     actions = actions.child(if index > 0 {
-                        icon_button(up_id, "chevron-up", "上移").on_click(cx.listener(
+                        icon_button(up_id, "chevron-up", crate::tr_src!("envVars", "上移")).on_click(cx.listener(
                             move |page, _, _, cx| {
                                 page.list_move(index, true, cx);
                             },
                         ))
                     } else {
-                        icon_button(up_id, "chevron-up", "已经在最上面").opacity(0.3)
+                        icon_button(up_id, "chevron-up", crate::tr_src!("envVars", "已经在最上面")).opacity(0.3)
                     });
                     let down_id = gpui::SharedString::from(format!("env-list-down-{index}"));
                     actions = actions.child(if index + 1 < count {
-                        icon_button(down_id, "chevron-down", "下移").on_click(cx.listener(
+                        icon_button(down_id, "chevron-down", crate::tr_src!("envVars", "下移")).on_click(cx.listener(
                             move |page, _, _, cx| {
                                 page.list_move(index, false, cx);
                             },
                         ))
                     } else {
-                        icon_button(down_id, "chevron-down", "已经在最下面").opacity(0.3)
+                        icon_button(down_id, "chevron-down", crate::tr_src!("envVars", "已经在最下面")).opacity(0.3)
                     });
                     actions = actions
                         .child(
                             icon_button(
                                 gpui::SharedString::from(format!("env-list-edit-{index}")),
                                 "edit",
-                                "编辑条目",
+                                crate::tr_src!("envVars", "编辑条目"),
                             )
                             .on_click(cx.listener(
                                 move |page, _, window, cx| {
@@ -1659,7 +1656,7 @@ impl Page {
                             icon_button(
                                 gpui::SharedString::from(format!("env-list-delete-{index}")),
                                 "delete",
-                                "删除条目",
+                                crate::tr_src!("envVars", "删除条目"),
                             )
                             .on_click(cx.listener(
                                 move |page, _, _, cx| {
@@ -1673,19 +1670,16 @@ impl Page {
             })
             .collect::<Vec<_>>();
         let hint = if !editable {
-            "系统变量只读：可以查看条目；以管理员身份运行 Bosun 后可编辑。".into()
+            crate::tr_src!("envVars", "系统变量只读：可以查看条目；以管理员身份运行 Bosun 后可编辑。").into()
         } else if let Some(index) = editing {
-            format!(
-                "正在编辑第 {} 项：修改后点「更新」替换，或点「取消编辑」保留原值。",
-                index + 1
-            )
+            crate::tr_src_args!("envVars", "正在编辑第 {} 项：修改后点「更新」替换，或点「取消编辑」保留原值。", "正在编辑第 {arg0} 项：修改后点「更新」替换，或点「取消编辑」保留原值。", &[("arg0", &(index + 1))])
         } else {
-            "每行一个条目；用右侧按钮上移、下移或删除。保存时用分号连接并写回注册表，%VAR% 保持原始文本。".into()
+            crate::tr_src!("envVars", "每行一个条目；用右侧按钮上移、下移或删除。保存时用分号连接并写回注册表，%VAR% 保持原始文本。").into()
         };
         let add_label = if editing.is_some() {
-            "更新"
+            crate::tr_src!("envVars", "更新")
         } else {
-            "添加"
+            crate::tr_src!("envVars", "添加")
         };
         let add_glyph = if editing.is_some() { "check" } else { "add" };
         div()
@@ -1700,7 +1694,7 @@ impl Page {
                     .items_center()
                     .gap(px(8.))
                     .child(
-                        ghost_button("env-list-back", "chevron-left", "返回")
+                        ghost_button("env-list-back", "chevron-left", crate::tr_src!("envVars", "返回"))
                             .on_click(cx.listener(|page, _, _, cx| page.close_list_editor(cx))),
                     )
                     .child(icon("sort", 17., theme::accent()))
@@ -1709,7 +1703,7 @@ impl Page {
                             .text_size(px(14.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text_primary())
-                            .child(format!("编辑 {name} 列表")),
+                            .child(crate::tr_src_args!("envVars", "编辑 {name} 列表", "编辑 {name} 列表", &[("name", &(name))])),
                     )
                     .child(
                         div()
@@ -1725,19 +1719,19 @@ impl Page {
                         div()
                             .text_size(px(11.))
                             .text_color(theme::text_tertiary())
-                            .child(format!("{count} 个条目")),
+                            .child(crate::tr_src_args!("envVars", "{count} 个条目", "{count} 个条目", &[("count", &(count))])),
                     )
                     .child(div().flex_1())
                     .child(
                         custom_button(
                             "env-list-sort",
                             "sort",
-                            "按名称排序",
+                            crate::tr_src!("envVars", "按名称排序"),
                             editable && count > 1,
                             false,
                         )
                         .tooltip(toolbar_tip(
-                            "按条目不区分大小写排序；会改变 PATH 一类变量的查找优先级",
+                            crate::tr_src!("envVars", "按条目不区分大小写排序；会改变 PATH 一类变量的查找优先级"),
                         ))
                         .on_click(cx.listener(|page, _, window, cx| page.list_sort(window, cx))),
                     ),
@@ -1761,7 +1755,7 @@ impl Page {
                         .text_size(px(11.))
                         .text_color(theme::danger())
                         .child(icon("shield", 13., theme::danger()))
-                        .child("系统变量需要管理员权限；当前只读"),
+                        .child(crate::tr_src!("envVars", "系统变量需要管理员权限；当前只读")),
                 )
             })
             .child(
@@ -1773,7 +1767,7 @@ impl Page {
                         "env-list-entry",
                         &editor.entry,
                         &editor.entry_focus,
-                        "输入目录或条目，例如 C:\\Tools\\bin",
+                        crate::tr_src!("envVars", "输入目录或条目，例如 C:\\Tools\\bin"),
                         !editable,
                         window,
                         cx,
@@ -1786,7 +1780,7 @@ impl Page {
                     )
                     .when(editing.is_some(), |row| {
                         row.child(
-                            ghost_button("env-list-cancel-edit", "close", "取消编辑").on_click(
+                            ghost_button("env-list-cancel-edit", "close", crate::tr_src!("envVars", "取消编辑")).on_click(
                                 cx.listener(|page, _, window, cx| {
                                     page.clear_list_entry(window, cx)
                                 }),
@@ -1830,7 +1824,7 @@ impl Page {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme::text_secondary())
                             .child(div().w(px(28.)).flex_shrink_0().child("#"))
-                            .child(div().flex_1().child("条目（从上到下按顺序生效）"))
+                            .child(div().flex_1().child(crate::tr_src!("envVars", "条目（从上到下按顺序生效）")))
                             .when(editable, |header| {
                                 header.child(
                                     div()
@@ -1838,7 +1832,7 @@ impl Page {
                                         .flex_shrink_0()
                                         .flex()
                                         .justify_end()
-                                        .child("操作"),
+                                        .child(crate::tr_src!("envVars", "操作")),
                                 )
                             }),
                     )
@@ -1855,15 +1849,15 @@ impl Page {
                                 .text_size(px(12.))
                                 .text_color(theme::text_secondary())
                                 .child(icon("sort", 22., theme::text_tertiary()))
-                                .child("列表为空")
+                                .child(crate::tr_src!("envVars", "列表为空"))
                                 .child(
                                     div()
                                         .text_size(px(11.))
                                         .text_color(theme::text_tertiary())
                                         .child(if editable {
-                                            "在上方输入条目并点「添加」"
+                                            crate::tr_src!("envVars", "在上方输入条目并点「添加」")
                                         } else {
-                                            "这个变量没有条目"
+                                            crate::tr_src!("envVars", "这个变量没有条目")
                                         }),
                                 ),
                         )
@@ -1893,20 +1887,20 @@ impl Page {
                                 theme::text_tertiary()
                             })
                             .child(if dirty {
-                                "有未保存的修改"
+                                crate::tr_src!("envVars", "有未保存的修改")
                             } else {
-                                "尚未修改"
+                                crate::tr_src!("envVars", "尚未修改")
                             }),
                     )
                     .child(div().flex_1())
                     .child(
-                        ghost_button("env-list-cancel", "close", "取消")
+                        ghost_button("env-list-cancel", "close", crate::tr_src!("envVars", "取消"))
                             .on_click(cx.listener(|page, _, _, cx| page.close_list_editor(cx))),
                     )
                     .when(editable, |row| {
                         row.child(
-                            custom_button("env-list-save", "check", "保存更改", dirty, true)
-                                .tooltip(toolbar_tip("保存列表（Ctrl+S）"))
+                            custom_button("env-list-save", "check", crate::tr_src!("envVars", "保存更改"), dirty, true)
+                                .tooltip(toolbar_tip(crate::tr_src!("envVars", "保存列表（Ctrl+S）")))
                                 .on_click(cx.listener(|page, _, window, cx| {
                                     page.save_list_editor(window, cx)
                                 })),
@@ -2082,16 +2076,13 @@ impl Render for ConfirmView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::text_primary())
                     .child(icon("warning", 16., theme::danger()))
-                    .child("删除环境变量？"),
+                    .child(crate::tr_src!("envVars", "删除环境变量？")),
             )
             .child(
                 div()
                     .text_size(px(11.5))
                     .text_color(theme::text_secondary())
-                    .child(format!(
-                        "将从{}中删除 {}，此操作直接写入注册表。",
-                        self.scope_label, self.name
-                    )),
+                    .child(crate::tr_src_args!("envVars", "将从{}中删除 {}，此操作直接写入注册表。", "将从{arg0}中删除 {arg1}，此操作直接写入注册表。", &[("arg0", &(self.scope_label)), ("arg1", &(self.name))])),
             )
             .child(div().flex_1())
             .child(
@@ -2101,7 +2092,7 @@ impl Render for ConfirmView {
                     .justify_end()
                     .gap(px(6.))
                     .child(
-                        ghost_button("env-confirm-cancel", "close", "取消").on_click(
+                        ghost_button("env-confirm-cancel", "close", crate::tr_src!("envVars", "取消")).on_click(
                             cx.listener(|view, _, window, cx| view.finish(false, window, cx)),
                         ),
                     )
@@ -2120,7 +2111,7 @@ impl Render for ConfirmView {
                             .cursor_pointer()
                             .hover(|style| style.opacity(0.9))
                             .child(text_icon("delete", 13.))
-                            .child("删除")
+                            .child(crate::tr_src!("envVars", "删除"))
                             .on_click(
                                 cx.listener(|view, _, window, cx| view.finish(true, window, cx)),
                             ),

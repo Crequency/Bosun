@@ -1,0 +1,13 @@
+{
+  "排队时取消": "Dibatalkan saat mengantre",
+  "完成 · {:.1} 秒": "Selesai · {secs} detik",
+  "已取消": "Dibatalkan",
+  "等待中": "Menunggu",
+  "已暂停": "Dijeda",
+  " · {count} 项 · 约 {} 秒": " · {count} item · sekitar {secs} detik",
+  "处理中 · {} · {}/s{estimate}": "Memproses · {bytes} · {speed}/s{estimate}",
+  "置顶": "Sematkan ke atas",
+  "继续": "Lanjutkan",
+  "暂停": "Jeda",
+  "取消": "Batal"
+}

@@ -907,17 +907,17 @@ impl DropHover {
 
     fn verb(&self) -> &'static str {
         match self.effect {
-            Some(DropEffect::Copy) => "复制",
-            Some(DropEffect::Move) => "移动",
-            None => "放入",
+            Some(DropEffect::Copy) => crate::tr_src!("filePanel", "复制"),
+            Some(DropEffect::Move) => crate::tr_src!("filePanel", "移动"),
+            None => crate::tr_src!("filePanel", "放入"),
         }
     }
 
     fn label(&self) -> String {
         let verb = self.verb();
         let destination = self.destination.as_deref().and_then(|path| Path::new(path).file_name())
-            .and_then(|name| name.to_str()).unwrap_or("此文件夹");
-        self.blocked.map_or_else(|| format!("{verb}到 {destination}"), str::to_owned)
+            .and_then(|name| name.to_str()).unwrap_or(crate::tr_src!("filePanel", "此文件夹"));
+        self.blocked.map_or_else(|| crate::tr_src_args!("filePanel", "{verb}到 {destination}", "{verb}到 {destination}", &[("verb", &(verb)), ("destination", &(destination))]), str::to_owned)
     }
 }
 
@@ -977,7 +977,7 @@ impl gpui::Render for DropOverlay {
                     div().flex_shrink_0().child(icon_font::icon(icon, 14., theme::text_primary()))
                 }))
                 .child(div().min_w(px(0.)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(SharedString::from(label)))
-                .children(hover.effect.is_some().then(|| div().flex_shrink_0().text_color(theme::text_secondary()).child("Shift 切换")))))
+                .children(hover.effect.is_some().then(|| div().flex_shrink_0().text_color(theme::text_secondary()).child(crate::tr_src!("filePanel", "Shift 切换"))))))
     }
 }
 
@@ -3432,7 +3432,7 @@ impl FilePanel {
             let Some(paths) = paths else {
                 let _ = this.update(cx, |root, cx| {
                     if let Some(panel) = root.panes.get_mut(&pid) {
-                        panel.finish_drag_out(Err("没有可拖出的条目".to_string()), cx);
+                        panel.finish_drag_out(Err(crate::tr_src!("filePanel", "没有可拖出的条目").to_string()), cx);
                     }
                 });
                 return;
@@ -3475,15 +3475,12 @@ impl FilePanel {
             // Move 由目标的 Shell 处理器完成（Explorer 自己移动文件）；这里只刷新，
             // 绝不再执行一次移动/删除 —— 那会把已经搬走的源再删一遍。
             Ok(outcome) if outcome.effect == Some(DropEffect::Move) => {
-                self.status_message = Some(format!(
-                    "已移动 {} 项",
-                    self.drag_item_count
-                ));
+                self.status_message = Some(crate::tr_src_args!("filePanel", "已移动 {} 项", "已移动 {arg0} 项", &[("arg0", &(self.drag_item_count))]));
                 self.refresh_from_shell(cx);
             }
             Ok(outcome) if outcome.cancelled => {}
             Ok(_) => {}
-            Err(err) => self.status_message = Some(format!("拖出失败：{err}")),
+            Err(err) => self.status_message = Some(crate::tr_src_args!("filePanel", "拖出失败：{err}", "拖出失败：{err}", &[("err", &(err))])),
         }
         cx.notify();
     }
@@ -3651,7 +3648,7 @@ impl FilePanel {
         let color = |value| u32::from(value).to_be_bytes();
         // The highlighted row identifies the destination. Keep the caption stable as it moves,
         // so passing over another folder only repositions the already-painted highlight.
-        let text = hover.blocked.map_or_else(|| format!("{}到此处   ·   Shift 切换", hover.verb()), str::to_owned);
+        let text = hover.blocked.map_or_else(|| crate::tr_src_args!("filePanel", "{}到此处   ·   Shift 切换", "{arg0}到此处   ·   Shift 切换", &[("arg0", &(hover.verb()))]), str::to_owned);
         let mut surface = color(theme::palette_card());
         surface[3] = 255;
         Some(bosun_win::drop_feedback::DropFeedback {
@@ -3694,14 +3691,14 @@ impl FilePanel {
         let sources = sources.paths_for(&target, effect);
         let count = sources.len();
         let (verb, op) = match effect {
-            DropEffect::Copy => ("复制", file_ops::Op::copy(sources, target)),
-            DropEffect::Move => ("移动", file_ops::Op::move_to(sources, target)),
+            DropEffect::Copy => (crate::tr_src!("filePanel", "复制"), file_ops::Op::copy(sources, target)),
+            DropEffect::Move => (crate::tr_src!("filePanel", "移动"), file_ops::Op::move_to(sources, target)),
         };
         let result = file_ops::submit_interactive(op);
         let submitted = result.is_ok();
         self.status_message = Some(match result {
-            Ok(_) => format!("{verb} {count} 项已加入队列"),
-            Err(err) => format!("拖入失败：{err}"),
+            Ok(_) => crate::tr_src_args!("filePanel", "{verb} {count} 项已加入队列", "{verb} {count} 项已加入队列", &[("verb", &(verb)), ("count", &(count))]),
+            Err(err) => crate::tr_src_args!("filePanel", "拖入失败：{err}", "拖入失败：{err}", &[("err", &(err))]),
         });
         cx.notify();
         submitted
@@ -3794,7 +3791,7 @@ impl FilePanel {
             paths.push(entry.path.to_string());
         }
         if paths.is_empty() {
-            return Err("dragSourceProbe 需要至少一行 selected".to_string());
+            return Err(crate::tr_src!("filePanel", "dragSourceProbe 需要至少一行 selected").to_string());
         }
         Ok(paths)
     }
@@ -3820,7 +3817,7 @@ impl FilePanel {
             "selection" => {
                 let paths = self.model.selected_paths(usize::MAX);
                 if paths.is_empty() {
-                    return Err("contextMenu: 没有选中的项目（先用 select 选中一行）".to_string());
+                    return Err(crate::tr_src!("filePanel", "contextMenu: 没有选中的项目（先用 select 选中一行）").to_string());
                 }
                 Ok(MenuRequest {
                     target: MenuTarget::Selection(paths),
@@ -3829,7 +3826,7 @@ impl FilePanel {
             }
             "background" => {
                 let Some(path) = self.path.as_ref() else {
-                    return Err("contextMenu: 当前面板不是文件系统目录".to_string());
+                    return Err(crate::tr_src!("filePanel", "contextMenu: 当前面板不是文件系统目录").to_string());
                 };
                 Ok(MenuRequest {
                     target: MenuTarget::Background(path.to_string_lossy().into_owned()),
@@ -4382,7 +4379,7 @@ impl FilePanel {
                 // 不报条目数：begin_load 已经把模型清空了，此刻读出来一定是 0
                 // （第一版就是这么写出"已刷新 · 0 项"的）。条目数在状态栏本来就有。
                 self.refresh_from_shell(cx);
-                self.status_message = Some("已刷新".to_string());
+                self.status_message = Some(crate::tr_src!("filePanel", "已刷新").to_string());
             }
             "z" if modifiers.control && !modifiers.shift && !modifiers.alt && !modifiers.platform => self.undo_step(cx),
             "z" if modifiers.control && modifiers.shift && !modifiers.alt && !modifiers.platform => self.redo_step(cx),
@@ -4435,14 +4432,14 @@ impl FilePanel {
     fn trash_selection(&mut self, cx: &mut Context<RootView>) {
         let paths = self.action_paths();
         if paths.is_empty() {
-            self.status_message = Some("删除：没有选中项".to_string());
+            self.status_message = Some(crate::tr_src!("filePanel", "删除：没有选中项").to_string());
             cx.notify();
             return;
         }
         let count = paths.len();
         self.status_message = Some(match file_ops::submit(file_ops::Op::delete(paths, false)) {
-            Ok(_) => format!("删除 {count} 项已加入队列"),
-            Err(err) => format!("删除失败：{err}"),
+            Ok(_) => crate::tr_src_args!("filePanel", "删除 {count} 项已加入队列", "删除 {count} 项已加入队列", &[("count", &(count))]),
+            Err(err) => crate::tr_src_args!("filePanel", "删除失败：{err}", "删除失败：{err}", &[("err", &(err))]),
         });
         cx.notify();
     }
@@ -4451,7 +4448,7 @@ impl FilePanel {
     fn ask_trash(&mut self, cx: &mut Context<RootView>) {
         let paths = self.action_paths();
         if paths.is_empty() {
-            self.status_message = Some("删除：没有选中项".to_string());
+            self.status_message = Some(crate::tr_src!("filePanel", "删除：没有选中项").to_string());
             cx.notify();
             return;
         }
@@ -4469,7 +4466,7 @@ impl FilePanel {
     fn ask_permanent_delete(&mut self, cx: &mut Context<RootView>) {
         let paths = self.action_paths();
         if paths.is_empty() {
-            self.status_message = Some("永久删除：没有选中项".to_string());
+            self.status_message = Some(crate::tr_src!("filePanel", "永久删除：没有选中项").to_string());
             cx.notify();
             return;
         }
@@ -4490,7 +4487,7 @@ impl FilePanel {
     fn permanent_delete_now(&mut self, cx: &mut Context<RootView>) {
         let paths = self.action_paths();
         if paths.is_empty() {
-            self.status_message = Some("永久删除：没有选中项".to_string());
+            self.status_message = Some(crate::tr_src!("filePanel", "永久删除：没有选中项").to_string());
             cx.notify();
             return;
         }
@@ -4498,8 +4495,8 @@ impl FilePanel {
         self.status_message =
             Some(
                 match file_ops::submit(file_ops::Op::delete(paths, true)) {
-                    Ok(_) => format!("永久删除 {count} 项已加入队列（无法还原）"),
-                    Err(err) => format!("永久删除失败：{err}"),
+                    Ok(_) => crate::tr_src_args!("filePanel", "永久删除 {count} 项已加入队列（无法还原）", "永久删除 {count} 项已加入队列（无法还原）", &[("count", &(count))]),
+                    Err(err) => crate::tr_src_args!("filePanel", "永久删除失败：{err}", "永久删除失败：{err}", &[("err", &(err))]),
                 },
             );
         self.dirty = true;
@@ -4526,7 +4523,7 @@ impl FilePanel {
 
     pub(crate) fn cancel_confirm(&mut self, cx: &mut Context<RootView>) {
         if self.confirm_delete.take().is_some() {
-            self.status_message = Some("已取消删除".to_string());
+            self.status_message = Some(crate::tr_src!("filePanel", "已取消删除").to_string());
             self.dirty = true;
             cx.notify();
         }
@@ -4537,20 +4534,20 @@ impl FilePanel {
             return;
         };
         if confirm.cancel_focused {
-            self.status_message = Some("已取消删除".to_string());
+            self.status_message = Some(crate::tr_src!("filePanel", "已取消删除").to_string());
         } else if self.action_paths() != confirm.paths {
-            self.status_message = Some("选择已变化，已取消删除".to_string());
+            self.status_message = Some(crate::tr_src!("filePanel", "选择已变化，已取消删除").to_string());
         } else {
             let count = confirm.paths.len();
             self.status_message = Some(if confirm.permanent {
                 match file_ops::submit(file_ops::Op::delete(confirm.paths, true)) {
-                    Ok(_) => format!("永久删除 {count} 项已加入队列（无法还原）"),
-                    Err(err) => format!("永久删除失败：{err}"),
+                    Ok(_) => crate::tr_src_args!("filePanel", "永久删除 {count} 项已加入队列（无法还原）", "永久删除 {count} 项已加入队列（无法还原）", &[("count", &(count))]),
+                    Err(err) => crate::tr_src_args!("filePanel", "永久删除失败：{err}", "永久删除失败：{err}", &[("err", &(err))]),
                 }
             } else {
                 match file_ops::submit(file_ops::Op::delete(confirm.paths, false)) {
-                    Ok(_) => format!("删除 {count} 项已加入队列"),
-                    Err(err) => format!("删除失败：{err}"),
+                    Ok(_) => crate::tr_src_args!("filePanel", "删除 {count} 项已加入队列", "删除 {count} 项已加入队列", &[("count", &(count))]),
+                    Err(err) => crate::tr_src_args!("filePanel", "删除失败：{err}", "删除失败：{err}", &[("err", &(err))]),
                 }
             });
         }
@@ -4562,7 +4559,7 @@ impl FilePanel {
     fn open_rename_box(&mut self, cx: &mut Context<RootView>) {
         use gpui::AppContext;
         let Some(entry) = self.model.selected_rows(1).first().and_then(|i| self.model.entry_at(*i)) else {
-            self.status_message = Some("重命名：没有选中项".to_string());
+            self.status_message = Some(crate::tr_src!("filePanel", "重命名：没有选中项").to_string());
             cx.notify();
             return;
         };
@@ -4611,14 +4608,14 @@ impl FilePanel {
         }
         match key {
             "escape" => {
-                self.status_message = Some("已取消重命名".to_string());
+                self.status_message = Some(crate::tr_src!("filePanel", "已取消重命名").to_string());
             }
             "enter" | "tab" => {
                 rename.text = rename.editor.read(cx).committed_search_text().unwrap_or_default().to_owned();
                 let message = match self.commit_rename(&rename, cx) {
                     Ok(message) => message,
                     Err(error) => {
-                        self.status_message = Some(format!("重命名失败：{error}"));
+                        self.status_message = Some(crate::tr_src_args!("filePanel", "重命名失败：{error}", "重命名失败：{error}", &[("error", &(error))]));
                         self.rename_box = Some(rename);
                         cx.notify();
                         return true;
@@ -4655,20 +4652,20 @@ impl FilePanel {
     fn commit_rename(&mut self, rename: &RenameBox, cx: &mut Context<RootView>) -> Result<String, String> {
         let name = rename.text.trim().to_string();
         if name.is_empty() && rename.drive.is_none() {
-            return Err("名字不能为空".into());
+            return Err(crate::tr_src!("filePanel", "名字不能为空").into());
         }
         if name == rename.original {
-            return Ok("名字没有变化".into());
+            return Ok(crate::tr_src!("filePanel", "名字没有变化").into());
         }
         if name.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
-            return Err(format!("名字里有非法字符（{name}）"));
+            return Err(crate::tr_src_args!("filePanel", "名字里有非法字符（{name}）", "名字里有非法字符（{name}）", &[("name", &(name))]));
         }
         if let Some(drive) = rename.drive.clone() {
             use gpui::AppContext;
             cx.spawn(async move |root, cx| {
                 if !root.update(cx, |root, _| root.current_drive(&drive)).unwrap_or(false) {
                     let _ = root.update(cx, |root, cx| root.show_toast(
-                        "驱动器已变化，请重新打开菜单",
+                        crate::tr_src!("filePanel", "驱动器已变化，请重新打开菜单"),
                         crate::status_bar::ToastKind::Error, cx,
                     ));
                     return;
@@ -4678,17 +4675,17 @@ impl FilePanel {
                 }).await;
                 bosun_win::drives::spawn_refresh();
                 let _ = root.update(cx, |root, cx| match result {
-                    Ok(()) => root.show_toast("驱动器已重命名", crate::status_bar::ToastKind::Success, cx),
+                    Ok(()) => root.show_toast(crate::tr_src!("filePanel", "驱动器已重命名"), crate::status_bar::ToastKind::Success, cx),
                     Err(err) => root.show_toast(err, crate::status_bar::ToastKind::Error, cx),
                 });
             }).detach();
-            return Ok("正在重命名驱动器…".into());
+            return Ok(crate::tr_src!("filePanel", "正在重命名驱动器…").into());
         }
         if name.ends_with('.') || name.chars().any(char::is_control) {
-            return Err("文件名不能以点结尾或包含控制字符".into());
+            return Err(crate::tr_src!("filePanel", "文件名不能以点结尾或包含控制字符").into());
         }
         file_ops::submit(file_ops::Op::rename(rename.path.clone(), name.clone()))?;
-        Ok(format!("重命名已加入队列：{name}"))
+        Ok(crate::tr_src_args!("filePanel", "重命名已加入队列：{name}", "重命名已加入队列：{name}", &[("name", &(name))]))
     }
 
     pub(crate) fn accept_rename(&mut self, cx: &mut Context<RootView>) {
@@ -4697,7 +4694,7 @@ impl FilePanel {
 
     pub(crate) fn cancel_rename(&mut self, cx: &mut Context<RootView>) {
         if self.rename_box.take().is_some() {
-            self.status_message = Some("已取消重命名".to_string());
+            self.status_message = Some(crate::tr_src!("filePanel", "已取消重命名").to_string());
             self.dirty = true;
             cx.notify();
         }
@@ -4707,7 +4704,7 @@ impl FilePanel {
     fn undo_step(&mut self, cx: &mut Context<RootView>) {
         let outcome = undo_ops::undo_submit();
         if outcome.pending {
-            self.status_message = Some(format!("撤销已加入队列：{}", outcome.description));
+            self.status_message = Some(crate::tr_src_args!("filePanel", "撤销已加入队列：{}", "撤销已加入队列：{arg0}", &[("arg0", &(outcome.description))]));
             let root = cx.weak_entity();
             cx.defer(move |cx| {
                 let _ = root.update(cx, |view, _| view.pending_undo.push(outcome));
@@ -4724,7 +4721,7 @@ impl FilePanel {
     fn redo_step(&mut self, cx: &mut Context<RootView>) {
         let outcome = undo_ops::redo_submit();
         if outcome.pending {
-            self.status_message = Some(format!("重做已加入队列：{}", outcome.description));
+            self.status_message = Some(crate::tr_src_args!("filePanel", "重做已加入队列：{}", "重做已加入队列：{arg0}", &[("arg0", &(outcome.description))]));
             let root = cx.weak_entity();
             cx.defer(move |cx| {
                 let _ = root.update(cx, |view, _| view.pending_undo.push(outcome));
@@ -4746,8 +4743,8 @@ impl FilePanel {
         };
         if let Some(text) = text {
             self.status_message = Some(match clipboard::set_text(&text) {
-                Ok(_) => "已复制绝对路径".into(),
-                Err(error) => format!("复制路径失败：{error}"),
+                Ok(_) => crate::tr_src!("filePanel", "已复制绝对路径").into(),
+                Err(error) => crate::tr_src_args!("filePanel", "复制路径失败：{error}", "复制路径失败：{error}", &[("error", &(error))]),
             });
             cx.notify();
         }
@@ -4761,18 +4758,18 @@ impl FilePanel {
     ) {
         let paths = if self.everything.active() { self.everything.selected_paths() } else { self.action_paths() };
         if paths.is_empty() {
-            self.status_message = Some("剪贴板：没有选中项".to_string());
+            self.status_message = Some(crate::tr_src!("filePanel", "剪贴板：没有选中项").to_string());
             cx.notify();
             return;
         }
         let verb = if effect == clipboard::ClipEffect::Move {
-            "剪切"
+            crate::tr_src!("filePanel", "剪切")
         } else {
-            "复制"
+            crate::tr_src!("filePanel", "复制")
         };
         self.status_message = Some(match clipboard::set_files(&paths, effect) {
-            Ok(count) => format!("已{verb} {count} 项到剪贴板 · Ctrl+V 粘贴"),
-            Err(err) => format!("{verb}到剪贴板失败：{err}"),
+            Ok(count) => crate::tr_src_args!("filePanel", "已{verb} {count} 项到剪贴板 · Ctrl+V 粘贴", "已{verb} {count} 项到剪贴板 · Ctrl+V 粘贴", &[("verb", &(verb)), ("count", &(count))]),
+            Err(err) => crate::tr_src_args!("filePanel", "{verb}到剪贴板失败：{err}", "{verb}到剪贴板失败：{err}", &[("verb", &(verb)), ("err", &(err))]),
         });
         self.dirty = true;
         cx.notify();
@@ -4788,7 +4785,7 @@ impl FilePanel {
     /// Ctrl+V / 探针 paste：读剪贴板，按 DropEffect 走队列。
     pub fn paste_here(&mut self, cx: &mut Context<RootView>) -> Result<PasteReport, String> {
         let Some(target) = self.path_text() else {
-            return Err("粘贴：当前不是文件系统目录".to_string());
+            return Err(crate::tr_src!("filePanel", "粘贴：当前不是文件系统目录").to_string());
         };
         self.paste_into(target, cx)
     }
@@ -4796,7 +4793,7 @@ impl FilePanel {
     fn paste_into(&mut self, target: String, cx: &mut Context<RootView>) -> Result<PasteReport, String> {
         let payload = clipboard::read_files()?;
         if payload.paths.is_empty() {
-            return Err("剪贴板里没有文件".to_string());
+            return Err(crate::tr_src!("filePanel", "剪贴板里没有文件").to_string());
         }
         let count = payload.paths.len();
         let op = match payload.effect {
@@ -4809,11 +4806,11 @@ impl FilePanel {
         };
         let op_id = file_ops::submit_interactive(op)?;
         let verb = if payload.effect == clipboard::ClipEffect::Move {
-            "剪切"
+            crate::tr_src!("filePanel", "剪切")
         } else {
-            "复制"
+            crate::tr_src!("filePanel", "复制")
         };
-        self.status_message = Some(format!("粘贴 {count} 项已加入队列（{verb}自剪贴板）"));
+        self.status_message = Some(crate::tr_src_args!("filePanel", "粘贴 {count} 项已加入队列（{verb}自剪贴板）", "粘贴 {count} 项已加入队列（{verb}自剪贴板）", &[("count", &(count)), ("verb", &(verb))]));
         self.dirty = true;
         cx.notify();
         Ok(PasteReport {
@@ -4832,13 +4829,13 @@ impl FilePanel {
     pub fn create_folder_here(&mut self, cx: &mut Context<RootView>) -> Result<String, String> {
         let dir = self
             .path_text()
-            .ok_or_else(|| "当前页签不是文件系统目录".to_string())?;
-        let name = unique_folder_name(Path::new(&dir), "新建文件夹");
+            .ok_or_else(|| crate::tr_src!("filePanel", "当前页签不是文件系统目录").to_string())?;
+        let name = unique_folder_name(Path::new(&dir), crate::tr_src!("filePanel", "新建文件夹"));
         let target = Path::new(&dir).join(&name);
         let outcome = file_ops::submit(file_ops::Op::create_folder(dir, name.clone()));
         self.status_message = Some(match &outcome {
-            Ok(_) => format!("新建文件夹已加入队列：{name}"),
-            Err(err) => format!("新建文件夹失败：{err}"),
+            Ok(_) => crate::tr_src_args!("filePanel", "新建文件夹已加入队列：{name}", "新建文件夹已加入队列：{name}", &[("name", &(name))]),
+            Err(err) => crate::tr_src_args!("filePanel", "新建文件夹失败：{err}", "新建文件夹失败：{err}", &[("err", &(err))]),
         });
         self.dirty = true;
         cx.notify();
@@ -4852,11 +4849,11 @@ impl FilePanel {
     fn open_properties(&mut self, cx: &mut Context<RootView>) {
         let paths = self.action_paths();
         if paths.is_empty() {
-            self.status_message = Some("属性：没有选中项".to_string());
+            self.status_message = Some(crate::tr_src!("filePanel", "属性：没有选中项").to_string());
             cx.notify();
             return;
         }
-        self.status_message = Some(format!("正在打开属性（{} 项）", paths.len()));
+        self.status_message = Some(crate::tr_src_args!("filePanel", "正在打开属性（{} 项）", "正在打开属性（{arg0} 项）", &[("arg0", &(paths.len()))]));
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -4866,8 +4863,8 @@ impl FilePanel {
             let _ = this.update(cx, |root, cx| {
                 let panel = root.active_panel_mut();
                 panel.status_message = Some(match outcome {
-                    Ok(()) => "属性对话框已关闭".to_string(),
-                    Err(err) => format!("打开属性失败：{err}"),
+                    Ok(()) => crate::tr_src!("filePanel", "属性对话框已关闭").to_string(),
+                    Err(err) => crate::tr_src_args!("filePanel", "打开属性失败：{err}", "打开属性失败：{err}", &[("err", &(err))]),
                 });
                 // 属性里能改只读/隐藏：回来重新枚举一次，列表才对得上。
                 panel.refresh_from_shell(cx);
@@ -4911,9 +4908,9 @@ pub(crate) fn queue_status(
         return None;
     }
     let undo = pending.swap_remove(index);
-    let verb = if undo.is_redo { "重做" } else { "撤销" };
+    let verb = if undo.is_redo { crate::tr_src!("filePanel", "重做") } else { crate::tr_src!("filePanel", "撤销") };
     match undo.error {
-        Some(error) => Some((format!("{verb}未完成：{}（{error}）", undo.description), false)),
+        Some(error) => Some((crate::tr_src_args!("filePanel", "{verb}未完成：{}（{error}）", "{verb}未完成：{arg0}（{error}）", &[("verb", &(verb)), ("arg0", &(undo.description)), ("error", &(error))]), false)),
         None => {
             if let Some(redo) = undo.redo.clone() {
                 bosun_core::undo::push_redo(redo);
@@ -4930,20 +4927,17 @@ pub(crate) fn queue_status(
 
 pub(crate) fn file_op_status(result: &OpResult) -> String {
     let verb = if result.kind == "restore" {
-        "还原"
+        crate::tr_src!("filePanel", "还原")
     } else {
         file_ops::OpKind::parse(&result.kind)
             .map(|kind| kind.verb_cn())
-            .unwrap_or("操作")
+            .unwrap_or(crate::tr_src!("filePanel", "操作"))
     };
     if result.cancelled {
-        return format!(
-            "{verb}已取消（完成 {} 项，失败 {} 项）",
-            result.completed, result.failed
-        );
+        return crate::tr_src_args!("filePanel", "{verb}已取消（完成 {} 项，失败 {} 项）", "{verb}已取消（完成 {arg0} 项，失败 {arg1} 项）", &[("verb", &(verb)), ("arg0", &(result.completed)), ("arg1", &(result.failed))]);
     }
     if result.ok {
-        let mut text = format!("已{verb} {} 项 · {} ms", result.completed, result.elapsed_ms);
+        let mut text = crate::tr_src_args!("filePanel", "已{verb} {} 项 · {} ms", "已{verb} {arg0} 项 · {arg1} ms", &[("verb", &(verb)), ("arg0", &(result.completed)), ("arg1", &(result.elapsed_ms))]);
         // 删除的 created 是回收站里的内部名（$RZxxxx.txt），播报出来只会让人困惑。
         if !result.created.is_empty() && result.kind != "delete" {
             let shown = result.created.iter().take(3).cloned().collect::<Vec<_>>();
@@ -4952,19 +4946,19 @@ pub(crate) fn file_op_status(result: &OpResult) -> String {
         }
         return text;
     }
-    let state = if result.completed > 0 { "部分完成" } else { "失败" };
-    let mut text = format!("{verb}{state}（完成 {} 项", result.completed);
+    let state = if result.completed > 0 { crate::tr_src!("filePanel", "部分完成") } else { crate::tr_src!("filePanel", "失败") };
+    let mut text = crate::tr_src_args!("filePanel", "{verb}{state}（完成 {} 项", "{verb}{state}（完成 {arg0} 项", &[("verb", &(verb)), ("state", &(state)), ("arg0", &(result.completed))]);
     if result.failed > 0 {
-        text.push_str(&format!("，失败 {} 项", result.failed));
+        text.push_str(&crate::tr_src_args!("filePanel", "，失败 {} 项", "，失败 {arg0} 项", &[("arg0", &(result.failed))]));
     }
     text.push('）');
     if let Some(error) = &result.error {
         text.push_str(" · ");
         let code=error.to_ascii_uppercase();
         for (codes,hint) in [
-            (["80070020","80070021"],"文件被占用，请关闭使用它的程序后重试"),
-            (["80070005","80270005"],"权限不足，请检查源和目标目录权限"),
-            (["80070070","80070027"],"磁盘空间不足，请释放空间后重试"),
+            (["80070020","80070021"],crate::tr_src!("filePanel", "文件被占用，请关闭使用它的程序后重试")),
+            (["80070005","80270005"],crate::tr_src!("filePanel", "权限不足，请检查源和目标目录权限")),
+            (["80070070","80070027"],crate::tr_src!("filePanel", "磁盘空间不足，请释放空间后重试")),
         ] {
             if codes.iter().any(|s|code.contains(s)) {text.push_str(hint);text.push_str(" · ");break;}
         }
@@ -5075,7 +5069,7 @@ fn show_properties(paths: &[String]) -> Result<(), String> {
                     }
                 }
             }
-            found.ok_or_else(|| "菜单里没有属性项".to_string())?
+            found.ok_or_else(|| crate::tr_src!("filePanel", "菜单里没有属性项").to_string())?
         }
     };
     bosun_win::context_menu::invoke_queried(id)
@@ -5144,7 +5138,7 @@ fn parse_location(target: &str) -> Result<Location, String> {
         Ok(location @ Location::Fs(_)) | Ok(location @ Location::ThisPc) | Ok(location @ Location::RecycleBin) | Ok(location @ Location::Preview(_)) | Ok(location @ Location::GitDiff(_)) | Ok(location @ Location::BatchRename(_)) | Ok(location @ Location::Compare(_)) | Ok(location @ Location::Archive(_)) | Ok(location @ Location::Environment) | Ok(location @ Location::ContextMenuManager) | Ok(location @ Location::Downloads) => {
             Ok(location)
         }
-        Ok(other) => Err(format!("不支持的位置：{}", other.scheme())),
+        Ok(other) => Err(crate::tr_src_args!("filePanel", "不支持的位置：{}", "不支持的位置：{scheme}", &[("scheme", &(other.scheme()))])),
         Err(err) => Err(err.to_string()),
     }
 }
@@ -5301,32 +5295,33 @@ impl RootView {
 /// 页签标题：目录名（过长在渲染时省略），盘符根本身就用 "D:"。
 pub fn tab_title(location: &str) -> String {
     if location.starts_with("batch-rename:") {
-        return "批量重命名".into();
+        return crate::tr_src!("filePanel", "批量重命名").into();
     }
     if location.starts_with("compare:") {
-        return "比较工具".into();
+        return crate::tr_src!("filePanel", "比较工具").into();
     }
     if location.starts_with("archive:") {
-        return "压缩工具".into();
+        return crate::tr_src!("filePanel", "压缩工具").into();
     }
     if location.starts_with("env:") {
-        return "环境变量".into();
+        return crate::tr_src!("filePanel", "环境变量").into();
     }
     if location == "downloads:" {
-        return "下载管理器".into();
+        return crate::tr_src!("filePanel", "下载管理器").into();
     }
     if location.starts_with("context-menu-manager:") {
-        return "右键菜单管理".into();
+        return crate::tr_src!("filePanel", "右键菜单管理").into();
     }
     if let Ok(Location::GitDiff(diff)) = Location::parse(location) {
-        return format!("{} ({})", diff.file_name(), if diff.staged { "已暂存" } else { "未暂存" });
+        let state = if diff.staged { crate::tr_src!("filePanel", "已暂存") } else { crate::tr_src!("filePanel", "未暂存") };
+        return format!("{} ({})", diff.file_name(), state);
     }
     // 虚拟位置有固定名字：页签上"此电脑"比"thispc:"可读。
     if location.starts_with("thispc:") {
-        return "此电脑".to_string();
+        return crate::tr_src!("filePanel", "此电脑").to_string();
     }
     if location.starts_with("recycle:") {
-        return "回收站".to_string();
+        return crate::tr_src!("filePanel", "回收站").to_string();
     }
     let rest = location.strip_prefix("fs:").or_else(|| location.strip_prefix("preview:")).unwrap_or(location);
     let trimmed = rest.trim_end_matches(['/', '\\']);
@@ -5372,13 +5367,13 @@ fn render_virtual_pane(
             crate::batch_rename::Page::resize(page, rect.width, rect.height - theme::TAB_BAR_HEIGHT, cx);
             page.clone().into_any_element()
         })
-            .unwrap_or_else(|| div().p(px(16.)).child("请在文件列表中重新选择要重命名的项目。").into_any_element())
+            .unwrap_or_else(|| div().p(px(16.)).child(crate::tr_src!("filePanel", "请在文件列表中重新选择要重命名的项目。")).into_any_element())
     } else if let Ok(Location::Compare(id)) = Location::parse(location) {
         root.compare_pages.get(&id).map(|page| {
             crate::compare::Page::resize(page, rect.width, rect.height - theme::TAB_BAR_HEIGHT, cx);
             page.clone().into_any_element()
         })
-            .unwrap_or_else(|| div().p(px(16.)).child("比较页面已关闭。").into_any_element())
+            .unwrap_or_else(|| div().p(px(16.)).child(crate::tr_src!("filePanel", "比较页面已关闭。")).into_any_element())
     } else if let Ok(Location::Archive(id)) = Location::parse(location) {
         root.archive_pages.get(&id).map(|page| {
             crate::archive::Page::resize(page, rect.width, cx);
@@ -5387,7 +5382,7 @@ fn render_virtual_pane(
                 canvas(move |bounds,_,_| target.set(Some(bounds)), |_,_,_,_| ()).absolute().inset_0()
             ).child(page.clone()).into_any_element()
         })
-            .unwrap_or_else(|| div().p(px(16.)).child("请从「快速访问 → 工具」重新打开压缩工具。").into_any_element())
+            .unwrap_or_else(|| div().p(px(16.)).child(crate::tr_src!("filePanel", "请从「快速访问 → 工具」重新打开压缩工具。")).into_any_element())
     } else if location.starts_with("preview:") || location.starts_with("git-diff:") {
         if let Some(text) = root.viewer_initial_text(pid, location) {
             let title = tab_title(location);
@@ -5414,7 +5409,7 @@ fn render_virtual_pane(
             if root.viewer_ready(pid, location) {
                 body.into_any_element()
             } else {
-                body.text_color(theme::text_tertiary()).child("正在加载预览…").into_any_element()
+                body.text_color(theme::text_tertiary()).child(crate::tr_src!("filePanel", "正在加载预览…")).into_any_element()
             }
         }
     } else {
@@ -5635,7 +5630,7 @@ pub fn render_pane(
             .text_size(px(12.0))
             .text_color(theme::danger())
             .bg(theme::danger_background())
-            .child(SharedString::from(format!("打开失败：{message}")))
+            .child(SharedString::from(crate::tr_src_args!("filePanel", "打开失败：{message}", "打开失败：{message}", &[("message", &(message))])))
             .into_any_element(),
         None => div().h(px(0.0)).into_any_element(),
     };
@@ -5650,7 +5645,7 @@ pub fn render_pane(
         } else {
             let placeholder = div().size_full().flex().flex_col().gap(px(12.)).pt(px(12.))
                 .pl(px(theme::GUTTER_WIDTH + 12.)).text_size(px(12.)).text_color(theme::text_secondary())
-                .child("正在载入…")
+                .child(crate::tr_src!("filePanel", "正在载入…"))
                 .children([146., 207., 173., 122.].into_iter().map(|width| {
                     div().flex().items_center().gap(px(11.))
                         .child(div().size(px(20.)).rounded(px(5.)).bg(theme::view_mode_active_background()))
@@ -5660,11 +5655,11 @@ pub fn render_pane(
         }
     } else if row_count == 0 {
         let (glyph, message) = if error.is_some() {
-            ("folder", "无法读取此目录")
+            ("folder", crate::tr_src!("filePanel", "无法读取此目录"))
         } else if !root.panel_for(pid).filter_text.is_empty() {
-            ("filter", "没有匹配的项目")
+            ("filter", crate::tr_src!("filePanel", "没有匹配的项目"))
         } else {
-            ("folder-open", "此文件夹为空")
+            ("folder-open", crate::tr_src!("filePanel", "此文件夹为空"))
         };
         div()
             .when(error.is_none() && root.panel_for(pid).filter_text.is_empty(), |empty| empty.pt(px(56.)))
@@ -6350,7 +6345,7 @@ fn render_tab_bar(root: &mut RootView, pid: &str, window: &Window, cx: &mut Cont
                         .items_center()
                         .justify_center()
                         .rounded(px(4.0))
-                        .tooltip(toolbar_tip(if pinned { "取消固定 (Ctrl+Alt+P)" } else { "关闭标签页 (Ctrl+W) · 固定 Ctrl+Alt+P" }))
+                        .tooltip(toolbar_tip(if pinned { crate::tr_src!("filePanel", "取消固定 (Ctrl+Alt+P)") } else { crate::tr_src!("filePanel", "关闭标签页 (Ctrl+W) · 固定 Ctrl+Alt+P") }))
                         .cursor_pointer()
                         .hover(|style| style.bg(theme::hover_background()))
                         .on_click(cx.listener({
@@ -6390,7 +6385,7 @@ fn render_tab_bar(root: &mut RootView, pid: &str, window: &Window, cx: &mut Cont
             .items_center()
             .justify_center()
             .rounded(px(5.0))
-            .tooltip(toolbar_tip("新建标签页"))
+            .tooltip(toolbar_tip(crate::tr_src!("filePanel", "新建标签页")))
             .cursor_pointer()
             .hover(|style| style.bg(theme::row_hover_background()))
             .on_click(cx.listener({
@@ -6425,9 +6420,9 @@ fn render_toolbar(
 
     let nav_button = |glyph: &'static str, id: &'static str, enabled: bool| {
         let label = match glyph {
-            "back" => "后退",
-            "forward" => "前进",
-            _ => "上一级",
+            "back" => crate::tr_src!("filePanel", "后退"),
+            "forward" => crate::tr_src!("filePanel", "前进"),
+            _ => crate::tr_src!("filePanel", "上一级"),
         };
         let mut button = div()
             .id(SharedString::from(format!("{id}-{pid}")))
@@ -6528,14 +6523,14 @@ fn render_toolbar(
         .child(up)
         .child(address_bar::render(root, pid, cx))
         .child(split_button(
-            "左右分栏",
+            crate::tr_src!("filePanel", "左右分栏"),
             "split-side-by-side",
             "split-horizontal",
             SplitDirection::Horizontal,
             cx,
         ))
         .child(split_button(
-            "上下分栏",
+            crate::tr_src!("filePanel", "上下分栏"),
             "split-stacked",
             "split-vertical",
             SplitDirection::Vertical,
@@ -6546,7 +6541,7 @@ fn render_toolbar(
         toolbar = toolbar
             .child(divider())
             .child(view_mode_button(
-                "详情",
+                crate::tr_src!("filePanel", "详情"),
                 "view-details",
                 "details",
                 view_mode,
@@ -6554,15 +6549,15 @@ fn render_toolbar(
                 cx,
             ))
             .child(view_mode_button(
-                "大图标",
+                crate::tr_src!("filePanel", "大图标"),
                 "view-grid",
                 "icons",
                 view_mode,
                 pid,
                 cx,
             ))
-            .child(view_mode_button("手风琴分栏","view-columns","columns",view_mode,pid,cx))
-            .child(view_mode_button("综合视图","view-combined","combined",view_mode,pid,cx));
+            .child(view_mode_button(crate::tr_src!("filePanel", "手风琴分栏"),"view-columns","columns",view_mode,pid,cx))
+            .child(view_mode_button(crate::tr_src!("filePanel", "综合视图"),"view-combined","combined",view_mode,pid,cx));
     }
     toolbar.into_any_element()
 }
@@ -6604,7 +6599,7 @@ fn render_filter(
             }))
             .child(icon_font::icon("filter", 15., if focused { theme::accent() } else { theme::icon_color() }))
             .child(editor)
-            .children(invalid.then(|| div().flex_shrink_0().text_size(px(11.)).text_color(theme::danger()).child("正则表达式无效")))
+            .children(invalid.then(|| div().flex_shrink_0().text_size(px(11.)).text_color(theme::danger()).child(crate::tr_src!("filePanel", "正则表达式无效"))))
     ).into_any_element()
 }
 
@@ -6620,7 +6615,7 @@ fn file_op_overlay(
     let pid_key = SharedString::from(pid);
     let verb = file_ops::OpKind::parse(&progress.kind)
         .map(|kind| kind.verb_cn())
-        .unwrap_or("操作");
+        .unwrap_or(crate::tr_src!("filePanel", "操作"));
     let total = progress.total_items.max(1);
     let index = progress.current_index.min(total);
     // 字节进度优先（复制/移动有字节，删除/重命名没有）；没有字节时退回条目比例。
@@ -6631,7 +6626,7 @@ fn file_op_overlay(
     };
     let percent = (ratio * 100.0).round() as u32;
     let name = if progress.current_name.is_empty() {
-        "准备中…".to_string()
+        crate::tr_src!("filePanel", "准备中…").to_string()
     } else {
         progress.current_name.clone()
     };
@@ -6681,7 +6676,7 @@ fn file_op_overlay(
                                 .text_ellipsis()
                                 .text_size(px(12.0))
                                 .text_color(theme::text_primary())
-                                .child(SharedString::from(format!("{verb}中 · {name}"))),
+                                .child(SharedString::from(crate::tr_src_args!("filePanel", "{verb}中 · {name}", "{verb}中 · {name}", &[("verb", &(verb)), ("name", &(name))]))),
                         )
                         .child(
                             div()
@@ -6702,11 +6697,11 @@ fn file_op_overlay(
                                     move |root, _event: &ClickEvent, _window, cx| {
                                         file_ops::request_abort();
                                         root.panel_mut_for(pid.as_ref()).status_message =
-                                            Some("正在取消…".to_string());
+                                            Some(crate::tr_src!("filePanel", "正在取消…").to_string());
                                         cx.notify();
                                     }
                                 }))
-                                .child(SharedString::from("取消")),
+                                .child(SharedString::from(crate::tr_src!("filePanel", "取消"))),
                         ),
                 )
                 .child(
@@ -6777,7 +6772,7 @@ fn rename_overlay(
                         .text_size(px(16.0))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme::text_primary())
-                        .child("重命名"),
+                        .child(crate::tr_src!("filePanel", "重命名")),
                 )
                 .child(
                     div()
@@ -6797,7 +6792,7 @@ fn rename_overlay(
                         .child(rename.editor.clone()),
                 )
                 .when(rename.drive.is_none(), |dialog| dialog.child(div().text_size(px(12.))
-                    .text_color(theme::text_secondary()).child("Tab 下一项 · Shift+Tab 上一项 · Ctrl+A 选择全名")))
+                    .text_color(theme::text_secondary()).child(crate::tr_src!("filePanel", "Tab 下一项 · Shift+Tab 上一项 · Ctrl+A 选择全名"))))
                 .child(
                     div()
                         .flex()
@@ -6827,7 +6822,7 @@ fn rename_overlay(
                                         root.panel_mut_for(pid.as_ref()).cancel_rename(cx);
                                     }
                                 }))
-                                .child(SharedString::from("取消")),
+                                .child(SharedString::from(crate::tr_src!("filePanel", "取消"))),
                         )
                         .child(
                             div()
@@ -6850,7 +6845,7 @@ fn rename_overlay(
                                         root.panel_mut_for(pid.as_ref()).accept_rename(cx);
                                     }
                                 }))
-                                .child(SharedString::from("确定")),
+                                .child(SharedString::from(crate::tr_src!("filePanel", "确定"))),
                         ),
                 )
 
@@ -6882,19 +6877,19 @@ fn confirm_overlay(
         delete_accent
     };
     let title = if confirm.permanent {
-        format!("永久删除 {} 项？", confirm.paths.len())
+        crate::tr_src_args!("filePanel", "永久删除 {} 项？", "永久删除 {count} 项？", &[("count", &(confirm.paths.len()))])
     } else {
-        format!("将 {} 项移到回收站？", confirm.paths.len())
+        crate::tr_src_args!("filePanel", "将 {} 项移到回收站？", "将 {count} 项移到回收站？", &[("count", &(confirm.paths.len()))])
     };
     let subtitle = if confirm.permanent {
-        "这些项目将跳过回收站，删除后无法还原。"
+        crate::tr_src!("filePanel", "这些项目将跳过回收站，删除后无法还原。")
     } else {
-        "移入回收站后可从回收站还原。"
+        crate::tr_src!("filePanel", "移入回收站后可从回收站还原。")
     };
     let accept_label = if confirm.permanent {
-        "永久删除"
+        crate::tr_src!("filePanel", "永久删除")
     } else {
-        "移到回收站"
+        crate::tr_src!("filePanel", "移到回收站")
     };
     div()
         .id("confirm-overlay")
@@ -6967,7 +6962,7 @@ fn confirm_overlay(
                                         root.panel_mut_for(pid.as_ref()).cancel_confirm(cx);
                                     }
                                 }))
-                                .child("取消"),
+                                .child(crate::tr_src!("filePanel", "取消")),
                         )
                         .child(
                             div()
@@ -6999,7 +6994,7 @@ fn confirm_overlay(
                     div()
                         .text_size(px(11.0))
                         .text_color(theme::text_tertiary())
-                        .child(SharedString::from("Tab 切换 · Enter 确认 · Esc 取消")),
+                        .child(SharedString::from(crate::tr_src!("filePanel", "Tab 切换 · Enter 确认 · Esc 取消"))),
                 ),
         )
         .into_any_element()
@@ -7101,7 +7096,7 @@ fn render_header(
                     root.save_session();
                 }
             }))
-            .child(c.1);
+            .child(crate::i18n::lookup_dynamic("filePanel", c.1).unwrap_or(c.1));
         if active {
             let glyph = if sort_spec.descending { "chevron-down" } else { "chevron-up" };
             cell = cell.child(icon_font::icon(glyph, 12.0, theme::accent()));
@@ -7113,7 +7108,7 @@ fn render_header(
         div().relative().h_full().w(px(width)).flex_shrink_0().child(cell)
             .child(div().id(SharedString::from(format!("resize-{pid}-{}",c.0))).absolute().right(px(0.))
                 .top(px(4.)).bottom(px(4.)).w(px(9.)).cursor_ew_resize().flex().justify_center()
-                .tooltip(toolbar_tip("拖动调整列宽 · 双击自动适配 · 右键输入宽度"))
+                .tooltip(toolbar_tip(crate::tr_src!("filePanel", "拖动调整列宽 · 双击自动适配 · 右键输入宽度")))
                 .on_mouse_down(MouseButton::Right,cx.listener({
                     let id=pid_key.clone();
                     move|root,event:&MouseDownEvent,_,cx|{
@@ -7156,7 +7151,7 @@ fn render_header(
             .flex().items_center().justify_center().cursor_pointer()
             .bg(theme::row_hover_background()).hover(|s|s.bg(theme::row_selected_background()))
             .when(controls.open && controls.editing.is_none(), |s|s.bg(theme::view_mode_active_background()).border_color(theme::accent()))
-            .tooltip(toolbar_tip("选择列、分组与自动列宽"))
+            .tooltip(toolbar_tip(crate::tr_src!("filePanel", "选择列、分组与自动列宽")))
             .child(canvas(move|b,_,_|trigger.set(b),|_,_,_,_|{}).absolute().inset_0())
             .child(icon_font::icon("more",15.,if controls.open {theme::accent()} else {theme::text_primary()}))
             .on_click(cx.listener({

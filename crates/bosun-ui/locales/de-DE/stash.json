@@ -1,0 +1,14 @@
+{
+  "暂存栏（{}）": "Ablageleiste ({arg0})",
+  "移除暂存记录": "Ablageeintrag entfernen",
+  "暂存栏": "Ablageleiste",
+  "从 Bosun 或资源管理器拖放文件和文件夹到状态栏。": "Ziehen Sie Dateien und Ordner per Drag & Drop von Bosun oder Explorer in die Statusleiste.",
+  "勾选需要的项目，再从任意已选行拖出。": "Markieren Sie die erforderlichen Elemente und ziehen Sie sie aus einer beliebigen ausgewählten Zeile heraus.",
+  "取消全选": "Alle abwählen",
+  "全选": "Alles auswählen",
+  "移除记录": "Eintrag entfernen",
+  "暂存栏保存失败 · {error}": "Ablageleiste konnte nicht gespeichert werden · {error}",
+  "+ {count} 项": "+ {count} Elemente",
+  "{count} 项": "{count} Elemente",
+  "已选 {selected} 项": "{selected} Elemente ausgewählt"
+}

@@ -1,0 +1,9 @@
+{
+  "{} / {} 项": "{arg0} / {arg1} items",
+  "Everything 查询已中断": "Everything query has been interrupted",
+  "正在查询 Everything…": "Querying Everything…",
+  "输入关键词以搜索当前目录及子目录": "Enter keywords to search the current directory and subdirectories",
+  "没有匹配的项目": "No matching items",
+  "目录树": "Directory tree",
+  "扁平列表": "Flat list"
+}

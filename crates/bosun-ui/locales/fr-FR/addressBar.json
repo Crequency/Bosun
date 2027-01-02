@@ -1,0 +1,11 @@
+{
+  "请输入文件夹路径": "Veuillez entrer le chemin du dossier",
+  "网络路径需要服务器名和共享名": "Le chemin réseau nécessite le nom du serveur et le nom du partage",
+  "请在盘符后输入反斜杠": "Veuillez entrer une barre oblique inverse après la lettre du lecteur",
+  "请输入有效的文件夹路径": "Veuillez entrer un chemin de dossier valide",
+  "请输入完整路径": "Veuillez entrer le chemin complet",
+  "正在读取子目录…": "Lecture du sous-répertoire…",
+  "没有子目录": "Aucun sous-répertoire",
+  "查看子目录": "Afficher les sous-répertoires",
+  "无法访问路径：{error}": "Impossible d'accéder au chemin : {error}"
+}

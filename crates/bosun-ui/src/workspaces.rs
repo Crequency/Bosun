@@ -162,7 +162,7 @@ impl Workspaces {
                 recent: vec![0],
                 closed: Vec::new(),
                 entries: vec![Workspace {
-                    name: "默认工作区".into(),
+                    name: crate::tr_src!("workspaces", "默认工作区").into(),
                     locale: Default::default(),
                     session: legacy.clone(),
                     appearance: WorkspaceAppearance::default(),

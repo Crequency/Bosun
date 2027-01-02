@@ -33,10 +33,10 @@ pub(super) fn extract_member(
     job: &Job,
 ) -> anyhow::Result<(engine::Scratch, PathBuf)> {
     let entry = &list.entries()[i];
-    anyhow::ensure!(!entry.link && !entry.directory, "只能预览普通文件");
+    anyhow::ensure!(!entry.link && !entry.directory, crate::tr_src!("archive", "只能预览普通文件"));
     anyhow::ensure!(
         entry.size <= 128 * 1024 * 1024,
-        "预览文件超过 128 MiB，请先解压"
+        crate::tr_src!("archive", "预览文件超过 128 MiB，请先解压")
     );
     let temp = engine::Scratch::new()?;
     let dir = temp.path().join("preview");
@@ -44,7 +44,7 @@ pub(super) fn extract_member(
     let file = dir.join(entry.name.replace('/', "\\"));
     anyhow::ensure!(
         file.canonicalize()?.starts_with(dir.canonicalize()?),
-        "预览路径无效"
+        crate::tr_src!("archive", "预览路径无效")
     );
     Ok((temp, file))
 }
@@ -187,7 +187,7 @@ impl RootView {
                 match result {
                     Ok((temp, path)) => current.file = Some((temp, show_path(&path))),
                     Err(error) => root.show_toast(
-                        format!("归档预览失败：{error:#}"),
+                        crate::tr_src_args!("archive", "归档预览失败：{error:#}", "归档预览失败：{error}", &[("error", &(format!("{error:#}")))]),
                         crate::status_bar::ToastKind::Error,
                         cx,
                     ),

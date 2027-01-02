@@ -1,0 +1,18 @@
+{
+  "导航栏  Ctrl+B": "Barra de navegação Ctrl+B",
+  "下栏  Ctrl+J": "Barra inferior Ctrl+J",
+  "预览栏  Ctrl+Alt+B": "Barra de visualização Ctrl+Alt+B",
+  "设置  Ctrl+,": "Configurações  Ctrl+,",
+  "搜索文件 · Everything  Ctrl + E": "Pesquisar arquivos · Everything  Ctrl + E",
+  "搜索文件 · Everything": "Pesquisar arquivos · Everything",
+  "管理工作区": "Gerenciar espaço de trabalho",
+  "主题：跟随系统": "Tema: Seguir o sistema",
+  "主题：浅色": "Tema: Claro",
+  "主题：深色": "Tema: Escuro",
+  "关于 Bosun": "Sobre o Bosun",
+  "另外 {hidden} 个工作区": "{hidden} espaços de trabalho adicionais",
+  "{name} · 右键菜单": "{name} · Menu do botão direito",
+  "工作区{description}": "Espaço de trabalho{description}",
+  "切换工作区 · {workspace_name}": "Alternar espaços de trabalho · {workspace_name}",
+  "Bosun（开发版）": "Bosun (Dev)"
+}

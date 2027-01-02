@@ -1,0 +1,20 @@
+{
+  "枚举线程异常退出": "Le fil d'énumération se ferme anormalement",
+  "无法创建枚举线程": "Impossible de créer un fil d'énumération",
+  "正在查询驱动器…": "Interrogation du lecteur…",
+  "此电脑": "Cet ordinateur",
+  "回收站": "Corbeille",
+  "快速访问": "Accès rapide",
+  "没有可用的快速访问项": "Aucun élément d'accès rapide disponible",
+  "正在读取…": "Lecture…",
+  "（空）": "(vide)",
+  "跟随活动目录": "Suivre le dossier actif",
+  "固定驱动器": "Lecteur fixe",
+  "工具": "Outils",
+  "环境变量编辑器": "Éditeur de variables d'environnement",
+  "比较工具": "Outil de comparaison",
+  "右键菜单管理": "Gestion du menu contextuel",
+  "压缩工具": "Outil de compression",
+  "下载管理器": "Gestionnaire de téléchargement",
+  "无法打开比较工具：{error}": "Impossible d'ouvrir l'outil de comparaison : {error}"
+}

@@ -15,7 +15,7 @@ fn read(path: &Path) -> anyhow::Result<Saved> {
     if !path.try_exists()? {
         return Ok(Saved::new());
     }
-    anyhow::ensure!(path.metadata()?.len() <= 65536, "压缩方案文件过大");
+    anyhow::ensure!(path.metadata()?.len() <= 65536, crate::tr_src!("archive", "压缩方案文件过大"));
     Ok(serde_json::from_slice(&std::fs::read(path)?)?)
 }
 
@@ -43,23 +43,23 @@ impl Page {
         let name = self.presets.name.value(cx).trim().to_owned();
         anyhow::ensure!(
             (1..=32).contains(&name.chars().count()),
-            "方案名称需要 1 至 32 个字符"
+            crate::tr_src!("archive", "方案名称需要 1 至 32 个字符")
         );
         let mut saved = read(&self.presets.path)?;
         if delete {
-            anyhow::ensure!(saved.remove(&name).is_some(), "找不到该方案");
+            anyhow::ensure!(saved.remove(&name).is_some(), crate::tr_src!("archive", "找不到该方案"));
         } else {
             let volume = self.volume.value(cx);
             let volume = if volume.trim().is_empty() {
                 None
             } else {
                 let mib = volume.trim().parse::<u32>()?;
-                anyhow::ensure!((1..=65536).contains(&mib), "分卷大小应为 1 至 65536 MiB");
+                anyhow::ensure!((1..=65536).contains(&mib), crate::tr_src!("archive", "分卷大小应为 1 至 65536 MiB"));
                 Some(mib)
             };
             anyhow::ensure!(
                 !self.encrypt || self.format.can_encrypt(self.compression),
-                "所选算法不支持加密"
+                crate::tr_src!("archive", "所选算法不支持加密")
             );
             saved.insert(
                 name,
@@ -72,7 +72,7 @@ impl Page {
                     self.encrypt_names,
                 ),
             );
-            anyhow::ensure!(saved.len() <= 20, "最多保存 20 个方案");
+            anyhow::ensure!(saved.len() <= 20, crate::tr_src!("archive", "最多保存 20 个方案"));
         }
         save(&self.presets.path, &saved)?;
         self.presets.saved = saved;
@@ -92,11 +92,11 @@ impl Page {
             .child(
                 self.presets
                     .name
-                    .render("preset-name", "方案名 · 同名更新", window, cx),
+                    .render("preset-name", crate::tr_src!("archive", "方案名 · 同名更新"), window, cx),
             );
         for (id, label, delete) in [
-            ("preset-save", "保存", false),
-            ("preset-delete", "删除", true),
+            ("preset-save", crate::tr_src!("archive", "保存"), false),
+            ("preset-delete", crate::tr_src!("archive", "删除"), true),
         ] {
             bar = bar.child(
                 button(id, label, self.job.is_none(), false).on_click(cx.listener(
@@ -108,9 +108,9 @@ impl Page {
                             p.update_preset(delete, cx)
                                 .map(|_| {
                                     if delete {
-                                        "方案已删除".into()
+                                        crate::tr_src!("archive", "方案已删除").into()
                                     } else {
-                                        "方案已保存，不含密码".into()
+                                        crate::tr_src!("archive", "方案已保存，不含密码").into()
                                     }
                                 })
                                 .map_err(|e| e.to_string()),
@@ -175,7 +175,7 @@ fn save_update_delete() {
     let mut saved = read(&path).unwrap();
     for level in [1, 9] {
         saved.insert(
-            "备份".into(),
+            crate::tr_src!("archive", "备份").into(),
             ("7z".into(), "LZMA2".into(), level, Some(512), true, true),
         );
         save(&path, &saved).unwrap();

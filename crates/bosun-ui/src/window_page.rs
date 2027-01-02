@@ -99,7 +99,7 @@ pub(crate) fn render(
 fn about(root: &RootView, cx: &mut Context<RootView>) -> AnyElement {
     let version = root.updates.managed.as_ref().map(|policy| policy.version().to_string())
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
-    let dev_suffix = if cfg!(debug_assertions) { "（开发版）" } else { "" };
+    let dev_suffix = if cfg!(debug_assertions) { crate::tr_src!("windowPage", "（开发版）") } else { "" };
     div()
         .id("about-bosun")
         .flex_1()
@@ -129,18 +129,18 @@ fn about(root: &RootView, cx: &mut Context<RootView>) -> AnyElement {
                     div()
                         .text_size(px(13.))
                         .text_color(theme::text_secondary())
-                        .child(format!("版本 {version}")),
+                        .child(crate::tr_src_args!("windowPage", "版本 {version}", "版本 {version}", &[("version", &(version))])),
                 )
                 .child(
                     div()
                         .text_size(px(15.))
-                        .child("基于 Rust 和 GPUI 的 Windows 文件管理器。"),
+                        .child(crate::tr_src!("windowPage", "基于 Rust 和 GPUI 的 Windows 文件管理器。")),
                 )
                 .child(
                     div()
                         .text_size(px(13.))
                         .text_color(theme::text_secondary())
-                        .child("开源许可  GNU GPL v3.0 或更高版本"),
+                        .child(crate::tr_src!("windowPage", "开源许可  GNU GPL v3.0 或更高版本")),
                 )
                 .child(
                     div()
@@ -148,7 +148,7 @@ fn about(root: &RootView, cx: &mut Context<RootView>) -> AnyElement {
                         .gap(px(8.))
                         .pt(px(8.))
                         .child(
-                            button("about-home", "项目主页")
+                            button("about-home", crate::tr_src!("windowPage", "项目主页"))
                                 .bg(theme::settings_card())
                                 .child(icon_font::icon("open-with", 13., theme::icon_color()))
                                 .on_click(cx.listener(|_, _, _, cx| {
@@ -156,7 +156,7 @@ fn about(root: &RootView, cx: &mut Context<RootView>) -> AnyElement {
                                 })),
                         )
                         .child(
-                            button("about-issues", "问题反馈")
+                            button("about-issues", crate::tr_src!("windowPage", "问题反馈"))
                                 .bg(theme::settings_card())
                                 .child(icon_font::icon("open-with", 13., theme::icon_color()))
                                 .on_click(cx.listener(|_, _, _, cx| {
@@ -173,7 +173,7 @@ fn progress_bar(progress: crate::updates::Progress) -> impl IntoElement {
     use bosun_core::entry::format_size;
     let fraction = (progress.received as f64 / progress.total.max(1) as f64).min(1.);
     let size = if progress.total == 0 {
-        "正在获取安装包大小…".to_owned()
+        crate::tr_src!("windowPage", "正在获取安装包大小…").to_owned()
     } else {
         format!("{} / {}", format_size(progress.received), format_size(progress.total))
     };
@@ -210,8 +210,8 @@ pub(crate) fn update_card(root: &RootView, main: gpui::WeakEntity<RootView>, sur
     };
 
     let channel = match root.update_channel() {
-        Channel::Stable => "稳定通道",
-        Channel::Preview => "预览通道",
+        Channel::Stable => crate::tr_src!("windowPage", "稳定通道"),
+        Channel::Preview => crate::tr_src!("windowPage", "预览通道"),
     };
     let updates = &root.updates;
     let progress = updates.progress;
@@ -224,36 +224,36 @@ pub(crate) fn update_card(root: &RootView, main: gpui::WeakEntity<RootView>, sur
     }
     let actions = div().w_full().flex().flex_wrap().gap(px(8.));
     let actions = if surface == UpdateSurface::About { actions.justify_center() } else { actions.justify_end() };
-    let later = || action("update-later", if updates.downloading { "后台下载" } else { "稍后再说" }, false, |root, cx| {
+    let later = || action("update-later", if updates.downloading { crate::tr_src!("windowPage", "后台下载") } else { crate::tr_src!("windowPage", "稍后再说") }, false, |root, cx| {
         root.updates.reminder = false;
         cx.notify();
     });
     if updates.managed.is_some() {
         let phase = updates.managed_status.as_ref().and_then(|item| item.as_ref().ok()).and_then(Option::as_ref);
         let status = if updates.downloading {
-            if verifying { "正在验证安装包…".into() } else { "正在下载更新和恢复安装包…".into() }
+            if verifying { crate::tr_src!("windowPage", "正在验证安装包…").into() } else { crate::tr_src!("windowPage", "正在下载更新和恢复安装包…").into() }
         } else if let Some(Err(error)) = &updates.managed_status {
-            format!("无法准备更新：{error}")
+            crate::tr_src_args!("windowPage", "无法准备更新：{error}", "无法准备更新：{error}", &[("error", &(error))])
         } else if let Some(status) = phase {
             match status.phase {
                 Phase::Prepared => match &status.error {
-                    Some(error) => format!("Bosun {} 已准备好。上次安装暂停：{error}", status.version),
-                    None => format!("Bosun {} 已验证，可以退出并安装。", status.version),
+                    Some(error) => crate::tr_src_args!("windowPage", "Bosun {} 已准备好。上次安装暂停：{error}", "Bosun {arg0} 已准备好。上次安装暂停：{error}", &[("arg0", &(status.version)), ("error", &(error))]),
+                    None => crate::tr_src_args!("windowPage", "Bosun {} 已验证，可以退出并安装。", "Bosun {arg0} 已验证，可以退出并安装。", &[("arg0", &(status.version))]),
                 },
-                Phase::Confirmed => format!("已更新到 Bosun {}。", status.version),
-                Phase::Restored => format!("Bosun {} 未通过验收，已恢复旧版。", status.version),
-                _ => "更新事务正在等待完成。".into(),
+                Phase::Confirmed => crate::tr_src_args!("windowPage", "已更新到 Bosun {}。", "已更新到 Bosun {arg0}。", &[("arg0", &(status.version))]),
+                Phase::Restored => crate::tr_src_args!("windowPage", "Bosun {} 未通过验收，已恢复旧版。", "Bosun {arg0} 未通过验收，已恢复旧版。", &[("arg0", &(status.version))]),
+                _ => crate::tr_src!("windowPage", "更新事务正在等待完成。").into(),
             }
         } else {
-            "可以检查并下载更新。".into()
+            crate::tr_src!("windowPage", "可以检查并下载更新。").into()
         };
         let control = if updates.ready() {
-            action("about-install-update", "退出并安装", true, RootView::install_managed_update)
+            action("about-install-update", crate::tr_src!("windowPage", "退出并安装"), true, RootView::install_managed_update)
         } else {
-            action("about-download-update", if popup { "更新" } else { "检查并下载更新" }, true, RootView::download_managed_update)
+            action("about-download-update", if popup { crate::tr_src!("windowPage", "更新") } else { crate::tr_src!("windowPage", "检查并下载更新") }, true, RootView::download_managed_update)
         };
         return card.id("about-managed-update")
-            .child("Bosun 更新")
+            .child(crate::tr_src!("windowPage", "Bosun 更新"))
             .child(div().text_color(theme::text_secondary()).child(status))
             .children(updates.downloading.then(|| progress_bar(progress)))
             .child(actions.children(popup.then(later)).children(idle.then_some(control)))
@@ -262,30 +262,27 @@ pub(crate) fn update_card(root: &RootView, main: gpui::WeakEntity<RootView>, sur
     let mut notes = bosun_update::RELEASES_URL.to_owned();
     let mut summary = None;
     let status = if !updates.allowed {
-        "开发或隔离实例不检查线上更新。".into()
+        crate::tr_src!("windowPage", "开发或隔离实例不检查线上更新。").into()
     } else if updates.checking {
-        "正在检查更新…".into()
+        crate::tr_src!("windowPage", "正在检查更新…").into()
     } else if updates.downloading {
-        if verifying { "正在校验安装包…".into() } else { "正在下载安装包…".into() }
+        if verifying { crate::tr_src!("windowPage", "正在校验安装包…").into() } else { crate::tr_src!("windowPage", "正在下载安装包…").into() }
     } else if let Some(downloaded) = &updates.downloaded {
         match downloaded {
-            Ok(downloaded) => format!(
-                "Bosun {} 已下载并通过 SHA-256 校验。",
-                downloaded.version
-            ),
-            Err(error) => format!("下载失败：{error}"),
+            Ok(downloaded) => crate::tr_src_args!("windowPage", "Bosun {} 已下载并通过 SHA-256 校验。", "Bosun {arg0} 已下载并通过 SHA-256 校验。", &[("arg0", &(downloaded.version))]),
+            Err(error) => crate::tr_src_args!("windowPage", "下载失败：{error}", "下载失败：{error}", &[("error", &(error))]),
         }
     } else {
         match &updates.result {
-            None => "尚未检查更新。".into(),
-            Some(Ok(Outcome::Current)) => "当前已是此通道的最新版本。".into(),
-            Some(Ok(Outcome::Incompatible)) => "有新版，但与当前 Windows 或检查协议不兼容。".into(),
+            None => crate::tr_src!("windowPage", "尚未检查更新。").into(),
+            Some(Ok(Outcome::Current)) => crate::tr_src!("windowPage", "当前已是此通道的最新版本。").into(),
+            Some(Ok(Outcome::Incompatible)) => crate::tr_src!("windowPage", "有新版，但与当前 Windows 或检查协议不兼容。").into(),
             Some(Ok(Outcome::Available(release))) => {
                 notes = release.notes_url();
                 summary = release.summary.clone();
-                format!("Bosun {} 可用 · 安装包 {}", release.version, bosun_core::entry::format_size(release.setup_bytes))
+                crate::tr_src_args!("windowPage", "Bosun {} 可用 · 安装包 {}", "Bosun {arg0} 可用 · 安装包 {arg1}", &[("arg0", &(release.version)), ("arg1", &(bosun_core::entry::format_size(release.setup_bytes)))])
             }
-            Some(Err(error)) => format!("检查失败：{error}"),
+            Some(Err(error)) => crate::tr_src_args!("windowPage", "检查失败：{error}", "检查失败：{error}", &[("error", &(error))]),
         }
     };
     let release = match &updates.result {
@@ -293,23 +290,23 @@ pub(crate) fn update_card(root: &RootView, main: gpui::WeakEntity<RootView>, sur
         _ => None,
     };
     let title = if popup {
-        if updates.ready() { "更新已就绪".to_owned() }
-        else if updates.downloading { format!("正在更新 Bosun {}", release.map(|r| r.version.to_string()).unwrap_or_default()) }
-        else { "发现新版本".to_owned() }
+        if updates.ready() { crate::tr_src!("windowPage", "更新已就绪").to_owned() }
+        else if updates.downloading { crate::tr_src_args!("windowPage", "正在更新 Bosun {}", "正在更新 Bosun {arg0}", &[("arg0", &(release.map(|r| r.version.to_string()).unwrap_or_default()))]) }
+        else { crate::tr_src!("windowPage", "发现新版本").to_owned() }
     } else { format!("Bosun {} · {channel}", env!("CARGO_PKG_VERSION")) };
     let actions = actions.children(popup.then(later))
         .children((!popup && idle && !updates.ready()).then(|| {
-            let check = action("about-check-updates", "检查更新", release.is_none(), |root, cx| root.check_for_updates(false, cx));
-            if updates.allowed { check } else { button_base("check-disabled", "检查更新").bg(theme::divider()).opacity(0.55).cursor_default() }
+            let check = action("about-check-updates", crate::tr_src!("windowPage", "检查更新"), release.is_none(), |root, cx| root.check_for_updates(false, cx));
+            if updates.allowed { check } else { button_base("check-disabled", crate::tr_src!("windowPage", "检查更新")).bg(theme::divider()).opacity(0.55).cursor_default() }
         }))
         .children((idle && release.is_some() && !updates.ready()).then(|| {
-            let label = if matches!(updates.downloaded, Some(Err(_))) { "重新下载" } else if popup { "更新" } else { "下载更新" };
+            let label = if matches!(updates.downloaded, Some(Err(_))) { crate::tr_src!("windowPage", "重新下载") } else if popup { crate::tr_src!("windowPage", "更新") } else { crate::tr_src!("windowPage", "下载更新") };
             action("about-download-github-update", label, true, RootView::download_github_update)
         }))
         .children((updates.ready() && idle).then(|| {
-            action("about-install-github-update", "退出并安装", true, RootView::install_github_update)
+            action("about-install-github-update", crate::tr_src!("windowPage", "退出并安装"), true, RootView::install_github_update)
         }))
-        .children((!popup).then(|| button("about-release-notes", "GitHub 发布页").bg(theme::settings_card())
+        .children((!popup).then(|| button("about-release-notes", crate::tr_src!("windowPage", "GitHub 发布页")).bg(theme::settings_card())
             .on_click(move |_, _, cx| cx.open_url(&notes))));
     card.id("about-updates")
         .child(div().font_weight(FontWeight::SEMIBOLD).child(title))

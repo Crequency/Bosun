@@ -1,0 +1,19 @@
+{
+  "{} · 剩 {}": "{arg0} · Remaining {arg1}",
+  "剩余 {}，共 {}": "Remaining {arg0} of {arg1}",
+  "详细信息": "Details",
+  "平铺网格": "Tile grid",
+  "大图标": "Large icons",
+  "此电脑": "This PC",
+  "没有可用的驱动器": "No drive available",
+  "正在查询驱动器…": "Querying drive…",
+  "设备和驱动器": "Devices and drives",
+  "网络位置": "Network locations",
+  "在标签页中打开此电脑": "Open this PC in a tab",
+  "正在查询…": "Querying…",
+  "无光盘": "No disc",
+  "不可用": "Not available",
+  "容量未知": "Capacity unknown",
+  "请插入磁盘": "Please insert the disk",
+  "设备未就绪": "Device is not ready"
+}

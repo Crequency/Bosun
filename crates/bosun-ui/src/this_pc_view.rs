@@ -60,9 +60,9 @@ impl DriveView {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Details => "详细信息",
-            Self::Tiles => "平铺网格",
-            Self::Icons => "大图标",
+            Self::Details => crate::tr_src!("thisPcView", "详细信息"),
+            Self::Tiles => crate::tr_src!("thisPcView", "平铺网格"),
+            Self::Icons => crate::tr_src!("thisPcView", "大图标"),
         }
     }
 
@@ -141,7 +141,7 @@ pub fn render(
         }))
         .child(
             div().text_size(px(20.0)).font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(theme::text_primary()).child("此电脑"),
+                .text_color(theme::text_primary()).child(crate::tr_src!("thisPcView", "此电脑")),
         );
     if drives.is_empty() {
         return viewport.child(body.child(
@@ -149,10 +149,10 @@ pub fn render(
                 .pt(px(14.0))
                 .text_size(px(12.))
                 .text_color(theme::text_secondary())
-                .child(if root.left.drives_queried() { "没有可用的驱动器" } else { "正在查询驱动器…" }),
+                .child(if root.left.drives_queried() { crate::tr_src!("thisPcView", "没有可用的驱动器") } else { crate::tr_src!("thisPcView", "正在查询驱动器…") }),
         )).into_any_element();
     }
-    for (network, title) in [(false, "设备和驱动器"), (true, "网络位置")] {
+    for (network, title) in [(false, crate::tr_src!("thisPcView", "设备和驱动器")), (true, crate::tr_src!("thisPcView", "网络位置"))] {
         let group: Vec<_> = drives.iter()
             .filter(|drive| (drive.kind == DriveKind::Remote) == network)
             .collect();
@@ -195,7 +195,7 @@ pub fn render_compact(root: &mut RootView, cx: &mut Context<RootView>) -> AnyEle
                 .hover(|style| style.bg(theme::row_hover_background()))
                 .text_size(px(12.)).text_color(theme::text_primary())
                 .on_click(cx.listener(|root, _, _, cx| root.nav_activate("thispc:", false, cx)))
-                .child("在标签页中打开此电脑"),
+                .child(crate::tr_src!("thisPcView", "在标签页中打开此电脑")),
         )
         .child(render_compact_drives(root, cx))
         .into_any_element()
@@ -213,9 +213,9 @@ fn render_compact_drives(root: &mut RootView, cx: &mut Context<RootView>) -> Any
             .text_size(px(11.0))
             .text_color(theme::text_tertiary())
             .child(SharedString::from(if root.left.drives_queried() {
-                "没有可用的驱动器"
+                crate::tr_src!("thisPcView", "没有可用的驱动器")
             } else {
-                "正在查询驱动器…"
+                crate::tr_src!("thisPcView", "正在查询驱动器…")
             }))
             .into_any_element();
     }
@@ -251,14 +251,10 @@ fn render_compact_row(index: usize, drive: &DriveInfo, cx: &mut Context<RootView
     };
     let target = format!("fs:{}", drive.root.replace('\\', "/"));
     let detail = match drive.state {
-        DriveState::Ready => format!(
-            "{} · 剩 {}",
-            drive.file_system,
-            crate::recycle_view::format_size(drive.free)
-        ),
-        DriveState::Loading => "正在查询…".to_string(),
-        DriveState::NoMedia => "无光盘".to_string(),
-        DriveState::Unavailable => "不可用".to_string(),
+        DriveState::Ready => crate::tr_src_args!("thisPcView", "{} · 剩 {}", "{arg0} · 剩 {arg1}", &[("arg0", &(drive.file_system)), ("arg1", &(crate::recycle_view::format_size(drive.free)))]),
+        DriveState::Loading => crate::tr_src!("thisPcView", "正在查询…").to_string(),
+        DriveState::NoMedia => crate::tr_src!("thisPcView", "无光盘").to_string(),
+        DriveState::Unavailable => crate::tr_src!("thisPcView", "不可用").to_string(),
     };
     let mut card = div()
         .id(SharedString::from(format!("compact-drive-{index}")))
@@ -342,15 +338,11 @@ fn render_drive_tile(
     let target = format!("fs:{}", drive.root.replace('\\', "/"));
 
     let status = match (drive.state, ratio) {
-        (DriveState::Ready, Some(_)) => format!(
-            "剩余 {}，共 {}",
-            crate::recycle_view::format_size(drive.free),
-            crate::recycle_view::format_size(drive.total)
-        ),
-        (DriveState::Ready, None) => "容量未知".into(),
-        (DriveState::Loading, _) => "正在查询…".into(),
-        (DriveState::NoMedia, _) => "请插入磁盘".into(),
-        (DriveState::Unavailable, _) => "设备未就绪".into(),
+        (DriveState::Ready, Some(_)) => crate::tr_src_args!("thisPcView", "剩余 {}，共 {}", "剩余 {arg0}，共 {arg1}", &[("arg0", &(crate::recycle_view::format_size(drive.free))), ("arg1", &(crate::recycle_view::format_size(drive.total)))]),
+        (DriveState::Ready, None) => crate::tr_src!("thisPcView", "容量未知").into(),
+        (DriveState::Loading, _) => crate::tr_src!("thisPcView", "正在查询…").into(),
+        (DriveState::NoMedia, _) => crate::tr_src!("thisPcView", "请插入磁盘").into(),
+        (DriveState::Unavailable, _) => crate::tr_src!("thisPcView", "设备未就绪").into(),
     };
 
     let detail = drive.network_path.as_deref()

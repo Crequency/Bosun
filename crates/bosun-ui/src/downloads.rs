@@ -67,7 +67,7 @@ impl Service {
             settings_path,
         };
         let Ok((store, snapshot)) = Store::open(directory) else {
-            service.storage_notice = Some("下载记录暂不可用，可能由另一个 Bosun 实例占用");
+            service.storage_notice = Some(crate::tr_src!("downloads", "下载记录暂不可用，可能由另一个 Bosun 实例占用"));
             return service;
         };
         let store = Arc::new(store);
@@ -113,7 +113,7 @@ impl Service {
                         if state != State::NeedsLink {
                             state = State::Failed;
                         }
-                        service.results.insert(task.id, Err("无法读取下载恢复记录"));
+                        service.results.insert(task.id, Err(crate::tr_src!("downloads", "无法读取下载恢复记录")));
                     }
                 }
             }
@@ -164,7 +164,7 @@ impl Service {
                 })
                 .collect(),
         );
-        self.storage_notice = store.save(&snapshot).err().map(|_| "无法保存下载队列");
+        self.storage_notice = store.save(&snapshot).err().map(|_| crate::tr_src!("downloads", "无法保存下载队列"));
         self.storage_notice.is_none()
     }
 
@@ -298,7 +298,7 @@ impl Service {
                 let outcome = cx
                     .background_spawn(async move {
                         let Ok(dest) = dest.canonicalize() else {
-                            return Outcome::Failed(partial, "下载目录不可用");
+                            return Outcome::Failed(partial, crate::tr_src!("downloads", "下载目录不可用"));
                         };
                         let canonical = dest.to_string_lossy().to_ascii_lowercase();
                         if forbidden
@@ -312,7 +312,7 @@ impl Service {
                                         .is_some_and(|s| s.starts_with('\\'))
                             })
                         {
-                            return Outcome::Failed(partial, "下载目录不能位于更新或安装目录");
+                            return Outcome::Failed(partial, crate::tr_src!("downloads", "下载目录不能位于更新或安装目录"));
                         }
                         // Hold the data directory lease until the worker has closed its files.
                         let _lease = store;
@@ -324,7 +324,7 @@ impl Service {
                                     return Outcome::Complete(output)
                                 }
                                 Ok(Recovery::Empty) => None,
-                                Err(_) => return Outcome::Failed(None, "无法读取下载恢复记录"),
+                                Err(_) => return Outcome::Failed(None, crate::tr_src!("downloads", "无法读取下载恢复记录")),
                             },
                         };
                         http::transfer_with_connections(
@@ -399,7 +399,7 @@ impl Service {
             return;
         }
         if http::cleanup(&store.journal(id), dest).is_err() {
-            self.results.insert(id, Err("无法清理旧的暂存记录"));
+            self.results.insert(id, Err(crate::tr_src!("downloads", "无法清理旧的暂存记录")));
             cx.notify();
             return;
         }
@@ -517,7 +517,7 @@ impl Page {
         if let Ok(text) = bosun_win::clipboard::read_text() {
             self.append(&text, cx);
         } else {
-            self.notice = Some("剪贴板中没有可读取的文本".into());
+            self.notice = Some(crate::tr_src!("downloads", "剪贴板中没有可读取的文本").into());
             cx.notify();
         }
     }
@@ -534,9 +534,9 @@ impl Page {
         if sources.is_empty() || (!only_valid && sources.len() != self.draft.len()) {
             self.notice = Some(
                 if sources.is_empty() {
-                    "请填写至少一个有效的 HTTP(S) 链接"
+                    crate::tr_src!("downloads", "请填写至少一个有效的 HTTP(S) 链接")
                 } else {
-                    "请检查链接，也可以仅添加有效项"
+                    crate::tr_src!("downloads", "请检查链接，也可以仅添加有效项")
                 }
                 .into(),
             );
@@ -545,7 +545,7 @@ impl Page {
         }
         if let Some(id) = self.replacement {
             if sources.len() != 1 {
-                self.notice = Some("请只提供一个有效链接".into());
+                self.notice = Some(crate::tr_src!("downloads", "请只提供一个有效链接").into());
                 cx.notify();
                 return;
             }
@@ -696,9 +696,9 @@ impl Page {
             .border_1()
             .border_color(theme::input_border())
             .child(div().child(if count == 0 {
-                "输入一个 HTTP(S) 链接，或一次粘贴多行".into()
+                crate::tr_src!("downloads", "输入一个 HTTP(S) 链接，或一次粘贴多行").into()
             } else {
-                format!("{} 个链接可加入 · {} 个需检查", count - invalid, invalid)
+                crate::tr_src_args!("downloads", "{} 个链接可加入 · {} 个需检查", "{arg0} 个链接可加入 · {arg1} 个需检查", &[("arg0", &(count - invalid)), ("arg1", &(invalid))])
             }))
             .child(
                 div()
@@ -726,14 +726,14 @@ impl Page {
                             .child(self.input.clone()),
                     )
                     .child(
-                        button("download-add-line", "添加链接").on_click(cx.listener(
+                        button("download-add-line", crate::tr_src!("downloads", "添加链接")).on_click(cx.listener(
                             |page, _, _, cx| {
                                 page.add_input(cx);
                             },
                         )),
                     )
                     .child(
-                        button("download-paste-batch", "粘贴多行")
+                        button("download-paste-batch", crate::tr_src!("downloads", "粘贴多行"))
                             .on_click(cx.listener(|page, _, _, cx| page.paste(cx))),
                     ),
             )
@@ -752,9 +752,9 @@ impl Page {
                         button(
                             "download-submit",
                             if self.replacement.is_some() {
-                                "更新并继续"
+                                crate::tr_src!("downloads", "更新并继续")
                             } else {
-                                "加入队列"
+                                crate::tr_src!("downloads", "加入队列")
                             },
                         )
                         .on_click(
@@ -762,11 +762,11 @@ impl Page {
                         ),
                     )
                     .children((invalid > 0 && count > invalid).then(|| {
-                        button("download-submit-valid", "仅添加有效项").on_click(
+                        button("download-submit-valid", crate::tr_src!("downloads", "仅添加有效项")).on_click(
                             cx.listener(|page, _, window, cx| page.submit(true, window, cx)),
                         )
                     }))
-                    .child(button("download-close-form", "取消").on_click(cx.listener(
+                    .child(button("download-close-form", crate::tr_src!("downloads", "取消")).on_click(cx.listener(
                         |page, _, window, cx| {
                             page.composing = false;
                             page.replacement = None;
@@ -795,8 +795,8 @@ impl Render for Page {
         let state = self.service.read(cx);
         let queue = &state.queue;
         let subtitle = state.destination.as_ref().map_or_else(
-            || "下载目录不可用".to_owned(),
-            |path| format!("保存到 {}", path.display()),
+            || crate::tr_src!("downloads", "下载目录不可用").to_owned(),
+            |path| crate::tr_src_args!("downloads", "保存到 {}", "保存到 {arg0}", &[("arg0", &(path.display()))]),
         );
         let storage_notice = state.storage_notice;
         let can_create = state.destination.is_some() && state.storage.is_some();
@@ -822,9 +822,9 @@ impl Render for Page {
                         };
                         let action = match state {
                             State::Completed | State::NeedsLink => None,
-                            State::Paused => Some(("继续", false)),
-                            State::Failed => Some(("重试", false)),
-                            State::Queued | State::Running => Some(("暂停", true)),
+                            State::Paused => Some((crate::tr_src!("downloads", "继续"), false)),
+                            State::Failed => Some((crate::tr_src!("downloads", "重试"), false)),
+                            State::Queued | State::Running => Some((crate::tr_src!("downloads", "暂停"), true)),
                         };
                         div().w_full().h(px(54.)).py(px(3.)).child(
                             div()
@@ -885,7 +885,7 @@ impl Render for Page {
                                     div()
                                         .w(px(76.))
                                         .children((state == State::NeedsLink).then(|| {
-                                            button(("download-update-link", id), "更新链接")
+                                            button(("download-update-link", id), crate::tr_src!("downloads", "更新链接"))
                                                 .on_click(cx.listener(
                                                     move |page, _, window, cx| {
                                                         page.begin(window, cx);
@@ -900,7 +900,7 @@ impl Render for Page {
                                                 ))
                                         }))
                                         .children(result.and_then(Result::ok).map(|path| {
-                                            button(("locate-download", id), "定位").on_click(
+                                            button(("locate-download", id), crate::tr_src!("downloads", "定位")).on_click(
                                                 move |_, window, cx| {
                                                     let _ = root.update(cx, |root, cx| {
                                                         root.locate_search_result(
@@ -956,20 +956,20 @@ impl Render for Page {
                         div()
                             .text_size(px(16.))
                             .text_color(theme::text_primary())
-                            .child("下载管理器"),
+                            .child(crate::tr_src!("downloads", "下载管理器")),
                     )
                     .child(div().flex_1())
                     .children(can_create.then(|| {
-                        button("download-new", "新建下载")
+                        button("download-new", crate::tr_src!("downloads", "新建下载"))
                             .on_click(cx.listener(|page, _, window, cx| page.begin(window, cx)))
                     }))
                     .children((!empty).then(|| {
                         button(
                             "download-toggle-queue",
                             if paused {
-                                "继续队列"
+                                crate::tr_src!("downloads", "继续队列")
                             } else {
-                                "暂停队列"
+                                crate::tr_src!("downloads", "暂停队列")
                             },
                         )
                         .on_click(cx.listener(move |page, _, _, cx| {
@@ -981,10 +981,7 @@ impl Render for Page {
                     })),
             )
             .child(div().truncate().child(subtitle))
-            .child(div().truncate().child(format!(
-                "并行连接：最多 {} 个（服务器不支持分段时回退单连接）",
-                state.connections()
-            )))
+            .child(div().truncate().child(crate::tr_src_args!("downloads", "并行连接：最多 {} 个（服务器不支持分段时回退单连接）", "并行连接：最多 {arg0} 个（服务器不支持分段时回退单连接）", &[("arg0", &(state.connections()))])))
             .children(storage_notice.map(|notice| div().text_color(theme::danger()).child(notice)))
             .children(self.composing.then(|| self.form(cx)))
             .children((empty && !self.composing).then(|| {
@@ -994,7 +991,7 @@ impl Render for Page {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child("暂无下载。选择「新建下载」可批量粘贴链接。")
+                    .child(crate::tr_src!("downloads", "暂无下载。选择「新建下载」可批量粘贴链接。"))
             }))
             .children((!empty).then_some(rows))
     }
@@ -1019,11 +1016,11 @@ fn button(id: impl Into<gpui::ElementId>, label: &'static str) -> gpui::Stateful
 
 fn label(state: State) -> &'static str {
     match state {
-        State::Queued => "排队中",
-        State::Running => "下载中",
-        State::Paused => "已暂停",
-        State::Completed => "已完成",
-        State::Failed => "失败",
-        State::NeedsLink => "需要更新链接",
+        State::Queued => crate::tr_src!("downloads", "排队中"),
+        State::Running => crate::tr_src!("downloads", "下载中"),
+        State::Paused => crate::tr_src!("downloads", "已暂停"),
+        State::Completed => crate::tr_src!("downloads", "已完成"),
+        State::Failed => crate::tr_src!("downloads", "失败"),
+        State::NeedsLink => crate::tr_src!("downloads", "需要更新链接"),
     }
 }

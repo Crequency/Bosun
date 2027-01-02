@@ -85,6 +85,30 @@ pub fn tr(key: &str, fallback: &'static str) -> &'static str {
     current().text(key, fallback)
 }
 
+/// 动态来源（菜单数据表里的原文）在显示边界按「模块.原文」查词；未命中返回 None。
+pub fn lookup_dynamic(module: &str, text: &str) -> Option<&'static str> {
+    let key = format!("{module}.{text}");
+    let found = current().text(&key, "");
+    (!found.is_empty()).then_some(found)
+}
+
+/// 面向已审计的 UI 原文自动迁移：模块名 + 原文作为稳定 key，原文同时是回退值。
+#[macro_export]
+macro_rules! tr_src {
+    ($module:literal, $text:literal) => {
+        $crate::i18n::tr(concat!($module, ".", $text), $text)
+    };
+}
+
+/// 动态文案沿用原文作 key，fallback 是归一化后的 `{name}` 模板。
+#[macro_export]
+macro_rules! tr_src_args {
+    ($module:literal, $key:literal, $fallback:literal, $args:expr) => {
+        $crate::i18n::tr_args(concat!($module, ".", $key), $fallback, $args)
+    };
+}
+
+
 /// `{name}` 允许调整语序；插入值中的花括号不再参与解析。
 pub fn tr_args(key: &str, fallback: &'static str, args: &[(&str, &dyn Display)]) -> String {
     let template = tr(key, fallback);
@@ -147,8 +171,18 @@ mod tests {
         assert!(interpolate("{count}: {name}}", args).is_none());
     }
 
+    fn placeholder_names(text: &str) -> Vec<&str> {
+        let mut names: Vec<&str> = text
+            .split('{')
+            .skip(1)
+            .filter_map(|piece| piece.split_once('}').map(|(name, _)| name))
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
     #[test]
-    fn first_batch_locales_have_names_and_matching_workspace_catalogs() {
+    fn first_batch_locales_have_names_and_complete_matching_catalogs() {
         let expected = ["zh-CN", "zh-TW", "en-US", "ja-JP", "ko-KR", "de-DE",
             "es-ES", "fr-FR", "ru-RU", "it-IT", "pt-BR", "id-ID"];
         let tags: Vec<_> = Locale::all().map(|locale| locale.tag()).collect();
@@ -157,17 +191,19 @@ mod tests {
         }
         assert_eq!(tags.len(), expected.len(), "unexpected locale count");
         let zh = CATALOGS.iter().find(|catalog| catalog.tag == "zh-CN").unwrap();
-        assert_eq!(zh.entries.len(), 55);
+        assert!(zh.entries.len() >= 55, "workspace catalog unexpectedly small");
+        assert!(zh.entries.iter().any(|(key, _)| *key == "workspace.saveError"));
         for catalog in CATALOGS {
             assert!(!catalog.name.trim().is_empty(), "empty name for {}", catalog.tag);
             assert_eq!(catalog.entries.len(), zh.entries.len(), "catalog size for {}", catalog.tag);
-            assert!(catalog.entries.iter().all(|&(_, value)| !value.trim().is_empty()),
-                "empty message for {}", catalog.tag);
-            for (key, value) in catalog.entries {
-                let expects_error = *key == "workspace.saveError" || *key == "workspace.saveFailed";
-                assert_eq!(value.matches("{error}").count(), usize::from(expects_error),
+            for (index, (key, value)) in catalog.entries.iter().enumerate() {
+                let (zh_key, zh_value) = zh.entries[index];
+                assert_eq!(*key, zh_key, "catalog key order for {}", catalog.tag);
+                assert!(!value.trim().is_empty(), "empty message for {} {key}", catalog.tag);
+                assert_eq!(placeholder_names(value), placeholder_names(zh_value),
                     "placeholder mismatch for {} {key}", catalog.tag);
             }
         }
     }
+
 }

@@ -1,0 +1,19 @@
+{
+  "{} · 剩 {}": "{arg0} · Restante {arg1}",
+  "剩余 {}，共 {}": "{arg0} restante de {arg1}",
+  "详细信息": "Detalles",
+  "平铺网格": "Cuadrícula",
+  "大图标": "Iconos grandes",
+  "此电脑": "Este equipo",
+  "没有可用的驱动器": "No hay unidad disponible",
+  "正在查询驱动器…": "Consultando unidad…",
+  "设备和驱动器": "Dispositivos y unidades",
+  "网络位置": "Ubicaciones de red",
+  "在标签页中打开此电脑": "Abrir Este equipo en una pestaña",
+  "正在查询…": "Consultando…",
+  "无光盘": "Sin disco",
+  "不可用": "No disponible",
+  "容量未知": "Capacidad desconocida",
+  "请插入磁盘": "Inserta un disco",
+  "设备未就绪": "El dispositivo no está listo"
+}

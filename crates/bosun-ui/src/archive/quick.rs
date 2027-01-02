@@ -62,9 +62,9 @@ impl RootView {
                 None => None,
             };
             let title = match action {
-                Quick::Zip | Quick::Seven | Quick::SeparateZip | Quick::SeparateSeven => "快速压缩",
-                Quick::Test => "完整性测试",
-                _ => "快速解压",
+                Quick::Zip | Quick::Seven | Quick::SeparateZip | Quick::SeparateSeven => crate::tr_src!("archive", "快速压缩"),
+                Quick::Test => crate::tr_src!("archive", "完整性测试"),
+                _ => crate::tr_src!("archive", "快速解压"),
             };
             if paths.is_empty() {
                 return;
@@ -101,12 +101,14 @@ impl RootView {
             let result = if results.len() == 1 {
                 results.pop().unwrap()
             } else if failed > 0 {
-                Err(anyhow::anyhow!(
+                Err(anyhow::anyhow!(crate::tr_src_args!(
+                    "archive",
                     "{title}：{} 项成功，{failed} 项未完成，请查看任务中心",
-                    results.len() - failed
-                ))
+                    "{title}：{arg0} 项成功，{failed} 项未完成，请查看任务中心",
+                    &[("title", &title), ("failed", &failed), ("arg0", &(results.len() - failed))]
+                )))
             } else {
-                Ok(format!("{title}完成，共 {} 项", results.len()))
+                Ok(crate::tr_src_args!("archive", "{title}完成，共 {} 项", "{title}完成，共 {arg0} 项", &[("title", &(title)), ("arg0", &(results.len()))]))
             };
             let _ = root.update(cx, |root, cx| {
                 if action != Quick::Test && root.active_panel().location().starts_with("fs:") {
@@ -123,7 +125,7 @@ impl RootView {
 }
 
 fn run(action: Quick, paths: &[PathBuf], folder: Option<&Path>, job: &Job) -> Result<String> {
-    let first = paths.first().context("请先选择文件")?;
+    let first = paths.first().context(crate::tr_src!("archive", "请先选择文件"))?;
     if matches!(
         action,
         Quick::Zip | Quick::Seven | Quick::SeparateZip | Quick::SeparateSeven
@@ -139,7 +141,7 @@ fn run(action: Quick, paths: &[PathBuf], folder: Option<&Path>, job: &Job) -> Re
             let target = if group.len() == 1 {
                 suggest_archive(&group[0], format)
             } else {
-                let parent = first.parent().context("缺少输出目录")?;
+                let parent = first.parent().context(crate::tr_src!("archive", "缺少输出目录"))?;
                 let mut name = parent
                     .file_name()
                     .unwrap_or_else(|| "Archive".as_ref())
@@ -152,9 +154,9 @@ fn run(action: Quick, paths: &[PathBuf], folder: Option<&Path>, job: &Job) -> Re
             outputs.push(dest);
         }
         return Ok(if outputs.len() == 1 {
-            format!("已创建 {}", outputs[0].display())
+            crate::tr_src_args!("archive", "已创建 {}", "已创建 {arg0}", &[("arg0", &(outputs[0].display()))])
         } else {
-            format!("已创建 {} 个压缩包", outputs.len())
+            crate::tr_src_args!("archive", "已创建 {} 个压缩包", "已创建 {arg0} 个压缩包", &[("arg0", &(outputs.len()))])
         });
     }
     let mut count = 0;
@@ -172,14 +174,14 @@ fn run(action: Quick, paths: &[PathBuf], folder: Option<&Path>, job: &Job) -> Re
             Quick::Here | Quick::Choose => Destination::Here,
             Quick::Separate => Destination::Separate,
             Quick::Smart | Quick::Recycle => Destination::Smart,
-            _ => anyhow::bail!("无效的解压操作"),
+            _ => anyhow::bail!(crate::tr_src!("archive", "无效的解压操作")),
         };
-        let dest = folder.or_else(|| path.parent()).context("缺少解压目录")?;
+        let dest = folder.or_else(|| path.parent()).context(crate::tr_src!("archive", "缺少解压目录"))?;
         count += engine::extract_to_folder(&list, dest, mode, "", &job)?;
         if action == Quick::Recycle {
             ensure!(
                 list.can_recycle_source(),
-                "解压成功，分卷或已变化的原包已保留"
+                crate::tr_src!("archive", "解压成功，分卷或已变化的原包已保留")
             );
             use bosun_win::file_ops::{submit, Op};
             submit(Op::delete(vec![path.to_string_lossy().into_owned()], false))
@@ -187,8 +189,8 @@ fn run(action: Quick, paths: &[PathBuf], folder: Option<&Path>, job: &Job) -> Re
         }
     }
     Ok(if action == Quick::Test {
-        format!("测试通过，共 {count} 项")
+        crate::tr_src_args!("archive", "测试通过，共 {count} 项", "测试通过，共 {count} 项", &[("count", &(count))])
     } else {
-        format!("已解压 {count} 项")
+        crate::tr_src_args!("archive", "已解压 {count} 项", "已解压 {count} 项", &[("count", &(count))])
     })
 }

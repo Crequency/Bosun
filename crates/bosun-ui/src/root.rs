@@ -271,7 +271,7 @@ impl RootView {
                 cx.background_spawn(async move { bosun_win::file_ops::recovery::init(dir) }).await;
                 if !bosun_win::file_ops::recovery::interrupted().is_empty() {
                     let _ = root.update(cx, |root, cx| root.show_toast(
-                        "上次传输中断，请在任务中心核对目标文件", crate::status_bar::ToastKind::Error, cx));
+                        crate::tr_src!("root", "上次传输中断，请在任务中心核对目标文件"), crate::status_bar::ToastKind::Error, cx));
                 }
             }).detach();
         }
@@ -657,11 +657,11 @@ impl RootView {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
-                    self.output.push(format!("预览命令 {name}：{summary}"));
+                    self.output.push(crate::tr_src_args!("root", "预览命令 {name}：{summary}", "预览命令 {name}：{summary}", &[("name", &(name)), ("summary", &(summary))]));
                     self.show_toast(summary, crate::status_bar::ToastKind::Success, cx);
                 }
                 Err(err) => {
-                    self.output.push(format!("预览命令失败 {name}：{err}"));
+                    self.output.push(crate::tr_src_args!("root", "预览命令失败 {name}：{err}", "预览命令失败 {name}：{err}", &[("name", &(name)), ("err", &(err))]));
                     self.show_toast(err, crate::status_bar::ToastKind::Error, cx);
                 }
             }
@@ -930,17 +930,13 @@ impl RootView {
         self.preview_idle_destroy = Some((Instant::now(), reason.to_string()));
         self.preview_await_activity = true;
         self.preview_pushed_revision = 0;
-        self.output.push(format!(
-            "预览面空闲销毁：{reason}（空闲 {}s，{}ms）",
-            idle_for.as_secs(),
-            elapsed.as_millis()
-        ));
+        self.output.push(crate::tr_src_args!("root", "预览面空闲销毁：{reason}（空闲 {}s，{}ms）", "预览面空闲销毁：{reason}（空闲 {arg0}s，{arg1}ms）", &[("reason", &(reason)), ("arg0", &(idle_for.as_secs())), ("arg1", &(elapsed.as_millis()))]));
     }
 
     pub(crate) fn view_item(&mut self, path: &str, cx: &mut Context<Self>) {
         let path = PathBuf::from(bosun_core::normalize_path(path));
         if !path.is_absolute() {
-            self.show_toast("此项目没有可预览的文件路径", crate::status_bar::ToastKind::Error, cx);
+            self.show_toast(crate::tr_src!("root", "此项目没有可预览的文件路径"), crate::status_bar::ToastKind::Error, cx);
             return;
         }
         if crate::archive::recognized(&path) && !path.is_dir() {
@@ -960,8 +956,8 @@ impl RootView {
         });
         cx.spawn(async move |root, cx| {
             let result = match worker {
-                Ok(_) => receive.await.unwrap_or_else(|_| Err("打开文件的线程意外退出".into())),
-                Err(err) => Err(format!("无法启动打开文件的线程：{err}")),
+                Ok(_) => receive.await.unwrap_or_else(|_| Err(crate::tr_src!("root", "打开文件的线程意外退出").into())),
+                Err(err) => Err(crate::tr_src_args!("root", "无法启动打开文件的线程：{err}", "无法启动打开文件的线程：{err}", &[("err", &(err))])),
             };
             if let Err(err) = result {
                 let _ = root.update(cx, |root, cx| root.show_toast(err, crate::status_bar::ToastKind::Error, cx));
@@ -1192,13 +1188,13 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Result<serde_json::Value, String> {
         if confirmed && !bosun_win::env_vars::is_test_scope() {
-            return Err("仅沙盒测试键允许调试确认删除".into());
+            return Err(crate::tr_src!("root", "仅沙盒测试键允许调试确认删除").into());
         }
         let Some(handle) = self.env_confirm_window else {
-            return Err("环境变量确认弹窗未打开".into());
+            return Err(crate::tr_src!("root", "环境变量确认弹窗未打开").into());
         };
         let Some(view) = handle.downcast::<crate::env_vars::ConfirmView>() else {
-            return Err("环境变量确认弹窗类型不匹配".into());
+            return Err(crate::tr_src!("root", "环境变量确认弹窗类型不匹配").into());
         };
         view.update(cx, |view, window, cx| view.finish(confirmed, window, cx))
             .map_err(|error| error.to_string())?;
@@ -1212,7 +1208,7 @@ impl RootView {
 
     pub fn probe_env_confirm_accept(&mut self, cx: &mut Context<Self>) -> Result<serde_json::Value, String> {
         if !bosun_win::env_vars::is_test_scope() {
-            return Err("仅沙盒测试键允许调试确认删除".into());
+            return Err(crate::tr_src!("root", "仅沙盒测试键允许调试确认删除").into());
         }
         self.close_env_confirm(true, cx);
         Ok(serde_json::json!({ "ok": true }))
@@ -1247,7 +1243,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Result<serde_json::Value, String> {
         let Some(page) = self.env_vars.clone() else {
-            return Err("环境变量页尚未打开".into());
+            return Err(crate::tr_src!("root", "环境变量页尚未打开").into());
         };
         page.update(cx, |page, cx| page.probe_select(name, cx));
         Ok(serde_json::json!({ "ok": true }))
@@ -1259,10 +1255,10 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Result<serde_json::Value, String> {
         if !bosun_win::env_vars::is_test_scope() {
-            return Err("仅沙盒测试键允许调试保存".into());
+            return Err(crate::tr_src!("root", "仅沙盒测试键允许调试保存").into());
         }
         let Some(page) = self.env_vars.clone() else {
-            return Err("环境变量页尚未打开".into());
+            return Err(crate::tr_src!("root", "环境变量页尚未打开").into());
         };
         page.update(cx, |page, cx| page.save(window, cx));
         Ok(serde_json::json!({ "ok": true }))
@@ -1274,10 +1270,10 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Result<serde_json::Value, String> {
         if !bosun_win::env_vars::is_test_scope() {
-            return Err("仅沙盒测试键允许调试删除".into());
+            return Err(crate::tr_src!("root", "仅沙盒测试键允许调试删除").into());
         }
         let Some(page) = self.env_vars.clone() else {
-            return Err("环境变量页尚未打开".into());
+            return Err(crate::tr_src!("root", "环境变量页尚未打开").into());
         };
         page.update(cx, |page, cx| page.probe_confirm_delete(name, cx));
         Ok(serde_json::json!({ "ok": true }))
@@ -1305,10 +1301,10 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Result<serde_json::Value, String> {
         if action == "save" && !bosun_win::env_vars::is_test_scope() {
-            return Err("仅沙盒测试键允许调试保存".into());
+            return Err(crate::tr_src!("root", "仅沙盒测试键允许调试保存").into());
         }
         let Some(page) = self.env_vars.clone() else {
-            return Err("环境变量页尚未打开".into());
+            return Err(crate::tr_src!("root", "环境变量页尚未打开").into());
         };
         let mut result = Ok(());
         page.update(cx, |page, cx| {
@@ -1325,7 +1321,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Result<serde_json::Value, String> {
         let Some(page) = self.env_vars.clone() else {
-            return Err("环境变量页尚未打开".into());
+            return Err(crate::tr_src!("root", "环境变量页尚未打开").into());
         };
         page.update(cx, |page, cx| page.probe_ask_delete(name, window, cx));
         Ok(serde_json::json!({ "ok": true }))
@@ -1338,7 +1334,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Result<serde_json::Value, String> {
         let Some(page) = self.env_vars.clone() else {
-            return Err("环境变量页尚未打开".into());
+            return Err(crate::tr_src!("root", "环境变量页尚未打开").into());
         };
         let scope_label = page.read(cx).scope_label();
         page.update(cx, |page, cx| {
@@ -1357,7 +1353,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Result<serde_json::Value, String> {
         let Some(page) = self.env_vars.clone() else {
-            return Err("环境变量页尚未打开".into());
+            return Err(crate::tr_src!("root", "环境变量页尚未打开").into());
         };
         page.update(cx, |page, cx| page.probe_draft(new, name, value, cx));
         Ok(serde_json::json!({ "ok": true }))
@@ -1385,7 +1381,7 @@ impl RootView {
     }
 
     fn warn_unsaved_preview(&mut self, cx: &mut Context<Self>) {
-        self.show_toast("请先保存，或在预览页放弃修改", crate::status_bar::ToastKind::Error, cx);
+        self.show_toast(crate::tr_src!("root", "请先保存，或在预览页放弃修改"), crate::status_bar::ToastKind::Error, cx);
     }
 
     fn sync_viewers(
@@ -1548,7 +1544,7 @@ impl RootView {
         match command {
             "copyPath" => {
                 if paths.is_empty() {
-                    return Err("copyPath: 没有路径".to_string());
+                    return Err(crate::tr_src!("root", "copyPath: 没有路径").to_string());
                 }
                 let text = paths.join("\r\n");
                 let chars = bosun_win::clipboard::set_text(&text)?;
@@ -1559,7 +1555,7 @@ impl RootView {
                     "count": paths.len(),
                     "chars": chars,
                     "readback": readback,
-                    "summary": format!("已复制 {} 条路径到剪贴板", paths.len()),
+                    "summary": crate::tr_src_args!("root", "已复制 {} 条路径到剪贴板", "已复制 {arg0} 条路径到剪贴板", &[("arg0", &(paths.len()))]),
                 }))
             }
             "open" => {
@@ -1569,7 +1565,7 @@ impl RootView {
                 Ok(json!({
                     "command": "open",
                     "count": paths.len(),
-                    "summary": format!("已用默认程序打开 {} 项", paths.len()),
+                    "summary": crate::tr_src_args!("root", "已用默认程序打开 {} 项", "已用默认程序打开 {arg0} 项", &[("arg0", &(paths.len()))]),
                 }))
             }
             "reveal" => {
@@ -1579,12 +1575,10 @@ impl RootView {
                 Ok(json!({
                     "command": "reveal",
                     "count": paths.len(),
-                    "summary": format!("已在资源管理器中定位 {} 项", paths.len()),
+                    "summary": crate::tr_src_args!("root", "已在资源管理器中定位 {} 项", "已在资源管理器中定位 {arg0} 项", &[("arg0", &(paths.len()))]),
                 }))
             }
-            other => Err(format!(
-                "未知的预览命令 {other}（支持 copyPath / open / reveal）"
-            )),
+            other => Err(crate::tr_src_args!("root", "未知的预览命令 {other}（支持 copyPath / open / reveal）", "未知的预览命令 {other}（支持 copyPath / open / reveal）", &[("other", &(other))])),
         }
     }
 
@@ -2149,7 +2143,7 @@ impl RootView {
         if let Some(progress) = progress.as_ref() {
             if progress.engine_stalled && self.engine_watch_warned_op != Some(progress.op_id) {
                 self.engine_watch_warned_op = Some(progress.op_id);
-                let text = "Shell 文件操作引擎 60 秒内未开始响应；可能被系统对话框或 Shell 扩展阻塞。请等待或重启 Bosun。".to_string();
+                let text = crate::tr_src!("root", "Shell 文件操作引擎 60 秒内未开始响应；可能被系统对话框或 Shell 扩展阻塞。请等待或重启 Bosun。").to_string();
                 self.output.push(text.clone());
                 toast = Some((text, ToastKind::Error));
             }
@@ -2428,17 +2422,17 @@ impl RootView {
         self.panes
             .values()
             .next()
-            .expect("RootView 至少有一个窗格")
+            .expect(crate::tr_src!("root", "RootView 至少有一个窗格"))
     }
 
     pub(crate) fn panel_mut_for(&mut self, pid: &str) -> &mut FilePanel {
         if self.panes.contains_key(pid) {
-            return self.panes.get_mut(pid).expect("窗格刚检查过");
+            return self.panes.get_mut(pid).expect(crate::tr_src!("root", "窗格刚检查过"));
         }
         self.panes
             .values_mut()
             .next()
-            .expect("RootView 至少有一个窗格")
+            .expect(crate::tr_src!("root", "RootView 至少有一个窗格"))
     }
 
     pub(crate) fn active_panel(&self) -> &FilePanel {
@@ -2475,7 +2469,7 @@ impl RootView {
         if let Some(uri) = &viewer {
             let target = self.panel_for(destination);
             if (0..target.tab_count()).any(|index| target.tab_location(index) == Some(uri.as_str())) {
-                self.show_toast("目标窗格已打开此预览", crate::status_bar::ToastKind::Error, cx);
+                self.show_toast(crate::tr_src!("root", "目标窗格已打开此预览"), crate::status_bar::ToastKind::Error, cx);
                 return;
             }
         }
@@ -2788,7 +2782,7 @@ impl RootView {
             _ => None,
         };
         let Some(tab) = tab else {
-            self.show_toast(if action == "tab.reopen" { "没有可恢复的文件夹页签" } else { "请先打开文件夹" },
+            self.show_toast(if action == "tab.reopen" { crate::tr_src!("root", "没有可恢复的文件夹页签") } else { crate::tr_src!("root", "请先打开文件夹") },
                 crate::status_bar::ToastKind::Error, cx);
             return;
         };
@@ -2812,7 +2806,7 @@ impl RootView {
             return false;
         }
         if panel.tabs[index].pinned {
-            self.show_toast("请先取消固定页签（Ctrl+Alt+P）", crate::status_bar::ToastKind::Error, cx);
+            self.show_toast(crate::tr_src!("root", "请先取消固定页签（Ctrl+Alt+P）"), crate::status_bar::ToastKind::Error, cx);
             return false;
         }
         if let Some(location) = panel.tab_location(index) {
@@ -2943,16 +2937,16 @@ impl RootView {
 
     pub(crate) fn split_block_reason(&self, rect: Rect, direction: SplitDirection) -> Option<&'static str> {
         if self.workspace_empty {
-            return Some("先打开一个标签页");
+            return Some(crate::tr_src!("root", "先打开一个标签页"));
         }
         if self.pane_count() >= MAX_PANES {
-            return Some("已达到窗格数量上限");
+            return Some(crate::tr_src!("root", "已达到窗格数量上限"));
         }
         // 留下能放下导航按钮和地址栏的宽度，与至少数行文件的高度。
         if direction.is_horizontal() && rect.width < 2. * 200. + SPLITTER_SIZE {
-            Some("窗格宽度不足，无法左右分栏")
+            Some(crate::tr_src!("root", "窗格宽度不足，无法左右分栏"))
         } else if !direction.is_horizontal() && rect.height < 2. * 124. + SPLITTER_SIZE {
-            Some("窗格高度不足，无法上下分栏")
+            Some(crate::tr_src!("root", "窗格高度不足，无法上下分栏"))
         } else {
             None
         }
@@ -2976,7 +2970,7 @@ impl RootView {
         let source = self
             .panes
             .get(pid)
-            .ok_or_else(|| format!("窗格不存在：{pid}"))?
+            .ok_or_else(|| crate::tr_src_args!("root", "窗格不存在：{pid}", "窗格不存在：{pid}", &[("pid", &(pid))]))?
             .to_pane_state(pid);
         let new_id = self.next_pane_id();
         self.layout.split(pid, direction, &new_id)?;
@@ -3013,11 +3007,11 @@ impl RootView {
 
     pub fn close_pane(&mut self, pid: &str, cx: &mut Context<Self>) -> Result<(), String> {
         if self.pane_count() <= 1 {
-            return Err("至少要保留一个窗格".to_string());
+            return Err(crate::tr_src!("root", "至少要保留一个窗格").to_string());
         }
         if self.viewers.iter().any(|((pane, _), host)| pane == pid && host.editor_dirty()) {
             self.warn_unsaved_preview(cx);
-            return Err("预览有未保存的修改".to_owned());
+            return Err(crate::tr_src!("root", "预览有未保存的修改").to_owned());
         }
         let neighbor = self.layout.close(pid)?;
         self.pane_drag = None;
@@ -3051,11 +3045,9 @@ impl RootView {
 
     pub(crate) fn toggle_shell(&mut self, target: ShellTarget, cx: &mut Context<Self>) {
         self.shell.toggle(target);
-        self.output.push(format!(
-            "{}：{}",
-            shell_target_label(target),
-            if self.shell.visible_of(target) { "展开" } else { "收起" }
-        ));
+        let target_label = shell_target_label(target);
+        let action = if self.shell.visible_of(target) { crate::tr_src!("root", "展开") } else { crate::tr_src!("root", "收起") };
+        self.output.push(crate::tr_src_args!("root", "{}：{}", "{label}：{action}", &[("label", &target_label), ("action", &action)]));
         self.dirty = true;
         cx.notify();
     }
@@ -3070,12 +3062,12 @@ impl RootView {
         let same = self.shell.left.visible && view_of_session(&self.shell.left.view) == view;
         if same {
             self.shell.left.visible = false;
-            self.output.push("左侧栏：收起".to_string());
+            self.output.push(crate::tr_src!("root", "左侧栏：收起").to_string());
         } else {
             self.set_left_view(view, cx);
             if !self.shell.left.visible {
                 self.shell.left.visible = true;
-                self.output.push("左侧栏：展开".to_string());
+                self.output.push(crate::tr_src!("root", "左侧栏：展开").to_string());
             }
         }
         self.dirty = true;
@@ -3089,14 +3081,11 @@ impl RootView {
     pub(crate) fn click_right_tool(&mut self, tool: &str, cx: &mut Context<Self>) {
         if self.shell.right.view == tool {
             self.shell.right.visible = !self.shell.right.visible;
-            self.output.push(format!(
-                "右侧栏：{}",
-                if self.shell.right.visible { "展开" } else { "收起" }
-            ));
+            self.output.push(crate::tr_src_args!("root", "右侧栏：{}", "右侧栏：{arg0}", &[("arg0", &(if self.shell.right.visible { "展开" } else { "收起" }))]));
         } else {
             self.shell.right.view = tool.to_string();
             self.shell.right.visible = true;
-            self.output.push("右侧栏：展开".to_string());
+            self.output.push(crate::tr_src!("root", "右侧栏：展开").to_string());
         }
         if self.git_tool_visible() {
             let source = self.git_candidate();
@@ -3310,7 +3299,7 @@ impl RootView {
     pub fn begin_close(&mut self, cx: &mut Context<Self>) -> Option<bool> {
         if crate::tasks::busy() || bosun_win::file_ops::is_busy() {
             self.set_bottom_tab(1, cx);
-            self.show_toast("仍有任务未完成，请等待完成或在任务中心取消后退出", crate::status_bar::ToastKind::Error, cx);
+            self.show_toast(crate::tr_src!("root", "仍有任务未完成，请等待完成或在任务中心取消后退出"), crate::status_bar::ToastKind::Error, cx);
             return None;
         }
         if self.viewers.values().any(WebViewHost::editor_dirty) {
@@ -3508,7 +3497,7 @@ impl RootView {
                 let tool = view.unwrap_or(target);
                 let tool = tool.trim();
                 if !shell::RIGHT_TOOLS.iter().any(|(key, _, _)| *key == tool) {
-                    return Err(format!("未知的右侧工具：{tool}"));
+                    return Err(crate::tr_src_args!("root", "未知的右侧工具：{tool}", "未知的右侧工具：{tool}", &[("tool", &(tool))]));
                 }
                 self.click_right_tool(tool, cx);
             }
@@ -4070,7 +4059,7 @@ impl RootView {
         let previous_channel = self.update_channel();
         let value = if key == bosun_core::settings::LANGUAGE {
             let tag = value.as_str().and_then(|s| crate::i18n::Locale::parse(s.trim()))
-                .ok_or_else(|| "未安装该语言".to_owned())?;
+                .ok_or_else(|| crate::tr_src!("root", "未安装该语言").to_owned())?;
             json!(tag)
         } else { value };
         let applied = self.settings.set_clamped(key, value)?;
@@ -4205,9 +4194,9 @@ impl RootView {
         let options = gpui::WindowOptions {
             titlebar: Some(gpui::TitlebarOptions {
                 title: Some(if cfg!(debug_assertions) {
-                    "Bosun 设置（开发版）".into()
+                    crate::tr_src!("root", "Bosun 设置（开发版）").into()
                 } else {
-                    "Bosun 设置".into()
+                    crate::tr_src!("root", "Bosun 设置").into()
                 }), ..Default::default()
             }),
             display_id: display.map(|display| display.id()),
@@ -4324,7 +4313,7 @@ impl RootView {
         }
         if self.any_busy() {
             self.show_toast(
-                "请等待文件操作结束后再安装更新",
+                crate::tr_src!("root", "请等待文件操作结束后再安装更新"),
                 crate::status_bar::ToastKind::Error,
                 cx,
             );
@@ -4343,7 +4332,7 @@ impl RootView {
             }
             Err(error) => {
                 self.show_toast(
-                    format!("无法启动更新安装包：{error}"),
+                    crate::tr_src_args!("root", "无法启动更新安装包：{error}", "无法启动更新安装包：{error}", &[("error", &(error))]),
                     crate::status_bar::ToastKind::Error,
                     cx,
                 );
@@ -4362,7 +4351,7 @@ impl RootView {
             return;
         }
         if self.any_busy() {
-            self.show_toast("请等待文件操作结束后再安装更新", crate::status_bar::ToastKind::Error, cx);
+            self.show_toast(crate::tr_src!("root", "请等待文件操作结束后再安装更新"), crate::status_bar::ToastKind::Error, cx);
             return;
         }
         self.save_session();
@@ -4375,7 +4364,7 @@ impl RootView {
                 cx.quit();
             }
             Err(error) => {
-                self.show_toast(format!("无法启动更新：{error}"), crate::status_bar::ToastKind::Error, cx);
+                self.show_toast(crate::tr_src_args!("root", "无法启动更新：{error}", "无法启动更新：{error}", &[("error", &(error))]), crate::status_bar::ToastKind::Error, cx);
                 cx.notify();
             }
         }
@@ -4397,9 +4386,9 @@ impl RootView {
             "open" => self.open_settings(window, cx),
             "close" => self.close_settings_window(cx),
             "page" => {
-                let raw = page.ok_or_else(|| "settings page 需要 page".to_string())?;
+                let raw = page.ok_or_else(|| crate::tr_src!("root", "settings page 需要 page").to_string())?;
                 let parsed = SettingPage::parse(raw)
-                    .ok_or_else(|| format!("未知设置分类：{raw}"))?;
+                    .ok_or_else(|| crate::tr_src_args!("root", "未知设置分类：{raw}", "未知设置分类：{raw}", &[("raw", &(raw))]))?;
                 // 分类只能在打开的窗口里切；没打开就先打开，省掉一步协议往返。
                 if !self.settings_open() { self.open_settings(window, cx); }
                 self.settings_page = parsed;
@@ -4411,8 +4400,8 @@ impl RootView {
                 cx.notify();
             }
             "set" => {
-                let key = key.ok_or_else(|| "settings set 需要 key".to_string())?;
-                let value = value.ok_or_else(|| "settings set 需要 value".to_string())?;
+                let key = key.ok_or_else(|| crate::tr_src!("root", "settings set 需要 key").to_string())?;
+                let value = value.ok_or_else(|| crate::tr_src!("root", "settings set 需要 value").to_string())?;
                 self.set_setting(key, value, cx)?;
                 changed = Some(key.to_string());
             }
@@ -4422,9 +4411,7 @@ impl RootView {
                 changed = Some("*".to_string());
             }
             other => {
-                return Err(format!(
-                    "settings action 必须是 open|close|page|set|get|defaults，收到 {other}"
-                ))
+                return Err(crate::tr_src_args!("root", "settings action 必须是 open|close|page|set|get|defaults，收到 {other}", "settings action 必须是 open|close|page|set|get|defaults，收到 {other}", &[("other", &(other))]))
             }
         }
         let mut result = self.settings_state();
@@ -4715,11 +4702,7 @@ impl RootView {
     ) -> Result<Value, String> {
         let entries = self.palette_entries();
         let Some(entry) = entries.get(index).cloned() else {
-            return Err(format!(
-                "命令面板没有第 {} 项（共 {} 项）",
-                index + 1,
-                entries.len()
-            ));
+            return Err(crate::tr_src_args!("root", "命令面板没有第 {} 项（共 {} 项）", "命令面板没有第 {arg0} 项（共 {arg1} 项）", &[("arg0", &(index + 1)), ("arg1", &(entries.len()))]));
         };
         if entry.id == "workspace.appearance" {
             self.customize_workspace(self.workspaces.active, window, cx);
@@ -4749,7 +4732,7 @@ impl RootView {
             let (path, folder) = self.palette.as_ref()
                 .and_then(|palette| palette.search_results.as_ref()?.as_ref().ok()?.hits.get(index))
                 .map(|hit| (hit.path.clone(), hit.folder))
-                .ok_or_else(|| "Everything 搜索结果已更新".to_string())?;
+                .ok_or_else(|| crate::tr_src!("root", "Everything 搜索结果已更新").to_string())?;
             if folder {
                 self.open_location_tab(&path, false, cx)?;
             } else {
@@ -4844,7 +4827,7 @@ impl RootView {
             "tab.close" => {
                 let index = self.active_panel().active_tab_index();
                 if !self.close_tab(&active, index, cx) {
-                    return Err("没有打开的标签页".to_string());
+                    return Err(crate::tr_src!("root", "没有打开的标签页").to_string());
                 }
                 Ok(json!({ "command": id, "tabCount": if self.workspace_empty { 0 } else { self.active_panel().tab_count() }, "paneCount": self.pane_count() }))
             }
@@ -4892,7 +4875,7 @@ impl RootView {
                     self.active_panel().model.selected_paths(2)
                 };
                 if selected.len() != 1 {
-                    return Err("查看占用者：请先只选中一个文件".to_string());
+                    return Err(crate::tr_src!("root", "查看占用者：请先只选中一个文件").to_string());
                 }
                 let path = selected[0].clone();
                 let response_path = path.clone();
@@ -4903,7 +4886,7 @@ impl RootView {
                             &probe, bosun_win::restart_manager::QUERY_TIMEOUT)
                     }).await;
                     let text = report.describe();
-                    let summary = format!("占用者诊断 {path}：{text}（{} ms）", report.ms);
+                    let summary = crate::tr_src_args!("root", "占用者诊断 {path}：{text}（{} ms）", "占用者诊断 {path}：{text}（{arg0} ms）", &[("path", &(path)), ("text", &(text)), ("arg0", &(report.ms))]);
                     let kind = if report.unavailable.is_none() {
                         crate::status_bar::ToastKind::Success
                     } else {
@@ -4923,11 +4906,11 @@ impl RootView {
                     self.active_panel().model.selected_paths(2)
                 };
                 if selected.len() != 1 {
-                    return Err("文件夹大小：请先只选中一个文件夹".to_string());
+                    return Err(crate::tr_src!("root", "文件夹大小：请先只选中一个文件夹").to_string());
                 }
                 let path = selected[0].clone();
                 if !std::path::Path::new(&path).is_dir() {
-                    return Err("文件夹大小：请选择一个文件夹".to_string());
+                    return Err(crate::tr_src!("root", "文件夹大小：请选择一个文件夹").to_string());
                 }
                 let cached = bosun_win::folder_size::estimated_size(&path);
                 let response_path = path.clone();
@@ -4942,24 +4925,24 @@ impl RootView {
                     let measured=outcome.clone();
                     let (text, detail, kind) = match outcome {
                         Some(result) if result.cancelled => (
-                            "文件夹大小：已取消".to_string(),
-                            format!("文件夹大小 {display}: 已取消（{} ms）", result.ms),
+                            crate::tr_src!("root", "文件夹大小：已取消").to_string(),
+                            crate::tr_src_args!("root", "文件夹大小 {display}: 已取消（{} ms）", "文件夹大小 {display}: 已取消（{arg0} ms）", &[("display", &(display)), ("arg0", &(result.ms))]),
                             crate::status_bar::ToastKind::Success,
                         ),
                         Some(result) if result.error.is_some() => (
-                            "文件夹大小：计算未完成".to_string(),
-                            format!("文件夹大小 {display}: {:?}", result.error),
+                            crate::tr_src!("root", "文件夹大小：计算未完成").to_string(),
+                            crate::tr_src_args!("root", "文件夹大小 {display}: {:?}", "文件夹大小 {display}: {error}", &[("display", &(display)), ("error", &(format!("{:?}", result.error)))]),
                             crate::status_bar::ToastKind::Error,
                         ),
                         Some(result) => {
                             let size = bosun_core::entry::format_size(result.bytes);
-                            let suffix = if result.partial { "（含跳过/不可访问项）" } else { "" };
-                            let cached_text = cached.map(|bytes| format!("，上次缓存约 {}", bosun_core::entry::format_size(bytes))).unwrap_or_default();
-                            (format!("文件夹大小：{size}{suffix}{cached_text}"),
-                             format!("文件夹大小 {display}: {size} · {} 个文件 / {} 个目录 · {} ms{suffix}", result.files, result.dirs, result.ms),
+                            let suffix = if result.partial { crate::tr_src!("root", "（含跳过/不可访问项）") } else { "" };
+                            let cached_text = cached.map(|bytes| crate::tr_src_args!("root", "，上次缓存约 {}", "，上次缓存约 {arg0}", &[("arg0", &(bosun_core::entry::format_size(bytes)))])).unwrap_or_default();
+                            (crate::tr_src_args!("root", "文件夹大小：{size}{suffix}{cached_text}", "文件夹大小：{size}{suffix}{cached_text}", &[("size", &(size)), ("suffix", &(suffix)), ("cached_text", &(cached_text))]),
+                             crate::tr_src_args!("root", "文件夹大小 {display}: {size} · {} 个文件 / {} 个目录 · {} ms{suffix}", "文件夹大小 {display}: {size} · {arg0} 个文件 / {arg1} 个目录 · {arg2} ms{suffix}", &[("display", &(display)), ("size", &(size)), ("arg0", &(result.files)), ("arg1", &(result.dirs)), ("arg2", &(result.ms)), ("suffix", &(suffix))]),
                              crate::status_bar::ToastKind::Success)
                         }
-                        None => ("文件夹大小：计算超时".to_string(), format!("文件夹大小 {display}: 超时（未修改缓存）"), crate::status_bar::ToastKind::Error),
+                        None => (crate::tr_src!("root", "文件夹大小：计算超时").to_string(), crate::tr_src_args!("root", "文件夹大小 {display}: 超时（未修改缓存）", "文件夹大小 {display}: 超时（未修改缓存）", &[("display", &(display))]), crate::status_bar::ToastKind::Error),
                     };
                     let _ = root.update(cx, |root, cx| {
                         if root.folder_size_job == Some(job_id) { root.folder_size_job = None; }
@@ -4972,11 +4955,11 @@ impl RootView {
             }
             "file.folderSizeCancel" => {
                 let Some(job_id) = self.folder_size_job else {
-                    return Err("文件夹大小：没有正在计算的任务".to_string());
+                    return Err(crate::tr_src!("root", "文件夹大小：没有正在计算的任务").to_string());
                 };
                 if !bosun_win::folder_size::cancel(job_id) {
                     self.folder_size_job = None;
-                    return Err("文件夹大小：任务已经结束".to_string());
+                    return Err(crate::tr_src!("root", "文件夹大小：任务已经结束").to_string());
                 }
                 Ok(json!({ "command": id, "jobId": job_id, "cancelled": true }))
             }
@@ -4984,19 +4967,19 @@ impl RootView {
                 let lines = bosun_win::file_ops::safe_copy_recovery_lines();
                 let count = lines.len();
                 if count == 0 {
-                    self.show_toast("安全复制恢复清单为空".to_string(), crate::status_bar::ToastKind::Success, cx);
+                    self.show_toast(crate::tr_src!("root", "安全复制恢复清单为空").to_string(), crate::status_bar::ToastKind::Success, cx);
                 } else {
                     for line in &lines { self.output.push(line.clone()); }
-                    self.show_toast(format!("安全复制恢复清单：{count} 项，已在输出中列出"), crate::status_bar::ToastKind::Success, cx);
+                    self.show_toast(crate::tr_src_args!("root", "安全复制恢复清单：{count} 项，已在输出中列出", "安全复制恢复清单：{count} 项，已在输出中列出", &[("count", &(count))]), crate::status_bar::ToastKind::Success, cx);
                 }
                 Ok(json!({ "command": id, "count": count, "lines": lines }))
             }
             "file.safeCopyRecoveryDismiss" => {
                 if !bosun_win::file_ops::dismiss_safe_copy_recovery() {
-                    return Err("忽略安全复制恢复清单：没有可忽略的恢复日志".to_string());
+                    return Err(crate::tr_src!("root", "忽略安全复制恢复清单：没有可忽略的恢复日志").to_string());
                 }
-                self.output.push("已忽略安全复制恢复清单（仅将本地日志改名为 .ack，不修改源或目的文件）。".to_string());
-                self.show_toast("已忽略安全复制恢复清单，未改动任何文件".to_string(), crate::status_bar::ToastKind::Success, cx);
+                self.output.push(crate::tr_src!("root", "已忽略安全复制恢复清单（仅将本地日志改名为 .ack，不修改源或目的文件）。").to_string());
+                self.show_toast(crate::tr_src!("root", "已忽略安全复制恢复清单，未改动任何文件").to_string(), crate::status_bar::ToastKind::Success, cx);
                 Ok(json!({ "command": id, "dismissed": true }))
             }
             "edit.undo" => {
@@ -5023,7 +5006,7 @@ impl RootView {
                 self.output.push("Bosun · Rust + GPUI（M3a）".to_string());
                 Ok(json!({ "command": id, "placeholder": true }))
             }
-            other => Err(format!("未知命令：{other}")),
+            other => Err(crate::tr_src_args!("root", "未知命令：{other}", "未知命令：{other}", &[("other", &(other))])),
         }
     }
 
@@ -5509,13 +5492,13 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Result<Value, String> {
         if self.file_menu.is_some() || self.palette.is_some() || self.window_page.is_some() {
-            return Err("浮层已打开，不能直接点击列表".into());
+            return Err(crate::tr_src!("root", "浮层已打开，不能直接点击列表").into());
         }
         let pid = self.active_pane.clone();
         let origin = self
             .panel_for(&pid)
             .list_origin()
-            .ok_or_else(|| "列表还没布局（listBounds 为空）".to_string())?;
+            .ok_or_else(|| crate::tr_src!("root", "列表还没布局（listBounds 为空）").to_string())?;
         let focus = self.panel_for(&pid).list_focus.clone();
         window.focus(&focus, cx);
         let mut modifiers = Modifiers::default();
@@ -5673,7 +5656,7 @@ impl RootView {
         match action {
             "get" => Ok(self.palette_summary()),
             "type" => {
-                let palette = self.palette.as_ref().ok_or_else(|| "搜索面板未打开".to_string())?;
+                let palette = self.palette.as_ref().ok_or_else(|| crate::tr_src!("root", "搜索面板未打开").to_string())?;
                 palette.probe_insert_text(text.unwrap_or_default(), window, cx)?;
                 Ok(json!({ "typed": true }))
             }
@@ -5694,7 +5677,7 @@ impl RootView {
             }
             "run" => {
                 if self.palette.is_none() {
-                    return Err("命令面板没有打开：先 palette open".to_string());
+                    return Err(crate::tr_src!("root", "命令面板没有打开：先 palette open").to_string());
                 }
                 if let Some(mode) = mode {
                     let mode = PaletteMode::parse(mode).ok_or_else(|| {
@@ -5733,14 +5716,14 @@ impl RootView {
         let location = self.active_panel().location();
         let text = match location_kind(location) {
             "fs" => location.strip_prefix("fs:").unwrap_or(location).to_string(),
-            "thispc" => "此电脑".to_string(),
-            "recycle" => "回收站".to_string(),
-            "batch-rename" => "批量重命名".to_string(),
-            "compare" => "比较工具".to_string(),
-            "archive" => "压缩工具".to_string(),
-            "downloads" => "下载管理器".to_string(),
-            "env" => "环境变量".to_string(),
-            "context-menu-manager" => "右键菜单管理".to_string(),
+            "thispc" => crate::tr_src!("root", "此电脑").to_string(),
+            "recycle" => crate::tr_src!("root", "回收站").to_string(),
+            "batch-rename" => crate::tr_src!("root", "批量重命名").to_string(),
+            "compare" => crate::tr_src!("root", "比较工具").to_string(),
+            "archive" => crate::tr_src!("root", "压缩工具").to_string(),
+            "downloads" => crate::tr_src!("root", "下载管理器").to_string(),
+            "env" => crate::tr_src!("root", "环境变量").to_string(),
+            "context-menu-manager" => crate::tr_src!("root", "右键菜单管理").to_string(),
             "preview" => location.strip_prefix("preview:").unwrap_or(location).to_string(),
             "git-diff" => match Location::parse(location) {
                 Ok(Location::GitDiff(diff)) => diff.root.join(diff.path).display().to_string(),
@@ -5756,32 +5739,32 @@ impl RootView {
         let panel = self.active_panel();
         if panel.location().starts_with("preview:") {
             return if self.viewer_dirty(&self.active_pane, panel.location()) {
-                "预览 · 未保存".into()
+                crate::tr_src!("root", "预览 · 未保存").into()
             } else {
-                "预览".into()
+                crate::tr_src!("root", "预览").into()
             };
         }
         if panel.location().starts_with("git-diff:") {
-            return "Git 差异".into();
+            return crate::tr_src!("root", "Git 差异").into();
         }
         if !panel.location().starts_with("fs:") {
-            return format!("{} 个窗格", self.panes.len()).into();
+            return crate::tr_src_args!("root", "{} 个窗格", "{arg0} 个窗格", &[("arg0", &(self.panes.len()))]).into();
         }
         let model = &panel.model;
         let count = model.row_count();
         let visible = model.visible_selected_count();
         let hidden = model.selected_count() - visible;
         let mut summary = if model.filter().is_empty() {
-            format!("{count} 项")
+            crate::tr_src_args!("root", "{count} 项", "{count} 项", &[("count", &(count))])
         } else {
-            format!("筛选 {count} / {} 项", model.entry_count())
+            crate::tr_src_args!("root", "筛选 {count} / {} 项", "筛选 {count} / {arg0} 项", &[("count", &(count)), ("arg0", &(model.entry_count()))])
         };
         if hidden > 0 {
-            summary.push_str(&format!("　可见已选 {visible}　隐藏已选 {hidden}"));
+            summary.push_str(&crate::tr_src_args!("root", "　可见已选 {visible}　隐藏已选 {hidden}", "　可见已选 {visible}　隐藏已选 {hidden}", &[("visible", &(visible)), ("hidden", &(hidden))]));
         } else if visible > 0 {
-            summary.push_str(&format!("　已选 {visible} 项"));
+            summary.push_str(&crate::tr_src_args!("root", "　已选 {visible} 项", "　已选 {visible} 项", &[("visible", &(visible))]));
             let (bytes,unknown) = model.selection_total();
-            if unknown>0 {summary.push_str(&format!(" · {unknown} 个文件夹待统计"));}
+            if unknown>0 {summary.push_str(&crate::tr_src_args!("root", " · {unknown} 个文件夹待统计", " · {unknown} 个文件夹待统计", &[("unknown", &(unknown))]));}
             if bytes > 0 {
                 summary.push_str(&format!("　{}", bosun_core::entry::format_size(bytes)));
             }
@@ -5796,12 +5779,12 @@ impl RootView {
         let panel = self.active_panel();
         match location_kind(panel.location()) {
             "thispc" => Some(crate::this_pc_view::view_label(self).into()),
-            "fs" if panel.view_mode()=="combined" => Some("综合视图".into()),
-            "fs" if panel.view_mode()=="columns" => Some("手风琴分栏".into()),
+            "fs" if panel.view_mode()=="combined" => Some(crate::tr_src!("root", "综合视图").into()),
+            "fs" if panel.view_mode()=="columns" => Some(crate::tr_src!("root", "手风琴分栏").into()),
             "fs" if !panel.everything.active() => Some(match panel.zoom_level() {
-                -2 => "双栏".into(),
-                -1 => "详细信息".into(),
-                level => format!("图标 · {:.0} px", theme::zoom_geometry(level).1).into(),
+                -2 => crate::tr_src!("root", "双栏").into(),
+                -1 => crate::tr_src!("root", "详细信息").into(),
+                level => crate::tr_src_args!("root", "图标 · {:.0} px", "图标 · {px} px", &[("px", &(format!("{:.0}", theme::zoom_geometry(level).1)))]).into(),
             }),
             _ => None,
         }
@@ -5830,8 +5813,8 @@ impl RootView {
                 "activeTab": self.shell.panel.active_tab,
                 "tab": shell::BOTTOM_TABS
                     .get(self.shell.panel.active_tab.min(shell::BOTTOM_TABS.len() - 1))
-                    .map(|(_, label)| *label)
-                    .unwrap_or("输出"),
+                    .map(|(key, _)| shell::bottom_tab_label(key))
+                    .unwrap_or_else(|| shell::bottom_tab_label("output")),
             },
             "paneCount": self.pane_count(),
             "tabCount": if self.workspace_empty { 0 } else { self.active_panel().tab_count() },
@@ -5858,7 +5841,7 @@ impl RootView {
         let pid = self.active_pane.clone();
         let reuse = reuse || self.workspace_empty;
         if reuse && self.viewer_dirty(&pid, self.panel_for(&pid).location()) {
-            return Err("预览有未保存的修改".to_string());
+            return Err(crate::tr_src!("root", "预览有未保存的修改").to_string());
         }
         let panel = self.panel_mut_for(&pid);
         let uri = if reuse {
@@ -5967,7 +5950,7 @@ impl RootView {
         let detail: Value;
         match action.as_str() {
             "activateview" | "view" => {
-                let view = view.ok_or_else(|| "nav activateView 需要 view".to_string())?;
+                let view = view.ok_or_else(|| crate::tr_src!("root", "nav activateView 需要 view").to_string())?;
                 let normalized = normalize_left_view(view);
                 self.set_left_view(normalized, cx);
                 self.shell.left.visible = true;
@@ -5976,7 +5959,7 @@ impl RootView {
             "opentab" => {
                 let target = target
                     .or(path)
-                    .ok_or_else(|| "nav openTab 需要 target".to_string())?;
+                    .ok_or_else(|| crate::tr_src!("root", "nav openTab 需要 target").to_string())?;
                 detail = self.open_location_tab(&target, false, cx)?;
             }
             "togglelink" | "togglemagnet" => {
@@ -5988,7 +5971,7 @@ impl RootView {
                 detail = json!({ "compareExpanded": self.left.compare_expanded });
             }
             "expand" => {
-                let path = path.ok_or_else(|| "nav expand 需要 path".to_string())?;
+                let path = path.ok_or_else(|| crate::tr_src!("root", "nav expand 需要 path").to_string())?;
                 let normalized = bosun_core::normalize_path(path);
                 if !self.left.tree.is_expanded(&normalized) {
                     self.nav_toggle(&normalized, cx);
@@ -5999,7 +5982,7 @@ impl RootView {
                 });
             }
             "collapse" => {
-                let path = path.ok_or_else(|| "nav collapse 需要 path".to_string())?;
+                let path = path.ok_or_else(|| crate::tr_src!("root", "nav collapse 需要 path").to_string())?;
                 let normalized = bosun_core::normalize_path(path);
                 if self.left.tree.is_expanded(&normalized) {
                     self.nav_toggle(&normalized, cx);
@@ -6013,11 +5996,11 @@ impl RootView {
                 // 兼容老脚本：导航**当前**页签（不新开）。
                 let target = target
                     .or(path)
-                    .ok_or_else(|| "nav navigate 需要 target".to_string())?;
+                    .ok_or_else(|| crate::tr_src!("root", "nav navigate 需要 target").to_string())?;
                 detail = self.probe_navigate(target, cx)?;
             }
             "pin" => {
-                let path = path.ok_or_else(|| "nav pin 需要 path".to_string())?;
+                let path = path.ok_or_else(|| crate::tr_src!("root", "nav pin 需要 path").to_string())?;
                 let normalized = bosun_core::normalize_path(path);
                 let pinned = self.left.toggle_pin(&normalized);
                 detail = json!({
@@ -6026,9 +6009,7 @@ impl RootView {
                 });
             }
             other => {
-                return Err(format!(
-                    "nav action 必须是 activateView|openTab|expand|collapse|navigate|pin|toggleCompare，收到 {other}"
-                ))
+                return Err(crate::tr_src_args!("root", "nav action 必须是 activateView|openTab|expand|collapse|navigate|pin|toggleCompare，收到 {other}", "nav action 必须是 activateView|openTab|expand|collapse|navigate|pin|toggleCompare，收到 {other}", &[("other", &(other))]))
             }
         }
         self.dirty = true;
@@ -6073,7 +6054,7 @@ impl RootView {
                 }
             }
             "restore" => {
-                let index = index.ok_or_else(|| "recycle restore 需要 index".to_string())?;
+                let index = index.ok_or_else(|| crate::tr_src!("root", "recycle restore 需要 index").to_string())?;
                 self.recycle.select(index);
                 let op_id = self.recycle.restore_selected()?;
                 cx.notify();
@@ -6085,7 +6066,7 @@ impl RootView {
                 }));
             }
             "remove" => {
-                let index = index.ok_or_else(|| "recycle remove 需要 index".to_string())?;
+                let index = index.ok_or_else(|| crate::tr_src!("root", "recycle remove 需要 index").to_string())?;
                 self.recycle.select(index);
                 self.recycle.request_remove();
             }
@@ -6099,9 +6080,7 @@ impl RootView {
                 self.recycle.cancel_confirm();
             }
             other => {
-                return Err(format!(
-                    "recycle action 必须是 list|restore|remove|clear|confirm|cancel，收到 {other}"
-                ))
+                return Err(crate::tr_src_args!("root", "recycle action 必须是 list|restore|remove|clear|confirm|cancel，收到 {other}", "recycle action 必须是 list|restore|remove|clear|confirm|cancel，收到 {other}", &[("other", &(other))]))
             }
         }
         self.dirty = true;
@@ -6188,7 +6167,7 @@ impl RootView {
         // 探针顺带验证它，失败不影响拖出（只是退回 OLE 默认影像）。
         let drag_image = match probe.paths.first() {
             Some(path) => bosun_win::drag_drop::probe_drag_image(&data, path),
-            None => Err("没有路径".to_string()),
+            None => Err(crate::tr_src!("root", "没有路径").to_string()),
         };
         let (drag_image_ok, drag_image_error) = match drag_image {
             Ok(()) => (true, Value::Null),
@@ -6579,9 +6558,9 @@ fn read_shell_sidecar(session_file: &std::path::Path) -> Option<f64> {
 
 fn shell_target_label(target: ShellTarget) -> &'static str {
     match target {
-        ShellTarget::Left => "左侧栏",
-        ShellTarget::Right => "右侧栏",
-        ShellTarget::Panel => "下栏",
+        ShellTarget::Left => crate::tr_src!("root", "左侧栏"),
+        ShellTarget::Right => crate::tr_src!("root", "右侧栏"),
+        ShellTarget::Panel => crate::tr_src!("root", "下栏"),
     }
 }
 

@@ -1,0 +1,20 @@
+{
+  "枚举线程异常退出": "The enumeration thread exited unexpectedly",
+  "无法创建枚举线程": "Unable to create enumeration thread",
+  "正在查询驱动器…": "Querying drive…",
+  "此电脑": "This PC",
+  "回收站": "Recycle Bin",
+  "快速访问": "Quick access",
+  "没有可用的快速访问项": "No quick access items available",
+  "正在读取…": "Reading…",
+  "（空）": "(empty)",
+  "跟随活动目录": "Follow active directory",
+  "固定驱动器": "Fixed drive",
+  "工具": "Tools",
+  "环境变量编辑器": "Environment variable editor",
+  "比较工具": "Comparison tool",
+  "右键菜单管理": "Right-click menu management",
+  "压缩工具": "Compression tool",
+  "下载管理器": "Download manager",
+  "无法打开比较工具：{error}": "Unable to open comparison tool: {error}"
+}

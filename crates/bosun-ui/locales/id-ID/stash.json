@@ -1,0 +1,14 @@
+{
+  "暂存栏（{}）": "Bilah simpan sementara ({arg0})",
+  "移除暂存记录": "Hapus catatan simpan sementara",
+  "暂存栏": "Bilah simpan sementara",
+  "从 Bosun 或资源管理器拖放文件和文件夹到状态栏。": "Seret dan lepas file dan folder dari Bosun atau Explorer ke bilah status.",
+  "勾选需要的项目，再从任意已选行拖出。": "Centang item yang diperlukan dan seret keluar dari baris mana pun yang dipilih.",
+  "取消全选": "Batalkan pilihan semua",
+  "全选": "Pilih semua",
+  "移除记录": "Hapus catatan",
+  "暂存栏保存失败 · {error}": "Gagal menyimpan bilah simpan sementara · {error}",
+  "+ {count} 项": "+ {count} item",
+  "{count} 项": "{count} item",
+  "已选 {selected} 项": "{selected} item dipilih"
+}

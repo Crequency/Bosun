@@ -1,0 +1,20 @@
+{
+  "枚举线程异常退出": "Thread enumerasi keluar secara tidak normal",
+  "无法创建枚举线程": "Tidak dapat membuat thread enumerasi",
+  "正在查询驱动器…": "Mencari drive…",
+  "此电脑": "Komputer ini",
+  "回收站": "Tempat Sampah",
+  "快速访问": "Akses cepat",
+  "没有可用的快速访问项": "Tidak ada item akses cepat yang tersedia",
+  "正在读取…": "Membaca…",
+  "（空）": "(kosong)",
+  "跟随活动目录": "Ikuti direktori aktif",
+  "固定驱动器": "Drive tetap",
+  "工具": "Alat",
+  "环境变量编辑器": "Editor variabel lingkungan",
+  "比较工具": "Alat perbandingan",
+  "右键菜单管理": "Manajemen menu klik kanan",
+  "压缩工具": "Alat kompresi",
+  "下载管理器": "Pengelola unduhan",
+  "无法打开比较工具：{error}": "Tidak dapat membuka alat perbandingan: {error}"
+}

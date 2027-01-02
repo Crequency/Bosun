@@ -1,0 +1,14 @@
+{
+  "暂存栏（{}）": "Bandeja temporal ({arg0})",
+  "移除暂存记录": "Quitar registro temporal",
+  "暂存栏": "Bandeja temporal",
+  "从 Bosun 或资源管理器拖放文件和文件夹到状态栏。": "Arrastra archivos y carpetas desde Bosun o el Explorador a la barra de estado.",
+  "勾选需要的项目，再从任意已选行拖出。": "Marque los elementos requeridos y arrástrelos desde cualquier fila seleccionada.",
+  "取消全选": "Deseleccionar todo",
+  "全选": "Seleccionar todo",
+  "移除记录": "Eliminar registro",
+  "暂存栏保存失败 · {error}": "No se pudo guardar la bandeja temporal · {error}",
+  "+ {count} 项": "+ {count} elementos",
+  "{count} 项": "{count} elementos",
+  "已选 {selected} 项": "{selected} elementos seleccionados"
+}

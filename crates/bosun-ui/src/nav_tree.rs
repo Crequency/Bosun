@@ -350,7 +350,7 @@ impl NavTree {
                     Err(std::sync::mpsc::TryRecvError::Empty) => None,
                     // 线程挂了：按枚举失败处理，不能让节点永远停在"正在读取…"。
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        Some(Err("枚举线程异常退出".to_string()))
+                        Some(Err(crate::tr_src!("navTree", "枚举线程异常退出").to_string()))
                     }
                 };
             match finished {
@@ -385,7 +385,7 @@ impl NavTree {
         if spawned.is_err() {
             self.loading.remove(&key);
             self.children
-                .insert(key, Err("无法创建枚举线程".to_string()));
+                .insert(key, Err(crate::tr_src!("navTree", "无法创建枚举线程").to_string()));
             return;
         }
         self.pending.push((key, receiver));
@@ -404,7 +404,7 @@ impl NavTree {
         let mut rows = Vec::new();
         let roots: Vec<String> = self.drives.iter().map(|drive| drive.root.clone()).collect();
         if roots.is_empty() {
-            rows.push(NavRow::hint(0, "正在查询驱动器…"));
+            rows.push(NavRow::hint(0, crate::tr_src!("navTree", "正在查询驱动器…")));
         }
         for root in roots {
             self.push_tree(&root, 0, &mut rows);
@@ -416,9 +416,9 @@ impl NavTree {
     fn quick_rows(&self) -> Vec<NavRow> {
         let mut rows = Vec::new();
         // 此电脑 / 回收站是**中央区页签**的入口，不是左栏内嵌页面。
-        rows.push(self.place_row("此电脑", "thispc:"));
-        rows.push(self.place_row("回收站", "recycle:"));
-        rows.push(NavRow::section("快速访问"));
+        rows.push(self.place_row(crate::tr_src!("navTree", "此电脑"), "thispc:"));
+        rows.push(self.place_row(crate::tr_src!("navTree", "回收站"), "recycle:"));
+        rows.push(NavRow::section(crate::tr_src!("navTree", "快速访问")));
         for place in &self.quick {
             rows.push(self.node_row(RowKind::Quick, &place.path, place.label.to_string(), 0));
         }
@@ -427,7 +427,7 @@ impl NavTree {
             rows.push(self.node_row(RowKind::Pinned, path, label, 0));
         }
         if self.quick.is_empty() && self.pinned.is_empty() {
-            rows.push(NavRow::hint(0, "没有可用的快速访问项"));
+            rows.push(NavRow::hint(0, crate::tr_src!("navTree", "没有可用的快速访问项")));
         }
         rows
     }
@@ -443,9 +443,9 @@ impl NavTree {
             return;
         }
         match self.children.get(&key) {
-            None => rows.push(NavRow::hint(depth + 1, "正在读取…")),
+            None => rows.push(NavRow::hint(depth + 1, crate::tr_src!("navTree", "正在读取…"))),
             Some(Err(err)) => rows.push(NavRow::hint(depth + 1, err)),
-            Some(Ok(children)) if children.is_empty() => rows.push(NavRow::hint(depth + 1, "（空）")),
+            Some(Ok(children)) if children.is_empty() => rows.push(NavRow::hint(depth + 1, crate::tr_src!("navTree", "（空）"))),
             Some(Ok(children)) => {
                 for child in children {
                     self.push_tree(&child.path, depth + 1, rows);
@@ -622,8 +622,8 @@ fn branch_rows(rows: &[NavRow], path: &str) -> Option<(usize, std::ops::Range<us
 pub fn render_tree(root: &mut RootView, window: &gpui::Window, cx: &mut Context<RootView>) -> AnyElement {
     let mut toolbar = div().h(px(32.)).flex_shrink_0().flex().items_center().gap_1().px(px(6.));
     for (pin, enabled, icon, label) in [
-        (false, root.left.link_tree, "link", "跟随活动目录"),
-        (true, root.left.tree.pin_drives(), "magnet", "固定驱动器"),
+        (false, root.left.link_tree, "link", crate::tr_src!("navTree", "跟随活动目录")),
+        (true, root.left.tree.pin_drives(), "magnet", crate::tr_src!("navTree", "固定驱动器")),
     ] {
         let button = div().id(icon).w(px(26.)).h(px(26.)).rounded(px(5.))
             .flex().items_center().justify_center().cursor_pointer()
@@ -670,7 +670,7 @@ pub(crate) fn tools_footer(root: &mut RootView, cx: &mut Context<RootView>) -> A
             cx.notify();
         }))
         .child(icon_font::icon("terminal", 15., theme::icon_color()))
-        .child("工具")
+        .child(crate::tr_src!("navTree", "工具"))
         .child(div().flex_1())
         .child(icon_font::icon(
             if expanded { "chevron-down" } else { "chevron-right" },
@@ -704,7 +704,7 @@ pub(crate) fn tools_footer(root: &mut RootView, cx: &mut Context<RootView>) -> A
                 .hover(|style| style.bg(theme::row_hover_background()).text_color(theme::text_primary()))
                 .on_click(cx.listener(|root, _, window, cx| root.open_env_editor(window, cx)))
                 .child(icon_font::icon("settings", 14., theme::icon_color()))
-                .child("环境变量编辑器"),
+                .child(crate::tr_src!("navTree", "环境变量编辑器")),
         );
         let compare_expanded = root.left.compare_expanded;
         footer = footer.child(
@@ -727,7 +727,7 @@ pub(crate) fn tools_footer(root: &mut RootView, cx: &mut Context<RootView>) -> A
                     cx.notify();
                 }))
                 .child(icon_font::icon("view-details", 14., theme::icon_color()))
-                .child("比较工具")
+                .child(crate::tr_src!("navTree", "比较工具"))
                 .child(div().flex_1())
                 .child(icon_font::icon(
                     if compare_expanded { "chevron-down" } else { "chevron-right" },
@@ -764,7 +764,7 @@ pub(crate) fn tools_footer(root: &mut RootView, cx: &mut Context<RootView>) -> A
                         .on_click(cx.listener(move |root, _, window, cx| {
                             if let Err(error) = root.open_compare_mode(mode, window, cx) {
                                 root.show_toast(
-                                    format!("无法打开比较工具：{error}"),
+                                    crate::tr_src_args!("navTree", "无法打开比较工具：{error}", "无法打开比较工具：{error}", &[("error", &(error))]),
                                     crate::status_bar::ToastKind::Error,
                                     cx,
                                 );
@@ -793,7 +793,7 @@ pub(crate) fn tools_footer(root: &mut RootView, cx: &mut Context<RootView>) -> A
                 .hover(|style| style.bg(theme::row_hover_background()).text_color(theme::text_primary()))
                 .on_click(cx.listener(|root, _, window, cx| root.open_context_menu_manager(window, cx)))
                 .child(icon_font::icon("view-details", 14., theme::icon_color()))
-                .child("右键菜单管理"),
+                .child(crate::tr_src!("navTree", "右键菜单管理")),
         );
         footer = footer.child(
             div()
@@ -812,7 +812,7 @@ pub(crate) fn tools_footer(root: &mut RootView, cx: &mut Context<RootView>) -> A
                 .hover(|style| style.bg(theme::row_hover_background()).text_color(theme::text_primary()))
                 .on_click(cx.listener(|root, _, window, cx| root.open_archive(Vec::new(), window, cx)))
                 .child(icon_font::icon("archive", 14., theme::icon_color()))
-                .child("压缩工具"),
+                .child(crate::tr_src!("navTree", "压缩工具")),
         );
         footer = footer.child(
             div().id("left-downloads-tool").h(px(26.)).flex_shrink_0()
@@ -821,7 +821,7 @@ pub(crate) fn tools_footer(root: &mut RootView, cx: &mut Context<RootView>) -> A
                 .hover(|style| style.bg(theme::row_hover_background()).text_color(theme::text_primary()))
                 .on_click(cx.listener(|root, _, window, cx| root.open_downloads(window, cx)))
                 .child(icon_font::icon("download", 14., theme::icon_color()))
-                .child("下载管理器"),
+                .child(crate::tr_src!("navTree", "下载管理器")),
         );
     }
     footer.into_any_element()

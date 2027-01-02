@@ -1,0 +1,19 @@
+{
+  "{} · 剩 {}": "{arg0} · Tersisa {arg1}",
+  "剩余 {}，共 {}": "Sisa {arg0} dari {arg1}",
+  "详细信息": "Detail",
+  "平铺网格": "Grid ubin",
+  "大图标": "Ikon besar",
+  "此电脑": "Komputer ini",
+  "没有可用的驱动器": "Tidak ada drive yang tersedia",
+  "正在查询驱动器…": "Mencari drive…",
+  "设备和驱动器": "Perangkat dan drive",
+  "网络位置": "Lokasi jaringan",
+  "在标签页中打开此电脑": "Buka Komputer ini di tab",
+  "正在查询…": "Mencari…",
+  "无光盘": "Tidak ada cakram",
+  "不可用": "Tidak tersedia",
+  "容量未知": "Kapasitas tidak diketahui",
+  "请插入磁盘": "Silakan masukkan disk",
+  "设备未就绪": "Perangkat belum siap"
+}

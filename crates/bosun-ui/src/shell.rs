@@ -40,6 +40,12 @@ pub const RIGHT_TOOLS: [(&str, &str, &str); 2] = [
     ("git", "Git 工作区", "git-branch"),
 ];
 
+pub(crate) fn left_view_label(key: &str) -> &'static str { match key { "tree" => crate::tr_src!("shell", "目录树"), "quickaccess" => crate::tr_src!("shell", "快速访问"), "thispc" => crate::tr_src!("shell", "此电脑"), _ => "" } }
+pub(crate) fn left_view_choices() -> Vec<(&'static str, &'static str)> { LEFT_VIEWS.iter().map(|(key, _)| (*key, left_view_label(key))).collect() }
+pub(crate) fn bottom_tab_label(key: &str) -> &'static str { match key { "output" => crate::tr_src!("shell", "输出"), "queue" => crate::tr_src!("shell", "任务中心"), _ => "" } }
+pub(crate) fn right_tool_label(key: &str) -> &'static str { match key { "preview" => crate::tr_src!("shell", "预览"), "git" => crate::tr_src!("shell", "Git 工作区"), _ => "" } }
+
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TabStrip {
     Left,
@@ -254,7 +260,7 @@ fn preview_surface(mica: bool, ready: bool) -> AnyElement {
         .bg(theme::sidebar_background(mica));
     if !ready {
         body = body.child(icon_font::icon("eye", 24.0, theme::icon_color())).child(
-            div().text_size(px(12.0)).text_color(theme::text_secondary()).child("正在载入预览…"),
+            div().text_size(px(12.0)).text_color(theme::text_secondary()).child(crate::tr_src!("shell", "正在载入预览…")),
         );
     }
     body.into_any_element()
@@ -285,7 +291,8 @@ pub fn left_sidebar(root: &mut RootView, width: f32, window: &gpui::Window, cx: 
         .gap_1()
         .px(px(6.0));
     for index in root.shell.tab_order.left {
-        let (key, label) = LEFT_VIEWS[index];
+        let (key, _) = LEFT_VIEWS[index];
+        let label = left_view_label(key);
         let active = current == key;
         // 窄栏仅为当前视图保留文字，避免挤掉最后一个入口。
         let icon_name = match key {
@@ -419,9 +426,10 @@ pub fn right_sidebar(
     cx: &mut Context<RootView>,
 ) -> AnyElement {
     let mica = root.mica();
-    let (active_tool, active_title, _) = RIGHT_TOOLS.into_iter()
+    let (active_tool, _, _) = RIGHT_TOOLS.into_iter()
         .find(|(key, _, _)| *key == root.shell.right.view)
         .unwrap_or(RIGHT_TOOLS[0]);
+    let active_title = right_tool_label(active_tool);
 
     let mut rail = div()
         .id("right-rail")
@@ -435,7 +443,8 @@ pub fn right_sidebar(
         .gap(px(2.0))
         .bg(theme::sidebar_background(mica));
     for index in root.shell.tab_order.right {
-        let (key, title, icon) = RIGHT_TOOLS[index];
+        let (key, _, icon) = RIGHT_TOOLS[index];
+        let title = right_tool_label(key);
         rail = rail.child(rail_button(index, key, title, icon, active_tool == key, root.shell.right.visible, cx));
     }
 
@@ -508,7 +517,8 @@ pub fn bottom_panel(root: &mut RootView, height: f32, cx: &mut Context<RootView>
         .gap_1()
         .px(px(6.0));
     for index in root.shell.tab_order.bottom {
-        let (_, label) = BOTTOM_TABS[index];
+        let (key, _) = BOTTOM_TABS[index];
+        let label = bottom_tab_label(key);
         let is_active = index == active;
         tabs = tabs.child(draggable_tab(
             div()
@@ -617,7 +627,7 @@ fn output_view(root: &RootView) -> AnyElement {
         .px(px(12.0))
         .py(px(6.0));
     if root.output.is_empty() {
-        return placeholder("还没有输出", "导航、复制、删除等操作会在这里留一行记录");
+        return placeholder(crate::tr_src!("shell", "还没有输出"), crate::tr_src!("shell", "导航、复制、删除等操作会在这里留一行记录"));
     }
     for text in root.output.iter().rev().take(32) {
         column = column.child(line(text.clone(), theme::text_secondary()));
@@ -637,7 +647,7 @@ fn queue_view(cx: &Context<RootView>) -> AnyElement {
         .text_color(theme::text_primary()).cursor_pointer().whitespace_nowrap().flex_shrink_0()
         .hover(|s|s.bg(theme::row_hover_background())).child(text);
     let row = || div().flex().items_center().flex_shrink_0().gap(px(7.)).py(px(3.)).w_full();
-    let locate = |id: String, path: String| button(id, "定位".into()).on_click(cx.listener(move |root,_,_,cx| {
+    let locate = |id: String, path: String| button(id, crate::tr_src!("shell", "定位").into()).on_click(cx.listener(move |root,_,_,cx| {
         if let Err(e) = root.open_location_tab(&format!("fs:{}",path.replace('\\',"/")),false,cx) {
             root.show_toast(e,crate::status_bar::ToastKind::Error,cx);
         }
@@ -656,40 +666,34 @@ fn queue_view(cx: &Context<RootView>) -> AnyElement {
         .px(px(12.0))
         .py(px(6.0))
         .child(row().child(line(
-            format!(
-                "未完成 {} · 完成 {} · 失败 {} · 取消 {}",
-                snapshot.pending as usize+usize::from(snapshot.running.is_some())+active,
-                snapshot.done as usize+done,
-                snapshot.failed.saturating_sub(snapshot.cancelled) as usize+failed,
-                snapshot.cancelled as usize+cancelled
-            ),
+            crate::tr_src_args!("shell", "未完成 {} · 完成 {} · 失败 {} · 取消 {}", "未完成 {arg0} · 完成 {arg1} · 失败 {arg2} · 取消 {arg3}", &[("arg0", &(snapshot.pending as usize+usize::from(snapshot.running.is_some())+active)), ("arg1", &(snapshot.done as usize+done)), ("arg2", &(snapshot.failed.saturating_sub(snapshot.cancelled) as usize+failed)), ("arg3", &(snapshot.cancelled as usize+cancelled))]),
             theme::text_secondary(),
         )).child(div().flex_1())
-        .child(button("task-conflict".into(), if ops::ask_on_conflict(){"同名：询问"}else{"同名：自动改名"}.into())
+        .child(button("task-conflict".into(), if ops::ask_on_conflict(){crate::tr_src!("shell", "同名：询问")}else{crate::tr_src!("shell", "同名：自动改名")}.into())
             .on_click(cx.listener(|_,_,_,cx| { ops::toggle_conflict();cx.notify(); })))
-        .child(button("task-limit".into(), format!("归档并发 {}",tasks::limit()))
+        .child(button("task-limit".into(), crate::tr_src_args!("shell", "归档并发 {}", "归档并发 {arg0}", &[("arg0", &(tasks::limit()))]))
             .on_click(cx.listener(|_,_,_,cx| { tasks::cycle_limit(); cx.notify(); })))
-        .child(button("task-suspend".into(), if controls.suspended { "恢复队列" } else { "暂停排队" }.into())
+        .child(button("task-suspend".into(), if controls.suspended { crate::tr_src!("shell", "恢复队列") } else { crate::tr_src!("shell", "暂停排队") }.into())
             .on_click(cx.listener(move |_,_,_,cx| { ops::suspend_queue(!controls.suspended);cx.notify(); })))
-        .child(button("task-clear".into(),"清空记录".into())
+        .child(button("task-clear".into(),crate::tr_src!("shell", "清空记录").into())
             .on_click(cx.listener(|_,_,_,cx| { ops::clear_history();tasks::clear();cx.notify(); }))));
     for (i, (key, kind, target, count)) in ops::recovery::interrupted().into_iter().enumerate() {
         let retry_key = key.clone();
         column = column.child(row()
-            .child(line(format!("{kind}中断 · {count} 个文件 · {target}"), theme::danger()))
+            .child(line(crate::tr_src_args!("shell", "{kind}中断 · {count} 个文件 · {target}", "{kind}中断 · {count} 个文件 · {target}", &[("kind", &(kind)), ("count", &(count)), ("target", &(target))]), theme::danger()))
             .child(locate(format!("interrupted-{i}"), target))
-            .child(button(format!("resume-{i}"), "仅补复制缺失文件".into())
+            .child(button(format!("resume-{i}"), crate::tr_src!("shell", "仅补复制缺失文件").into())
                 .on_click(cx.listener(move |_,_,_,cx| {
                     let key = retry_key.clone();
                     cx.spawn(async move |root,cx| {
                         let result = cx.background_spawn(async move { ops::recovery::resume(&key) }).await;
                         let _ = root.update(cx, |root,cx| match result {
-                            Ok(n) => root.show_toast(format!("已加入 {n} 个文件，保留源文件"), crate::status_bar::ToastKind::Success,cx),
+                            Ok(n) => root.show_toast(crate::tr_src_args!("shell", "已加入 {n} 个文件，保留源文件", "已加入 {n} 个文件，保留源文件", &[("n", &(n))]), crate::status_bar::ToastKind::Success,cx),
                             Err(e) => root.show_toast(e,crate::status_bar::ToastKind::Error,cx),
                         });
                     }).detach();
                 })))
-            .child(button(format!("dismiss-{i}"), "移除记录".into())
+            .child(button(format!("dismiss-{i}"), crate::tr_src!("shell", "移除记录").into())
                 .on_click(cx.listener(move |_,_,_,cx| { ops::recovery::dismiss(&key); cx.notify(); }))));
     }
     if let Some(progress) = snapshot.running.as_ref() {
@@ -704,15 +708,15 @@ fn queue_view(cx: &Context<RootView>) -> AnyElement {
         let speed = tasks::file_rate(progress.op_id, progress.bytes_done, controls.paused);
         let eta = progress.bytes_total.saturating_sub(progress.bytes_done).div_ceil(speed.max(1));
         let detail = if progress.engine_stalled {
-            "Shell 文件操作引擎 60 秒内未开始响应（等待启动／可能被系统对话框阻塞）".into()
-        } else if controls.paused { "暂停中".into() } else if speed > 0 {
-            format!("{} / {} · {}/s · 剩余约 {} 秒",format_size(progress.bytes_done),format_size(progress.bytes_total),format_size(speed),eta)
-        } else { "正在处理".into() };
+            crate::tr_src!("shell", "Shell 文件操作引擎 60 秒内未开始响应（等待启动／可能被系统对话框阻塞）").into()
+        } else if controls.paused { crate::tr_src!("shell", "暂停中").into() } else if speed > 0 {
+            crate::tr_src_args!("shell", "{} / {} · {}/s · 剩余约 {} 秒", "{arg0} / {arg1} · {arg2}/s · 剩余约 {arg3} 秒", &[("arg0", &(format_size(progress.bytes_done))), ("arg1", &(format_size(progress.bytes_total))), ("arg2", &(format_size(speed))), ("arg3", &(eta))])
+        } else { crate::tr_src!("shell", "正在处理").into() };
         column = column.child(row().child(line(detail,theme::text_secondary())).child(div().flex_1())
             .when(matches!(progress.kind.as_str(),"copy"|"move"),|r| r.child(
-                button("task-pause".into(),if controls.paused {"继续"}else{"暂停"}.into())
+                button("task-pause".into(),if controls.paused {crate::tr_src!("shell", "继续")}else{crate::tr_src!("shell", "暂停")}.into())
                     .on_click(cx.listener(move |_,_,_,cx| { ops::pause_current(id,!controls.paused);cx.notify(); }))))
-            .child(button("task-cancel".into(),"取消".into()).on_click(cx.listener(move |_,_,_,_|ops::cancel_current(id)))))
+            .child(button("task-cancel".into(),crate::tr_src!("shell", "取消").into()).on_click(cx.listener(move |_,_,_,_|ops::cancel_current(id)))))
             .child(line(
                 format!(
                     "{} {}/{} · {}",
@@ -737,18 +741,18 @@ fn queue_view(cx: &Context<RootView>) -> AnyElement {
             );
     }
     for (id,title,changeable) in controls.waiting {
-        column = column.child(row().child(line(format!("#{id} · 等待中 · {title}"),theme::text_secondary()))
+        column = column.child(row().child(line(crate::tr_src_args!("shell", "#{id} · 等待中 · {title}", "#{id} · 等待中 · {title}", &[("id", &(id)), ("title", &(title))]),theme::text_secondary()))
             .child(div().flex_1()).when(changeable,|r|r
-                .child(button(format!("top-{id}"),"置顶".into()).on_click(cx.listener(move |_,_,_,cx|{ops::change_pending(id,false);cx.notify();})))
-                .child(button(format!("cancel-{id}"),"取消".into()).on_click(cx.listener(move |_,_,_,cx|{ops::change_pending(id,true);cx.notify();})))));
+                .child(button(format!("top-{id}"),crate::tr_src!("shell", "置顶").into()).on_click(cx.listener(move |_,_,_,cx|{ops::change_pending(id,false);cx.notify();})))
+                .child(button(format!("cancel-{id}"),crate::tr_src!("shell", "取消").into()).on_click(cx.listener(move |_,_,_,cx|{ops::change_pending(id,true);cx.notify();})))));
     }
     for (id,title,folder,action,error,retryable) in tasks::rows() {
         column = column.child(row().child(div().flex_1().min_w(px(0.)).truncate()
             .text_color(if error {theme::danger()} else {theme::text_primary()}).child(title))
             .when_some(action,|r,a|r
-                .child(button(format!("arch-state-{id}"),a.into()).on_click(cx.listener(move |_,_,_,cx|{tasks::control(id,a);cx.notify();})))
-                .child(button(format!("arch-cancel-{id}"),"取消".into()).on_click(cx.listener(move |_,_,_,cx|{tasks::control(id,"取消");cx.notify();}))))
-            .when(retryable,|r|r.child(button(format!("arch-retry-{id}"),"重试".into())
+                .child(button(format!("arch-state-{id}"),crate::i18n::lookup_dynamic("tasks", a).unwrap_or(a).into()).on_click(cx.listener(move |_,_,_,cx|{tasks::control(id,a);cx.notify();})))
+                .child(button(format!("arch-cancel-{id}"),crate::tr_src!("shell", "取消").into()).on_click(cx.listener(move |_,_,_,cx|{tasks::control(id,"取消");cx.notify();}))))
+            .when(retryable,|r|r.child(button(format!("arch-retry-{id}"),crate::tr_src!("shell", "重试").into())
                 .on_click(cx.listener(move|root,_,window,cx|{
                     if let Some((action,paths))=tasks::take_retry(id){root.quick_archive(action,paths,window,cx);}
                 }))))
@@ -758,7 +762,7 @@ fn queue_view(cx: &Context<RootView>) -> AnyElement {
         let id = result.op_id;
         let status = crate::file_panel::file_op_status(result);
         column = column.child(row().child(line(
-            format!("#{} · {status} · {} · {:.1} 秒", result.op_id, result.target, result.elapsed_ms as f64 / 1000.),
+            crate::tr_src_args!("shell", "#{} · {status} · {} · {:.1} 秒", "#{id} · {status} · {target} · {secs} 秒", &[("id", &(result.op_id)), ("status", &(status)), ("target", &(result.target)), ("secs", &(format!("{:.1}", result.elapsed_ms as f64 / 1000.)))]),
             if result.ok || result.cancelled {
                 theme::text_secondary()
             } else {
@@ -768,12 +772,12 @@ fn queue_view(cx: &Context<RootView>) -> AnyElement {
         if let Some((count,failed)) = controls.retryable.get(&id) {
             let retry = |i: Option<usize>| {
                 let path=i.map(|n|failed[n].clone());
-                button(format!("retry-{id}-{i:?}"),if i.is_some(){"重试"}else{"重试全部失败项"}.into())
+                button(format!("retry-{id}-{i:?}"),if i.is_some(){crate::tr_src!("shell", "重试")}else{crate::tr_src!("shell", "重试全部失败项")}.into())
                 .on_click(cx.listener(move |root,_,_,cx| {
                     if let Err(e) = ops::retry_failed(id,path.as_deref()) { root.show_toast(e,crate::status_bar::ToastKind::Error,cx); }
                     cx.notify();
                 }))};
-            column = column.child(row().child(retry(None)).child(format!("{count} 项失败 · 重试时保留同名文件")));
+            column = column.child(row().child(retry(None)).child(crate::tr_src_args!("shell", "{count} 项失败 · 重试时保留同名文件", "{count} 项失败 · 重试时保留同名文件", &[("count", &(count))])));
             for (i,path) in failed.iter().enumerate().take(50) {
                 column = column.child(row().child(retry(Some(i))).child(line(path.clone(),theme::danger())));
             }

@@ -51,11 +51,7 @@ impl Page {
                 page.running = false;
                 match result {
                     Ok(receipt) => {
-                        page.sync.message = Some(format!(
-                            "已完成 {} 项，失败 {} 项",
-                            receipt.completed,
-                            receipt.failures.len()
-                        ));
+                        page.sync.message = Some(crate::tr_src_args!("compare", "已完成 {} 项，失败 {} 项", "已完成 {arg0} 项，失败 {arg1} 项", &[("arg0", &(receipt.completed)), ("arg1", &(receipt.failures.len()))]));
                         page.sync.reported_batch = Some(page.sync.receipts.len());
                         page.sync.receipts.push(receipt);
                     }
@@ -99,11 +95,7 @@ impl Page {
                 page.sync.undo_failures = None;
                 match result {
                     Ok(failures) => {
-                        page.sync.message = Some(format!(
-                            "已撤销 {} 项，未恢复 {} 项",
-                            count - remaining,
-                            remaining
-                        ));
+                        page.sync.message = Some(crate::tr_src_args!("compare", "已撤销 {} 项，未恢复 {} 项", "已撤销 {arg0} 项，未恢复 {arg1} 项", &[("arg0", &(count - remaining)), ("arg1", &(remaining))]));
                         page.sync.undo_failures = Some(failures);
                     }
                     Err(error) => page.sync.message = Some(error),
@@ -124,9 +116,9 @@ impl Page {
                 control(
                     "sync-direction",
                     if self.sync.reverse {
-                        "方向：右 → 左"
+                        crate::tr_src!("compare", "方向：右 → 左")
                     } else {
-                        "方向：左 → 右"
+                        crate::tr_src!("compare", "方向：左 → 右")
                     },
                     !self.running,
                 )
@@ -143,9 +135,9 @@ impl Page {
                 control(
                     "sync-delete-extras",
                     if self.sync.delete_extras {
-                        "☑ 删除目标端多余文件"
+                        crate::tr_src!("compare", "☑ 删除目标端多余文件")
                     } else {
-                        "☐ 删除目标端多余文件"
+                        crate::tr_src!("compare", "☐ 删除目标端多余文件")
                     },
                     !self.running,
                 )
@@ -161,7 +153,7 @@ impl Page {
             .child(
                 control(
                     "sync-undo",
-                    "撤销最近一批",
+                    crate::tr_src!("compare", "撤销最近一批"),
                     !self.running
                         && self
                             .sync
@@ -188,14 +180,10 @@ impl Page {
         let count = plan.map_or(failures.len(), |plan| plan.steps().len());
         let mut panel = div().flex_1().min_h(px(0.)).flex().flex_col();
         if self.running {
-            return panel.p(px(14.)).child("正在生成计划、执行或回退…");
+            return panel.p(px(14.)).child(crate::tr_src!("compare", "正在生成计划、执行或回退…"));
         }
         if let Some(plan) = plan {
-            let text = format!(
-                "{} 项将变更 · {} 项跳过",
-                plan.change_count(),
-                count - plan.change_count()
-            );
+            let text = crate::tr_src_args!("compare", "{} 项将变更 · {} 项跳过", "{arg0} 项将变更 · {arg1} 项跳过", &[("arg0", &(plan.change_count())), ("arg1", &(count - plan.change_count()))]);
             let target = folder_sync::display_path(plan.target());
             panel = panel
                 .child(
@@ -203,10 +191,7 @@ impl Page {
                         .px(px(14.))
                         .py(px(8.))
                         .text_size(px(12.5))
-                        .child(format!(
-                            "源：{} → 目标：{target}",
-                            folder_sync::display_path(plan.source())
-                        )),
+                        .child(crate::tr_src_args!("compare", "源：{} → 目标：{target}", "源：{arg0} → 目标：{target}", &[("arg0", &(folder_sync::display_path(plan.source()))), ("target", &(target))])),
                 )
                 .child(
                     div()
@@ -217,7 +202,7 @@ impl Page {
                         .items_center()
                         .child(div().flex_1().text_size(px(12.)).child(text))
                         .children(self.sync.confirm.then(|| {
-                            control("sync-cancel", "取消", true).on_click(cx.listener(
+                            control("sync-cancel", crate::tr_src!("compare", "取消"), true).on_click(cx.listener(
                                 |page, _, _, cx| {
                                     page.sync.confirm = false;
                                     cx.notify();
@@ -233,12 +218,12 @@ impl Page {
                                         .iter()
                                         .any(|step| step.action == Action::Delete)
                                     {
-                                        "确认执行（含移入备份）"
+                                        crate::tr_src!("compare", "确认执行（含移入备份）")
                                     } else {
-                                        "确认执行"
+                                        crate::tr_src!("compare", "确认执行")
                                     }
                                 } else {
-                                    "执行计划…"
+                                    crate::tr_src!("compare", "执行计划…")
                                 },
                                 plan.change_count() > 0,
                             )
@@ -254,23 +239,20 @@ impl Page {
                     self.sync
                         .message
                         .as_deref()
-                        .unwrap_or("选择方向后生成计划；预览不会修改任何文件。")
+                        .unwrap_or(crate::tr_src!("compare", "选择方向后生成计划；预览不会修改任何文件。"))
                         .to_owned(),
                 )
                 .children(latest.map(|receipt| {
                     div()
                         .text_size(px(11.))
                         .text_color(theme::text_secondary())
-                        .child(format!(
-                            "备份与记录：{}",
-                            folder_sync::display_path(receipt.backup())
-                        ))
+                        .child(crate::tr_src_args!("compare", "备份与记录：{}", "备份与记录：{arg0}", &[("arg0", &(folder_sync::display_path(receipt.backup())))]))
                 }))
                 .children((!failures.is_empty()).then(|| {
                     div()
                         .text_size(px(11.))
                         .text_color(theme::text_secondary())
-                        .child("处理失败原因后可重新生成计划，继续执行剩余变更。")
+                        .child(crate::tr_src!("compare", "处理失败原因后可重新生成计划，继续执行剩余变更。"))
                 }));
         }
         panel.child(
@@ -296,7 +278,7 @@ impl Page {
                                             .map(|receipt| receipt.failures.as_slice())
                                     })?;
                                 let failure = failures.get(index)?;
-                                ("失败", &failure.path, failure.reason.as_str())
+                                (crate::tr_src!("compare", "失败"), &failure.path, failure.reason.as_str())
                             };
                             let text = format!("{}  {details}", folder_sync::display_path(path));
                             Some(

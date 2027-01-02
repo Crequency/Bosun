@@ -1,0 +1,16 @@
+{
+  "源文件较新": "El archivo fuente es más nuevo.",
+  "目标文件较新": "El archivo de destino es más nuevo.",
+  "修改时间相同": "Mismo tiempo de modificación",
+  "目标位置已有同名项目": "Ya existe un elemento con el mismo nombre en la ubicación de destino.",
+  "目录、链接或相同路径仅支持跳过或保留两者": "Directorio, enlace o misma ruta solo admite omitir o mantener ambos",
+  "源项目": "Elemento de origen",
+  "目标位置": "Ubicación de destino",
+  "文件夹": "Carpeta",
+  "自动重命名": "Cambiar nombre automáticamente",
+  "跳过": "Omitir",
+  "保留较新": "Conservar el más reciente",
+  "覆盖": "Sobrescribir",
+  "取消操作": "Cancelar operación",
+  "应用于本次操作的其余冲突": "Se aplica a los conflictos restantes para esta operación."
+}

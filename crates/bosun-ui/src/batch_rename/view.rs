@@ -185,8 +185,8 @@ fn field(
         .committed_search_text()
         .is_some_and(str::is_empty);
     let placeholder = match kind {
-        Field::Find => "输入要查找的内容（支持正则）",
-        Field::Replace => "输入替换内容，可用 $1、$YYYY 等变量",
+        Field::Find => crate::tr_src!("batchRename", "输入要查找的内容（支持正则）"),
+        Field::Replace => crate::tr_src!("batchRename", "输入替换内容，可用 $1、$YYYY 等变量"),
     };
     let input = div()
         .id(id)
@@ -337,7 +337,7 @@ fn field(
                         .items_center()
                         .text_size(px(10.5))
                         .text_color(theme::text_tertiary())
-                        .child("↑↓ 选择 · Tab 接受 · Esc 收起"),
+                        .child(crate::tr_src!("batchRename", "↑↓ 选择 · Tab 接受 · Esc 收起")),
                 )
         });
 
@@ -364,7 +364,7 @@ fn field(
                         .whitespace_nowrap()
                         .overflow_hidden()
                         .text_ellipsis()
-                        .child(format!("无效正则：{message}")),
+                        .child(crate::tr_src_args!("batchRename", "无效正则：{message}", "无效正则：{message}", &[("message", &(message))])),
                 )
         }))
 }
@@ -380,25 +380,25 @@ impl Page {
         for (id, label, glyph, help, checked, update) in [
             (
                 "batch-regex",
-                "正则表达式",
+                crate::tr_src!("batchRename", "正则表达式"),
                 Some("search"),
-                "在输入框键入表达式或 Ctrl+Space 查看补全；↑↓ 选择，Tab 接受，Esc 收起",
+                crate::tr_src!("batchRename", "在输入框键入表达式或 Ctrl+Space 查看补全；↑↓ 选择，Tab 接受，Esc 收起"),
                 self.rules.regex,
                 (|r: &mut Rules| r.regex = !r.regex) as fn(&mut Rules),
             ),
             (
                 "batch-all",
-                "匹配全部",
+                crate::tr_src!("batchRename", "匹配全部"),
                 Some("copy"),
-                "替换所有匹配内容；关闭时只替换第一处",
+                crate::tr_src!("batchRename", "替换所有匹配内容；关闭时只替换第一处"),
                 self.rules.all,
                 |r| r.all = !r.all,
             ),
             (
                 "batch-case-sensitive",
-                "区分大小写",
+                crate::tr_src!("batchRename", "区分大小写"),
                 None,
-                "区分查找内容的大小写",
+                crate::tr_src!("batchRename", "区分查找内容的大小写"),
                 self.rules.sensitive,
                 |r| r.sensitive = !r.sensitive,
             ),
@@ -420,9 +420,9 @@ impl Page {
 
         let mut scopes = div().flex().gap_1();
         for (id, label, scope) in [
-            ("batch-full", "全名", Scope::Full),
-            ("batch-stem", "文件名", Scope::Stem),
-            ("batch-ext", "扩展名", Scope::Extension),
+            ("batch-full", crate::tr_src!("batchRename", "全名"), Scope::Full),
+            ("batch-stem", crate::tr_src!("batchRename", "文件名"), Scope::Stem),
+            ("batch-ext", crate::tr_src!("batchRename", "扩展名"), Scope::Extension),
         ] {
             scopes = scopes.child(
                 button(id, label, None, self.rules.scope == scope, !frozen)
@@ -441,14 +441,14 @@ impl Page {
         for (id, label, glyph, checked, update) in [
             (
                 "batch-files",
-                "文件",
+                crate::tr_src!("batchRename", "文件"),
                 "document",
                 self.rules.files,
                 (|r: &mut Rules| r.files = !r.files) as fn(&mut Rules),
             ),
             (
                 "batch-folders",
-                "文件夹",
+                crate::tr_src!("batchRename", "文件夹"),
                 "folder",
                 self.rules.folders,
                 |r| r.folders = !r.folders,
@@ -466,12 +466,12 @@ impl Page {
         included = included.child(
             button(
                 "batch-recursive",
-                "含子项",
+                crate::tr_src!("batchRename", "含子项"),
                 Some("view-grid"),
                 self.recursive,
                 !frozen,
             )
-            .tooltip(toolbar_tip("包含子文件夹里的项目"))
+            .tooltip(toolbar_tip(crate::tr_src!("batchRename", "包含子文件夹里的项目")))
             .on_click(cx.listener(move |page, _, _, cx| {
                 if !frozen {
                     page.recursive = !page.recursive;
@@ -482,11 +482,11 @@ impl Page {
 
         let mut cases = div().flex().flex_wrap().gap_1();
         for (id, label, help, case) in [
-            ("batch-original", "原样", "保留大小写", Case::Original),
-            ("batch-lower", "aa", "转为小写", Case::Lower),
-            ("batch-upper", "AA", "转为大写", Case::Upper),
-            ("batch-sentence", "Aa", "首字母大写", Case::Sentence),
-            ("batch-words", "Aa Aa", "单词首字母大写", Case::Words),
+            ("batch-original", crate::tr_src!("batchRename", "原样"), crate::tr_src!("batchRename", "保留大小写"), Case::Original),
+            ("batch-lower", "aa", crate::tr_src!("batchRename", "转为小写"), Case::Lower),
+            ("batch-upper", "AA", crate::tr_src!("batchRename", "转为大写"), Case::Upper),
+            ("batch-sentence", "Aa", crate::tr_src!("batchRename", "首字母大写"), Case::Sentence),
+            ("batch-words", "Aa Aa", crate::tr_src!("batchRename", "单词首字母大写"), Case::Words),
         ] {
             cases = cases.child(
                 button(id, label, None, self.rules.case == case, !frozen)
@@ -502,11 +502,11 @@ impl Page {
 
         let mut tokens = div().flex().flex_wrap().gap_1();
         for (id, label, token) in [
-            ("batch-token-number", "编号", "${padding=3;start=1}"),
-            ("batch-token-date", "创建日期", "$YYYY-$MM-$DD"),
-            ("batch-token-uuid", "随机 ID", "${ruuidv4}"),
-            ("batch-token-camera", "相机型号", "$CAMERA_MODEL"),
-            ("batch-token-dimensions", "照片尺寸", "$WIDTH×$HEIGHT"),
+            ("batch-token-number", crate::tr_src!("batchRename", "编号"), "${padding=3;start=1}"),
+            ("batch-token-date", crate::tr_src!("batchRename", "创建日期"), "$YYYY-$MM-$DD"),
+            ("batch-token-uuid", crate::tr_src!("batchRename", "随机 ID"), "${ruuidv4}"),
+            ("batch-token-camera", crate::tr_src!("batchRename", "相机型号"), "$CAMERA_MODEL"),
+            ("batch-token-dimensions", crate::tr_src!("batchRename", "照片尺寸"), "$WIDTH×$HEIGHT"),
         ] {
             tokens = tokens.child(
                 button(id, label, Some("add"), false, !frozen)
@@ -542,7 +542,7 @@ impl Page {
             .flex_wrap()
             .gap_1()
             .child(
-                button("batch-number", "编号", None, self.rules.number, !frozen).on_click(
+                button("batch-number", crate::tr_src!("batchRename", "编号"), None, self.rules.number, !frozen).on_click(
                     cx.listener(move |page, _, _, cx| {
                         if !frozen {
                             page.rules.number = !page.rules.number;
@@ -552,7 +552,7 @@ impl Page {
                 ),
             )
             .child(
-                button("batch-random", "随机值", None, self.rules.random, !frozen).on_click(
+                button("batch-random", crate::tr_src!("batchRename", "随机值"), None, self.rules.random, !frozen).on_click(
                     cx.listener(move |page, _, _, cx| {
                         if !frozen {
                             page.rules.random = !page.rules.random;
@@ -564,7 +564,7 @@ impl Page {
             .child(
                 button(
                     "batch-metadata",
-                    "照片元数据",
+                    crate::tr_src!("batchRename", "照片元数据"),
                     None,
                     self.rules.photo,
                     !frozen,
@@ -581,17 +581,17 @@ impl Page {
             .flex()
             .items_center()
             .justify_between()
-            .child(label("查找"))
-            .children(self.rules.regex.then(|| badge("正则")));
+            .child(label(crate::tr_src!("batchRename", "查找")))
+            .children(self.rules.regex.then(|| badge(crate::tr_src!("batchRename", "正则"))));
         let replace_title = div()
             .flex()
             .items_center()
             .justify_between()
-            .child(label("替换为"))
+            .child(label(crate::tr_src!("batchRename", "替换为")))
             .child(
                 button(
                     "batch-token-toggle",
-                    "插入变量",
+                    crate::tr_src!("batchRename", "插入变量"),
                     Some(if self.tokens_open {
                         "chevron-up"
                     } else {
@@ -603,7 +603,7 @@ impl Page {
                 .h(px(24.))
                 .px(px(7.))
                 .text_size(px(11.5))
-                .tooltip(toolbar_tip("插入日期、编号、随机值、照片元数据等变量"))
+                .tooltip(toolbar_tip(crate::tr_src!("batchRename", "插入日期、编号、随机值、照片元数据等变量")))
                 .on_click(cx.listener(|page, _, _, cx| {
                     page.tokens_open = !page.tokens_open;
                     cx.notify();
@@ -628,7 +628,7 @@ impl Page {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(section_heading("匹配选项"))
+                    .child(section_heading(crate::tr_src!("batchRename", "匹配选项")))
                     .child(matching),
             )
             .child(divider())
@@ -644,7 +644,7 @@ impl Page {
                             .flex()
                             .flex_col()
                             .gap(px(6.))
-                            .child(hint("插入到替换文本"))
+                            .child(hint(crate::tr_src!("batchRename", "插入到替换文本")))
                             .child(tokens)
                     })),
             )
@@ -654,7 +654,7 @@ impl Page {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(section_heading("应用范围"))
+                    .child(section_heading(crate::tr_src!("batchRename", "应用范围")))
                     .child(scopes)
                     .child(included),
             )
@@ -663,7 +663,7 @@ impl Page {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(section_heading("文本格式"))
+                    .child(section_heading(crate::tr_src!("batchRename", "文本格式")))
                     .child(cases),
             )
             .child(
@@ -671,8 +671,8 @@ impl Page {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(section_heading("变量开关"))
-                    .child(hint("让替换文本里的日期、编号、随机值和照片元数据生效"))
+                    .child(section_heading(crate::tr_src!("batchRename", "变量开关")))
+                    .child(hint(crate::tr_src!("batchRename", "让替换文本里的日期、编号、随机值和照片元数据生效")))
                     .child(extras),
             )
     }
@@ -692,9 +692,9 @@ impl Page {
             .hover(|style| style.bg(theme::hover_background()))
             .cursor_pointer()
             .tooltip(toolbar_tip(if all {
-                "清除整批勾选"
+                crate::tr_src!("batchRename", "清除整批勾选")
             } else {
-                "勾选整批项目"
+                crate::tr_src!("batchRename", "勾选整批项目")
             }))
             .on_click(cx.listener(|page, _, _, cx| page.toggle_all(cx)))
             .child(checkbox(all, partial));
@@ -721,9 +721,9 @@ impl Page {
             })
             .cursor_pointer()
             .tooltip(toolbar_tip(if self.changed_only {
-                "显示全部项目"
+                crate::tr_src!("batchRename", "显示全部项目")
             } else {
-                "仅显示有变化的项目"
+                crate::tr_src!("batchRename", "仅显示有变化的项目")
             }))
             .child(text_icon("filter", 14.))
             .on_click(cx.listener(|page, _, _, cx| {
@@ -760,7 +760,7 @@ impl Page {
                                 .whitespace_nowrap()
                                 .overflow_hidden()
                                 .text_ellipsis()
-                                .child(div().font_weight(FontWeight::SEMIBOLD).child("原名称"))
+                                .child(div().font_weight(FontWeight::SEMIBOLD).child(crate::tr_src!("batchRename", "原名称")))
                                 .child(
                                     div()
                                         .font_weight(FontWeight::NORMAL)
@@ -787,7 +787,7 @@ impl Page {
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .text_ellipsis()
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child("新名称"))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(crate::tr_src!("batchRename", "新名称")))
                             .child(
                                 div()
                                     .font_weight(FontWeight::NORMAL)
@@ -958,11 +958,11 @@ impl Page {
                                 .text_size(px(12.5))
                                 .text_color(theme::text_secondary())
                                 .child(if self.loading || self.planning {
-                                    "正在生成预览…"
+                                    crate::tr_src!("batchRename", "正在生成预览…")
                                 } else if self.changed_only && total > 0 {
-                                    "没有名称变化"
+                                    crate::tr_src!("batchRename", "没有名称变化")
                                 } else {
-                                    "没有可预览的项目"
+                                    crate::tr_src!("batchRename", "没有可预览的项目")
                                 }),
                         )
                         .child(
@@ -970,9 +970,9 @@ impl Page {
                                 .text_size(px(11.))
                                 .text_color(theme::text_tertiary())
                                 .child(if self.changed_only && total > 0 {
-                                    "关闭右上角的筛选查看全部项目"
+                                    crate::tr_src!("batchRename", "关闭右上角的筛选查看全部项目")
                                 } else {
-                                    "修改查找或替换内容即可看到新旧名称对照"
+                                    crate::tr_src!("batchRename", "修改查找或替换内容即可看到新旧名称对照")
                                 }),
                         ),
                 )
@@ -988,19 +988,15 @@ impl Page {
             return (error.clone(), true);
         }
         let caption = if self.loading {
-            "正在读取项目…".to_owned()
+            crate::tr_src!("batchRename", "正在读取项目…").to_owned()
         } else if self.planning {
-            "正在更新预览…".to_owned()
+            crate::tr_src!("batchRename", "正在更新预览…").to_owned()
         } else if self.pending.is_some() {
-            "正在应用批量重命名…".to_owned()
+            crate::tr_src!("batchRename", "正在应用批量重命名…").to_owned()
         } else if self.conflicts > 0 {
-            format!("{} 项有冲突，请修改规则或取消勾选", self.conflicts)
+            crate::tr_src_args!("batchRename", "{} 项有冲突，请修改规则或取消勾选", "{arg0} 项有冲突，请修改规则或取消勾选", &[("arg0", &(self.conflicts))])
         } else {
-            format!(
-                "已勾选 {} 项，{} 项将改名",
-                self.selected_count(),
-                self.ready
-            )
+            crate::tr_src_args!("batchRename", "已勾选 {} 项，{} 项将改名", "已勾选 {arg0} 项，{arg1} 项将改名", &[("arg0", &(self.selected_count())), ("arg1", &(self.ready))])
         };
         (
             caption,
@@ -1054,14 +1050,14 @@ impl Render for Page {
                             }))
                     })
                     .child(icon("rename", 15., theme::icon_color()))
-                    .child(div().flex_1().child("命名规则"))
+                    .child(div().flex_1().child(crate::tr_src!("batchRename", "命名规则")))
                     .when(!wide && !self.rules_open && self.ready > 0, |bar| {
                         bar.child(
                             div()
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::NORMAL)
                                 .text_color(theme::text_tertiary())
-                                .child(format!("{} 项将改名", self.ready)),
+                                .child(crate::tr_src_args!("batchRename", "{} 项将改名", "{arg0} 项将改名", &[("arg0", &(self.ready))])),
                         )
                     })
                     .when(!wide, |bar| {
@@ -1103,22 +1099,22 @@ impl Render for Page {
                     .text_size(px(10.5))
                     .text_color(theme::text_tertiary())
                     .child(icon("chevron-down", 12., theme::text_tertiary()))
-                    .child("向下滚动查看更多规则")
+                    .child(crate::tr_src!("batchRename", "向下滚动查看更多规则"))
             }));
         let (status, error) = self.caption();
         let can_apply = self.can_apply();
         let apply_reason = if can_apply {
-            "应用这一批重命名；可用 Ctrl+Z 整批撤销".to_owned()
+            crate::tr_src!("batchRename", "应用这一批重命名；可用 Ctrl+Z 整批撤销").to_owned()
         } else if self.pattern_error.is_some() {
-            "先修正查找框里的正则表达式".to_owned()
+            crate::tr_src!("batchRename", "先修正查找框里的正则表达式").to_owned()
         } else if self.conflicts > 0 {
-            format!("{} 项存在命名冲突，先取消勾选或调整规则", self.conflicts)
+            crate::tr_src_args!("batchRename", "{} 项存在命名冲突，先取消勾选或调整规则", "{arg0} 项存在命名冲突，先取消勾选或调整规则", &[("arg0", &(self.conflicts))])
         } else if self.error.is_some() {
-            "预览失败，先处理上方错误".to_owned()
+            crate::tr_src!("batchRename", "预览失败，先处理上方错误").to_owned()
         } else if self.pending.is_some() {
-            "正在应用…".to_owned()
+            crate::tr_src!("batchRename", "正在应用…").to_owned()
         } else {
-            "还没有名称变化".to_owned()
+            crate::tr_src!("batchRename", "还没有名称变化").to_owned()
         };
         let apply = div()
             .id("batch-apply")
@@ -1148,7 +1144,7 @@ impl Render for Page {
                     .active(|style| style.bg(theme::accent()))
             })
             .child(text_icon("check", 14.))
-            .child("应用重命名")
+            .child(crate::tr_src!("batchRename", "应用重命名"))
             .tooltip(toolbar_tip(apply_reason))
             .on_click(cx.listener(|page, _, _, cx| page.apply(cx)));
         div()

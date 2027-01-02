@@ -93,7 +93,7 @@ impl Lane {
             result,
             cancel,
             items: Default::default(),
-            status: "正在加载…".into(),
+            status: crate::tr_src!("filePanel", "正在加载…").into(),
             scroll: Default::default(),
             highlighted: None,
         }
@@ -553,7 +553,7 @@ impl FilePanel {
             if let Ok(result) = lane.result.try_recv() {
                 match result {
                     Ok(items) => {
-                        lane.status = if items.is_empty() { "空文件夹" } else { "" }.into();
+                        lane.status = if items.is_empty() { crate::tr_src!("filePanel", "空文件夹") } else { "" }.into();
                         lane.items = Rc::new(items);
                     }
                     Err(e) => lane.status = e,
@@ -566,7 +566,7 @@ impl FilePanel {
 
 fn label(path: &Path) -> String {
     if path.as_os_str().is_empty() {
-        return "此电脑".into();
+        return crate::tr_src!("filePanel", "此电脑").into();
     }
     path.file_name()
         .unwrap_or(path.as_os_str())
@@ -810,10 +810,7 @@ fn lane_list(
                                                     .text_size(px(11.))
                                                     .text_color(theme::text_secondary())
                                                     .child(if ready && d.total > 0 {
-                                                        format!(
-                                                            "{} 可用",
-                                                            bosun_core::entry::format_size(d.free)
-                                                        )
+                                                        crate::tr_src_args!("filePanel", "{} 可用", "{arg0} 可用", &[("arg0", &(bosun_core::entry::format_size(d.free)))])
                                                     } else {
                                                         "—".into()
                                                     }),
@@ -1101,12 +1098,12 @@ fn lane_header(columns: &DetailColumns) -> AnyElement {
         .px(px(10.))
         .border_b_1()
         .border_color(theme::divider())
-        .child(detail_cell("名称".to_owned(), columns.name, false))
+        .child(detail_cell(crate::tr_src!("filePanel", "名称").to_owned(), columns.name, false))
         .children(
             columns
                 .cells
                 .iter()
-                .map(|&(c, w)| detail_cell(c.1.to_owned(), w, c.right())),
+                .map(|&(c, w)| detail_cell(crate::i18n::lookup_dynamic("filePanel", c.1).unwrap_or(c.1).to_owned(), w, c.right())),
         )
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .id("lane-column-header")
@@ -1173,7 +1170,7 @@ fn expand_button(
     let id = pid.to_owned();
     let own = path.to_owned();
     let text = if own.as_os_str().is_empty() {
-        "此电脑".into()
+        crate::tr_src!("filePanel", "此电脑").into()
     } else {
         own.display().to_string()
     };
@@ -1190,14 +1187,10 @@ fn expand_button(
         .rounded(px(5.))
         .when(expanded, |s| s.bg(theme::view_mode_active_background()))
         .hover(|s| s.bg(theme::row_hover_background()))
-        .tooltip(toolbar_tip(format!(
-            "{} · {text}",
-            if expanded {
-                "恢复自动布局"
-            } else {
-                "展开此层"
-            }
-        )))
+        .tooltip(toolbar_tip({
+            let action = if expanded { crate::tr_src!("filePanel", "恢复自动布局") } else { crate::tr_src!("filePanel", "展开此层") };
+            crate::tr_src_args!("filePanel", "{} · {text}", "{action} · {text}", &[("action", &action), ("text", &(text))])
+        }))
         .child(icon_font::icon(
             if expanded {
                 "chevron-left"
@@ -1290,7 +1283,7 @@ pub(super) fn width_handle(
         .w(px(9.))
         .cursor_ew_resize()
         .occlude()
-        .tooltip(toolbar_tip("拖动调整当前层宽度 · 双击复位"))
+        .tooltip(toolbar_tip(crate::tr_src!("filePanel", "拖动调整当前层宽度 · 双击复位")))
         .child(
             div()
                 .absolute()
@@ -1521,7 +1514,7 @@ pub(super) fn render(
                     .id(("lane-title", i))
                     .cursor_pointer()
                     .tooltip(toolbar_tip(if pc {
-                        "此电脑".to_string()
+                        crate::tr_src!("filePanel", "此电脑").to_string()
                     } else {
                         text.clone()
                     }))
@@ -1588,9 +1581,9 @@ pub(super) fn render(
                 lane = lane
                     .children(columns.as_ref().map(lane_header))
                     .child(status(if p.model.loading() {
-                        "正在加载…"
+                        crate::tr_src!("filePanel", "正在加载…")
                     } else {
-                        "此文件夹为空"
+                        crate::tr_src!("filePanel", "此文件夹为空")
                     }));
             } else {
                 targets.items = browser.current.clone();
@@ -1628,7 +1621,7 @@ pub(super) fn render(
                     .collect(),
             );
             if targets.items.is_empty() {
-                lane = lane.child(status("正在读取磁盘…"))
+                lane = lane.child(status(crate::tr_src!("filePanel", "正在读取磁盘…")))
             } else {
                 lane = lane.child(lane_list(
                     pid.into(),

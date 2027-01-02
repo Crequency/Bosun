@@ -63,7 +63,13 @@ impl ToastKind {
     /// —— 把成功说成失败只是难看，把失败说成成功会让人以为文件还在。
     pub fn classify(text: &str) -> Self {
         const ERROR_WORDS: [&str; 7] = ["失败", "错误", "无法", "不存在", "拒绝", "失败：", "未能"];
-        if ERROR_WORDS.iter().any(|word| text.contains(word)) {
+        let localized = [
+            crate::tr_src!("statusBar", "失败"), crate::tr_src!("statusBar", "错误"),
+            crate::tr_src!("statusBar", "无法"), crate::tr_src!("statusBar", "不存在"),
+            crate::tr_src!("statusBar", "拒绝"), crate::tr_src!("statusBar", "失败："),
+            crate::tr_src!("statusBar", "未能"),
+        ];
+        if ERROR_WORDS.iter().chain(localized.iter()).any(|word| text.contains(word)) {
             ToastKind::Error
         } else {
             ToastKind::Success
@@ -196,25 +202,25 @@ pub fn render(
                 item.flex_1().min_w(px(0.)).gap(px(8.)).overflow_hidden()
                     .child(crate::icon_font::icon("folder-open", 15., theme::icon_color()))
                     .child(SharedString::from(elide_middle(&shell.path, shell.path_chars.max(8)))),
-                "路径",
+                crate::tr_src!("statusBar", "路径"),
             ),
             1 if !shell.summary.is_empty() => (
-                item.flex_shrink_0().child(shell.summary.clone()), "摘要",
+                item.flex_shrink_0().child(shell.summary.clone()), crate::tr_src!("statusBar", "摘要"),
             ),
             2 if shell.view.is_some() => (
                 item.flex_shrink_0().px(px(6.))
                     .hover(|style| style.bg(theme::row_hover_background()))
-                    .tooltip(crate::file_panel::toolbar_tip("Ctrl + 滚轮切换视图"))
+                    .tooltip(crate::file_panel::toolbar_tip(crate::tr_src!("statusBar", "Ctrl + 滚轮切换视图")))
                     .children(shell.view.clone()),
-                "视图",
+                crate::tr_src!("statusBar", "视图"),
             ),
             _ => continue,
         };
         bar = bar.child(draggable_tab(item, TabStrip::Status, index, label, cx));
     }
     let (count,percent,paused)=crate::tasks::aggregate();
-    let label=if count==0 {"任务中心".into()} else if paused {format!("已暂停 · {count} 项")}
-        else if percent==0 {format!("任务中心 · {count} 项")} else {format!("任务中心 · {count} 项 · {percent}%")};
+    let label=if count==0 {crate::tr_src!("statusBar", "任务中心").into()} else if paused {crate::tr_src_args!("statusBar", "已暂停 · {count} 项", "已暂停 · {count} 项", &[("count", &(count))])}
+        else if percent==0 {crate::tr_src_args!("statusBar", "任务中心 · {count} 项", "任务中心 · {count} 项", &[("count", &(count))])} else {crate::tr_src_args!("statusBar", "任务中心 · {count} 项 · {percent}%", "任务中心 · {count} 项 · {percent}%", &[("count", &(count)), ("percent", &(percent))])};
     bar.children(hash_part).children(stash_part).child(div().id("status-tasks").cursor_pointer().flex_shrink_0()
         .px(px(6.)).hover(|s|s.bg(theme::row_hover_background())).child(label)
         .on_click(cx.listener(|root,_,_,cx|root.set_bottom_tab(1,cx)))).into_any_element()

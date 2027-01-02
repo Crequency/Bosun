@@ -291,7 +291,10 @@ pub(crate) fn pin_choices(key: &str) -> Vec<(&'static str, &'static str)> {
     };
     let mut seen = HashSet::new();
     commands.retain(|(action, ..)| seen.insert(action.key()));
-    commands.into_iter().map(|(action, _, label, _)| (action.key(), label)).collect()
+    commands.into_iter().map(|(action, _, label, _)| {
+        let label = crate::i18n::lookup_dynamic("fileMenu", label).unwrap_or(label);
+        (action.key(), label)
+    }).collect()
 }
 
 fn configured_commands(settings: &Settings, key: &str, mut commands: Vec<Command>) -> (Vec<Command>, usize) {
@@ -406,9 +409,9 @@ impl FileMenu {
     fn status(&self) -> Option<&str> {
         if self.options.is_some() { return None; }
         self.error.as_deref()
-            .or(self.loading.then_some("正在加载 Windows 菜单…"))
+            .or(self.loading.then_some(crate::tr_src!("fileMenu", "正在加载 Windows 菜单…")))
             .or_else(|| {
-                (!self.at_root() && self.shell.is_empty()).then_some("请在 Windows 原生菜单中查看此子菜单")
+                (!self.at_root() && self.shell.is_empty()).then_some(crate::tr_src!("fileMenu", "请在 Windows 原生菜单中查看此子菜单"))
             })
     }
 
@@ -858,7 +861,7 @@ impl RootView {
             || panel.confirm_delete.is_some()
             || panel.rename_box.is_some()
         {
-            return Err("当前无法打开文件菜单".into());
+            return Err(crate::tr_src!("fileMenu", "当前无法打开文件菜单").into());
         }
         let request = panel.menu_request(target, shift)?;
         let screen = bosun_win::context_menu::cursor_screen_position();
@@ -945,21 +948,21 @@ impl RootView {
             (None, MenuTarget::Selection(paths)) => {
                 let mut commands = FILE.to_vec();
                 if paths.len() > 1 {
-                    commands.insert(7, (BatchRename, "rename", "批量重命名…", ""));
-                    commands.insert(9, (Compare, "view-details", "比较…", ""));
+                    commands.insert(7, (BatchRename, "rename", crate::tr_src!("fileMenu", "批量重命名…"), ""));
+                    commands.insert(9, (Compare, "view-details", crate::tr_src!("fileMenu", "比较…"), ""));
                 } else {
-                    commands.insert(8, (Compare, "view-details", "比较…", ""));
+                    commands.insert(8, (Compare, "view-details", crate::tr_src!("fileMenu", "比较…"), ""));
                 }
                 let index = if paths.len() > 1 { 10 } else { 9 };
-                commands.insert(index, (Archive, "archive", "压缩工具…", ""));
+                commands.insert(index, (Archive, "archive", crate::tr_src!("fileMenu", "压缩工具…"), ""));
                 let extract = paths.iter().all(|p| {
                     let path = std::path::Path::new(p);
                     crate::archive::recognized(path) && !path.is_dir()
                 });
                 commands.insert(index + 1, if extract {
-                    (Options(true), "extract", "解压选项", "")
+                    (Options(true), "extract", crate::tr_src!("fileMenu", "解压选项"), "")
                 } else {
-                    (Options(false), "compress", "压缩选项", "")
+                    (Options(false), "compress", crate::tr_src!("fileMenu", "压缩选项"), "")
                 });
                 (ITEM_MENU_PINS, commands)
             }
@@ -993,7 +996,7 @@ impl RootView {
                             let result = receiver.and_then(|receiver| {
                                 receiver
                                     .recv_timeout(expires.saturating_duration_since(Instant::now()))
-                                    .map_err(|_| "Windows 菜单加载超时".to_string())?
+                                    .map_err(|_| crate::tr_src!("fileMenu", "Windows 菜单加载超时").to_string())?
                             });
                             (path, result)
                         })
@@ -1126,7 +1129,7 @@ impl RootView {
         cx.notify();
         if !menu.matches_current(self) {
             self.show_toast(
-                "选择已变化，请重新打开菜单",
+                crate::tr_src!("fileMenu", "选择已变化，请重新打开菜单"),
                 crate::status_bar::ToastKind::Error,
                 cx,
             );
@@ -1142,7 +1145,7 @@ impl RootView {
                 .background_spawn(async move {
                     pending?
                         .recv_timeout(Duration::from_secs(120))
-                        .map_err(|_| "Windows 菜单命令尚未返回".to_string())?
+                        .map_err(|_| crate::tr_src!("fileMenu", "Windows 菜单命令尚未返回").to_string())?
                 })
                 .await;
             let _ = root.update(cx, |root, cx| match result {
@@ -1275,7 +1278,7 @@ impl RootView {
             MenuTarget::Background(_) => "background",
         };
         if panel.menu_request(target, false).as_ref().ok() != Some(&request) {
-            panel.status_message = Some("选择已变化，请重新打开菜单".into());
+            panel.status_message = Some(crate::tr_src!("fileMenu", "选择已变化，请重新打开菜单").into());
             return;
         }
         window.focus(&panel.list_focus, cx);
@@ -1332,7 +1335,7 @@ impl RootView {
                     return;
                 };
                 bosun_win::host_window::hwnd_of(window)
-                    .ok_or_else(|| "找不到窗口".to_owned())
+                    .ok_or_else(|| crate::tr_src!("fileMenu", "找不到窗口").to_owned())
                     .and_then(|hwnd| bosun_win::share::show(hwnd, paths).map_err(|e| e.to_string()))
             }
             Path => {
@@ -1341,7 +1344,7 @@ impl RootView {
                     MenuTarget::Background(dir) => dir,
                 };
                 bosun_win::clipboard::set_text(&text)
-                    .map(|_| panel.status_message = Some("已复制路径".into()))
+                    .map(|_| panel.status_message = Some(crate::tr_src!("fileMenu", "已复制路径").into()))
             }
             Properties => {
                 panel.open_properties(cx);
@@ -1376,7 +1379,7 @@ impl RootView {
                     Refresh => ("f5", false),
                     SelectAll => ("a", true),
                     _ => {
-                        panel.status_message = Some("该菜单项当前不可用".into());
+                        panel.status_message = Some(crate::tr_src!("fileMenu", "该菜单项当前不可用").into());
                         return;
                     }
                 };
@@ -1392,7 +1395,7 @@ impl RootView {
             }
         };
         if let Err(err) = result {
-            panel.status_message = Some(format!("操作失败：{err}"));
+            panel.status_message = Some(crate::tr_src_args!("fileMenu", "操作失败：{err}", "操作失败：{err}", &[("err", &(err))]));
         }
     }
 
@@ -1437,7 +1440,7 @@ impl RootView {
 
     fn choose_drive(&mut self, action: Action, menu: FileMenu, window: &mut Window, cx: &mut Context<Self>) {
         if !menu.matches_current(self) {
-            self.show_toast("驱动器已变化，请重新打开菜单", crate::status_bar::ToastKind::Error, cx);
+            self.show_toast(crate::tr_src!("fileMenu", "驱动器已变化，请重新打开菜单"), crate::status_bar::ToastKind::Error, cx);
             return;
         }
         if let Some(row) = menu.drive_shell_row(action).filter(|_| {
@@ -1448,7 +1451,7 @@ impl RootView {
             return;
         }
         let Some(drive) = menu.drive.clone() else {
-            self.show_toast("驱动器信息已失效，请重新打开菜单", crate::status_bar::ToastKind::Error, cx);
+            self.show_toast(crate::tr_src!("fileMenu", "驱动器信息已失效，请重新打开菜单"), crate::status_bar::ToastKind::Error, cx);
             return;
         };
         let target = format!("fs:{}", drive.root.replace('\\', "/"));
@@ -2421,11 +2424,13 @@ fn render(
             PinQuick if menu.drive.as_ref().is_some_and(|drive| {
                 let key = crate::nav_tree::key_of(&drive.root);
                 root.left.tree.pinned().iter().any(|path| crate::nav_tree::key_of(path) == key)
-            }) => "取消固定到快速访问",
+            }) => crate::tr_src!("fileMenu", "取消固定到快速访问"),
             _ => label,
         }.to_owned();
         if menu.workspace.is_some() {
             if let Some(localized) = workspace_command_label(action) { label = localized.to_owned(); }
+        } else if let Some(localized) = crate::i18n::lookup_dynamic("fileMenu", &label) {
+            label = localized.to_owned();
         }
         let enabled = menu.enabled(action);
         let ink = if !enabled {
@@ -2454,12 +2459,12 @@ fn render(
         }
         if index < top {
             let short_label = match action {
-                OpenTab => "新标签页",
-                OpenWindow => "新窗口",
+                OpenTab => crate::tr_src!("fileMenu", "新标签页"),
+                OpenWindow => crate::tr_src!("fileMenu", "新窗口"),
                 BitLocker => "BitLocker",
-                PinQuick => "快速访问",
-                PinStart => "开始菜单",
-                MapNetworkDrive => "网络驱动器",
+                PinQuick => crate::tr_src!("fileMenu", "快速访问"),
+                PinStart => crate::tr_src!("fileMenu", "开始菜单"),
+                MapNetworkDrive => crate::tr_src!("fileMenu", "网络驱动器"),
                 _ => &label,
             };
             pinned_items.push(
@@ -2648,7 +2653,7 @@ fn render(
                     .rounded(px(4.))
                     .cursor_pointer()
                     .hover(|s| s.bg(theme::hover_background()))
-                    .tooltip(tip("返回".to_owned()))
+                    .tooltip(tip(crate::tr_src!("fileMenu", "返回").to_owned()))
                     .child(icon("chevron-left", 15., theme::icon_color()))
                     .on_click(cx.listener(|root, _: &ClickEvent, _, cx| root.shell_back(cx))),
             )
@@ -2685,12 +2690,12 @@ fn render(
         })
         .hover(|s| s.bg(theme::hover_background()))
         .child(icon("more", 16., theme::icon_color()))
-        .child(div().flex_1().child(if menu.drive.is_some() { "显示更多选项" } else { "Windows 原生菜单" }))
+        .child(div().flex_1().child(if menu.drive.is_some() { crate::tr_src!("fileMenu", "显示更多选项") } else { crate::tr_src!("fileMenu", "Windows 原生菜单") }))
         .child(
             div()
                 .text_size(px(11.))
                 .text_color(theme::text_tertiary())
-                .child("Shift + 右键"),
+                .child(crate::tr_src!("fileMenu", "Shift + 右键")),
         )
         .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
             on_menu_owner(owner, popup_id, cx, |root, window, cx| root.choose_menu(More, window, cx));

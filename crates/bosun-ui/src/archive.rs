@@ -560,7 +560,7 @@ impl Page {
                         page.password.set(&password, cx);
                         page.archive.set(&show_path(&path), cx);
                         page.open(path, cx);
-                        page.message = Some(Ok(format!("已创建压缩包，共 {count} 项")));
+                        page.message = Some(Ok(crate::tr_src_args!("archive", "已创建压缩包，共 {count} 项", "已创建压缩包，共 {count} 项", &[("count", &(count))])));
                     }
                     Ok(Outcome::Written {
                         path,
@@ -635,9 +635,9 @@ impl Page {
         self.selected = None;
         self.filter();
         let password = self.password.value(cx);
-        self.start("读取归档", cx, move |job| {
+        self.start(crate::tr_src!("archive", "读取归档"), cx, move |job| {
             if is_pkzip_part(&path) {
-                anyhow::bail!("暂不支持 PKZIP 的 .z01 分卷，请使用 .zip.001 或 .7z.001 数字分卷。");
+                anyhow::bail!(crate::tr_src!("archive", "暂不支持 PKZIP 的 .z01 分卷，请使用 .zip.001 或 .7z.001 数字分卷。"));
             }
             Ok(Outcome::Opened(engine::list_with_password(
                 &path, &password, job,
@@ -689,12 +689,12 @@ impl Page {
             return;
         };
         let password = self.password.value(cx);
-        self.start("修改归档", cx, move |job| {
+        self.start(crate::tr_src!("archive", "修改归档"), cx, move |job| {
             let backup = engine::edit_with_password(&list, operation, &password, job)?;
             Ok(Outcome::Written {
                 path: list.path().to_owned(),
                 backup: Some(backup),
-                message: "压缩包已更新，原包已备份。".into(),
+                message: crate::tr_src!("archive", "压缩包已更新，原包已备份。").into(),
             })
         });
     }
@@ -735,7 +735,7 @@ impl Page {
                             let fallback = if page.create {
                                 format!("archive.{}", page.format.extension())
                             } else {
-                                "解压文件".into()
+                                crate::tr_src!("archive", "解压文件").into()
                             };
                             let name = current
                                 .file_name()
@@ -787,13 +787,10 @@ impl Page {
         }
         let path = input_path(&self.output.value(cx));
         let password = self.password.value(cx);
-        self.start("解压", cx, move |job| {
+        self.start(crate::tr_src!("archive", "解压"), cx, move |job| {
             let path = engine::available_path(&path, true)?;
             let count = engine::extract(&list, &indices, &path, &password, job)?;
-            Ok(Outcome::Notice(format!(
-                "已解压 {count} 项 → {}",
-                show_path(&path)
-            )))
+            Ok(Outcome::Notice(crate::tr_src_args!("archive", "已解压 {count} 项 → {}", "已解压 {count} 项 → {arg0}", &[("count", &(count)), ("arg0", &(show_path(&path)))])))
         });
     }
 }
@@ -811,7 +808,7 @@ impl Page {
                 segment(
                     "archive-browse-mode",
                     "folder-open",
-                    "打开压缩包",
+                    crate::tr_src!("archive", "打开压缩包"),
                     !self.create,
                     available,
                 )
@@ -821,7 +818,7 @@ impl Page {
                 segment(
                     "archive-create-mode",
                     "add",
-                    "新建压缩包",
+                    crate::tr_src!("archive", "新建压缩包"),
                     self.create,
                     available,
                 )
@@ -830,8 +827,8 @@ impl Page {
     }
 
     fn destination(available: bool, cx: &Context<Self>) -> Stateful<Div> {
-        button("archive-destination", "位置", available, false)
-            .tooltip(toolbar_tip("选择输出文件夹，保留末尾的文件名或目录名"))
+        button("archive-destination", crate::tr_src!("archive", "位置"), available, false)
+            .tooltip(toolbar_tip(crate::tr_src!("archive", "选择输出文件夹，保留末尾的文件名或目录名")))
             .on_click(cx.listener(|page, _, _, cx| page.choose(Picker::Destination, cx)))
     }
 
@@ -847,12 +844,12 @@ impl Page {
                     .flex_wrap()
                     .gap(px(7.))
                     .child(
-                        button("archive-source-files", "添加文件", idle, false).on_click(
+                        button("archive-source-files", crate::tr_src!("archive", "添加文件"), idle, false).on_click(
                             cx.listener(|page, _, _, cx| page.choose(Picker::CreateFiles, cx)),
                         ),
                     )
                     .child(
-                        button("archive-source-folder", "添加文件夹", idle, false).on_click(
+                        button("archive-source-folder", crate::tr_src!("archive", "添加文件夹"), idle, false).on_click(
                             cx.listener(|page, _, _, cx| page.choose(Picker::CreateFolder, cx)),
                         ),
                     )
@@ -860,7 +857,7 @@ impl Page {
                     .child(
                         button(
                             "archive-clear-sources",
-                            "清空",
+                            crate::tr_src!("archive", "清空"),
                             idle && !self.sources.is_empty(),
                             false,
                         )
@@ -877,23 +874,23 @@ impl Page {
             )
             .child(
                 row(
-                    "源路径",
+                    crate::tr_src!("archive", "源路径"),
                     self.source.render(
                         "archive-source-path",
-                        "粘贴文件或文件夹的绝对路径",
+                        crate::tr_src!("archive", "粘贴文件或文件夹的绝对路径"),
                         window,
                         cx,
                     ),
                 )
                 .child(
-                    button("archive-add-source-path", "添加路径", idle, false).on_click(
+                    button("archive-add-source-path", crate::tr_src!("archive", "添加路径"), idle, false).on_click(
                         cx.listener(|page, _, _, cx| {
                             if page.job.is_some() {
                                 return;
                             }
                             let path = input_path(&page.source.value(cx));
                             if !path.is_absolute() {
-                                page.message = Some(Err("请输入源文件或文件夹的绝对路径".into()));
+                                page.message = Some(Err(crate::tr_src!("archive", "请输入源文件或文件夹的绝对路径").into()));
                             } else if !page.sources.contains(&path) {
                                 if page.sources.is_empty() && page.output.value(cx).is_empty() {
                                     page.output
@@ -920,7 +917,7 @@ impl Page {
             self.new_password.set("", cx);
             self.repeat_password.set("", cx);
             self.message = Some(Err(
-                "该格式不支持密码，已关闭加密。需要加密请选择 ZIP 或 7z。".into(),
+                crate::tr_src!("archive", "该格式不支持密码，已关闭加密。需要加密请选择 ZIP 或 7z。").into(),
             ));
         }
     }
@@ -987,10 +984,10 @@ impl Page {
 
     fn dropdown(&self, kind: Dropdown, cx: &Context<Self>) -> Div {
         let (id, title, current) = match kind {
-            Dropdown::Format => ("archive-format", "格式", Choice::Format(self.format)),
+            Dropdown::Format => ("archive-format", crate::tr_src!("archive", "格式"), Choice::Format(self.format)),
             Dropdown::Method => (
                 "archive-method",
-                "压缩算法",
+                crate::tr_src!("archive", "压缩算法"),
                 Choice::Method(self.compression),
             ),
         };
@@ -1130,12 +1127,12 @@ impl Page {
                     .child(div().flex_1())
                     .children(
                         match choice {
-                            Choice::Format(Format::Stream(_)) => Some("单文件"),
-                            Choice::Format(Format::Tar(_)) => Some("归档"),
-                            Choice::Format(_) => Some("可加密"),
+                            Choice::Format(Format::Stream(_)) => Some(crate::tr_src!("archive", "单文件")),
+                            Choice::Format(Format::Tar(_)) => Some(crate::tr_src!("archive", "归档")),
+                            Choice::Format(_) => Some(crate::tr_src!("archive", "可加密")),
                             Choice::Method(
                                 Compression::Lz4 | Compression::Brotli | Compression::Zstd,
-                            ) if self.format == Format::SevenZip => Some("扩展"),
+                            ) if self.format == Format::SevenZip => Some(crate::tr_src!("archive", "扩展")),
                             _ => None,
                         }
                         .map(|hint| label(hint).text_size(px(11.))),
@@ -1164,7 +1161,7 @@ impl Page {
         let password = if self.encrypt {
             let value = self.new_password.value(cx);
             if value.is_empty() || value != self.repeat_password.value(cx) {
-                self.message = Some(Err("请填写密码，并确认两次输入一致。".into()));
+                self.message = Some(Err(crate::tr_src!("archive", "请填写密码，并确认两次输入一致。").into()));
                 cx.notify();
                 return;
             }
@@ -1173,7 +1170,7 @@ impl Page {
             String::new()
         };
         let volume = self.volume.value(cx);
-        self.start("创建压缩包", cx, move |job| {
+        self.start(crate::tr_src!("archive", "创建压缩包"), cx, move |job| {
             let volume_bytes = if volume.trim().is_empty() {
                 None
             } else {
@@ -1183,7 +1180,7 @@ impl Page {
                     .ok()
                     .filter(|n| (1..=65536).contains(n))
                     .ok_or_else(|| {
-                        anyhow::anyhow!("分卷大小应为 1 至 65536 的整数（MiB），不分卷请留空")
+                        anyhow::anyhow!(crate::tr_src!("archive", "分卷大小应为 1 至 65536 的整数（MiB），不分卷请留空"))
                     })?;
                 Some(mib * 1024 * 1024)
             };
@@ -1218,20 +1215,20 @@ impl Page {
             .border_1()
             .border_color(theme::settings_card_border())
             .child(row(
-                "常用方案",
+                crate::tr_src!("archive", "常用方案"),
                 div().flex().gap(px(6.)).flex_wrap().children(
                     [
                         (
                             "preset-fast",
-                            "快速 ZIP",
+                            crate::tr_src!("archive", "快速 ZIP"),
                             Format::Zip,
                             Compression::Deflate,
                             1,
                         ),
-                        ("preset-store", "仅打包", Format::Zip, Compression::Store, 0),
+                        ("preset-store", crate::tr_src!("archive", "仅打包"), Format::Zip, Compression::Store, 0),
                         (
                             "preset-dense",
-                            "高压缩 7z",
+                            crate::tr_src!("archive", "高压缩 7z"),
                             Format::SevenZip,
                             Compression::Lzma2,
                             9,
@@ -1254,9 +1251,9 @@ impl Page {
             .children(self.saved_presets(cx))
             .child(
                 row(
-                    "输出文件",
+                    crate::tr_src!("archive", "输出文件"),
                     self.output
-                        .render("archive-output", "输入新压缩包的绝对路径", window, cx),
+                        .render("archive-output", crate::tr_src!("archive", "输入新压缩包的绝对路径"), window, cx),
                 )
                 .child(destination),
             )
@@ -1267,7 +1264,7 @@ impl Page {
                     .items_center()
                     .gap(px(8.))
                     .when(self.compression.has_level(), |bar| {
-                        bar.child(label("等级")).child(
+                        bar.child(label(crate::tr_src!("archive", "等级"))).child(
                             div()
                                 .flex()
                                 .items_center()
@@ -1278,9 +1275,9 @@ impl Page {
                                 .border_color(theme::input_border())
                                 .children(
                                     [
-                                        ("level-fast", "快速", 1),
-                                        ("level-normal", "标准", 6),
-                                        ("level-best", "极限", 9),
+                                        ("level-fast", crate::tr_src!("archive", "快速"), 1),
+                                        ("level-normal", crate::tr_src!("archive", "标准"), 6),
+                                        ("level-best", crate::tr_src!("archive", "极限"), 9),
                                     ]
                                     .into_iter()
                                     .map(
@@ -1302,10 +1299,10 @@ impl Page {
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .child(label("分卷"))
+                            .child(label(crate::tr_src!("archive", "分卷")))
                             .child(div().flex().w(px(133.)).child(self.volume.render(
                                 "archive-volume",
-                                "留空不分卷",
+                                crate::tr_src!("archive", "留空不分卷"),
                                 window,
                                 cx,
                             )))
@@ -1348,7 +1345,7 @@ impl Page {
                                             ))
                                         }),
                                 )
-                                .child("AES-256 加密")
+                                .child(crate::tr_src!("archive", "AES-256 加密"))
                                 .on_click(cx.listener(|page, _, _, cx| {
                                     if page.job.is_some() {
                                         return;
@@ -1358,7 +1355,7 @@ impl Page {
                                     if page.encrypt && !page.format.can_encrypt(page.compression) {
                                         page.compression = page.format.default_method();
                                         page.message = Some(Ok(
-                                            "Brotli 不支持 7z 加密，已切换至 LZMA2。".into(),
+                                            crate::tr_src!("archive", "Brotli 不支持 7z 加密，已切换至 LZMA2。").into(),
                                         ));
                                     }
                                     if !page.encrypt {
@@ -1370,19 +1367,19 @@ impl Page {
                         )
                     })
                     .when(matches!(self.format, Format::Stream(_)), |bar| {
-                        bar.child(label("仅支持单文件 · 多项请选择 TAR 系列"))
+                        bar.child(label(crate::tr_src!("archive", "仅支持单文件 · 多项请选择 TAR 系列")))
                     }),
             )
             .when(self.encrypt, |panel| {
                 panel.child(
                     row(
-                        "密码",
+                        crate::tr_src!("archive", "密码"),
                         self.new_password
-                            .render("archive-new-password", "输入密码", window, cx),
+                            .render("archive-new-password", crate::tr_src!("archive", "输入密码"), window, cx),
                     )
                     .child(self.repeat_password.render(
                         "archive-repeat-password",
-                        "再次输入密码",
+                        crate::tr_src!("archive", "再次输入密码"),
                         window,
                         cx,
                     ))
@@ -1391,7 +1388,7 @@ impl Page {
                             segment(
                                 "archive-encrypt-names",
                                 "lock",
-                                "加密文件名",
+                                crate::tr_src!("archive", "加密文件名"),
                                 self.encrypt_names,
                                 idle,
                             )
@@ -1417,7 +1414,7 @@ impl Page {
                     .child(
                         button(
                             "archive-create",
-                            "创建压缩包",
+                            crate::tr_src!("archive", "创建压缩包"),
                             idle && !self.sources.is_empty(),
                             true,
                         )
@@ -1445,18 +1442,18 @@ impl Page {
         let destination = Self::destination(available, cx);
         let mut controls = div().flex().flex_col().gap(px(6.)).child(
             row(
-                "压缩包",
+                crate::tr_src!("archive", "压缩包"),
                 self.archive
-                    .render("archive-input", "输入压缩包的绝对路径", window, cx),
+                    .render("archive-input", crate::tr_src!("archive", "输入压缩包的绝对路径"), window, cx),
             )
             .child(
-                button("archive-pick", "浏览", available, false)
+                button("archive-pick", crate::tr_src!("archive", "浏览"), available, false)
                     .on_click(cx.listener(|page, _, _, cx| page.choose(Picker::Open, cx))),
             )
             .child(
                 button(
                     "archive-open",
-                    if has_list { "重载" } else { "打开" },
+                    if has_list { crate::tr_src!("archive", "重载") } else { crate::tr_src!("archive", "打开") },
                     available,
                     !has_list,
                 )
@@ -1473,13 +1470,13 @@ impl Page {
         if !has_list || self.encrypted || !self.password.value(cx).is_empty() {
             controls = controls.child(
                 row(
-                    "密码",
+                    crate::tr_src!("archive", "密码"),
                     self.password.render(
                         "archive-password",
                         if has_list {
-                            "输入原密码后可预览、测试、解压或修改"
+                            crate::tr_src!("archive", "输入原密码后可预览、测试、解压或修改")
                         } else {
-                            "可选 · 加密文件名的 7z 请先填写密码再打开"
+                            crate::tr_src!("archive", "可选 · 加密文件名的 7z 请先填写密码再打开")
                         },
                         window,
                         cx,
@@ -1488,9 +1485,9 @@ impl Page {
                 .when(self.parents.is_empty(), |r| {
                     r.children(
                         [
-                            ("cred-save", "保存密码"),
-                            ("cred-load", "读取"),
-                            ("cred-clear", "忘记"),
+                            ("cred-save", crate::tr_src!("archive", "保存密码")),
+                            ("cred-load", crate::tr_src!("archive", "读取")),
+                            ("cred-clear", crate::tr_src!("archive", "忘记")),
                         ]
                         .into_iter()
                         .map(|(id, label)| {
@@ -1515,7 +1512,7 @@ impl Page {
                                                 if id == "cred-clear" {
                                                     page.password.set("", cx);
                                                 }
-                                                format!("Windows 凭据管理器：{label}成功")
+                                                crate::tr_src_args!("archive", "Windows 凭据管理器：{label}成功", "Windows 凭据管理器：{label}成功", &[("label", &(label))])
                                             },
                                         ),
                                     );
@@ -1531,17 +1528,17 @@ impl Page {
             controls = controls
                 .child(
                     row(
-                        "解压到",
+                        crate::tr_src!("archive", "解压到"),
                         self.output.render(
                             "archive-output",
-                            "输入解压目录，同名时自动改名",
+                            crate::tr_src!("archive", "输入解压目录，同名时自动改名"),
                             window,
                             cx,
                         ),
                     )
                     .child(destination)
                     .child(
-                        button("archive-extract", "解压全部", available, true).on_click(
+                        button("archive-extract", crate::tr_src!("archive", "解压全部"), available, true).on_click(
                             cx.listener(|page, _, _, cx| {
                                 if page.confirm.is_none() {
                                     page.extracted(false, cx);
@@ -1562,7 +1559,7 @@ impl Page {
                         .child(
                             button(
                                 "archive-extract-one",
-                                "解压选中",
+                                crate::tr_src!("archive", "解压选中"),
                                 available && !self.browser.marked.is_empty(),
                                 false,
                             )
@@ -1579,17 +1576,14 @@ impl Page {
                             })),
                         )
                         .child(
-                            button("archive-test", "完整性测试", available, false).on_click(
+                            button("archive-test", crate::tr_src!("archive", "完整性测试"), available, false).on_click(
                                 cx.listener(|page, _, _, cx| {
                                     if let Some(list) =
                                         page.listing.clone().filter(|_| page.confirm.is_none())
                                     {
                                         let password = page.password.value(cx);
-                                        page.start("完整性测试", cx, move |job| {
-                                            Ok(Outcome::Notice(format!(
-                                                "完整性测试通过，共 {} 项",
-                                                engine::test(&list, &password, job)?
-                                            )))
+                                        page.start(crate::tr_src!("archive", "完整性测试"), cx, move |job| {
+                                            Ok(Outcome::Notice(crate::tr_src_args!("archive", "完整性测试通过，共 {} 项", "完整性测试通过，共 {arg0} 项", &[("arg0", &(engine::test(&list, &password, job)?))])))
                                         });
                                     }
                                 }),
@@ -1598,7 +1592,7 @@ impl Page {
                         .child(
                             button(
                                 "archive-preview",
-                                "预览",
+                                crate::tr_src!("archive", "预览"),
                                 available
                                     && selected
                                         .is_some_and(|entry| !entry.directory && !entry.link),
@@ -1616,13 +1610,13 @@ impl Page {
                                         div().w(px(1.)).h(px(18.)).mx(px(4.)).bg(theme::divider()),
                                     )
                                     .child(
-                                        button("archive-add", "添加文件", editable, false)
+                                        button("archive-add", crate::tr_src!("archive", "添加文件"), editable, false)
                                             .on_click(cx.listener(|page, _, _, cx| {
                                                 page.choose(Picker::AddFiles, cx)
                                             })),
                                     )
                                     .child(
-                                        button("archive-add-folder", "添加文件夹", editable, false)
+                                        button("archive-add-folder", crate::tr_src!("archive", "添加文件夹"), editable, false)
                                             .on_click(cx.listener(|page, _, _, cx| {
                                                 page.choose(Picker::AddFolder, cx)
                                             })),
@@ -1630,7 +1624,7 @@ impl Page {
                                     .child(
                                         button(
                                             "archive-replace",
-                                            "替换",
+                                            crate::tr_src!("archive", "替换"),
                                             editable
                                                 && selected.is_some_and(|entry| !entry.directory),
                                             false,
@@ -1653,7 +1647,7 @@ impl Page {
                                     .child(
                                         button(
                                             "archive-rename",
-                                            "重命名 / 移动",
+                                            crate::tr_src!("archive", "重命名 / 移动"),
                                             editable && selected.is_some(),
                                             false,
                                         )
@@ -1690,7 +1684,7 @@ impl Page {
                                     .child(
                                         button(
                                             "archive-delete",
-                                            "删除",
+                                            crate::tr_src!("archive", "删除"),
                                             editable && !self.browser.marked.is_empty(),
                                             false,
                                         )
@@ -1721,8 +1715,8 @@ impl Page {
         let idle = self.job.is_none();
         self.confirm.map(|confirm| {
             let text = match confirm {
-                Confirm::Delete => "确认删除所选条目？目录中的子项也会删除；原包将保留为备份。",
-                Confirm::Rename(_) => "输入新包内路径；原包将保留为备份。",
+                Confirm::Delete => crate::tr_src!("archive", "确认删除所选条目？目录中的子项也会删除；原包将保留为备份。"),
+                Confirm::Rename(_) => crate::tr_src!("archive", "输入新包内路径；原包将保留为备份。"),
             };
             div()
                 .flex()
@@ -1732,10 +1726,10 @@ impl Page {
                 .child(text)
                 .children(matches!(confirm, Confirm::Rename(_)).then(|| {
                     self.rename
-                        .render("archive-new-name", "例如 docs/readme.txt", window, cx)
+                        .render("archive-new-name", crate::tr_src!("archive", "例如 docs/readme.txt"), window, cx)
                 }))
                 .child(
-                    button("archive-confirm-cancel", "取消", true, false).on_click(cx.listener(
+                    button("archive-confirm-cancel", crate::tr_src!("archive", "取消"), true, false).on_click(cx.listener(
                         |page, _, _, cx| {
                             page.confirm = None;
                             cx.notify();
@@ -1743,7 +1737,7 @@ impl Page {
                     )),
                 )
                 .child(
-                    button("archive-confirm", "确认修改", idle, true).on_click(cx.listener(
+                    button("archive-confirm", crate::tr_src!("archive", "确认修改"), idle, true).on_click(cx.listener(
                         |page, _, _, cx| {
                             let Some(confirm) = page.confirm else { return };
                             let operation = match confirm {
@@ -1785,18 +1779,18 @@ impl Page {
                 .child(
                     table_bar()
                         .child(icon("view-details", 15., theme::icon_color()))
-                        .child("待压缩项目")
+                        .child(crate::tr_src!("archive", "待压缩项目"))
                         .child(count_badge(self.sources.len().to_string()))
                         .child(div().flex_1())
-                        .child(label("移除")),
+                        .child(label(crate::tr_src!("archive", "移除"))),
                 )
                 .when_else(
                     self.sources.is_empty(),
                     |body| {
                         body.child(empty_state(
                             "folder-add",
-                            "添加要压缩的内容",
-                            "选择文件、文件夹，或在上方粘贴路径。",
+                            crate::tr_src!("archive", "添加要压缩的内容"),
+                            crate::tr_src!("archive", "选择文件、文件夹，或在上方粘贴路径。"),
                         ))
                     },
                     |body| {
@@ -1852,7 +1846,7 @@ impl Page {
                                                         icon_button(
                                                             ("remove-source", index),
                                                             "close",
-                                                            "从列表移除",
+                                                            crate::tr_src!("archive", "从列表移除"),
                                                         )
                                                         .on_click(cx.listener(
                                                             move |page, _, _, cx| {
@@ -1883,9 +1877,9 @@ impl Page {
                 );
         } else if let Some(list) = listing {
             let summary = if self.query.is_empty() {
-                format!("{} 项", self.visible.len())
+                crate::tr_src_args!("archive", "{} 项", "{arg0} 项", &[("arg0", &(self.visible.len()))])
             } else {
-                format!("{} / {} 项", self.visible.len(), list.entries().len())
+                crate::tr_src_args!("archive", "{} / {} 项", "{arg0} / {arg1} 项", &[("arg0", &(self.visible.len())), ("arg1", &(list.entries().len()))])
             };
             let format = list.format().label();
             body = body
@@ -1901,16 +1895,16 @@ impl Page {
                         .child(summary)
                         .children(
                             list.volume_count()
-                                .map(|count| count_badge(format!("{count} 卷"))),
+                                .map(|count| count_badge(crate::tr_src_args!("archive", "{count} 卷", "{count} 卷", &[("count", &(count))]))),
                         )
                         .when(!compact, |bar| {
                             bar.child(
                                 div()
                                     .text_color(theme::text_secondary())
-                                    .child(format!("展开后 {}", format_size(self.total_size))),
+                                    .child(crate::tr_src_args!("archive", "展开后 {}", "展开后 {arg0}", &[("arg0", &(format_size(self.total_size)))])),
                             )
                         })
-                        .when(!list.can_edit() || !self.parents.is_empty(), |bar| bar.child(label("只读")))
+                        .when(!list.can_edit() || !self.parents.is_empty(), |bar| bar.child(label(crate::tr_src!("archive", "只读"))))
                         .child(div().flex_1())
                         .child(
                             div()
@@ -1919,13 +1913,13 @@ impl Page {
                                 .items_center()
                                 .child(self.search.render(
                                     "archive-search",
-                                    "搜索包内路径",
+                                    crate::tr_src!("archive", "搜索包内路径"),
                                     window,
                                     cx,
                                 ))
                                 .when(!self.query.is_empty(), |bar| {
                                     bar.child(
-                                        icon_button("clear-archive-search", "close", "清除搜索")
+                                        icon_button("clear-archive-search", "close", crate::tr_src!("archive", "清除搜索"))
                                             .on_click(cx.listener(|page, _, _, cx| {
                                                 page.search.set("", cx)
                                             })),
@@ -1936,18 +1930,18 @@ impl Page {
                 .child(self.navigation(cx))
                 .child(
                     table_bar()
-                        .child(div().flex_1().child("名称与路径"))
-                        .child(size_cell("原始大小".into()))
-                        .when(wide, |bar| bar.child(size_cell("压缩后".into())))
-                        .when(!compact, |bar| bar.child(method_cell("压缩方法".into()))),
+                        .child(div().flex_1().child(crate::tr_src!("archive", "名称与路径")))
+                        .child(size_cell(crate::tr_src!("archive", "原始大小").into()))
+                        .when(wide, |bar| bar.child(size_cell(crate::tr_src!("archive", "压缩后").into())))
+                        .when(!compact, |bar| bar.child(method_cell(crate::tr_src!("archive", "压缩方法").into()))),
                 )
                 .when_else(
                     self.visible.is_empty(),
                     |body| {
                         body.child(if list.entries().is_empty() {
-                            empty_state("archive", "压缩包为空", "此压缩包中没有条目。")
+                            empty_state("archive", crate::tr_src!("archive", "压缩包为空"), crate::tr_src!("archive", "此压缩包中没有条目。"))
                         } else {
-                            empty_state("search", "没有匹配的条目", "更换关键词或清除搜索条件。")
+                            empty_state("search", crate::tr_src!("archive", "没有匹配的条目"), crate::tr_src!("archive", "更换关键词或清除搜索条件。"))
                         })
                     },
                     |body| {
@@ -1972,7 +1966,7 @@ impl Page {
                                                 format_size(entry.compressed)
                                             };
                                             let method = if entry.directory {
-                                                "目录".to_owned()
+                                                crate::tr_src!("archive", "目录").to_owned()
                                             } else {
                                                 entry.method.clone()
                                             };
@@ -2002,10 +1996,7 @@ impl Page {
                                                     .when(selected, |div| {
                                                         div.bg(theme::row_selected_background())
                                                     })
-                                                    .tooltip(toolbar_tip(format!(
-                                                        "{} · {} · {} · 压缩后 {}",
-                                                        entry.name, method, size, packed
-                                                    )))
+                                                    .tooltip(toolbar_tip(crate::tr_src_args!("archive", "{} · {} · {} · 压缩后 {}", "{arg0} · {arg1} · {arg2} · 压缩后 {arg3}", &[("arg0", &(entry.name)), ("arg1", &(method)), ("arg2", &(size)), ("arg3", &(packed))])))
                                                     .on_click(cx.listener(move |page, event:&gpui::ClickEvent, window, cx| {
                                                         window.focus(&page.list_focus,cx);
                                                         page.select_row(position,event.modifiers(),event.click_count()>=2,cx);
@@ -2020,7 +2011,7 @@ impl Page {
                                                             }),
                                                     )
                                                     .child(div().id(("arc-export",index)).cursor_pointer()
-                                                        .tooltip(toolbar_tip("拖动图标到其他分栏解压"))
+                                                        .tooltip(toolbar_tip(crate::tr_src!("archive", "拖动图标到其他分栏解压")))
                                                         .on_drag(ArchiveDrag(cx.weak_entity(),index),|_,_,_,cx|cx.new(|_|browser::DragLabel))
                                                         .child(entry_icon(
                                                         &mut page.icons,
@@ -2074,15 +2065,15 @@ impl Page {
             body = body.child(if idle {
                 empty_state(
                     "archive-zip",
-                    "选择要打开的压缩包",
-                    "支持 ZIP、7z、TAR、RAR、CAB、ISO 等格式。",
+                    crate::tr_src!("archive", "选择要打开的压缩包"),
+                    crate::tr_src!("archive", "支持 ZIP、7z、TAR、RAR、CAB、ISO 等格式。"),
                 )
                 .child(
-                    button("archive-empty-open", "选择压缩包", available, true)
+                    button("archive-empty-open", crate::tr_src!("archive", "选择压缩包"), available, true)
                         .on_click(cx.listener(|page, _, _, cx| page.choose(Picker::Open, cx))),
                 )
             } else {
-                empty_state("clock", "正在读取压缩包", "正在载入条目…")
+                empty_state("clock", crate::tr_src!("archive", "正在读取压缩包"), crate::tr_src!("archive", "正在载入条目…"))
             });
         }
 
@@ -2128,7 +2119,7 @@ impl Render for Page {
                     return;
                 }
                 if !p.drop_paths(paths.paths().to_vec(), cx) {
-                    p.message = Some(Err("请先打开可编辑的 ZIP 或 7z 压缩包".into()));
+                    p.message = Some(Err(crate::tr_src!("archive", "请先打开可编辑的 ZIP 或 7z 压缩包").into()));
                     cx.notify();
                 }
             }))
@@ -2172,7 +2163,7 @@ impl Render for Page {
                                     )
                                     .text_size(px(18.))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("压缩工具"),
+                                    .child(crate::tr_src!("archive", "压缩工具")),
                             )
                             .child(mode_bar),
                     )
@@ -2184,8 +2175,8 @@ impl Render for Page {
                             .items_center()
                             .gap(px(8.))
                             .child(icon("clock", 15., theme::accent()))
-                            .child(format!("正在处理 · {}", format_size(job.bytes())))
-                            .child(button("archive-cancel", "取消作业", true, false).on_click(
+                            .child(crate::tr_src_args!("archive", "正在处理 · {}", "正在处理 · {arg0}", &[("arg0", &(format_size(job.bytes())))]))
+                            .child(button("archive-cancel", crate::tr_src!("archive", "取消作业"), true, false).on_click(
                                 cx.listener(|page, _, _, _| {
                                     if let Some(job) = &page.job {
                                         job.cancel();
@@ -2202,7 +2193,7 @@ impl Render for Page {
                             .as_ref()
                             .filter(|_| !self.create && has_list)
                             .map(|path| {
-                                line(format!("原包备份：{}", show_path(path)))
+                                line(crate::tr_src_args!("archive", "原包备份：{}", "原包备份：{arg0}", &[("arg0", &(show_path(path)))]))
                                     .text_color(theme::text_secondary())
                             }),
                     ),
@@ -2254,7 +2245,7 @@ fn suggest_extract(path: &Path) -> PathBuf {
     }
     if let Some(name) = destination.file_name() {
         let mut name = name.to_os_string();
-        name.push(" - 解压");
+        name.push(crate::tr_src!("archive", " - 解压"));
         return destination.with_file_name(name);
     }
     destination

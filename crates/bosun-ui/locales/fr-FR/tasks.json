@@ -1,0 +1,13 @@
+{
+  "排队时取消": "Annuler en file d'attente",
+  "完成 · {:.1} 秒": "Terminé · {secs} s",
+  "已取消": "Annulé",
+  "等待中": "En attente",
+  "已暂停": "En pause",
+  " · {count} 项 · 约 {} 秒": " · {count} éléments · env. {secs} s",
+  "处理中 · {} · {}/s{estimate}": "Traitement · {bytes} · {speed}/s{estimate}",
+  "置顶": "Épingler en haut",
+  "继续": "Continuer",
+  "暂停": "Pause",
+  "取消": "Annuler"
+}

@@ -221,7 +221,7 @@ impl HashController {
             });
         if let Err(error) = spawned {
             self.phase = HashPhase::Failed;
-            self.error = Some(format!("无法启动哈希线程：{error}"));
+            self.error = Some(crate::tr_src_args!("fileHash", "无法启动哈希线程：{error}", "无法启动哈希线程：{error}", &[("error", &(error))]));
             return;
         }
         self.cancel = Some(cancel);
@@ -264,7 +264,7 @@ impl HashController {
                     HashPhase::Failed
                 };
                 if self.phase == HashPhase::Failed {
-                    self.error = Some("所有哈希算法都失败了".into());
+                    self.error = Some(crate::tr_src!("fileHash", "所有哈希算法都失败了").into());
                 }
                 cx.notify();
             }
@@ -345,7 +345,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Result<serde_json::Value, String> {
         if self.hash.target.is_none() {
-            return Err("当前没有单选文件".into());
+            return Err(crate::tr_src!("fileHash", "当前没有单选文件").into());
         }
         if !self.hash.panel_open {
             self.hash_clicked(window, cx);
@@ -662,7 +662,7 @@ impl RootView {
         };
         match bosun_win::clipboard::set_text(digest) {
             Ok(_) => self.show_toast(
-                format!("已复制 {}", algorithm.label()),
+                crate::tr_src_args!("fileHash", "已复制 {}", "已复制 {arg0}", &[("arg0", &(algorithm.label()))]),
                 ToastKind::Success,
                 cx,
             ),
@@ -694,22 +694,22 @@ impl RootView {
         let phase = self.hash.phase;
         let (label, glyph, color) = match phase {
             HashPhase::Running => (
-                format!("哈希校验中 ({} / {})", self.hash.completed, HASH_TOTAL),
+                crate::tr_src_args!("fileHash", "哈希校验中 ({} / {})", "哈希校验中 ({arg0} / {arg1})", &[("arg0", &(self.hash.completed)), ("arg1", &(HASH_TOTAL))]),
                 "shield",
                 theme::accent(),
             ),
             HashPhase::Done => (
-                format!("哈希值 ({} / {})", HASH_TOTAL, HASH_TOTAL),
+                crate::tr_src_args!("fileHash", "哈希值 ({} / {})", "哈希值 ({arg0} / {arg1})", &[("arg0", &(HASH_TOTAL)), ("arg1", &(HASH_TOTAL))]),
                 "check",
                 success_color(),
             ),
             HashPhase::Deferred => (
-                "哈希待计算（点击）".into(),
+                crate::tr_src!("fileHash", "哈希待计算（点击）").into(),
                 "clock",
                 theme::text_secondary(),
             ),
-            HashPhase::Failed => ("哈希计算失败".into(), "warning", theme::danger()),
-            HashPhase::Idle => ("哈希待计算".into(), "clock", theme::text_secondary()),
+            HashPhase::Failed => (crate::tr_src!("fileHash", "哈希计算失败").into(), "warning", theme::danger()),
+            HashPhase::Idle => (crate::tr_src!("fileHash", "哈希待计算").into(), "clock", theme::text_secondary()),
         };
         let computing = phase == HashPhase::Running;
         let anchor = self.hash.anchor.clone();
@@ -993,10 +993,10 @@ impl Render for StatusPanelView {
         for (algorithm, result) in results {
             let value = match &result {
                 Some(Ok(digest)) => digest.clone(),
-                Some(Err(error)) => format!("失败：{error}"),
-                None if phase == HashPhase::Running => "计算中…".into(),
-                None if phase == HashPhase::Deferred => "等待开始".into(),
-                None => "未计算".into(),
+                Some(Err(error)) => crate::tr_src_args!("fileHash", "失败：{error}", "失败：{error}", &[("error", &(error))]),
+                None if phase == HashPhase::Running => crate::tr_src!("fileHash", "计算中…").into(),
+                None if phase == HashPhase::Deferred => crate::tr_src!("fileHash", "等待开始").into(),
+                None => crate::tr_src!("fileHash", "未计算").into(),
             };
             let value_color = match &result {
                 Some(Ok(_)) => theme::text_primary(),
@@ -1031,7 +1031,7 @@ impl Render for StatusPanelView {
                     .rounded(px(4.))
                     .cursor_pointer()
                     .hover(|style| style.bg(theme::row_hover_background()))
-                    .tooltip(popup_toolbar_tip("复制哈希值", self.material, settings.clone()))
+                    .tooltip(popup_toolbar_tip(crate::tr_src!("fileHash", "复制哈希值"), self.material, settings.clone()))
                     .child(icon("copy", 13., theme::text_secondary()))
                     .on_click(cx.listener(move |view, _, _, cx| view.copy(algorithm, cx)))
             });
@@ -1066,11 +1066,11 @@ impl Render for StatusPanelView {
             );
         }
         let status = match phase {
-            HashPhase::Running => format!("计算中 · {completed}/{HASH_TOTAL}"),
-            HashPhase::Done => format!("全部完成 · {HASH_TOTAL} 种算法"),
-            HashPhase::Deferred => "等待开始（点击状态栏时开始）".into(),
-            HashPhase::Failed => "计算失败".into(),
-            HashPhase::Idle => "未计算".into(),
+            HashPhase::Running => crate::tr_src_args!("fileHash", "计算中 · {completed}/{HASH_TOTAL}", "计算中 · {completed}/{HASH_TOTAL}", &[("completed", &(completed)), ("HASH_TOTAL", &(HASH_TOTAL))]),
+            HashPhase::Done => crate::tr_src_args!("fileHash", "全部完成 · {HASH_TOTAL} 种算法", "全部完成 · {HASH_TOTAL} 种算法", &[("HASH_TOTAL", &(HASH_TOTAL))]),
+            HashPhase::Deferred => crate::tr_src!("fileHash", "等待开始（点击状态栏时开始）").into(),
+            HashPhase::Failed => crate::tr_src!("fileHash", "计算失败").into(),
+            HashPhase::Idle => crate::tr_src!("fileHash", "未计算").into(),
         };
         let panel = self.frame(&settings, window, cx)
             .on_modifiers_changed(cx.listener(|panel, event: &gpui::ModifiersChangedEvent, _, cx| {
@@ -1087,7 +1087,7 @@ impl Render for StatusPanelView {
                             .text_size(px(12.5))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme::text_primary())
-                            .child("文件哈希"),
+                            .child(crate::tr_src!("fileHash", "文件哈希")),
                     )
                     .child(
                         div()
@@ -1126,7 +1126,7 @@ impl Render for StatusPanelView {
                     .text_color(theme::text_tertiary())
                     .child(status)
                     .child(div().flex_1())
-                    .child(format!("{concurrency} 并发")),
+                    .child(crate::tr_src_args!("fileHash", "{concurrency} 并发", "{concurrency} 并发", &[("concurrency", &(concurrency))])),
             );
         panel.into_any_element()
     }

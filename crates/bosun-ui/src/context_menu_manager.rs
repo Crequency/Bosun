@@ -190,11 +190,7 @@ impl Page {
         let task = cx.background_spawn(async move {
             let change = change.map(|(entry, change)| {
                 context_menu_manager::apply(&entry, change).map(|()| {
-                    format!(
-                        "已{}「{}」。请刷新资源管理器；若菜单未更新，请重启 Windows 资源管理器。",
-                        change.label(),
-                        entry.name
-                    )
+                    crate::tr_src_args!("contextMenuManager", "已{}「{}」。请刷新资源管理器；若菜单未更新，请重启 Windows 资源管理器。", "已{arg0}「{arg1}」。请刷新资源管理器；若菜单未更新，请重启 Windows 资源管理器。", &[("arg0", &(change.label())), ("arg1", &(entry.name))])
                 })
             });
             (change, context_menu_manager::list())
@@ -206,7 +202,7 @@ impl Page {
                 if let Some(result) = change {
                     match result {
                         Ok(message) => page.notice = Some(message),
-                        Err(error) => page.error = Some(format!("修改失败：{error}")),
+                        Err(error) => page.error = Some(crate::tr_src_args!("contextMenuManager", "修改失败：{error}", "修改失败：{error}", &[("error", &(error))])),
                     }
                 }
                 match entries {
@@ -215,7 +211,7 @@ impl Page {
                     }
                     Err(error) => {
                         page.entries.clear();
-                        let message = format!("无法读取菜单登记：{error}");
+                        let message = crate::tr_src_args!("contextMenuManager", "无法读取菜单登记：{error}", "无法读取菜单登记：{error}", &[("error", &(error))]);
                         if let Some(previous) = page.error.as_mut() {
                             previous.push_str(&format!("；{message}"));
                         } else {
@@ -276,7 +272,7 @@ impl Render for Page {
                     .absolute()
                     .left(px(29.))
                     .text_color(theme::text_tertiary())
-                    .child("搜索名称、来源、注册路径或 CLSID")
+                    .child(crate::tr_src!("contextMenuManager", "搜索名称、来源、注册路径或 CLSID"))
             }));
 
         let filters = div()
@@ -286,10 +282,10 @@ impl Render for Page {
             .gap(px(6.))
             .children(
                 [
-                    (None, "全部范围"),
-                    (Some(Scope::File), "文件"),
-                    (Some(Scope::Folder), "文件夹"),
-                    (Some(Scope::Background), "目录背景"),
+                    (None, crate::tr_src!("contextMenuManager", "全部范围")),
+                    (Some(Scope::File), crate::tr_src!("contextMenuManager", "文件")),
+                    (Some(Scope::Folder), crate::tr_src!("contextMenuManager", "文件夹")),
+                    (Some(Scope::Background), crate::tr_src!("contextMenuManager", "目录背景")),
                 ]
                 .into_iter()
                 .map(|(scope, label)| {
@@ -304,10 +300,10 @@ impl Render for Page {
             .child(div().ml(px(4.)).h(px(18.)).w(px(1.)).bg(theme::divider()))
             .children(
                 [
-                    (None, "全部状态"),
-                    (Some(StatusFilter::Enabled), "已启用"),
-                    (Some(StatusFilter::Disabled), "已停用"),
-                    (Some(StatusFilter::Managed), "Bosun 已停用"),
+                    (None, crate::tr_src!("contextMenuManager", "全部状态")),
+                    (Some(StatusFilter::Enabled), crate::tr_src!("contextMenuManager", "已启用")),
+                    (Some(StatusFilter::Disabled), crate::tr_src!("contextMenuManager", "已停用")),
+                    (Some(StatusFilter::Managed), crate::tr_src!("contextMenuManager", "Bosun 已停用")),
                 ]
                 .into_iter()
                 .map(|(state, label)| {
@@ -322,7 +318,7 @@ impl Render for Page {
             .children(
                 (!self.query.is_empty() || self.scope.is_some() || self.state.is_some()).then(
                     || {
-                        button("menu-manager-clear-filters", "清除筛选", true, false).on_click(
+                        button("menu-manager-clear-filters", crate::tr_src!("contextMenuManager", "清除筛选"), true, false).on_click(
                             cx.listener(|page, _, window, cx| {
                                 page.scope = None;
                                 page.state = None;
@@ -352,16 +348,12 @@ impl Render for Page {
                     .text_color(theme::text_secondary())
                     .child(selected.map_or_else(
                         || {
-                            format!(
-                                "{} / {} 项 · 点击或按 ↑ / ↓ 选择",
-                                self.visible.len(),
-                                self.entries.len()
-                            )
+                            crate::tr_src_args!("contextMenuManager", "{} / {} 项 · 点击或按 ↑ / ↓ 选择", "{arg0} / {arg1} 项 · 点击或按 ↑ / ↓ 选择", &[("arg0", &(self.visible.len())), ("arg1", &(self.entries.len()))])
                         },
                         |entry| {
                             let detail = match entry.state {
-                                State::DisabledExternally => "由系统或其他工具停用，Bosun 不会更改",
-                                State::Unavailable => "未找到可单独管理的登记",
+                                State::DisabledExternally => crate::tr_src!("contextMenuManager", "由系统或其他工具停用，Bosun 不会更改"),
+                                State::Unavailable => crate::tr_src!("contextMenuManager", "未找到可单独管理的登记"),
                                 _ => entry.state.label(),
                             };
                             format!("{} · {detail}", entry.name)
@@ -395,9 +387,9 @@ impl Render for Page {
         let confirmation =
             self.confirm.zip(selected).map(|(change, entry)| {
                 let note = if entry.is_handler() {
-                    "同一 CLSID 的登记会一起变化，可能影响其他菜单位置或扩展功能。"
+                    crate::tr_src!("contextMenuManager", "同一 CLSID 的登记会一起变化，可能影响其他菜单位置或扩展功能。")
                 } else {
-                    "此操作仅修改当前用户的停用标记。"
+                    crate::tr_src!("contextMenuManager", "此操作仅修改当前用户的停用标记。")
                 };
                 div()
                     .rounded(px(5.))
@@ -407,20 +399,15 @@ impl Render for Page {
                     .flex_wrap()
                     .items_center()
                     .gap(px(8.))
-                    .child(div().flex_1().min_w(px(160.)).child(format!(
-                        "确认{}「{}」？{note}\n{}",
-                        change.label(),
-                        entry.name,
-                        entry.path(),
-                    )))
-                    .child(button("menu-manager-cancel", "取消", true, false).on_click(
+                    .child(div().flex_1().min_w(px(160.)).child(crate::tr_src_args!("contextMenuManager", "确认{}「{}」？{note}\n{}", "确认{arg0}「{arg1}」？{note}\n{arg2}", &[("arg0", &(change.label())), ("arg1", &(entry.name)), ("note", &(note)), ("arg2", &(entry.path()))])))
+                    .child(button("menu-manager-cancel", crate::tr_src!("contextMenuManager", "取消"), true, false).on_click(
                         cx.listener(|page, _, _, cx| {
                             page.confirm = None;
                             cx.notify();
                         }),
                     ))
                     .child(
-                        button("menu-manager-confirm", "确认修改", true, true).on_click(
+                        button("menu-manager-confirm", crate::tr_src!("contextMenuManager", "确认修改"), true, true).on_click(
                             cx.listener(|page, _, _, cx| {
                                 if let Some((change, entry)) =
                                     page.confirm.zip(page.selected().cloned())
@@ -455,18 +442,18 @@ impl Render for Page {
                         div()
                             .text_size(px(18.))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("右键菜单管理"),
+                            .child(crate::tr_src!("contextMenuManager", "右键菜单管理")),
                     )
                     .child(
                         div()
                             .text_color(theme::text_secondary())
-                            .child("资源管理器菜单登记 · 系统策略或其他工具停用的项目仅供查看"),
+                            .child(crate::tr_src!("contextMenuManager", "资源管理器菜单登记 · 系统策略或其他工具停用的项目仅供查看")),
                     )
                     .child(
                         div().flex().items_center().gap(px(7.)).child(search).child(
                             button(
                                 "menu-manager-reload",
-                                "重新读取",
+                                crate::tr_src!("contextMenuManager", "重新读取"),
                                 !self.busy && self.confirm.is_none(),
                                 false,
                             )
@@ -500,10 +487,10 @@ impl Render for Page {
                     .px(px(16.))
                     .gap(px(8.))
                     .text_color(theme::text_tertiary())
-                    .child(div().flex_1().child("名称 / 注册路径"))
-                    .child(div().w(px(100.)).child("作用范围"))
-                    .child(div().w(px(108.)).child("来源"))
-                    .child(div().w(px(76.)).child("状态")),
+                    .child(div().flex_1().child(crate::tr_src!("contextMenuManager", "名称 / 注册路径")))
+                    .child(div().w(px(100.)).child(crate::tr_src!("contextMenuManager", "作用范围")))
+                    .child(div().w(px(108.)).child(crate::tr_src!("contextMenuManager", "来源")))
+                    .child(div().w(px(76.)).child(crate::tr_src!("contextMenuManager", "状态"))),
             )
             .children((self.visible.is_empty() || self.busy).then(|| {
                 div()
@@ -511,9 +498,9 @@ impl Render for Page {
                     .py(px(8.))
                     .text_color(theme::text_tertiary())
                     .child(if self.busy {
-                        "正在读取菜单登记…"
+                        crate::tr_src!("contextMenuManager", "正在读取菜单登记…")
                     } else {
-                        "没有符合条件的项目"
+                        crate::tr_src!("contextMenuManager", "没有符合条件的项目")
                     })
             }))
             .child(

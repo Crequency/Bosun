@@ -1,0 +1,17 @@
+{
+  "失败": "Falhou",
+  "错误": "Erro",
+  "无法": "Não foi possível",
+  "不存在": "não existe",
+  "拒绝": "Rejeitado",
+  "失败：": "Falha:",
+  "未能": "falhou",
+  "路径": "Caminho",
+  "摘要": "Resumo",
+  "Ctrl + 滚轮切换视图": "Ctrl + roda de rolagem para alternar visualizações",
+  "视图": "Visualização",
+  "任务中心": "Central de Tarefas",
+  "已暂停 · {count} 项": "Pausado · {count} itens",
+  "任务中心 · {count} 项": "Central de Tarefas · {count} itens",
+  "任务中心 · {count} 项 · {percent}%": "Central de Tarefas · {count} itens · {percent}%"
+}

@@ -1,0 +1,16 @@
+{
+  "源文件较新": "The source file is newer",
+  "目标文件较新": "The target file is newer",
+  "修改时间相同": "Same modification time",
+  "目标位置已有同名项目": "There is already an item with the same name at the target location",
+  "目录、链接或相同路径仅支持跳过或保留两者": "Directory, link or same path only supports skipping or keeping both",
+  "源项目": "Source item",
+  "目标位置": "Target location",
+  "文件夹": "Folder",
+  "自动重命名": "Automatic rename",
+  "跳过": "Skip",
+  "保留较新": "Keep newer",
+  "覆盖": "Overwrite",
+  "取消操作": "Cancel operation",
+  "应用于本次操作的其余冲突": "Applies to remaining conflicts for this operation"
+}

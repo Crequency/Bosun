@@ -23,9 +23,9 @@ pub fn overlay(cx: &Context<RootView>) -> Option<AnyElement> {
     let c = ops::conflict()?;
     let id = c.id;
     let comparison = match c.times[0].cmp(&c.times[1]) {
-        std::cmp::Ordering::Greater => "源文件较新",
-        std::cmp::Ordering::Less => "目标文件较新",
-        _ => "修改时间相同",
+        std::cmp::Ordering::Greater => crate::tr_src!("conflict", "源文件较新"),
+        std::cmp::Ordering::Less => crate::tr_src!("conflict", "目标文件较新"),
+        _ => crate::tr_src!("conflict", "修改时间相同"),
     };
     let mut card = div()
         .id("transfer-conflict")
@@ -45,20 +45,20 @@ pub fn overlay(cx: &Context<RootView>) -> Option<AnyElement> {
         .font_family("Segoe UI")
         .text_size(px(13.))
         .text_color(theme::text_primary())
-        .child(div().text_size(px(17.)).child("目标位置已有同名项目"))
+        .child(div().text_size(px(17.)).child(crate::tr_src!("conflict", "目标位置已有同名项目")))
         .child(
             div()
                 .text_color(theme::text_secondary())
                 .child(if c.replaceable {
                     comparison
                 } else {
-                    "目录、链接或相同路径仅支持跳过或保留两者"
+                    crate::tr_src!("conflict", "目录、链接或相同路径仅支持跳过或保留两者")
                 }),
         );
-    for (i, label) in ["源项目", "目标位置"].into_iter().enumerate() {
+    for (i, label) in [crate::tr_src!("conflict", "源项目"), crate::tr_src!("conflict", "目标位置")].into_iter().enumerate() {
         let path = &c.paths[i];
         let size = if c.directories[i] {
-            "文件夹".into()
+            crate::tr_src!("conflict", "文件夹").into()
         } else {
             format_size(c.sizes[i])
         };
@@ -123,11 +123,11 @@ pub fn overlay(cx: &Context<RootView>) -> Option<AnyElement> {
     }
     let mut actions = div().flex().flex_wrap().gap(px(6.));
     for (choice, label) in [
-        (Rename, "自动重命名"),
-        (Skip, "跳过"),
-        (Newer, "保留较新"),
-        (Overwrite, "覆盖"),
-        (Cancel, "取消操作"),
+        (Rename, crate::tr_src!("conflict", "自动重命名")),
+        (Skip, crate::tr_src!("conflict", "跳过")),
+        (Newer, crate::tr_src!("conflict", "保留较新")),
+        (Overwrite, crate::tr_src!("conflict", "覆盖")),
+        (Cancel, crate::tr_src!("conflict", "取消操作")),
     ] {
         if !c.replaceable && matches!(choice, Newer | Overwrite) {
             continue;
@@ -182,7 +182,7 @@ pub fn overlay(cx: &Context<RootView>) -> Option<AnyElement> {
                                 .child(icon("check", 14., theme::on_accent()))
                         }),
                 )
-                .child("应用于本次操作的其余冲突")
+                .child(crate::tr_src!("conflict", "应用于本次操作的其余冲突"))
                 .on_click(cx.listener(move |_, _, _, cx| {
                     ops::toggle_all(id);
                     cx.notify();

@@ -102,12 +102,12 @@ impl Page {
         let right = self.text(&self.right, cx);
         let base = self.text(&self.base, cx);
         if left.trim().is_empty() || right.trim().is_empty() {
-            self.result = Some(Err("请填写左右两侧的路径".into()));
+            self.result = Some(Err(crate::tr_src!("compare", "请填写左右两侧的路径").into()));
             cx.notify();
             return;
         }
         if mode.needs_three() && base.trim().is_empty() {
-            self.result = Some(Err("文本合并还需要填写基准路径".into()));
+            self.result = Some(Err(crate::tr_src!("compare", "文本合并还需要填写基准路径").into()));
             cx.notify();
             return;
         }
@@ -182,7 +182,7 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         if paths.len() > 3 {
-            return Err("比较一次最多选择三个项目（合并用：左、基准、右）".into());
+            return Err(crate::tr_src!("compare", "比较一次最多选择三个项目（合并用：左、基准、右）").into());
         }
         let (mode, left, base, right) = initial_for_paths(&paths);
         self.open_compare_with(mode, left, base, right, window, cx)
@@ -358,8 +358,8 @@ impl Render for Page {
                     .px(px(16.))
                     .pt(px(16.))
                     .pb(px(10.))
-                    .child(div().text_size(px(18.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme::text_primary()).child("比较工具"))
-                    .child(div().mt(px(3.)).text_size(px(11.)).text_color(theme::text_tertiary()).child("本地比较与合并")),
+                    .child(div().text_size(px(18.)).font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme::text_primary()).child(crate::tr_src!("compare", "比较工具")))
+                    .child(div().mt(px(3.)).text_size(px(11.)).text_color(theme::text_tertiary()).child(crate::tr_src!("compare", "本地比较与合并"))),
             )
             .children(Mode::ALL.iter().map(|mode| {
                 let selected = *mode == self.mode;
@@ -383,15 +383,15 @@ impl Render for Page {
 
         let mode = self.mode;
         let is_folder = mode.is_folder();
-        let left_label = if is_folder { "左侧文件夹" } else { "左侧路径" };
-        let right_label = if is_folder { "右侧文件夹" } else { "右侧路径" };
+        let left_label = if is_folder { crate::tr_src!("compare", "左侧文件夹") } else { crate::tr_src!("compare", "左侧路径") };
+        let right_label = if is_folder { crate::tr_src!("compare", "右侧文件夹") } else { crate::tr_src!("compare", "右侧路径") };
 
         let mut controls = div().flex().flex_col().gap(px(8.))
-            .child(field("compare-left", left_label, &self.left, &self.left_focus, "输入或粘贴路径", window, cx));
+            .child(field("compare-left", left_label, &self.left, &self.left_focus, crate::tr_src!("compare", "输入或粘贴路径"), window, cx));
         if mode.needs_three() {
-            controls = controls.child(field("compare-base", "基准路径", &self.base, &self.base_focus, "共同基准文件", window, cx));
+            controls = controls.child(field("compare-base", crate::tr_src!("compare", "基准路径"), &self.base, &self.base_focus, crate::tr_src!("compare", "共同基准文件"), window, cx));
         }
-        controls = controls.child(field("compare-right", right_label, &self.right, &self.right_focus, "输入或粘贴路径", window, cx));
+        controls = controls.child(field("compare-right", right_label, &self.right, &self.right_focus, crate::tr_src!("compare", "输入或粘贴路径"), window, cx));
         let actions = div().flex().items_center().gap(px(8.)).pt(px(2.))
             .child(
                 div().id("compare-run").h(px(30.)).px(px(14.)).rounded(px(5.)).flex().items_center().gap(px(6.))
@@ -399,7 +399,7 @@ impl Render for Page {
                     .opacity(if self.running { 0.55 } else { 1.0 })
                     .on_click(cx.listener(|page, _, _, cx| page.compare(cx)))
                     .child(icon("search", 13., theme::on_accent()))
-                    .child(if self.running { "正在处理…" } else if mode.writes_folders() { "生成计划" } else { "比较" }),
+                    .child(if self.running { crate::tr_src!("compare", "正在处理…") } else if mode.writes_folders() { crate::tr_src!("compare", "生成计划") } else { crate::tr_src!("compare", "比较") }),
             )
             .child(div().text_size(px(11.)).text_color(theme::text_tertiary()).child(mode.hint()));
 
@@ -413,10 +413,10 @@ impl Render for Page {
                 result_view = result_view.child(self.sync_result(cx));
             }
             None if self.running => {
-                result_view = result_view.items_center().justify_center().text_color(theme::text_tertiary()).child("正在读取并比较…");
+                result_view = result_view.items_center().justify_center().text_color(theme::text_tertiary()).child(crate::tr_src!("compare", "正在读取并比较…"));
             }
             None => {
-                result_view = result_view.items_center().justify_center().text_color(theme::text_tertiary()).child("在上方输入两侧路径，然后点击「比较」。");
+                result_view = result_view.items_center().justify_center().text_color(theme::text_tertiary()).child(crate::tr_src!("compare", "在上方输入两侧路径，然后点击「比较」。"));
             }
             Some(Err(error)) => {
                 result_view = result_view.p(px(16.)).child(div().text_color(theme::danger()).text_size(px(12.5)).child(error.clone()));
@@ -441,7 +441,7 @@ impl Render for Page {
                     );
                 }
                 if report.rows.len() > 1500 {
-                    list = list.child(div().px(px(14.)).py(px(8.)).text_size(px(11.)).text_color(theme::text_tertiary()).child(format!("仅显示前 1500 行，共 {} 行。", report.rows.len())));
+                    list = list.child(div().px(px(14.)).py(px(8.)).text_size(px(11.)).text_color(theme::text_tertiary()).child(crate::tr_src_args!("compare", "仅显示前 1500 行，共 {} 行。", "仅显示前 1500 行，共 {arg0} 行。", &[("arg0", &(report.rows.len()))])));
                 }
                 let header = div().px(px(14.)).py(px(9.)).flex().items_center().gap(px(10.))
                     .border_b_1().border_color(theme::divider())
@@ -449,7 +449,7 @@ impl Render for Page {
                     .children(report.merged.is_some().then(|| {
                         div().id("compare-copy-merged").px(px(9.)).h(px(26.)).rounded(px(4.)).flex().items_center().cursor_pointer().bg(theme::settings_card()).text_size(px(11.5)).text_color(theme::text_secondary())
                             .on_click(cx.listener(|page, _, _, cx| page.copy_merged(cx)))
-                            .child(if self.copied { "已复制合并结果" } else { "复制合并结果" })
+                            .child(if self.copied { crate::tr_src!("compare", "已复制合并结果") } else { crate::tr_src!("compare", "复制合并结果") })
                     }));
                 let mut columns = div().px(px(14.)).py(px(5.)).flex().gap(px(8.)).text_size(px(10.5)).text_color(theme::text_tertiary());
                 columns = columns.child(div().w(px(20.)).child(""))

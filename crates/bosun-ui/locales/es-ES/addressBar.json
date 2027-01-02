@@ -1,0 +1,11 @@
+{
+  "请输入文件夹路径": "Por favor ingrese la ruta de la carpeta",
+  "网络路径需要服务器名和共享名": "La ruta de red requiere el nombre del servidor y el nombre del recurso compartido",
+  "请在盘符后输入反斜杠": "Introduzca una barra invertida después de la letra de la unidad.",
+  "请输入有效的文件夹路径": "Por favor ingrese una ruta de carpeta válida",
+  "请输入完整路径": "Introduce la ruta completa",
+  "正在读取子目录…": "Leyendo subdirectorio…",
+  "没有子目录": "No hay subdirectorios",
+  "查看子目录": "Ver subdirectorios",
+  "无法访问路径：{error}": "No se puede acceder a la ruta: {error}"
+}

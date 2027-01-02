@@ -103,7 +103,7 @@ impl RecycleState {
             });
         if spawned.is_err() {
             self.loading = false;
-            self.error = Some("无法创建回收站查询线程".to_string());
+            self.error = Some(crate::tr_src!("recycleView", "无法创建回收站查询线程").to_string());
             return;
         }
         self.pending = Some(receiver);
@@ -138,7 +138,7 @@ impl RecycleState {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.pending = None;
                     self.loading = false;
-                    self.error = Some("回收站查询线程异常退出".to_string());
+                    self.error = Some(crate::tr_src!("recycleView", "回收站查询线程异常退出").to_string());
                     changed = true;
                 }
             }
@@ -154,7 +154,7 @@ impl RecycleState {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.pending_job = None;
-                    self.status = Some("回收站操作线程异常退出".to_string());
+                    self.status = Some(crate::tr_src!("recycleView", "回收站操作线程异常退出").to_string());
                     changed = true;
                 }
             }
@@ -177,21 +177,21 @@ impl RecycleState {
     ///
     /// 只有回收站解析名是必需的：restore 按 `$R` 文件名匹配条目，原路径只用于日志。
     pub fn restore_selected(&mut self) -> Result<String, String> {
-        let index = self.selected.ok_or_else(|| "先选择一个条目".to_string())?;
-        let item = self.items.get(index).ok_or_else(|| "条目已不存在".to_string())?;
+        let index = self.selected.ok_or_else(|| crate::tr_src!("recycleView", "先选择一个条目").to_string())?;
+        let item = self.items.get(index).ok_or_else(|| crate::tr_src!("recycleView", "条目已不存在").to_string())?;
         let op_id = bosun_win::file_ops::submit_restore(vec![(
             item.parsing.clone(),
             item.original_path.clone(),
         )])?;
         self.awaiting_restore = true;
-        self.status = Some(format!("正在还原「{}」…", item.name));
+        self.status = Some(crate::tr_src_args!("recycleView", "正在还原「{}」…", "正在还原「{arg0}」…", &[("arg0", &(item.name))]));
         Ok(format!("{op_id}"))
     }
 
     /// 请求清空：只打开确认浮层，真正执行在 `accept_confirm`。
     pub fn request_clear(&mut self) {
         if self.items.is_empty() {
-            self.status = Some("回收站已经是空的".to_string());
+            self.status = Some(crate::tr_src!("recycleView", "回收站已经是空的").to_string());
             return;
         }
         self.confirm = Some(Confirm {
@@ -209,7 +209,7 @@ impl RecycleState {
                     cancel_focused: true,
                 })
             }
-            _ => self.status = Some("先选择一个条目".to_string()),
+            _ => self.status = Some(crate::tr_src!("recycleView", "先选择一个条目").to_string()),
         }
     }
 
@@ -234,12 +234,12 @@ impl RecycleState {
                     .spawn(move || {
                         let outcome = bosun_win::recycle::empty();
                         let _ = sender.send(match outcome {
-                            Ok(()) => format!("已清空回收站（{count} 项）"),
+                            Ok(()) => crate::tr_src_args!("recycleView", "已清空回收站（{count} 项）", "已清空回收站（{count} 项）", &[("count", &(count))]),
                             Err(err) => err,
                         });
                     });
                 if spawned.is_err() {
-                    self.status = Some("无法创建清空线程".to_string());
+                    self.status = Some(crate::tr_src!("recycleView", "无法创建清空线程").to_string());
                     return;
                 }
                 self.items.clear();
@@ -255,12 +255,12 @@ impl RecycleState {
                     .spawn(move || {
                         let outcome = bosun_win::recycle::remove(&[item.parsing.clone()]);
                         let _ = sender.send(match outcome {
-                            Ok(_) => format!("已永久删除「{}」", item.name),
+                            Ok(_) => crate::tr_src_args!("recycleView", "已永久删除「{}」", "已永久删除「{arg0}」", &[("arg0", &(item.name))]),
                             Err(err) => err,
                         });
                     });
                 if spawned.is_err() {
-                    self.status = Some("无法创建删除线程".to_string());
+                    self.status = Some(crate::tr_src!("recycleView", "无法创建删除线程").to_string());
                     return;
                 }
                 self.items.remove(index);
@@ -347,30 +347,30 @@ fn render_body(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
                 .overflow_hidden()
                 .text_ellipsis()
                 .child(SharedString::from(match (&error, &status) {
-                    (Some(err), _) => format!("查询失败：{err}"),
+                    (Some(err), _) => crate::tr_src_args!("recycleView", "查询失败：{err}", "查询失败：{err}", &[("err", &(err))]),
                     (None, Some(status)) => status.clone(),
-                    (None, None) if loading => "正在读取回收站…".to_string(),
-                    (None, None) if !loaded => "尚未读取".to_string(),
-                    (None, None) => format!("{count} 项"),
+                    (None, None) if loading => crate::tr_src!("recycleView", "正在读取回收站…").to_string(),
+                    (None, None) if !loaded => crate::tr_src!("recycleView", "尚未读取").to_string(),
+                    (None, None) => crate::tr_src_args!("recycleView", "{count} 项", "{count} 项", &[("count", &(count))]),
                 })),
         );
 
     let mut strip = strip;
-    strip = strip.child(action_chip("recycle-restore", "还原", has_selection, cx, |root, cx| {
+    strip = strip.child(action_chip("recycle-restore", crate::tr_src!("recycleView", "还原"), has_selection, cx, |root, cx| {
         if let Err(err) = root.recycle.restore_selected() {
             root.recycle.status = Some(err);
         }
         cx.notify();
     }));
-    strip = strip.child(action_chip("recycle-remove", "删除", has_selection, cx, |root, cx| {
+    strip = strip.child(action_chip("recycle-remove", crate::tr_src!("recycleView", "删除"), has_selection, cx, |root, cx| {
         root.recycle.request_remove();
         cx.notify();
     }));
-    strip = strip.child(action_chip("recycle-clear", "清空", !recycle.items.is_empty(), cx, |root, cx| {
+    strip = strip.child(action_chip("recycle-clear", crate::tr_src!("recycleView", "清空"), !recycle.items.is_empty(), cx, |root, cx| {
         root.recycle.request_clear();
         cx.notify();
     }));
-    strip = strip.child(action_chip("recycle-refresh", "刷新", true, cx, |root, cx| {
+    strip = strip.child(action_chip("recycle-refresh", crate::tr_src!("recycleView", "刷新"), true, cx, |root, cx| {
         root.recycle.refresh();
         cx.notify();
     }));
@@ -385,11 +385,11 @@ fn render_body(root: &mut RootView, cx: &mut Context<RootView>) -> AnyElement {
             .text_size(px(12.0))
             .text_color(theme::text_tertiary())
             .child(SharedString::from(if loading {
-                "正在读取回收站…"
+                crate::tr_src!("recycleView", "正在读取回收站…")
             } else if loaded {
-                "回收站是空的"
+                crate::tr_src!("recycleView", "回收站是空的")
             } else {
-                "正在读取回收站…"
+                crate::tr_src!("recycleView", "正在读取回收站…")
             }))
             .into_any_element()
     } else {
@@ -489,7 +489,7 @@ fn render_item(
     };
 
     let origin = if item.original_path.is_empty() {
-        "原路径未知".to_string()
+        crate::tr_src!("recycleView", "原路径未知").to_string()
     } else {
         item.original_path.clone()
     };
@@ -562,14 +562,14 @@ fn render_confirm(confirm: &Confirm, _mica: bool, cx: &mut Context<RootView>) ->
     use crate::theme::MaterialSurface;
     let (title, body, action) = match confirm.kind {
         ConfirmKind::Clear => (
-            "清空回收站？".to_string(),
-            "回收站里的所有项目都会被永久删除，无法通过 Ctrl+Z 还原。".to_string(),
-            "清空",
+            crate::tr_src!("recycleView", "清空回收站？").to_string(),
+            crate::tr_src!("recycleView", "回收站里的所有项目都会被永久删除，无法通过 Ctrl+Z 还原。").to_string(),
+            crate::tr_src!("recycleView", "清空"),
         ),
         ConfirmKind::Remove(_) => (
-            "永久删除这一项？".to_string(),
-            "这项不会回到原来的位置，删除后无法通过 Ctrl+Z 还原。".to_string(),
-            "永久删除",
+            crate::tr_src!("recycleView", "永久删除这一项？").to_string(),
+            crate::tr_src!("recycleView", "这项不会回到原来的位置，删除后无法通过 Ctrl+Z 还原。").to_string(),
+            crate::tr_src!("recycleView", "永久删除"),
         ),
     };
     let cancel_border = if confirm.cancel_focused {
@@ -583,9 +583,9 @@ fn render_confirm(confirm: &Confirm, _mica: bool, cx: &mut Context<RootView>) ->
         theme::danger()
     };
     let focus_hint = if confirm.cancel_focused {
-        "Enter 取消 · Tab 换到清空"
+        crate::tr_src!("recycleView", "Enter 取消 · Tab 换到清空")
     } else {
-        "Enter 执行 · Tab 换到取消"
+        crate::tr_src!("recycleView", "Enter 执行 · Tab 换到取消")
     };
     div()
         .id("recycle-confirm-overlay")
@@ -652,7 +652,7 @@ fn render_confirm(confirm: &Confirm, _mica: bool, cx: &mut Context<RootView>) ->
                                     root.recycle.cancel_confirm();
                                     cx.notify();
                                 }))
-                                .child(SharedString::from("取消")),
+                                .child(SharedString::from(crate::tr_src!("recycleView", "取消"))),
                         )
                         .child(
                             div()

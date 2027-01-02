@@ -1,0 +1,18 @@
+{
+  "导航栏  Ctrl+B": "ナビゲーションバー Ctrl+B",
+  "下栏  Ctrl+J": "下のバー Ctrl+J",
+  "预览栏  Ctrl+Alt+B": "プレビューバー Ctrl+Alt+B",
+  "设置  Ctrl+,": "設定  Ctrl+,",
+  "搜索文件 · Everything  Ctrl + E": "ファイルを検索 · Everything  Ctrl + E",
+  "搜索文件 · Everything": "ファイルを検索 · Everything",
+  "管理工作区": "ワークスペースの管理",
+  "主题：跟随系统": "テーマ：システムに従う",
+  "主题：浅色": "テーマ：ライト",
+  "主题：深色": "テーマ：ダーク",
+  "关于 Bosun": "Bosun について",
+  "另外 {hidden} 个工作区": "他に {hidden} 個のワークスペース",
+  "{name} · 右键菜单": "{name} · 右クリック メニュー",
+  "工作区{description}": "ワークスペース{description}",
+  "切换工作区 · {workspace_name}": "ワークスペースを切り替える · {workspace_name}",
+  "Bosun（开发版）": "Bosun（開発版）"
+}

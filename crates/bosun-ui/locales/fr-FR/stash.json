@@ -1,0 +1,14 @@
+{
+  "暂存栏（{}）": "Zone de dépôt ({arg0})",
+  "移除暂存记录": "Supprimer les enregistrements temporaires",
+  "暂存栏": "Zone de dépôt",
+  "从 Bosun 或资源管理器拖放文件和文件夹到状态栏。": "Faites glisser et déposez les fichiers et dossiers de Bosun ou Explorer vers la barre d'état.",
+  "勾选需要的项目，再从任意已选行拖出。": "Vérifiez les éléments requis et faites-les glisser depuis n'importe quelle ligne sélectionnée.",
+  "取消全选": "Tout désélectionner",
+  "全选": "Tout sélectionner",
+  "移除记录": "Supprimer l'enregistrement",
+  "暂存栏保存失败 · {error}": "Échec de l'enregistrement de la zone de dépôt · {error}",
+  "+ {count} 项": "+ {count} éléments",
+  "{count} 项": "{count} éléments",
+  "已选 {selected} 项": "{selected} éléments sélectionnés"
+}

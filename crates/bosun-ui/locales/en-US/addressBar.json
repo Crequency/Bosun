@@ -1,0 +1,11 @@
+{
+  "请输入文件夹路径": "Please enter the folder path",
+  "网络路径需要服务器名和共享名": "A network path requires a server name and share name",
+  "请在盘符后输入反斜杠": "Please enter a backslash after the drive letter",
+  "请输入有效的文件夹路径": "Please enter a valid folder path",
+  "请输入完整路径": "Please enter the full path",
+  "正在读取子目录…": "Reading subdirectory…",
+  "没有子目录": "No subdirectories",
+  "查看子目录": "View subdirectories",
+  "无法访问路径：{error}": "Unable to access path: {error}"
+}

@@ -1,0 +1,11 @@
+{
+  "请输入文件夹路径": "Silakan masukkan jalur folder",
+  "网络路径需要服务器名和共享名": "Jalur jaringan memerlukan nama server dan nama berbagi",
+  "请在盘符后输入反斜杠": "Silakan masukkan garis miring terbalik setelah huruf drive",
+  "请输入有效的文件夹路径": "Silakan masukkan jalur folder yang valid",
+  "请输入完整路径": "Silakan masukkan jalur lengkap",
+  "正在读取子目录…": "Membaca subdirektori…",
+  "没有子目录": "Tidak ada subdirektori",
+  "查看子目录": "Lihat subdirektori",
+  "无法访问路径：{error}": "Tidak dapat mengakses jalur: {error}"
+}

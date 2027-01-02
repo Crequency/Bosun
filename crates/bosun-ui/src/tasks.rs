@@ -254,14 +254,14 @@ impl Ticket {
             .take()
             .unwrap()
             .await
-            .map_err(|_| anyhow::anyhow!("排队时取消"))?;
+            .map_err(|_| anyhow::anyhow!(crate::tr_src!("tasks", "排队时取消")))?;
         let result = work();
         let mut c = center();
         if let Some(r) = c.rows.iter_mut().find(|r| r.id == self.0) {
             r.result = Some(
                 result
                     .as_ref()
-                    .map(|_| format!("完成 · {:.1} 秒", r.started.elapsed().as_secs_f32()))
+                    .map(|_| crate::tr_src_args!("tasks", "完成 · {:.1} 秒", "完成 · {secs} 秒", &[("secs", &(format!("{:.1}", r.started.elapsed().as_secs_f32())))]))
                     .map_err(|e| format!("{e:#}")),
             );
         }
@@ -279,7 +279,7 @@ impl Drop for Ticket {
             .find(|r| r.id == self.0 && r.result.is_none())
         {
             r.waiting.take();
-            r.result = Some(Err("已取消".into()));
+            r.result = Some(Err(crate::tr_src!("tasks", "已取消").into()));
             c.dispatch();
         }
     }
@@ -306,7 +306,7 @@ pub fn control(id: usize, action: &str) {
         "取消" => {
             row.job.cancel();
             if row.waiting.take().is_some() {
-                row.result = Some(Err("排队时取消".into()));
+                row.result = Some(Err(crate::tr_src!("tasks", "排队时取消").into()));
             }
         }
         "置顶" => {
@@ -333,26 +333,19 @@ pub fn rows() -> Vec<(usize, String, String, Option<&'static str>, bool, bool)> 
             let (status, action, error) = match &r.result {
                 Some(Ok(s)) => (s.clone(), None, false),
                 Some(Err(s)) => (s.clone(), None, !r.job.cancelled()),
-                None if r.waiting.is_some() => ("等待中".into(), Some("置顶"), false),
-                None if r.job.paused() => ("已暂停".into(), Some("继续"), false),
+                None if r.waiting.is_some() => (crate::tr_src!("tasks", "等待中").into(), Some("置顶"), false),
+                None if r.job.paused() => (crate::tr_src!("tasks", "已暂停").into(), Some("继续"), false),
                 None => {
                     let bytes = r.job.bytes();
                     let speed = r.rate.update(Instant::now(), bytes);
                     let (total, count) = r.job.expected();
                     let estimate = if total > 0 && speed >= 1. && bytes < total {
-                        format!(
-                            " · {count} 项 · 约 {} 秒",
-                            ((total - bytes) as f64 / speed).ceil() as u64
-                        )
+                        crate::tr_src_args!("tasks", " · {count} 项 · 约 {} 秒", " · {count} 项 · 约 {secs} 秒", &[("count", &(count)), ("secs", &(((total - bytes) as f64 / speed).ceil() as u64))])
                     } else {
                         String::new()
                     };
                     (
-                        format!(
-                            "处理中 · {} · {}/s{estimate}",
-                            format_size(bytes),
-                            format_size(speed as u64)
-                        ),
+                        crate::tr_src_args!("tasks", "处理中 · {} · {}/s{estimate}", "处理中 · {bytes} · {speed}/s{estimate}", &[("bytes", &(format_size(bytes))), ("speed", &(format_size(speed as u64))), ("estimate", &(estimate))]),
                         Some("暂停"),
                         false,
                     )

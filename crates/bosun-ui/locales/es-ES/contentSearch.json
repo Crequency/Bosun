@@ -1,0 +1,9 @@
+{
+  "{} / {} 项": "{arg0} / {arg1} elementos",
+  "Everything 查询已中断": "La consulta de Everything se ha interrumpido",
+  "正在查询 Everything…": "Consultando Everything…",
+  "输入关键词以搜索当前目录及子目录": "Introduce palabras clave para buscar en el directorio actual y sus subdirectorios",
+  "没有匹配的项目": "No hay elementos coincidentes",
+  "目录树": "Árbol de directorios",
+  "扁平列表": "Lista plana"
+}

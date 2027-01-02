@@ -1,0 +1,16 @@
+{
+  "源文件较新": "Die Quelldatei ist neuer",
+  "目标文件较新": "Die Zieldatei ist neuer",
+  "修改时间相同": "Gleiche Änderungszeit",
+  "目标位置已有同名项目": "Am Zielort befindet sich bereits ein Element mit demselben Namen",
+  "目录、链接或相同路径仅支持跳过或保留两者": "Für Verzeichnisse, Links oder identische Pfade sind nur „Überspringen“ oder „Beide behalten“ möglich",
+  "源项目": "Quellobjekt",
+  "目标位置": "Zielort",
+  "文件夹": "Ordner",
+  "自动重命名": "Automatische Umbenennung",
+  "跳过": "Überspringen",
+  "保留较新": "Neueres behalten",
+  "覆盖": "Überschreiben",
+  "取消操作": "Vorgang abbrechen",
+  "应用于本次操作的其余冲突": "Auf alle verbleibenden Konflikte dieses Vorgangs anwenden"
+}

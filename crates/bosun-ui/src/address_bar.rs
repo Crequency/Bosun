@@ -38,7 +38,7 @@ fn crumbs(path: &str) -> Vec<(&str, &str)> {
 fn target(raw: &str, current: Option<&str>) -> Result<String, &'static str> {
     let text = raw.trim().trim_matches('"').trim();
     if text.is_empty() {
-        return Err("请输入文件夹路径");
+        return Err(crate::tr_src!("addressBar", "请输入文件夹路径"));
     }
     if matches!(text, "thispc:" | "recycle:") {
         return Ok(text.into());
@@ -49,19 +49,19 @@ fn target(raw: &str, current: Option<&str>) -> Result<String, &'static str> {
         if parts.next().unwrap_or_default().is_empty()
             || parts.next().unwrap_or_default().is_empty()
         {
-            return Err("网络路径需要服务器名和共享名");
+            return Err(crate::tr_src!("addressBar", "网络路径需要服务器名和共享名"));
         }
     } else if path.as_bytes().get(1) == Some(&b':') {
         if !path.as_bytes()[0].is_ascii_alphabetic()
             || (path.len() > 2 && path.as_bytes()[2] != b'\\')
         {
-            return Err("请在盘符后输入反斜杠");
+            return Err(crate::tr_src!("addressBar", "请在盘符后输入反斜杠"));
         }
     } else {
         if path.is_empty() || path.contains(':') {
-            return Err("请输入有效的文件夹路径");
+            return Err(crate::tr_src!("addressBar", "请输入有效的文件夹路径"));
         }
-        let current = current.ok_or("请输入完整路径")?;
+        let current = current.ok_or(crate::tr_src!("addressBar", "请输入完整路径"))?;
         let base = if path.starts_with('\\') {
             crumbs(current)[0].1
         } else {
@@ -256,7 +256,7 @@ impl RootView {
                         }
                     },
                     Err(error) => {
-                        root.panel_mut_for(&pid).status_message = Some(format!("无法访问路径：{error}"));
+                        root.panel_mut_for(&pid).status_message = Some(crate::tr_src_args!("addressBar", "无法访问路径：{error}", "无法访问路径：{error}", &[("error", &(error))]));
                         cx.notify();
                     }
                 }
@@ -453,9 +453,9 @@ pub(crate) fn render_crumb_menu(root: &RootView, cx: &mut Context<RootView>) -> 
     let mut body = div().id("crumb-rows").max_h(px(290.)).overflow_y_scroll()
         .track_scroll(&menu.scroll).when(overflow, |list| list.pr(px(8.)));
     let status = match &menu.entries {
-        None => Some("正在读取子目录…".to_owned()),
+        None => Some(crate::tr_src!("addressBar", "正在读取子目录…").to_owned()),
         Some(Err(error)) => Some(error.clone()),
-        Some(Ok(entries)) if entries.is_empty() => Some("没有子目录".to_owned()),
+        Some(Ok(entries)) if entries.is_empty() => Some(crate::tr_src!("addressBar", "没有子目录").to_owned()),
         Some(Ok(entries)) => {
             body = body.children(entries.iter().enumerate().map(|(index, entry)| {
                 let pane = menu.pane.clone();
@@ -595,7 +595,7 @@ fn render_crumbs(path: String, pane: SharedString, cx: &Context<RootView>) -> An
                 row = row.child(div().id(("crumb-children", index)).w(px(CHEVRON_WIDTH)).h(px(22.))
                     .flex_shrink_0().flex().items_center().justify_center().rounded(px(3.))
                     .cursor_pointer().hover(|style| style.bg(theme::row_hover_background()))
-                    .tooltip(crate::file_panel::toolbar_tip("查看子目录"))
+                    .tooltip(crate::file_panel::toolbar_tip(crate::tr_src!("addressBar", "查看子目录")))
                     .child(icon_font::icon("chevron-down", CHEVRON_WIDTH, theme::text_secondary()))
                     .on_click(move |event: &ClickEvent, window, app| {
                         app.stop_propagation();

@@ -1,0 +1,17 @@
+{
+  "失败": "Échec",
+  "错误": "Erreur",
+  "无法": "Impossible",
+  "不存在": "n'existe pas",
+  "拒绝": "Refusé",
+  "失败：": "Échec :",
+  "未能": "Échec",
+  "路径": "Chemin",
+  "摘要": "Résumé",
+  "Ctrl + 滚轮切换视图": "Ctrl + molette de défilement pour changer de vue",
+  "视图": "Vue",
+  "任务中心": "Centre des tâches",
+  "已暂停 · {count} 项": "En pause · {count} éléments",
+  "任务中心 · {count} 项": "Centre des tâches · {count} éléments",
+  "任务中心 · {count} 项 · {percent}%": "Centre des tâches · {count} éléments · {percent}%"
+}
