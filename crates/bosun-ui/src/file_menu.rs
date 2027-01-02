@@ -199,6 +199,30 @@ impl WorkspaceMenuPage {
     }
 }
 
+/// 工作区菜单的标签在渲染时再查当前工作区语言，静态命令表保持原文与顺序。
+fn workspace_command_label(action: Action) -> Option<&'static str> {
+    use crate::i18n::tr;
+    use WorkspaceAction::{Customize, Language, Material, Page, Reset, Theme};
+    Some(match action {
+        Workspace(Customize) => tr("workspace.customizeMenu", "自定义工作区…"),
+        Workspace(Language) => tr("workspace.language", "界面语言"),
+        Workspace(Page(WorkspaceMenuPage::Main)) => tr("workspace.back", "返回"),
+        Workspace(Page(WorkspaceMenuPage::Theme)) => tr("workspace.themeMenu", "主题"),
+        Workspace(Page(WorkspaceMenuPage::Material)) => tr("workspace.material", "背景材质"),
+        Workspace(Theme(WorkspaceTheme::Inherit)) | Workspace(Material(WorkspaceMaterial::Inherit))
+            => tr("workspace.inheritLanguage", "跟随全局设置"),
+        Workspace(Theme(WorkspaceTheme::System)) => tr("workspace.themeSystem", "跟随系统"),
+        Workspace(Theme(WorkspaceTheme::Light)) => tr("workspace.themeLight", "浅色"),
+        Workspace(Theme(WorkspaceTheme::Dark)) => tr("workspace.themeDark", "深色"),
+        Workspace(Material(WorkspaceMaterial::Mica)) => tr("workspace.materialMica", "云母"),
+        Workspace(Material(WorkspaceMaterial::Acrylic)) => tr("workspace.materialAcrylic", "亚克力"),
+        Workspace(Material(WorkspaceMaterial::Glow)) => tr("workspace.materialGlow", "柔光（自绘）"),
+        Workspace(Material(WorkspaceMaterial::Solid)) => tr("workspace.materialSolid", "纯色"),
+        Workspace(Reset) => tr("workspace.resetAppearance", "恢复默认外观"),
+        _ => return None,
+    })
+}
+
 const FILE: &[Command] = &[
     (Cut, "cut", "剪切", "Ctrl+X"),
     (Copy, "copy", "复制", "Ctrl+C"),
@@ -2392,7 +2416,7 @@ fn render(
         let hint = if action == Workspace(WorkspaceAction::Language) {
             crate::language_picker::label(menu.workspace.as_ref().and_then(|w| root.workspace_locale(w.index)))
         } else { hint };
-        let label = match action {
+        let mut label = match action {
             BitLocker => menu.drive_shell_row(action).map_or(label, |row| row.label.as_str()),
             PinQuick if menu.drive.as_ref().is_some_and(|drive| {
                 let key = crate::nav_tree::key_of(&drive.root);
@@ -2400,6 +2424,9 @@ fn render(
             }) => "取消固定到快速访问",
             _ => label,
         }.to_owned();
+        if menu.workspace.is_some() {
+            if let Some(localized) = workspace_command_label(action) { label = localized.to_owned(); }
+        }
         let enabled = menu.enabled(action);
         let ink = if !enabled {
             theme::text_tertiary()

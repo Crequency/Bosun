@@ -46,14 +46,14 @@ fn button_base(id: &'static str, label: &'static str) -> Stateful<Div> {
 }
 
 fn back(cx: &mut Context<RootView>) -> AnyElement {
-    button("window-page-back", "返回")
+    let label = tr("workspace.back", "返回");
+    button("window-page-back", label)
         .child(icon_font::icon("back", 14., theme::icon_color()))
         .flex_row_reverse()
-        .tooltip(crate::file_panel::toolbar_tip("返回  Esc"))
+        .tooltip(crate::file_panel::toolbar_tip(format!("{label}  Esc")))
         .on_click(cx.listener(|root, _, window, cx| root.close_window_page(window, cx)))
         .into_any_element()
 }
-
 pub(crate) fn render(
     page: WindowPage,
     focus: &FocusHandle,
@@ -416,25 +416,25 @@ fn choices<T: Copy + PartialEq + 'static>(
 fn editor(name: &str, draft: WorkspaceAppearance, locale: Option<Locale>, cx: &mut Context<RootView>) -> AnyElement {
     use WorkspaceIcon::*;
     let icons = [
-        (Workspace, "工作区"),
-        (Folder, "文件夹"),
-        (Project, "项目"),
-        (Terminal, "终端"),
-        (Document, "文档"),
-        (Media, "媒体"),
-        (Archive, "归档"),
-        (Star, "星标"),
-        (Cloud, "云端"),
+        (Workspace, tr("workspace.iconWorkspace", "工作区")),
+        (Folder, tr("workspace.iconFolder", "文件夹")),
+        (Project, tr("workspace.iconProject", "项目")),
+        (Terminal, tr("workspace.iconTerminal", "终端")),
+        (Document, tr("workspace.iconDocument", "文档")),
+        (Media, tr("workspace.iconMedia", "媒体")),
+        (Archive, tr("workspace.iconArchive", "归档")),
+        (Star, tr("workspace.iconStar", "星标")),
+        (Cloud, tr("workspace.iconCloud", "云端")),
     ];
     let colors = [
-        (None, "默认"),
-        (Some(0x2689df), "蓝色"),
-        (Some(0x008e85), "青色"),
-        (Some(0x31924e), "绿色"),
-        (Some(0xe3962c), "橙色"),
-        (Some(0xe35f68), "红色"),
-        (Some(0xcf63af), "粉色"),
-        (Some(0x9370e4), "紫色"),
+        (None, tr("workspace.colorDefault", "默认")),
+        (Some(0x2689df), tr("workspace.colorBlue", "蓝色")),
+        (Some(0x008e85), tr("workspace.colorCyan", "青色")),
+        (Some(0x31924e), tr("workspace.colorGreen", "绿色")),
+        (Some(0xe3962c), tr("workspace.colorOrange", "橙色")),
+        (Some(0xe35f68), tr("workspace.colorRed", "红色")),
+        (Some(0xcf63af), tr("workspace.colorPink", "粉色")),
+        (Some(0x9370e4), tr("workspace.colorPurple", "紫色")),
     ];
     let glyph_color = draft.icon_color(theme::icon_color());
     let icons = div()
@@ -490,10 +490,10 @@ fn editor(name: &str, draft: WorkspaceAppearance, locale: Option<Locale>, cx: &m
         "workspace-theme",
         draft.theme,
         &[
-            (WorkspaceTheme::Inherit, "跟随全局设置"),
-            (WorkspaceTheme::System, "跟随系统"),
-            (WorkspaceTheme::Light, "浅色"),
-            (WorkspaceTheme::Dark, "深色"),
+            (WorkspaceTheme::Inherit, tr("workspace.inheritLanguage", "跟随全局设置")),
+            (WorkspaceTheme::System, tr("workspace.themeSystem", "跟随系统")),
+            (WorkspaceTheme::Light, tr("workspace.themeLight", "浅色")),
+            (WorkspaceTheme::Dark, tr("workspace.themeDark", "深色")),
         ],
         |appearance, choice| appearance.theme = choice,
         cx,
@@ -502,11 +502,11 @@ fn editor(name: &str, draft: WorkspaceAppearance, locale: Option<Locale>, cx: &m
         "workspace-material",
         draft.material,
         &[
-            (WorkspaceMaterial::Inherit, "跟随全局设置"),
-            (WorkspaceMaterial::Mica, "云母"),
-            (WorkspaceMaterial::Acrylic, "亚克力"),
-            (WorkspaceMaterial::Glow, "柔光（自绘）"),
-            (WorkspaceMaterial::Solid, "纯色"),
+            (WorkspaceMaterial::Inherit, tr("workspace.inheritLanguage", "跟随全局设置")),
+            (WorkspaceMaterial::Mica, tr("workspace.materialMica", "云母")),
+            (WorkspaceMaterial::Acrylic, tr("workspace.materialAcrylic", "亚克力")),
+            (WorkspaceMaterial::Glow, tr("workspace.materialGlow", "柔光（自绘）")),
+            (WorkspaceMaterial::Solid, tr("workspace.materialSolid", "纯色")),
         ],
         |appearance, choice| appearance.material = choice,
         cx,

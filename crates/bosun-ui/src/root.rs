@@ -3608,10 +3608,10 @@ impl RootView {
         };
         match mode {
             PaletteMode::WorkspaceCreate => {
-                vec![entry("workspace.create", "新建并打开工作区")]
+                vec![entry("workspace.create", crate::i18n::tr("workspace.commandCreate", "新建并打开工作区"))]
             }
             PaletteMode::WorkspaceRename => {
-                vec![entry("workspace.rename", "保存工作区名称")]
+                vec![entry("workspace.rename", crate::i18n::tr("workspace.commandRename", "保存工作区名称"))]
             }
             _ => {
                 let query = query.trim();
@@ -3622,19 +3622,19 @@ impl RootView {
                         Some((score, PaletteEntry {
                             id: format!("workspace:{index}"),
                             label: workspace.name.clone(),
-                            shortcut: if index == self.workspaces.active { "当前".into() }
-                                else if self.workspaces.closed.contains(&index) { "已关闭".into() }
+                            shortcut: if index == self.workspaces.active { crate::i18n::tr("workspace.current", "当前").into() }
+                                else if self.workspaces.closed.contains(&index) { crate::i18n::tr("workspace.closed", "已关闭").into() }
                                 else { String::new() },
                         }))
                     }).collect();
                 matches.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
                 let mut entries: Vec<_> = matches.into_iter().map(|(_, entry)| entry).collect();
-                entries.push(entry("workspace.create.open", "新建工作区…"));
+                entries.push(entry("workspace.create.open", crate::i18n::tr("workspace.commandCreateOpen", "新建工作区…")));
                 if query.is_empty() {
-                    entries.push(entry("workspace.rename.open", "重命名当前工作区…"));
-                    entries.push(entry("workspace.appearance", "自定义当前工作区…"));
+                    entries.push(entry("workspace.rename.open", crate::i18n::tr("workspace.commandRenameOpen", "重命名当前工作区…")));
+                    entries.push(entry("workspace.appearance", crate::i18n::tr("workspace.commandAppearance", "自定义当前工作区…")));
                     if self.workspaces.recent.len() > 1 {
-                        entries.push(entry("workspace.close", "关闭当前工作区"));
+                        entries.push(entry("workspace.close", crate::i18n::tr("workspace.commandClose", "关闭当前工作区")));
                     }
                 }
                 entries
@@ -3671,10 +3671,10 @@ impl RootView {
             }
             "workspace.close" => {
                 if !next.close(next.active) {
-                    return Err("至少保留一个打开的工作区".into());
+                    return Err(crate::i18n::tr("workspace.keepOneOpen", "至少保留一个打开的工作区").to_owned());
                 }
             }
-            _ => return Err("找不到该工作区".into()),
+            _ => return Err(crate::i18n::tr("workspace.notFound", "找不到该工作区").to_owned()),
         }
         self.apply_workspace_change(next, creating, window, cx)?;
         Ok(json!({ "workspace": self.workspace_name() }))
@@ -3682,7 +3682,7 @@ impl RootView {
 
     fn switch_workspace(&mut self, index: usize, window: &Window, cx: &mut Context<Self>) -> Result<(), String> {
         if index >= self.workspace_count() {
-            return Err("找不到该工作区".into());
+            return Err(crate::i18n::tr("workspace.notFound", "找不到该工作区").to_owned());
         }
         if index == self.workspaces.active {
             return Ok(());
@@ -3702,11 +3702,11 @@ impl RootView {
         let active = self.workspaces.active;
         let switching = next.active != active;
         if switching && self.viewers.values().any(WebViewHost::editor_dirty) {
-            return Err("请先保存，或在预览页放弃修改，再切换工作区".into());
+            return Err(crate::i18n::tr("workspace.switchDirty", "请先保存，或在预览页放弃修改，再切换工作区").to_owned());
         }
         next.entries[active].session = self.workspace_snapshot(self.shell_for_disk());
         next.save(self.session_file.as_deref())
-            .map_err(|error| format!("无法保存工作区：{error}"))?;
+            .map_err(|error| crate::i18n::tr_args("workspace.saveFailed", "无法保存工作区：{error}", &[("error", &error)]))?;
         self.workspaces = next;
         if switching {
             self.sync_workspace_locale(cx);

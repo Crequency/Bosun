@@ -146,4 +146,28 @@ mod tests {
         assert!(interpolate("{other}", args).is_none());
         assert!(interpolate("{count}: {name}}", args).is_none());
     }
+
+    #[test]
+    fn first_batch_locales_have_names_and_matching_workspace_catalogs() {
+        let expected = ["zh-CN", "zh-TW", "en-US", "ja-JP", "ko-KR", "de-DE",
+            "es-ES", "fr-FR", "ru-RU", "it-IT", "pt-BR", "id-ID"];
+        let tags: Vec<_> = Locale::all().map(|locale| locale.tag()).collect();
+        for tag in expected {
+            assert!(tags.contains(&tag), "missing locale {tag}");
+        }
+        assert_eq!(tags.len(), expected.len(), "unexpected locale count");
+        let zh = CATALOGS.iter().find(|catalog| catalog.tag == "zh-CN").unwrap();
+        assert_eq!(zh.entries.len(), 55);
+        for catalog in CATALOGS {
+            assert!(!catalog.name.trim().is_empty(), "empty name for {}", catalog.tag);
+            assert_eq!(catalog.entries.len(), zh.entries.len(), "catalog size for {}", catalog.tag);
+            assert!(catalog.entries.iter().all(|&(_, value)| !value.trim().is_empty()),
+                "empty message for {}", catalog.tag);
+            for (key, value) in catalog.entries {
+                let expects_error = *key == "workspace.saveError" || *key == "workspace.saveFailed";
+                assert_eq!(value.matches("{error}").count(), usize::from(expects_error),
+                    "placeholder mismatch for {} {key}", catalog.tag);
+            }
+        }
+    }
 }

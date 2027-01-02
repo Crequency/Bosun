@@ -247,13 +247,13 @@ impl Workspaces {
     pub fn validate_name(&self, raw: &str, except: Option<usize>) -> Result<String, String> {
         let name = raw.trim();
         if name.is_empty() || name.chars().count() > 48 || name.chars().any(char::is_control) {
-            return Err("工作区名称需为 1–48 个字符，且不能包含控制字符".into());
+            return Err(crate::i18n::tr("workspace.nameRule", "工作区名称需为 1–48 个字符，且不能包含控制字符").to_owned());
         }
         let folded = name.to_lowercase();
         if self.entries.iter().enumerate().any(|(index, workspace)| {
             Some(index) != except && workspace.name.to_lowercase() == folded
         }) {
-            return Err("已经有同名工作区".into());
+            return Err(crate::i18n::tr("workspace.nameExists", "已经有同名工作区").to_owned());
         }
         Ok(name.to_owned())
     }

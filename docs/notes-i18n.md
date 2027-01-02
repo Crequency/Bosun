@@ -6,7 +6,9 @@
 - 右键工作区标签 → 界面语言：直接保存该工作区的选择。「跟随全局设置」清除独立偏好。
 - 右键工作区标签 → 自定义工作区 → 界面语言：保存后生效，取消丢弃草稿。
 
-三个入口共用 `language_picker.rs`，支持按语言自称或代码搜索、方向键移动、Enter 选择、Esc 收起。初始提供 `zh-CN`、`en-US` 两个空词典，未填充的内容显示调用处的中文。
+三个入口共用 `language_picker.rs`，支持按语言自称或代码搜索、方向键移动、Enter 选择、Esc 收起。首批提供 `zh-CN`（默认源语言）、`zh-TW`、`en-US`、`ja-JP`、`ko-KR`、`de-DE`、`es-ES`、`fr-FR`、`ru-RU`、`it-IT`、`pt-BR`、`id-ID` 共 12 个 locale；未填充的内容显示调用处的中文。
+
+首批已补齐 `workspace` 模块（55 条）：语言选择器、工作区自定义页、工作区右键菜单、命令面板与工作区校验/保存错误。其余 UI 模块仍保留中文 fallback，后续按模块迁移。
 
 `workspaces.json` 中 `entries[i].locale` 是可选的语言标签。调试管道 `state.workspaces.globalLocale` 是全局语言，`state.workspaces.locale` 是生效语言，`state.workspaces.locales` 按工作区顺序列出独立偏好（`null` 表示继承），`state.windowPage.locale` 是正在编辑的草稿。`--path` 隔离工作区会话，全局设置仍会写入开发版设置文件。
 
